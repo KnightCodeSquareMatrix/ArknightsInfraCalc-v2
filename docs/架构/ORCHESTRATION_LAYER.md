@@ -52,4 +52,4 @@ build_plan 解析 PickOne、OptionalFixed、required count、scope 和 alternati
 
 显式体系绑定保留在 `shift_binds`；实际来源生成的关系每次重建 `resolved_producer_dependencies`，不再反向追加动态 ExactPresence 到显式列表。`shift_binds_from_plan` 仍统一投影两类关系并合并重叠组，同班语义不变。Plan 诊断中的重复派生副本会减少，岗位、队伍与导出消费者继续使用统一投影。
 
-本次不改变候选、priority、top-K、效果顺序、动态中枢分支数量或同班政策；跳过恒零效果区属于固定上下文内的 `safe_reduction`，不提升全局最优保证。没有新增第二套机制解释或跨请求缓存。运行时验收及收益边界见[选人方法收敛记录](../TODO/详情/核心求解/选人方法与事务边界收敛.md)。
+本次不改变候选、priority、top-K、效果顺序、动态中枢分支数量或同班政策；跳过恒零效果区属于固定上下文内的 `safe_reduction`，不提升全局最优保证。没有新增第二套机制解释或跨请求缓存。运行时验收及收益边界见[选人方法收敛记录](../ARCHIVE/done/选人方法与事务边界收敛-20261110.md)。
