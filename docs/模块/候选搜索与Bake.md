@@ -32,6 +32,8 @@ pool/admission、容量、required anchor、互斥和输入匹配是 hard constr
 
 该顺序入口的贸易/制造区只读取冻结 `ControlEffectLedger` 的静态全局 key；按人数缩放、当前房间、deferred producer 和动态 projection 留给后续 resolve，不得提前成为中枢区 winner。调用方提供的结构eligibility 在候选组、每个效果区、统一心情区和普通补位每次形成满容量候选时都会检查。候选组逐组贪心仍是具名 policy，不能把 `NO_CANDIDATE_UNDER_POLICY` 或候选耗尽解释成 canonical `INFEASIBLE`。
 
+固定容量贸易/制造枚举在有必选下标时直接生成包含它们的全部组合；联合贸易仍保留0到容量的各人数候选。两者只剪去已经错过尚未满足的必选下标、或剩余槽位不足的递增前缀，保留原合法组合、字典序和ordinal，属于`safe_reduction`。无必选的固定容量枚举保持原快速路径。联合贸易同状态的精确评分去重及轻量输出边界见[贸易求解](贸易求解.md#搜索与跨站)，不影响每房候选或top-K政策。
+
 ## 请求内搜索 memo
 
 live 执行成本优化保留原候选与报告：制造同伴兼容特征按当前子池预备，组合检查与完整物化共用同一规则；所有组合评价后按效率、仓库、姓名和原枚举下标选出前 K，只排序/物化该前缀，零 K 保留 best。中枢顺序入口对同一 trial 只结算一次，结果同时用于合法性和候选组/效果区排名。贸易整体互斥复用已识别的房间特征，独立互斥 API 仍保留。这些属于 `safe_reduction`，不改变具名 policy、计数、决胜或 Bake 支持域。

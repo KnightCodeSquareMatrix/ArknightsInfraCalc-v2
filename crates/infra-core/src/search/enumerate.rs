@@ -10,28 +10,56 @@ pub(super) fn flat_combinations(n: usize, k: usize, must_indices: &[usize]) -> V
     if k == 0 || k > n || k > 3 {
         return Vec::new();
     }
-    let required = must_indices
-        .iter()
-        .enumerate()
-        .filter(|(i, index)| !must_indices[..*i].contains(index))
-        .count();
-    if required > k || must_indices.iter().any(|index| *index >= n) {
+    let mut required = must_indices.to_vec();
+    required.sort_unstable();
+    required.dedup();
+    if required.len() > k || required.iter().any(|index| *index >= n) {
         return Vec::new();
     }
-    let count = crate::pool::n_choose_k_u64(n - required, k - required);
+    let count = crate::pool::n_choose_k_u64(n - required.len(), k - required.len());
     let capacity = usize::try_from(count)
         .ok()
         .and_then(|count| count.checked_mul(k))
         .expect("flat combination capacity overflow");
     let mut out = Vec::with_capacity(capacity);
     let mut combo = [0usize; 3];
+    if !required.is_empty() {
+        fn visit(
+            n: usize,
+            k: usize,
+            required: &[usize],
+            combo: &mut [usize; 3],
+            depth: usize,
+            next: usize,
+            out: &mut Vec<usize>,
+        ) {
+            let remaining = k - depth;
+            if required.len() > remaining {
+                return;
+            }
+            if depth == k {
+                out.extend_from_slice(&combo[..k]);
+                return;
+            }
+            let upper = (n - remaining).min(required.first().copied().unwrap_or(n - 1));
+            for index in next..=upper {
+                combo[depth] = index;
+                let remaining_required = if required.first() == Some(&index) {
+                    &required[1..]
+                } else {
+                    required
+                };
+                visit(n, k, remaining_required, combo, depth + 1, index + 1, out);
+            }
+        }
+        visit(n, k, &required, &mut combo, 0, 0, &mut out);
+        return out;
+    }
     for (i, slot) in combo.iter_mut().enumerate().take(k) {
         *slot = i;
     }
     loop {
-        if must_indices.iter().all(|index| combo[..k].contains(index)) {
-            out.extend_from_slice(&combo[..k]);
-        }
+        out.extend_from_slice(&combo[..k]);
         let mut i = k;
         let mut advanced = false;
         while i > 0 {

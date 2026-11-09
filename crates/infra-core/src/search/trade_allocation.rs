@@ -1,6 +1,7 @@
 //! Complete room candidates and exact joint selection under a supplied shared state.
 //! Plan owns admission/room bindings; the caller owns construction of shared states.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -73,6 +74,12 @@ struct Candidate {
     score: Efficiency,
 }
 
+struct ScoreGroup {
+    representative_room: usize,
+    combinations: Vec<SmallVec<[usize; 3]>>,
+    room_slots: Vec<Vec<usize>>,
+}
+
 fn room_combinations(
     room: &TradeAllocationRoom,
     forbidden: &[(usize, usize)],
@@ -83,9 +90,13 @@ fn room_combinations(
         room: &TradeAllocationRoom,
         forbidden: &[(usize, usize)],
         selected: &mut SmallVec<[usize; 3]>,
+        required: &[usize],
         out: &mut Vec<SmallVec<[usize; 3]>>,
     ) {
-        if room.required.iter().all(|index| selected.contains(index)) {
+        if required.len() > room.options.operator_capacity - selected.len() {
+            return;
+        }
+        if required.is_empty() {
             out.push(selected.clone());
         }
         if selected.len() == room.options.operator_capacity {
@@ -93,13 +104,29 @@ fn room_combinations(
         }
         for offset in next..available.len() {
             let index = available[offset];
+            if required.first().is_some_and(|required| index > *required) {
+                break;
+            }
             if forbidden.iter().any(|&(a, b)| {
                 (index == a && selected.contains(&b)) || (index == b && selected.contains(&a))
             }) {
                 continue;
             }
             selected.push(index);
-            visit(available, offset + 1, room, forbidden, selected, out);
+            let remaining_required = if required.first() == Some(&index) {
+                &required[1..]
+            } else {
+                required
+            };
+            visit(
+                available,
+                offset + 1,
+                room,
+                forbidden,
+                selected,
+                remaining_required,
+                out,
+            );
             selected.pop();
         }
     }
@@ -109,6 +136,12 @@ fn room_combinations(
         .enumerate()
         .filter_map(|(index, allowed)| allowed.then_some(index))
         .collect();
+    let mut required = room.required.clone();
+    required.sort_unstable();
+    required.dedup();
+    if required.iter().any(|index| !available.contains(index)) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     visit(
         &available,
@@ -116,6 +149,7 @@ fn room_combinations(
         room,
         forbidden,
         &mut SmallVec::new(),
+        &required,
         &mut out,
     );
     out
@@ -184,16 +218,48 @@ pub(crate) fn search_trade_allocation(
     let mut stage = crate::profile::start_solver_stage("search", "trade_allocation");
     let mut perf = crate::profile::start_search_perf(crate::profile::SearchOperation::Trade);
     let prepare_started = Instant::now();
-    let combinations: Vec<_> = request
-        .rooms
+    let mut groups = Vec::<ScoreGroup>::new();
+    let mut group_by_context = HashMap::new();
+    let mut group_slots = Vec::<HashMap<SmallVec<[usize; 3]>, usize>>::new();
+    let mut room_groups = Vec::with_capacity(request.rooms.len());
+    let mut generated = 0u64;
+    for (room_index, room) in request.rooms.iter().enumerate() {
+        let context = room.options.allocation_score_context(room.order);
+        let group_index = *group_by_context.entry(context).or_insert_with(|| {
+            let index = groups.len();
+            groups.push(ScoreGroup {
+                representative_room: room_index,
+                combinations: Vec::new(),
+                room_slots: vec![Vec::new(); request.rooms.len()],
+            });
+            group_slots.push(HashMap::new());
+            index
+        });
+        let group = &mut groups[group_index];
+        let combinations = room_combinations(room, &request.forbidden_pairs);
+        generated += combinations.len() as u64;
+        let slots = combinations
+            .iter()
+            .map(|combo| {
+                *group_slots[group_index]
+                    .entry(combo.clone())
+                    .or_insert_with(|| {
+                        let slot = group.combinations.len();
+                        group.combinations.push(combo.clone());
+                        slot
+                    })
+            })
+            .collect();
+        group.room_slots[room_index] = slots;
+        room_groups.push(group_index);
+    }
+    drop(group_by_context);
+    drop(group_slots);
+    // None also caches rejected scores. Membership is checked before reading or
+    // populating this cross-state cache.
+    let mut stable: Vec<Vec<Option<Efficiency>>> = groups
         .iter()
-        .map(|room| room_combinations(room, &request.forbidden_pairs))
-        .collect();
-    // None caches a rejected combination as well. Stable scores are evaluated once,
-    // without top-K truncation; every state still filters its actual membership.
-    let mut stable: Vec<Vec<Option<Efficiency>>> = combinations
-        .iter()
-        .map(|items| vec![None; items.len()])
+        .map(|group| vec![None; group.combinations.len()])
         .collect();
     let prepare = prepare_started.elapsed();
     perf.mark_live_started();
@@ -204,59 +270,97 @@ pub(crate) fn search_trade_allocation(
     let mut evaluate = Default::default();
     let mut sort_topk = Default::default();
     for (state_index, state) in request.states.iter().enumerate() {
-        let mut lists = Vec::new();
-        for (room_index, room) in request.rooms.iter().enumerate() {
-            let mut options = room.options.clone();
-            options.layout = Arc::clone(&state.layout);
-            let started = Instant::now();
-            let scores: Vec<_> = combinations[room_index]
-                .par_iter()
-                .enumerate()
-                .map_init(
-                    || crate::profile::start_hot_path_batch(Arc::clone(&counters)),
-                    |_, (index, combo)| {
-                        if combo.iter().any(|&member| !state.allowed[member]) {
-                            return (None, false);
-                        }
-                        let varies = combo.iter().any(|&member| request.varying[member]);
-                        if !varies && state_index > 0 {
-                            return (stable[room_index][index], false);
-                        }
-                        let score = if combo.is_empty() {
-                            Some(Efficiency::ZERO)
-                        } else {
-                            options
-                                .solve_trade_combo(pool, table, room.order, combo, None, None)
-                                .map(|(hit, _)| hit.final_efficiency)
-                        };
-                        (score, !combo.is_empty())
-                    },
-                )
-                .collect();
-            evaluate += started.elapsed();
-            let started = Instant::now();
-            let mut list = Vec::new();
-            for (index, (score, solved)) in scores.into_iter().enumerate() {
-                attempts += u64::from(solved);
-                evaluated += u64::from(solved && score.is_some());
+        let scores_by_group: Vec<Vec<(Option<Efficiency>, bool)>> = groups
+            .iter()
+            .enumerate()
+            .map(|(group_index, group)| {
+                let representative = &request.rooms[group.representative_room];
+                let mut options = representative.options.clone();
+                options.layout = Arc::clone(&state.layout);
+                let order = representative.order;
+                let started = Instant::now();
+                let scores: Vec<_> = group
+                    .combinations
+                    .par_iter()
+                    .enumerate()
+                    .map_init(
+                        || crate::profile::start_hot_path_batch(Arc::clone(&counters)),
+                        |_, (slot, combo)| {
+                            if combo.iter().any(|&member| !state.allowed[member]) {
+                                return (None, false);
+                            }
+                            let varies = combo.iter().any(|&member| request.varying[member]);
+                            if !varies && state_index > 0 {
+                                return (stable[group_index][slot], false);
+                            }
+                            let score = if combo.is_empty() {
+                                Some(Efficiency::ZERO)
+                            } else {
+                                options.solve_trade_combo_efficiency(pool, table, order, combo)
+                            };
+                            (score, !combo.is_empty())
+                        },
+                    )
+                    .collect();
+                evaluate += started.elapsed();
+                scores
+            })
+            .collect();
+        for (group_index, group) in groups.iter().enumerate() {
+            for (slot, (score, solved)) in scores_by_group[group_index].iter().enumerate() {
+                attempts += u64::from(*solved);
+                evaluated += u64::from(*solved && score.is_some());
                 if state_index == 0
-                    && !combinations[room_index][index]
+                    && group.combinations[slot]
+                        .iter()
+                        .all(|&member| state.allowed[member])
+                    && !group.combinations[slot]
                         .iter()
                         .any(|&member| request.varying[member])
                 {
-                    stable[room_index][index] = score;
-                }
-                if let Some(score) = score {
-                    list.push(Candidate {
-                        members: combinations[room_index][index].clone(),
-                        score,
-                    });
+                    stable[group_index][slot] = *score;
                 }
             }
-            list.sort_by(|a, b| b.score.cmp(&a.score).then(a.members.cmp(&b.members)));
-            sort_topk += started.elapsed();
+        }
+        let started = Instant::now();
+        // A room's sorted subset is the stable projection of this same total
+        // order. Group members are unique, so the comparator has no equal keys.
+        let sorted_by_group: Vec<Vec<(usize, Efficiency)>> = groups
+            .iter()
+            .enumerate()
+            .map(|(group_index, group)| {
+                let mut sorted: Vec<_> = scores_by_group[group_index]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, (score, _))| score.map(|score| (slot, score)))
+                    .collect();
+                sorted.sort_unstable_by(|(a_slot, a_score), (b_slot, b_score)| {
+                    b_score
+                        .cmp(a_score)
+                        .then_with(|| group.combinations[*a_slot].cmp(&group.combinations[*b_slot]))
+                });
+                sorted
+            })
+            .collect();
+        let mut lists = Vec::with_capacity(request.rooms.len());
+        for room_index in 0..request.rooms.len() {
+            let group_index = room_groups[room_index];
+            let group = &groups[group_index];
+            let mut allowed_slots = vec![false; group.combinations.len()];
+            for slot in group.room_slots[room_index].iter().copied() {
+                allowed_slots[slot] = true;
+            }
+            let list = sorted_by_group[group_index]
+                .iter()
+                .filter(|(slot, _)| allowed_slots[*slot])
+                .map(|&(slot, score)| Candidate {
+                    members: group.combinations[slot].clone(),
+                    score,
+                })
+                .collect();
             lists.push(list);
         }
+        sort_topk += started.elapsed();
         if lists.iter().any(Vec::is_empty) {
             continue;
         }
@@ -277,7 +381,6 @@ pub(crate) fn search_trade_allocation(
         }
         .visit(0, TradeAllocationScore::default());
     }
-    let generated = combinations.iter().map(|items| items.len() as u64).sum();
     perf.finish(
         generated,
         attempts,

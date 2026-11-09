@@ -17,7 +17,10 @@ use crate::trade::input::{
     TradeStationScenario,
 };
 use crate::trade::shortcut::trade_station_exclusive_violation_refs;
-use crate::trade::solver::{solve_trade_with_shift_prevalidated_view, TradeResult};
+use crate::trade::solver::{
+    solve_trade_with_shift_prevalidated_view, solve_trade_with_shift_prevalidated_view_efficiency,
+    TradeResult,
+};
 use crate::types::{Action, AtomScope};
 
 use super::enumerate::{evaluate_flat_combinations, flat_combinations};
@@ -560,6 +563,79 @@ impl TradeSearchOptions {
         must_name: Option<&str>,
         override_op: Option<&TradeOperator>,
     ) -> Option<(TradeSearchHit, TradeResult)> {
+        self.finish_trade_combo(
+            pool,
+            table,
+            order_kind,
+            combo,
+            must_name,
+            override_op,
+            |input, table, shift_hours| {
+                solve_trade_with_shift_prevalidated_view(input, table, shift_hours).map(|result| {
+                    (
+                        trade_search_hit_from_result(&input.operators, &result),
+                        result,
+                    )
+                })
+            },
+        )
+    }
+
+    pub(super) fn solve_trade_combo_efficiency(
+        &self,
+        pool: &TradePool,
+        table: &SkillTable,
+        order_kind: TradeOrderKind,
+        combo: &[usize],
+    ) -> Option<Efficiency> {
+        self.finish_trade_combo(
+            pool,
+            table,
+            order_kind,
+            combo,
+            None,
+            None,
+            |input, table, shift_hours| {
+                solve_trade_with_shift_prevalidated_view_efficiency(input, table, shift_hours)
+            },
+        )
+    }
+
+    pub(super) fn allocation_score_context(
+        &self,
+        order_kind: TradeOrderKind,
+    ) -> TradeAllocationScoreContext {
+        let Self {
+            trade_level,
+            operator_capacity: _,
+            mood,
+            top_k: _,
+            gold_production_lines,
+            layout: _,
+            shift_hours,
+            order_mode: _,
+            bake_mode: _,
+            full_pool: _,
+        } = self;
+        TradeAllocationScoreContext {
+            order_is_gold: order_kind.is_gold(),
+            trade_level: *trade_level,
+            mood_bits: mood.to_bits(),
+            shift_hours_bits: shift_hours.to_bits(),
+            gold_production_lines: *gold_production_lines,
+        }
+    }
+
+    fn finish_trade_combo<T>(
+        &self,
+        pool: &TradePool,
+        table: &SkillTable,
+        order_kind: TradeOrderKind,
+        combo: &[usize],
+        must_name: Option<&str>,
+        override_op: Option<&TradeOperator>,
+        finish: impl FnOnce(&TradeRoomView<'_>, &SkillTable, f64) -> Result<T>,
+    ) -> Option<T> {
         let ops = build_trade_combo_operator_refs(pool, combo, must_name, override_op);
         if trade_station_exclusive_violation_refs(&ops, table) {
             return None;
@@ -582,10 +658,17 @@ impl TradeSearchOptions {
             layout: &projected_layout,
             active_order_kind: order_kind,
         };
-        let result = solve_trade_with_shift_prevalidated_view(&input, table, shift_hours).ok()?;
-        let hit = trade_search_hit_from_result(&input.operators, &result);
-        Some((hit, result))
+        finish(&input, table, shift_hours).ok()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct TradeAllocationScoreContext {
+    order_is_gold: bool,
+    trade_level: u8,
+    mood_bits: u64,
+    shift_hours_bits: u64,
+    gold_production_lines: u32,
 }
 
 fn trade_search_hit_from_result(

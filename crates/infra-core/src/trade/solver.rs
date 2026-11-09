@@ -158,7 +158,21 @@ pub(crate) fn solve_trade_with_shift_prevalidated_view(
     table: &SkillTable,
     shift_hours: f64,
 ) -> Result<TradeResult> {
-    solve_trade_with_shift_inner(input, table, shift_hours, false)
+    solve_trade_with_shift_inner(input, table, shift_hours, false, finalize_trade_result)
+}
+
+pub(crate) fn solve_trade_with_shift_prevalidated_view_efficiency(
+    input: &TradeRoomView<'_>,
+    table: &SkillTable,
+    shift_hours: f64,
+) -> Result<crate::efficiency::Efficiency> {
+    solve_trade_with_shift_inner(
+        input,
+        table,
+        shift_hours,
+        false,
+        |_, _, _, efficiency, _, _, _| efficiency.final_efficiency,
+    )
 }
 
 pub fn solve_trade_with_shift(
@@ -166,15 +180,50 @@ pub fn solve_trade_with_shift(
     table: &SkillTable,
     shift_hours: f64,
 ) -> Result<TradeResult> {
-    solve_trade_with_shift_inner(&input.as_view(), table, shift_hours, true)
+    solve_trade_with_shift_inner(
+        &input.as_view(),
+        table,
+        shift_hours,
+        true,
+        finalize_trade_result,
+    )
 }
 
-fn solve_trade_with_shift_inner(
+fn finalize_trade_result(
+    ctx: &TradeContext<'_>,
+    final_order_limit: i32,
+    mechanic: OrderMechanicResult,
+    efficiency: TradeEfficiency,
+    rule_id: Option<String>,
+    unit: TradeUnitOutput,
+    shift_hours: f64,
+) -> TradeResult {
+    let production = build_production(unit, &efficiency, shift_hours);
+    TradeResult {
+        final_order_limit,
+        order_mechanic: mechanic,
+        efficiency,
+        rule_id,
+        mood_drain: mood_drain_from_ctx(ctx),
+        production,
+    }
+}
+
+fn solve_trade_with_shift_inner<T>(
     input: &TradeRoomView<'_>,
     table: &SkillTable,
     shift_hours: f64,
     check_exclusivity: bool,
-) -> Result<TradeResult> {
+    finalize: impl Fn(
+        &TradeContext<'_>,
+        i32,
+        OrderMechanicResult,
+        TradeEfficiency,
+        Option<String>,
+        TradeUnitOutput,
+        f64,
+    ) -> T,
+) -> Result<T> {
     crate::profile::record_trade_solve();
     shortcut::ensure_trade_shortcuts_loaded()?;
     if input.active_order_kind == TradeOrderKind::Originium && input.level < 3 {
@@ -238,29 +287,28 @@ fn solve_trade_with_shift_inner(
                 &mechanic,
                 Some(sc.entry.id.clone()),
             );
-            let production = build_production(unit, &efficiency, shift_hours);
-            return Ok(TradeResult {
-                final_order_limit: ctx.final_order_limit,
-                order_mechanic: mechanic,
+            return Ok(finalize(
+                &ctx,
+                ctx.final_order_limit,
+                mechanic,
                 efficiency,
-                rule_id: Some(sc.entry.id),
-                mood_drain: mood_drain_from_ctx(&ctx),
-                production,
-            });
+                Some(sc.entry.id),
+                unit,
+                shift_hours,
+            ));
         }
     }
 
     let mechanic = order_mechanic::resolve_order_mechanic(&ctx, order_eff_pre);
     let unit = resolve_unit_output(&ctx, &mechanic, None, input.level)?;
     let efficiency = build_efficiency(paper_efficiency, &unit, &mechanic, None);
-    let production = build_production(unit, &efficiency, shift_hours);
-
-    Ok(TradeResult {
-        final_order_limit: ctx.final_order_limit,
-        order_mechanic: mechanic,
+    Ok(finalize(
+        &ctx,
+        ctx.final_order_limit,
+        mechanic,
         efficiency,
-        rule_id: None,
-        mood_drain: mood_drain_from_ctx(&ctx),
-        production,
-    })
+        None,
+        unit,
+        shift_hours,
+    ))
 }
