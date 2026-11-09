@@ -33,3 +33,23 @@ build_plan 解析 PickOne、OptionalFixed、required count、scope 和 alternati
 - 跨房 consumer 缺 producer：查 resolved_producer_dependencies 是否产生 exact_presence/requires_presence；没有 dependency 时 schedule 不应生成 shift_bind。
 - 制造后房间受前房影响：查制造房提交顺序和每房 resolve_base，不能恢复共享静态 top_k。
 - 多班成员拆开：查 AssignmentPlan bind → shift_binds_from_plan → align_shift_binds_in_halves → schedule invariant。
+
+## 选人方法与提交边界（2026-11-10）
+
+用户要求选人收敛为少量高效方法、避免过多中途结算，局部未选中不能阻断结果。新增体系应复用以下现有执行入口；这不是跨设施通用评分器，也不改变原有有序 policy。
+
+| 方法 | 实现入口与责任 | 结算及失败边界 |
+|---|---|---|
+| 固定准入 | `rules.rs::admit_roles` 取得声明角色的实际落位；原静态、动态 gate 和中枢前缀检查仍决定 alternative 能否提交 | 保留必要的真实环境检查；未满足时丢弃该局部状态，继续既有 alternative 顺序 |
+| 顺序补位 | `search/control.rs::search_control_in_order` 按效果区域和心情政策补位，前序成员不被后序替换 | 无对应设施或不支持的效果区跳过候选试算；候选耗尽仍走原缺额／普通完成路径 |
+| 环境试选 | `rules.rs::select_in_environment` 在真实临时支持岗位下调用原设施搜索，由完整赢家确认受益者 | 每个 pending role/room 沿原顺序搜索，不新增无支持基线或整域比较；落选回退整个 role 试案 |
+
+`RolePlacementState` 拥有局部 assignment、used、anchors 和 `SelectedRoles`。角色归属在初次选择或自动宿舍继承时记录；补满房间的普通队友只作为 anchors，不因为出现在某个角色候选表里就取得该角色身份。成功赢家必须覆盖初次选择的必需成员，角色到真实工位仍由实际 anchor/assignment 表达。active dependency、具名 bind_roles/bind_role_groups 和具名连续岗位消费真实角色选择；`bind_all` 继续包含完整已选 anchors，包括补满房间的队友，不借本次清理缩窄已裁决绑定。
+
+通过容量、gate、中枢前缀以及自动宿舍归属检查的结果才成为 `AdmittedRule`；其 `commit` 是规则选入写入正式编译结果的唯一边界，直接移动已选 assignment、anchors、关系和来源，不调用 resolve、设施搜索或收益比较。失败试案没有写入正式 Plan 的权限。角色准入直接取得局部状态的所有权，删除旧的输出参数回写及多余初始状态复制。
+
+动态中枢流水线 `ShiftRun::try_candidate` 复用原分支需要的单次复制，在局部副本上尝试，`Ok(false)` 丢弃副本，成功直接复用结果。普通自动中枢无合法补位原本就由下层保留此前岗位和 construction warning，本次删除外层不可达报错分支，直接继续原 `finish_peak_prefix`，不为此增加试案复制；真实数据或求解执行错误仍向上返回，不能用陈旧数值伪造成功。显式 invariant gate 继续拒绝终态违规，不以局部回退为由放宽门禁。
+
+显式体系绑定保留在 `shift_binds`；实际来源生成的关系每次重建 `resolved_producer_dependencies`，不再反向追加动态 ExactPresence 到显式列表。`shift_binds_from_plan` 仍统一投影两类关系并合并重叠组，同班语义不变。Plan 诊断中的重复派生副本会减少，岗位、队伍与导出消费者继续使用统一投影。
+
+本次不改变候选、priority、top-K、效果顺序、动态中枢分支数量或同班政策；跳过恒零效果区属于固定上下文内的 `safe_reduction`，不提升全局最优保证。没有新增第二套机制解释或跨请求缓存。运行时验收及收益边界见[选人方法收敛记录](../TODO/详情/核心求解/选人方法与事务边界收敛.md)。

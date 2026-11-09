@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -5,8 +6,8 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::control::{
-    solve_control, solve_control_with_trace, ControlEffectKey, ControlOperator, ControlRoomInput,
-    ControlSettlementTrace, ControlTraceOutcome,
+    solve_control, solve_control_with_trace, ControlCenterResult, ControlEffectKey,
+    ControlOperator, ControlRoomInput, ControlSettlementTrace, ControlTraceOutcome,
 };
 use crate::error::Result;
 use crate::global_resource::{
@@ -829,7 +830,10 @@ fn search_control_in_order(
             options.must_include.iter().collect::<std::collections::BTreeSet<_>>());
         return Ok(Vec::new());
     }
+    let settlements = Cell::new(0usize);
+    let mut skipped_regions = 0usize;
     let evaluate = |ops: &[ControlOperator]| {
+        settlements.set(settlements.get() + 1);
         solve_control(
             &ControlRoomInput {
                 operators: ops.to_vec(),
@@ -888,22 +892,25 @@ fn search_control_in_order(
                             .count()
             })
     };
-    let value = |result: &crate::control::ControlCenterResult, region: usize| match region {
-        // Only static global ledger regions participate here. Dynamic producer
-        // and count-scaled projections are resolved after the room context and
-        // cannot decide an earlier control seat.
-        0 => result
-            .effect_ledger
-            .value(ControlEffectKey::TRADE_GLOBAL_EFFICIENCY),
-        1 => result
-            .effect_ledger
-            .value(ControlEffectKey::MANUFACTURE_GLOBAL_PRODUCTIVITY),
-        // Runtime has no "mastery in progress" input. Training stays explicitly
-        // Unsupported rather than gaining a guessed +5 candidate value.
-        2 => 0.0,
-        3 if options.layout.office_room_count > 0 => result.office_hire_spd_pct,
-        4 if options.layout.meeting_room_count > 0 => result.meeting_speed_pct,
-        _ => 0.0,
+    // None means the region has no supported target in this fixed context.
+    // Its candidates cannot improve the region, so do not settle them just to
+    // obtain another zero. Required-group ranking still treats it as zero.
+    let value = |result: &ControlCenterResult, region: usize| match region {
+        0 => Some(
+            result
+                .effect_ledger
+                .value(ControlEffectKey::TRADE_GLOBAL_EFFICIENCY),
+        ),
+        1 => Some(
+            result
+                .effect_ledger
+                .value(ControlEffectKey::MANUFACTURE_GLOBAL_PRODUCTIVITY),
+        ),
+        // Runtime has no mastery-in-progress input: training stays unsupported.
+        2 => None,
+        3 if options.layout.office_room_count > 0 => Some(result.office_hire_spd_pct),
+        4 if options.layout.meeting_room_count > 0 => Some(result.meeting_speed_pct),
+        _ => None,
     };
     let accepts_complete = |ops: &[ControlOperator]| {
         if ops.len() != capacity {
@@ -955,11 +962,11 @@ fn search_control_in_order(
                 ranked.push((
                     *entry,
                     [
-                        value(&result, 0),
-                        value(&result, 1),
-                        value(&result, 2),
-                        value(&result, 3),
-                        value(&result, 4),
+                        value(&result, 0).unwrap_or(0.0),
+                        value(&result, 1).unwrap_or(0.0),
+                        value(&result, 2).unwrap_or(0.0),
+                        value(&result, 3).unwrap_or(0.0),
+                        value(&result, 4).unwrap_or(0.0),
                     ],
                 ));
             }
@@ -997,7 +1004,11 @@ fn search_control_in_order(
                 .collect::<Vec<_>>()
         });
         let before = evaluate(&selected);
-        let before_score = value(&before, region);
+        let Some(before_score) = value(&before, region) else {
+            skipped_regions += 1;
+            observe!("control_step stage=regional region={region} result=unsupported_or_absent");
+            continue;
+        };
         observe!("control_step stage=regional region={region} prefix={prefix:?} current_score={before_score}");
         let mut best: Option<(&crate::pool::ControlPoolEntry, f64)> = None;
         for entry in &entries {
@@ -1016,7 +1027,9 @@ fn search_control_in_order(
                 observe!("control_try stage=regional region={region} prefix={prefix:?} candidate={} result=rejected_min_count_residual trial={trial_names:?}", entry.name);
                 continue;
             }
-            let score = value(&result, region);
+            let Some(score) = value(&result, region) else {
+                continue;
+            };
             if score <= before_score {
                 observe!("control_try stage=regional region={region} prefix={prefix:?} candidate={} result=no_improvement score={score} current={before_score} trial={trial_names:?}", entry.name);
                 continue;
@@ -1234,6 +1247,10 @@ fn search_control_in_order(
     legacy_options.fill_policy = ControlFillPolicy::InjectOnly;
     let breakdown =
         evaluate_control_policy(&result, &selected, table, model, &legacy_options, summary);
+    observe!(
+        "control_evaluations settlements={} skipped_regions={skipped_regions}",
+        settlements.get()
+    );
     Ok(vec![ControlSearchHit {
         names,
         trade_inject_pct: breakdown.trade_inject_pct,

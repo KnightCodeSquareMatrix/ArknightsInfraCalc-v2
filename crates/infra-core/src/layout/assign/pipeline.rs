@@ -226,7 +226,9 @@ fn run_shift_pipeline_with_producer_pruning(
                     let producer_layout = run.resolve_snapshot(false)?;
                     let saileach_best_office_pct =
                         best_available_office_pct(&run, &producer_layout)?;
-                    if !fill_peak_control(
+                    // Ordinary fill already keeps vacancies and diagnostics on no hit.
+                    // Only dynamic presence masks can reject a trial.
+                    fill_peak_control(
                         &mut run,
                         plan,
                         &control_pool,
@@ -235,9 +237,7 @@ fn run_shift_pipeline_with_producer_pruning(
                         None,
                         saileach_best_office_pct,
                         0,
-                    )? {
-                        return Err(Error::msg("auto peak control has no legal fill"));
-                    }
+                    )?;
                 }
                 timer.mark("peak_prepare_control");
                 run = finish_peak_prefix(
@@ -278,7 +278,7 @@ fn run_shift_pipeline_with_producer_pruning(
                         observe!("producer_mask mask={mask} required={required_log:?} excluded={excluded_log:?}");
                     }
                     if let Some(candidate) = prepare_peak_control_candidate(
-                        run.clone(),
+                        &run,
                         plan,
                         &control_pool,
                         &producer_layout,
@@ -1579,7 +1579,7 @@ fn best_available_office_pct(
 }
 
 fn prepare_peak_control_candidate<'a>(
-    mut run: AssignmentRun<'a>,
+    run: &AssignmentRun<'a>,
     plan: &AssignmentPlan,
     control_pool: &ControlPool,
     producer_layout: &crate::layout::LayoutContext,
@@ -1594,18 +1594,21 @@ fn prepare_peak_control_candidate<'a>(
         .map(|op| op.name.clone())
         .collect();
     let saileach_best_office_pct = best_available_office_pct(&run, producer_layout)?;
-    if !fill_peak_control(
-        &mut run,
-        plan,
-        control_pool,
-        producer_layout,
-        control_exclusions,
-        dynamic_set,
-        saileach_best_office_pct,
-        stable_order,
-    )? {
+    let Some(run) = run.try_candidate(|trial| {
+        fill_peak_control(
+            trial,
+            plan,
+            control_pool,
+            producer_layout,
+            control_exclusions,
+            dynamic_set,
+            saileach_best_office_pct,
+            stable_order,
+        )
+    })?
+    else {
         return Ok(None);
-    }
+    };
 
     let optional_precision = run.assignment.control_operators().iter().any(|op| {
         !initial_control_names.contains(&op.name)

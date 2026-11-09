@@ -89,6 +89,20 @@ impl<'a> AssignmentRun<'a> {
             Some(self.durin_plan),
         )
     }
+
+    /// Run a local selection attempt against a clone. `Ok(false)` rolls it back;
+    /// errors remain errors and never get converted into a rejected candidate.
+    pub(super) fn try_candidate(
+        &self,
+        attempt: impl FnOnce(&mut Self) -> Result<bool>,
+    ) -> Result<Option<Self>> {
+        let mut trial = self.clone();
+        if attempt(&mut trial)? {
+            Ok(Some(trial))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 /// 流水线阶段计时器：收敛原先散落的 `Instant` + `eprintln`。

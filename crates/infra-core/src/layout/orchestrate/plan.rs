@@ -525,28 +525,6 @@ impl AssignmentPlan {
 
         let dynamic =
             resolve_assignment_producer_dependencies(blueprint, assignment, instances, table)?;
-        for dependency in &dynamic {
-            if dependency.relation != ScheduleDependencyRelation::ExactPresence {
-                continue;
-            }
-            let mut operators = dependency.producers.clone();
-            operators.extend(dependency.consumers.iter().cloned());
-            operators.sort();
-            operators.dedup();
-            if operators.len() > 1
-                && !self.shift_binds.iter().any(|bind| {
-                    operators
-                        .iter()
-                        .all(|operator| bind.operators.contains(operator))
-                })
-            {
-                self.shift_binds.push(ShiftBind {
-                    operators,
-                    on_shifts: dependency.on_shifts,
-                    off_shifts: dependency.off_shifts,
-                });
-            }
-        }
         dependencies.extend(dynamic);
         dependencies.sort_by(|left, right| {
             left.rule_id

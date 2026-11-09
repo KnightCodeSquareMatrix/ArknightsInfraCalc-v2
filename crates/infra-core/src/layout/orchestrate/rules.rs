@@ -566,23 +566,27 @@ pub(super) fn compile_rules(
             ));
             let mut placed = None;
             for (candidate_roles, candidate_relations, conditional_pack) in variants {
-                let mut candidate_assignment = out.scratch.clone();
                 let mut candidate_used = used.clone();
                 candidate_used.extend(excluded.iter().cloned());
-                let mut candidate_anchors = Vec::new();
                 let candidate_constraints = compile_relations(&candidate_relations);
-                if !place_roles(
+                let Some(placement) = admit_roles(
                     &rule.id,
                     &candidate_roles,
                     ctx,
                     &out.constraints,
                     &candidate_constraints,
-                    &mut candidate_assignment,
-                    &mut candidate_used,
-                    &mut candidate_anchors,
-                ) {
+                    out.scratch.clone(),
+                    candidate_used,
+                ) else {
                     continue;
-                }
+                };
+                let RolePlacementState {
+                    assignment: candidate_assignment,
+                    used: candidate_used,
+                    anchors: candidate_anchors,
+                    selected_roles,
+                    ..
+                } = placement;
                 if alternative.require_factory_capacity
                     && candidate_anchors
                         .iter()
@@ -624,7 +628,7 @@ pub(super) fn compile_rules(
                     candidate_used,
                     candidate_anchors,
                     candidate_constraints,
-                    candidate_roles,
+                    selected_roles,
                     conditional_pack.map(|(id, _)| id.to_string()),
                     candidate_reserves,
                 ));
@@ -635,7 +639,7 @@ pub(super) fn compile_rules(
                 _candidate_used,
                 candidate_anchors,
                 candidate_constraints,
-                candidate_roles,
+                selected_roles,
                 conditional_pack_id,
                 candidate_reserves,
             )) = placed
@@ -643,11 +647,8 @@ pub(super) fn compile_rules(
                 continue;
             };
 
-            let candidate_dependencies = compile_active_dependencies(
-                &alternative.active_dependencies,
-                &candidate_roles,
-                &candidate_anchors,
-            );
+            let candidate_dependencies =
+                compile_active_dependencies(&alternative.active_dependencies, &selected_roles);
             if seed.auto_rotation {
                 let anchors: Vec<_> = out
                     .anchors
@@ -671,107 +672,16 @@ pub(super) fn compile_rules(
                 };
                 candidate_assignment.auto_dorm_support_rooms = claims;
             }
-            let operators: Vec<String> = candidate_anchors
-                .iter()
-                .map(|anchor: &SystemAnchor| anchor.operator.clone())
-                .collect();
-            let slots = candidate_anchors
-                .iter()
-                .map(|anchor| SlotFill::Fixed {
-                    operator: anchor.operator.clone(),
-                    elite: anchor.elite,
-                    facility: anchor.facility,
-                    room_id: anchor.room_id.clone(),
-                })
-                .collect();
-            out.scratch = candidate_assignment;
-            used = out.scratch.operator_names();
-            excluded.extend(alternative.exclude_operators.iter().cloned());
-            let bound_operators = if alternative.bind_roles.is_empty() {
-                operators.clone()
-            } else {
-                selected_operators_for_roles(
-                    &alternative.bind_roles,
-                    &candidate_roles,
-                    &candidate_anchors,
-                )
-            };
-            if (alternative.bind_all || !alternative.bind_roles.is_empty())
-                && bound_operators.len() > 1
-            {
-                out.shift_binds.push(ShiftBind {
-                    operators: bound_operators,
-                    on_shifts: alternative.on_shifts,
-                    off_shifts: alternative.off_shifts,
-                });
-            }
-            for group in &alternative.bind_role_groups {
-                let operators =
-                    selected_operators_for_roles(group, &candidate_roles, &candidate_anchors);
-                if operators.len() > 1 {
-                    out.shift_binds.push(ShiftBind {
-                        operators,
-                        on_shifts: alternative.on_shifts,
-                        off_shifts: alternative.off_shifts,
-                    });
-                }
-            }
-            out.active_dependencies.extend(candidate_dependencies);
-            if alternative.continuous || !alternative.continuous_role_ids.is_empty() {
-                let continuous_names: HashSet<_> = selected_operators_for_roles(
-                    &alternative.continuous_role_ids,
-                    &candidate_roles,
-                    &candidate_anchors,
-                )
-                .into_iter()
-                .collect();
-                out.continuous_roles
-                    .extend(candidate_anchors.iter().filter_map(|anchor| {
-                        if !alternative.continuous && !continuous_names.contains(&anchor.operator) {
-                            return None;
-                        }
-                        Some(ContinuousRole {
-                            operator: anchor.operator.clone(),
-                            facility: anchor.facility,
-                            room_id: anchor.room_id.clone()?,
-                        })
-                    }));
-            }
-            out.rotation_reserves
-                .extend(candidate_reserves.into_iter().map(|reserve| {
-                    super::plan::ResolvedRoleReserve {
-                        system_id: rule.id.clone(),
-                        reserve_id: reserve.reserve_id,
-                        role_id: reserve.role_id,
-                        facility: FacilityKind::TradePost,
-                        operators: reserve.operators,
-                        eligible_rooms: reserve.eligible_rooms,
-                        reuse_policy: reserve.reuse_policy,
-                        require_pre_split_halves: reserve.require_pre_split_halves,
-                    }
-                }));
-            out.anchors.extend(candidate_anchors);
-            out.constraints.extend(candidate_constraints);
-            out.excluded_operators
-                .extend(alternative.exclude_operators.iter().cloned());
-            if let Some(group) = &rule.exclusive_group {
-                out.claimed_exclusive_groups.insert(group.clone());
-            }
-            out.selected.push(SelectedRuleAlternative {
-                rule_id: rule.id.clone(),
-                alternative_id: alternative.id.clone(),
+            AdmittedRule {
+                assignment: candidate_assignment,
+                anchors: candidate_anchors,
+                constraints: candidate_constraints,
+                selected_roles,
+                dependencies: candidate_dependencies,
                 conditional_pack_id,
-                priority: rule.priority,
-                operators,
-            });
-            out.activated.push(ActivatedSystem {
-                system_id: rule.id.clone(),
-                priority: rule.priority,
-                tier: rule.tier,
-                slots,
-            });
-            out.skip_registry_ids
-                .extend(rule.skip_registry_ids.iter().cloned());
+                reserves: candidate_reserves,
+            }
+            .commit(rule, alternative, &mut out, &mut used, &mut excluded);
             selected_alternative = true;
             break;
         }
@@ -787,6 +697,132 @@ pub(super) fn compile_rules(
     }
 
     Ok(out)
+}
+
+/// A fully admitted alternative. Dropping a trial leaves the compiled Plan untouched.
+/// Only this boundary writes accepted placements, claims and scheduling relations;
+/// it never resolves an environment or calls a facility search.
+struct AdmittedRule {
+    assignment: BaseAssignment,
+    anchors: Vec<SystemAnchor>,
+    constraints: Vec<SystemConstraint>,
+    selected_roles: SelectedRoles,
+    dependencies: Vec<ActiveDependency>,
+    conditional_pack_id: Option<String>,
+    reserves: Vec<GateReserve>,
+}
+
+impl AdmittedRule {
+    fn commit(
+        self,
+        rule: &RuleSpec,
+        alternative: &AlternativeSpec,
+        out: &mut CompiledRules,
+        used: &mut HashSet<String>,
+        excluded: &mut HashSet<String>,
+    ) {
+        let Self {
+            assignment: candidate_assignment,
+            anchors: candidate_anchors,
+            constraints: candidate_constraints,
+            selected_roles,
+            dependencies: candidate_dependencies,
+            conditional_pack_id,
+            reserves: candidate_reserves,
+        } = self;
+        let operators: Vec<String> = candidate_anchors
+            .iter()
+            .map(|anchor: &SystemAnchor| anchor.operator.clone())
+            .collect();
+        let slots = candidate_anchors
+            .iter()
+            .map(|anchor| SlotFill::Fixed {
+                operator: anchor.operator.clone(),
+                elite: anchor.elite,
+                facility: anchor.facility,
+                room_id: anchor.room_id.clone(),
+            })
+            .collect();
+        out.scratch = candidate_assignment;
+        *used = out.scratch.operator_names();
+        excluded.extend(alternative.exclude_operators.iter().cloned());
+        let bound_operators = if alternative.bind_roles.is_empty() {
+            operators.clone()
+        } else {
+            selected_operators_for_roles(&alternative.bind_roles, &selected_roles)
+        };
+        if (alternative.bind_all || !alternative.bind_roles.is_empty()) && bound_operators.len() > 1
+        {
+            out.shift_binds.push(ShiftBind {
+                operators: bound_operators,
+                on_shifts: alternative.on_shifts,
+                off_shifts: alternative.off_shifts,
+            });
+        }
+        for group in &alternative.bind_role_groups {
+            let operators = selected_operators_for_roles(group, &selected_roles);
+            if operators.len() > 1 {
+                out.shift_binds.push(ShiftBind {
+                    operators,
+                    on_shifts: alternative.on_shifts,
+                    off_shifts: alternative.off_shifts,
+                });
+            }
+        }
+        out.active_dependencies.extend(candidate_dependencies);
+        if alternative.continuous || !alternative.continuous_role_ids.is_empty() {
+            let continuous_names: HashSet<_> =
+                selected_operators_for_roles(&alternative.continuous_role_ids, &selected_roles)
+                    .into_iter()
+                    .collect();
+            out.continuous_roles
+                .extend(candidate_anchors.iter().filter_map(|anchor| {
+                    if !alternative.continuous && !continuous_names.contains(&anchor.operator) {
+                        return None;
+                    }
+                    Some(ContinuousRole {
+                        operator: anchor.operator.clone(),
+                        facility: anchor.facility,
+                        room_id: anchor.room_id.clone()?,
+                    })
+                }));
+        }
+        out.rotation_reserves
+            .extend(candidate_reserves.into_iter().map(|reserve| {
+                super::plan::ResolvedRoleReserve {
+                    system_id: rule.id.clone(),
+                    reserve_id: reserve.reserve_id,
+                    role_id: reserve.role_id,
+                    facility: FacilityKind::TradePost,
+                    operators: reserve.operators,
+                    eligible_rooms: reserve.eligible_rooms,
+                    reuse_policy: reserve.reuse_policy,
+                    require_pre_split_halves: reserve.require_pre_split_halves,
+                }
+            }));
+        out.anchors.extend(candidate_anchors);
+        out.constraints.extend(candidate_constraints);
+        out.excluded_operators
+            .extend(alternative.exclude_operators.iter().cloned());
+        if let Some(group) = &rule.exclusive_group {
+            out.claimed_exclusive_groups.insert(group.clone());
+        }
+        out.selected.push(SelectedRuleAlternative {
+            rule_id: rule.id.clone(),
+            alternative_id: alternative.id.clone(),
+            conditional_pack_id,
+            priority: rule.priority,
+            operators,
+        });
+        out.activated.push(ActivatedSystem {
+            system_id: rule.id.clone(),
+            priority: rule.priority,
+            tier: rule.tier,
+            slots,
+        });
+        out.skip_registry_ids
+            .extend(rule.skip_registry_ids.iter().cloned());
+    }
 }
 
 pub(super) fn roles_with_conditional_pack(
@@ -812,16 +848,26 @@ pub(super) fn roles_with_conditional_pack(
     roles
 }
 
+/// Ordered role membership is recorded when a placement is chosen. Domain fill
+/// teammates remain anchors but do not acquire a named role by candidate overlap.
+#[derive(Clone, Default)]
+struct SelectedRoles(Vec<(String, String)>);
+
+impl SelectedRoles {
+    fn record(&mut self, role: &str, operator: &str) {
+        self.0.push((role.to_string(), operator.to_string()));
+    }
+}
+
 fn compile_active_dependencies(
     specs: &[ActiveDependencySpec],
-    roles: &[RoleSpec],
-    anchors: &[SystemAnchor],
+    selected: &SelectedRoles,
 ) -> Vec<ActiveDependency> {
     specs
         .iter()
         .filter_map(|spec| {
-            let consumers = selected_operators_for_roles(&spec.consumer_roles, roles, anchors);
-            let required = selected_operators_for_roles(&spec.required_roles, roles, anchors);
+            let consumers = selected_operators_for_roles(&spec.consumer_roles, selected);
+            let required = selected_operators_for_roles(&spec.required_roles, selected);
             (!consumers.is_empty() && !required.is_empty()).then_some(ActiveDependency {
                 consumers,
                 required,
@@ -830,34 +876,14 @@ fn compile_active_dependencies(
         .collect()
 }
 
-fn selected_operators_for_roles(
-    role_ids: &[String],
-    roles: &[RoleSpec],
-    anchors: &[SystemAnchor],
-) -> Vec<String> {
-    let role_candidates: HashMap<&str, HashSet<&str>> = roles
-        .iter()
-        .map(|role| {
-            (
-                role.id.as_str(),
-                role.candidates
-                    .iter()
-                    .map(|candidate| candidate.name.as_str())
-                    .collect(),
-            )
-        })
-        .collect();
-    let candidates: HashSet<&str> = role_ids
-        .iter()
-        .filter_map(|role_id| role_candidates.get(role_id.as_str()))
-        .flatten()
-        .copied()
-        .collect();
-    anchors
-        .iter()
-        .filter(|anchor| candidates.contains(anchor.operator.as_str()))
-        .map(|anchor| anchor.operator.clone())
-        .collect()
+fn selected_operators_for_roles(role_ids: &[String], selected: &SelectedRoles) -> Vec<String> {
+    let mut operators = Vec::new();
+    for (role, operator) in &selected.0 {
+        if role_ids.contains(role) && !operators.contains(operator) {
+            operators.push(operator.clone());
+        }
+    }
+    operators
 }
 
 fn static_gates_match(gates: &[GateSpec], ctx: &RuleCompileContext<'_>) -> bool {
@@ -1046,39 +1072,34 @@ fn dynamic_gates_match(
     Ok(Some(reserves))
 }
 
+/// Fixed admission owns the local placement state. Optional support receivers
+/// delegate to the environment trial only after all declared roles are placed.
 #[allow(clippy::too_many_arguments)]
-fn place_roles(
+fn admit_roles(
     rule_id: &str,
     roles: &[RoleSpec],
     ctx: &RuleCompileContext<'_>,
     existing_constraints: &[SystemConstraint],
     new_constraints: &[SystemConstraint],
-    assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
-    anchors: &mut Vec<SystemAnchor>,
-) -> bool {
-    let initial = RolePlacementState {
-        assignment: assignment.clone(),
-        used: used.clone(),
-        anchors: anchors.clone(),
-        room_groups: HashMap::new(),
-        pending_domain_roles: Vec::new(),
-    };
-    let Some(resolved) = place_role_recursive(
+    assignment: BaseAssignment,
+    used: HashSet<String>,
+) -> Option<RolePlacementState> {
+    place_role_recursive(
         rule_id,
         roles,
         0,
         ctx,
         existing_constraints,
         new_constraints,
-        initial,
-    ) else {
-        return false;
-    };
-    *assignment = resolved.assignment;
-    *used = resolved.used;
-    *anchors = resolved.anchors;
-    true
+        RolePlacementState {
+            assignment,
+            used,
+            anchors: Vec::new(),
+            selected_roles: SelectedRoles::default(),
+            room_groups: HashMap::new(),
+            pending_domain_roles: Vec::new(),
+        },
+    )
 }
 
 #[derive(Clone)]
@@ -1086,6 +1107,7 @@ struct RolePlacementState {
     assignment: BaseAssignment,
     used: HashSet<String>,
     anchors: Vec<SystemAnchor>,
+    selected_roles: SelectedRoles,
     room_groups: HashMap<String, crate::layout::blueprint::RoomId>,
     /// `(role index, room)`；只在所有声明角色落位后执行 domain completion。
     pending_domain_roles: Vec<(usize, crate::layout::blueprint::RoomId)>,
@@ -1108,7 +1130,7 @@ fn place_role_recursive(
     state: RolePlacementState,
 ) -> Option<RolePlacementState> {
     if role_index == roles.len() {
-        return complete_domain_roles(rule_id, roles, ctx, state);
+        return select_in_environment(rule_id, roles, ctx, state);
     }
     let role = &roles[role_index];
     // A constant dorm role can be inherited by the second state. It remains a
@@ -1136,6 +1158,7 @@ fn place_role_recursive(
             });
         if let Some((room_id, operator)) = inherited {
             let mut next = state.clone();
+            next.selected_roles.record(&role.id, &operator.name);
             next.anchors.push(SystemAnchor {
                 system_id: rule_id.into(),
                 operator: operator.name.clone(),
@@ -1185,6 +1208,7 @@ fn place_role_recursive(
             );
             next.assignment.set_room(room_id.clone(), operators);
             next.used.insert(candidate.name.clone());
+            next.selected_roles.record(&role.id, &candidate.name);
             next.anchors.push(SystemAnchor {
                 system_id: rule_id.to_string(),
                 operator: candidate.name.clone(),
@@ -1664,7 +1688,10 @@ fn placement_is_valid(
     true
 }
 
-fn complete_domain_roles(
+/// Environment selection is local to the admitted role trial. It uses each
+/// facility's existing search once per pending room and accepts only its actual
+/// winner; rejection drops the entire trial. No unsupported baseline is scored.
+fn select_in_environment(
     rule_id: &str,
     roles: &[RoleSpec],
     ctx: &RuleCompileContext<'_>,

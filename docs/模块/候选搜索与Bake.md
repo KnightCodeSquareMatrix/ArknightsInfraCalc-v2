@@ -34,6 +34,9 @@ pool/admission、容量、required anchor、互斥和输入匹配是 hard constr
 
 该顺序入口的贸易/制造区只读取冻结 `ControlEffectLedger` 的静态全局 key；按人数缩放、当前房间、deferred producer 和动态 projection 留给后续 resolve，不得提前成为中枢区 winner。调用方提供的结构eligibility 在候选组、每个效果区、统一心情区和普通补位每次形成满容量候选时都会检查。候选组逐组贪心仍是具名 policy，不能把 `NO_CANDIDATE_UNDER_POLICY` 或候选耗尽解释成 canonical `INFEASIBLE`。
 
+顺序中枢搜索以 `None` 表达当前上下文不支持的效果区：没有专精任务上下文的训练区，以及没有办公室／会客室的对应区域，不再逐候选结算以得到恒零分数。required group 的同区域排序分量仍为零，前后顺序、合法性和最终名单校验保留。这是 `safe_reduction`，不改变候选或最优保证；不引入结果缓存。既有 `ARKNIGHTS_INFRA_OBSERVE_CONTROL=1` 在成功搜索末尾输出 `control_evaluations` 的实际结算数与跳过区域数。一次搜索内的前缀缓存曾实测增加管理成本，已删除；不因减少 solve 数就宣称总耗时下降。三个选人入口与无结算提交边界见[编排层](../架构/ORCHESTRATION_LAYER.md#选人方法与提交边界2026-11-10)。
+
+
 固定容量贸易/制造枚举在有必选下标时直接生成包含它们的全部组合；联合贸易仍保留0到容量的各人数候选。两者只剪去已经错过尚未满足的必选下标、或剩余槽位不足的递增前缀，保留原合法组合、字典序和ordinal，属于`safe_reduction`。无必选的固定容量枚举保持原快速路径。联合贸易同状态的精确评分去重及轻量输出边界见[贸易求解](贸易求解.md#搜索与跨站)，不影响每房候选或top-K政策。
 
 ## 请求内搜索 memo
