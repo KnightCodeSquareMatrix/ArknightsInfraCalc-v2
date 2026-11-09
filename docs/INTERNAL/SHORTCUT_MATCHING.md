@@ -13,4 +13,6 @@
 
 `trade_segments.json` 的 producer 条件只检查稳定 buff capability；`roles.pick_steps` 是 role fallback 顺序。`trade_station_exclusive_violation` 统一拒绝但书/巫恋侧/可露希尔/佩佩互斥，搜索与 solver 共享该事实。
 
+segment cache加载时生成按priority降序的稳定索引，热匹配直接遍历。segments仍保持文件顺序，by_id仍按原插入顺序构造；相同priority和重复id的既有查找行为不变。此索引只省去每次分配与排序，不缓存组合匹配结果。
+
 条目中的 `mechanic_equivalent_efficiency` 是解释值；改变产出的条目必须有 `unit_output`、`unit_output_source` 和 `unit_output_precision`，加载验证失败即报错。新增 shortcut 同时补 fixture、regression case 和 verify 命令。

@@ -78,6 +78,9 @@ struct ScoreGroup {
     representative_room: usize,
     combinations: Vec<SmallVec<[usize; 3]>>,
     room_slots: Vec<Vec<usize>>,
+    // Maximum capacity outside any room that admits this combination. Using
+    // the maximum is optimistic when a score is shared by several rooms.
+    other_capacity: Vec<usize>,
 }
 
 fn room_combinations(
@@ -218,6 +221,11 @@ pub(crate) fn search_trade_allocation(
     let mut stage = crate::profile::start_solver_stage("search", "trade_allocation");
     let mut perf = crate::profile::start_search_perf(crate::profile::SearchOperation::Trade);
     let prepare_started = Instant::now();
+    let total_capacity: usize = request
+        .rooms
+        .iter()
+        .map(|room| room.options.operator_capacity)
+        .sum();
     let mut groups = Vec::<ScoreGroup>::new();
     let mut group_by_context = HashMap::new();
     let mut group_slots = Vec::<HashMap<SmallVec<[usize; 3]>, usize>>::new();
@@ -231,6 +239,7 @@ pub(crate) fn search_trade_allocation(
                 representative_room: room_index,
                 combinations: Vec::new(),
                 room_slots: vec![Vec::new(); request.rooms.len()],
+                other_capacity: Vec::new(),
             });
             group_slots.push(HashMap::new());
             index
@@ -255,9 +264,19 @@ pub(crate) fn search_trade_allocation(
     }
     drop(group_by_context);
     drop(group_slots);
-    // None also caches rejected scores. Membership is checked before reading or
-    // populating this cross-state cache.
-    let mut stable: Vec<Vec<Option<Efficiency>>> = groups
+    for group in &mut groups {
+        group.other_capacity = vec![0; group.combinations.len()];
+        for (room_index, slots) in group.room_slots.iter().enumerate() {
+            let capacity = total_capacity - request.rooms[room_index].options.operator_capacity;
+            for &slot in slots {
+                group.other_capacity[slot] = group.other_capacity[slot].max(capacity);
+            }
+        }
+    }
+    // Outer None means not evaluated yet; Some(None) caches a rejected score.
+    // Capacity pruning can defer a stable combination's first evaluation beyond
+    // the first state. Membership and feasibility are checked before cache use.
+    let mut stable: Vec<Vec<Option<Option<Efficiency>>>> = groups
         .iter()
         .map(|group| vec![None; group.combinations.len()])
         .collect();
@@ -270,6 +289,14 @@ pub(crate) fn search_trade_allocation(
     let mut evaluate = Default::default();
     let mut sort_topk = Default::default();
     for (state_index, state) in request.states.iter().enumerate() {
+        let mut required = vec![false; pool.entries.len()];
+        for &member in &state.required {
+            required[member] = true;
+        }
+        let required_count = required.iter().filter(|&&value| value).count();
+        if required_count > total_capacity {
+            continue;
+        }
         let scores_by_group: Vec<Vec<(Option<Efficiency>, bool)>> = groups
             .iter()
             .enumerate()
@@ -289,9 +316,22 @@ pub(crate) fn search_trade_allocation(
                             if combo.iter().any(|&member| !state.allowed[member]) {
                                 return (None, false);
                             }
+                            // Any completion must seat every remaining required
+                            // member outside this room. In a full-required state
+                            // this also removes every non-required roster member.
+                            let minimum_required =
+                                required_count.saturating_sub(group.other_capacity[slot]);
+                            if minimum_required > 0
+                                && combo.iter().filter(|&&member| required[member]).count()
+                                    < minimum_required
+                            {
+                                return (None, false);
+                            }
                             let varies = combo.iter().any(|&member| request.varying[member]);
-                            if !varies && state_index > 0 {
-                                return (stable[group_index][slot], false);
+                            if !varies {
+                                if let Some(score) = stable[group_index][slot] {
+                                    return (score, false);
+                                }
                             }
                             let score = if combo.is_empty() {
                                 Some(Efficiency::ZERO)
@@ -310,15 +350,12 @@ pub(crate) fn search_trade_allocation(
             for (slot, (score, solved)) in scores_by_group[group_index].iter().enumerate() {
                 attempts += u64::from(*solved);
                 evaluated += u64::from(*solved && score.is_some());
-                if state_index == 0
-                    && group.combinations[slot]
-                        .iter()
-                        .all(|&member| state.allowed[member])
+                if *solved
                     && !group.combinations[slot]
                         .iter()
                         .any(|&member| request.varying[member])
                 {
-                    stable[group_index][slot] = *score;
+                    stable[group_index][slot] = Some(*score);
                 }
             }
         }
@@ -347,8 +384,16 @@ pub(crate) fn search_trade_allocation(
             let group_index = room_groups[room_index];
             let group = &groups[group_index];
             let mut allowed_slots = vec![false; group.combinations.len()];
+            let minimum_required = required_count.saturating_sub(
+                total_capacity - request.rooms[room_index].options.operator_capacity,
+            );
             for slot in group.room_slots[room_index].iter().copied() {
-                allowed_slots[slot] = true;
+                allowed_slots[slot] = minimum_required == 0
+                    || group.combinations[slot]
+                        .iter()
+                        .filter(|&&member| required[member])
+                        .count()
+                        >= minimum_required;
             }
             let list = sorted_by_group[group_index]
                 .iter()

@@ -68,6 +68,7 @@ pub struct RolePickStep {
 
 pub(crate) struct TradeSegmentCache {
     segments: Vec<TradeSegmentDef>,
+    priority_order: Vec<usize>,
     by_id: HashMap<String, usize>,
     roles: HashMap<String, TradeRoleDef>,
 }
@@ -78,9 +79,14 @@ impl TradeSegmentCache {
         for (i, seg) in file.segments.iter().enumerate() {
             by_id.insert(seg.id.clone(), i);
         }
+        let mut priority_order: Vec<_> = (0..file.segments.len()).collect();
+        // Stable sorting retains file order when priorities tie. Keep segments
+        // in file order so duplicate-id lookup semantics are unchanged as well.
+        priority_order.sort_by_key(|&index| std::cmp::Reverse(file.segments[index].priority));
         let roles = file.roles.into_iter().map(|r| (r.id.clone(), r)).collect();
         Self {
             segments: file.segments,
+            priority_order,
             by_id,
             roles,
         }
@@ -94,10 +100,10 @@ impl TradeSegmentCache {
         self.roles.get(id)
     }
 
-    fn segments_by_priority(&self) -> Vec<&TradeSegmentDef> {
-        let mut list: Vec<_> = self.segments.iter().collect();
-        list.sort_by(|a, b| b.priority.cmp(&a.priority));
-        list
+    fn segments_by_priority(&self) -> impl Iterator<Item = &TradeSegmentDef> {
+        self.priority_order
+            .iter()
+            .map(|&index| &self.segments[index])
     }
 }
 

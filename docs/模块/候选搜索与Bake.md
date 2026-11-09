@@ -28,6 +28,8 @@ pool/admission、容量、required anchor、互斥和输入匹配是 hard constr
 
 `search_trade_triples`、`search_manufacture_triples`、`search_control_combos`、`search_power_assignment` 各自负责单域入口；手动Peak和γ自有房间的贸易联合选择使用`search_trade_allocation`，按金贸/源石词典序比较完整房间组合，不截断每房top-K。它复用单房真实结算，在caller给定的共享状态内缓存无变化组合（含失败），再用各房独立最优乐观上界剪枝；局部缓存只存在于本次联合调用，不进入单房report memo或Bake。支持上下文、Plan绑定、已建模状态及暂缓范围见[贸易求解](贸易求解.md#搜索与跨站)。遇到“候选没被考虑”，按 pool skip → Plan claim/exclusion → used → capacity → domain filter → comparator 排查。
 
+贸易联合搜索还在结算前传播state的必选席位约束：若某组合留下的必选人数超过其他房间总容量，就不求其评分；必选占满所有席位时，该state只保留必选成员的可行组合。这是`safe_reduction`，不修改原始持有名单、不将standalone政策套到完整池。共享评分采用所有接收房间的乐观容量，各房映射仍独立过滤；稳定缓存保留“尚未求值”状态，不能把首state被剪掉误记为结算失败。generated继续表示原各房组合总量，attempts与actual solve才反映实际省掉的工作。
+
 `ControlFillPolicy::LayeredFill` 当前走中枢专用顺序入口：先满足适用候选组，再按贸易、制造、训练（没有专精上下文时保持 `Unsupported`）、办公室、会客室、心情和普通补位逐位消费“当前已选 + 当前候选”。前序席位锁定后，后序候选不能用匿名加权分数替换它。`build_control_pool_with_fillers` 只增加真实没有设施技能的干员；带未建模 buff 的干员留在 `skipped`，不会被清空技能后重新加入。
 
 该顺序入口的贸易/制造区只读取冻结 `ControlEffectLedger` 的静态全局 key；按人数缩放、当前房间、deferred producer 和动态 projection 留给后续 resolve，不得提前成为中枢区 winner。调用方提供的结构eligibility 在候选组、每个效果区、统一心情区和普通补位每次形成满容量候选时都会检查。候选组逐组贪心仍是具名 policy，不能把 `NO_CANDIDATE_UNDER_POLICY` 或候选耗尽解释成 canonical `INFEASIBLE`。

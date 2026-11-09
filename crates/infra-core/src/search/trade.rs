@@ -748,17 +748,15 @@ fn trade_combo_layout(base: &SharedLayout, operators: &[TradeOperatorRef<'_>]) -
     let mut accounted_atoms = operators
         .iter()
         .filter(|operator| {
-            base.trade_workforce
+            operator.compiled_atoms.iter().any(|compiled| {
+                compiled.atom.scope == AtomScope::Global
+                    && matches!(compiled.atom.action, Action::StateProduce { .. })
+            }) && base
+                .trade_workforce
                 .iter()
                 .any(|name| name == operator.name)
         })
         .map(|operator| operator.compiled_atoms)
-        .filter(|atoms| {
-            atoms.iter().any(|compiled| {
-                compiled.atom.scope == AtomScope::Global
-                    && matches!(compiled.atom.action, Action::StateProduce { .. })
-            })
-        })
         .peekable();
     if accounted_atoms.peek().is_none() {
         return projected;
@@ -779,11 +777,13 @@ fn project_trade_combo_layout(
     operators: &[TradeOperatorRef<'_>],
 ) -> SharedLayout {
     let mut layout = base.clone();
-    let mut base_names: HashSet<String> = layout.base_workforce.iter().cloned().collect();
-    let mut trade_names: HashSet<String> = layout.trade_workforce.iter().cloned().collect();
+    // Membership borrows the immutable input and candidate names; the projected
+    // layout owns only the names that actually need to be appended.
+    let mut base_names: HashSet<&str> = base.base_workforce.iter().map(String::as_str).collect();
+    let mut trade_names: HashSet<&str> = base.trade_workforce.iter().map(String::as_str).collect();
 
     for operator in operators {
-        if base_names.insert(operator.name.to_owned()) {
+        if base_names.insert(operator.name) {
             layout.base_workforce.push(operator.name.to_owned());
             if operator
                 .tags
@@ -809,7 +809,7 @@ fn project_trade_combo_layout(
         }
     }
     for operator in operators {
-        if !trade_names.insert(operator.name.to_owned()) {
+        if !trade_names.insert(operator.name) {
             continue;
         }
         let amount = crate::trade::gold_flow::virtual_line_yield(
