@@ -1785,21 +1785,14 @@ fn finish_peak_prefix_candidate<'a>(
     fill_peak_manufacture(&mut run, manu_pool, forbid_same_room)?;
     let policy_sort_key = match run.options.dynamic_producer_policy {
         ScoringPolicyId::ControlInjectRawSumV0 => {
-            let resolved = crate::layout::resolve_base(
-                run.blueprint,
-                &run.assignment,
-                Some(run.instances),
-                Some(run.table),
-                run.options.mood,
-                Some(run.durin_plan),
-            )?;
+            let final_layout = run.resolve_snapshot(true)?;
             let inject_score = control_inject_policy_sort_key_for_assignment(
-                &resolved.layout,
+                &final_layout,
                 run.blueprint,
                 &run.assignment,
                 run.instances,
             );
-            inject_score + karlan_precision_trade_gain_pct(&run, resolved)?
+            inject_score + karlan_precision_trade_gain_pct(&run, &final_layout)?
         }
         ScoringPolicyId::TradeManufactureWeightedEfficiencyV1 => {
             refresh_production_efficiency_snapshots(
@@ -1930,14 +1923,21 @@ fn fill_peak_manufacture(
 /// in percentage points. No teammate search or opportunity-cost claim here.
 fn karlan_precision_trade_gain_pct(
     run: &AssignmentRun<'_>,
-    resolved: crate::layout::resolve::ResolvedBase,
+    layout: &crate::layout::LayoutContext,
 ) -> Result<f64> {
-    if resolved.layout.global_inject.karlan_precision().is_none() {
+    if layout.global_inject.karlan_precision().is_none() {
         return Ok(0.0);
     }
-    let gold_lines = resolved.gold_manu_line_count();
+    let gold_lines = run.blueprint.gold_manu_line_count();
+    let trade_rooms = crate::layout::resolve::build_trade_rooms(
+        run.blueprint,
+        &run.assignment,
+        Some(run.instances),
+        Some(run.table),
+        layout,
+    );
     let mut gain = crate::Efficiency::ZERO;
-    for room in resolved.trade_rooms {
+    for room in trade_rooms {
         if room.operators.is_empty() {
             continue;
         }

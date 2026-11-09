@@ -772,7 +772,9 @@ fn room_layout_for_manu(
     room_layout
 }
 
-fn build_trade_rooms(
+/// Materialize trade inputs from the snapshot of this exact assignment.
+/// Callers must not change membership, order, or context between resolve and projection.
+pub(super) fn build_trade_rooms(
     blueprint: &BaseBlueprint,
     assignment: &BaseAssignment,
     instances: Option<&OperatorInstances>,
