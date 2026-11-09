@@ -6,8 +6,9 @@
 //! 真实制造赤金线数由 `TradeRoomInput::gold_production_lines` 注入；
 //! 虚拟线由在岗贸易干员生成，供所有赤金贸易站读取；本房按进驻顺序重放自身的线。
 
+use super::layout::TradeLayout;
 use crate::skill_table::SkillTable;
-use crate::trade::interpreter::TradeContext;
+use crate::trade::interpreter::TradeEvaluationContext;
 
 use crate::response_dependency::{DomainDependencyInputDecl, DomainInputSource};
 
@@ -102,10 +103,13 @@ pub fn has_ordered_gold_flow<'a>(names: impl IntoIterator<Item = &'a str>) -> bo
 }
 
 /// 在 `PeerAbsorb` 之前执行：按干员进驻顺序结算赤金链效率。
-pub fn apply_gold_flow_chain(ctx: &mut TradeContext<'_>, table: &SkillTable) {
+pub fn apply_gold_flow_chain(
+    ctx: &mut TradeEvaluationContext<'_, impl TradeLayout>,
+    table: &SkillTable,
+) {
     let real = ctx.real_gold_lines;
     let mut virtual_lines = ctx.virtual_gold_lines;
-    for (name, amount, _) in &ctx.layout.trade_gold_line_sources {
+    for (name, amount, _) in ctx.layout.trade_layout().gold_sources() {
         if ctx
             .operators
             .iter()

@@ -1,12 +1,13 @@
 //! **场景产量层**（见 `docs/机制/EFFECT_ATOM_DESIGN.md` §8.11）：单位产出 / 倍率 / 无人机。
 //! 不新增 EffectAtom；由 L2 分布 + 订单效率% 与上班时长组合。
 
+use super::layout::TradeLayout;
 use serde::Serialize;
 
 use crate::efficiency::Efficiency;
 
 use super::efficiency::{TradeEfficiency, GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY};
-use super::interpreter::{MechanicCaps, TradeContext};
+use super::interpreter::{MechanicCaps, TradeEvaluationContext};
 use super::order_mechanic::{
     unit_per_slot_per_day, GoldDistribution, OrderMechanicResult, SpecialOrderKind,
     PEPE_ORDER_DURATION_MIN, PEPE_ORDER_LMD,
@@ -122,7 +123,7 @@ pub fn daily_yield(
 }
 
 pub fn compute_unit_output(
-    ctx: &TradeContext<'_>,
+    ctx: &TradeEvaluationContext<'_, impl TradeLayout>,
     dist: &GoldDistribution,
     caps: &MechanicCaps,
     mechanic: &OrderMechanicResult,

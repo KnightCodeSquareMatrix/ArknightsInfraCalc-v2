@@ -1,3 +1,4 @@
+use super::layout::{TradeLayout, TradeLayoutView};
 use serde::Serialize;
 
 use crate::error::Result;
@@ -7,7 +8,7 @@ use crate::trade::efficiency::{
     PaperTradeEfficiency, TradeEfficiency, GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY,
 };
 use crate::trade::input::{TradeOrderKind, TradeRoomInput, TradeRoomView};
-use crate::trade::interpreter::{apply_trade_phases, TradeContext};
+use crate::trade::interpreter::{apply_trade_phases, TradeEvaluationContext};
 use crate::trade::order_mechanic::{self, OrderMechanicResult, SpecialOrderKind};
 use crate::trade::shortcut;
 use crate::trade::unit_output::{
@@ -37,7 +38,9 @@ pub struct TradeProductionReport {
     pub daily_at_shift: TradeDailyYield,
 }
 
-fn mood_drain_from_ctx(ctx: &TradeContext<'_>) -> Vec<OperatorMoodDrain> {
+fn mood_drain_from_ctx(
+    ctx: &TradeEvaluationContext<'_, impl TradeLayout>,
+) -> Vec<OperatorMoodDrain> {
     ctx.mood_drain_summary()
         .into_iter()
         .map(|(name, drain_delta_per_hour)| OperatorMoodDrain {
@@ -59,7 +62,7 @@ fn build_production(
 }
 
 fn resolve_unit_output(
-    ctx: &TradeContext<'_>,
+    ctx: &TradeEvaluationContext<'_, impl TradeLayout>,
     mechanic: &OrderMechanicResult,
     sc: Option<&shortcut::TradeShortcutMatch>,
     level: u8,
@@ -154,7 +157,7 @@ pub(crate) fn solve_trade_with_shift_prevalidated(
 }
 
 pub(crate) fn solve_trade_with_shift_prevalidated_view(
-    input: &TradeRoomView<'_>,
+    input: &TradeRoomView<'_, '_>,
     table: &SkillTable,
     shift_hours: f64,
 ) -> Result<TradeResult> {
@@ -162,7 +165,7 @@ pub(crate) fn solve_trade_with_shift_prevalidated_view(
 }
 
 pub(crate) fn solve_trade_with_shift_prevalidated_view_efficiency(
-    input: &TradeRoomView<'_>,
+    input: &TradeRoomView<'_, '_>,
     table: &SkillTable,
     shift_hours: f64,
 ) -> Result<crate::efficiency::Efficiency> {
@@ -190,7 +193,7 @@ pub fn solve_trade_with_shift(
 }
 
 fn finalize_trade_result(
-    ctx: &TradeContext<'_>,
+    ctx: &TradeEvaluationContext<'_, impl TradeLayout>,
     final_order_limit: i32,
     mechanic: OrderMechanicResult,
     efficiency: TradeEfficiency,
@@ -209,13 +212,13 @@ fn finalize_trade_result(
     }
 }
 
-fn solve_trade_with_shift_inner<T>(
-    input: &TradeRoomView<'_>,
+fn solve_trade_with_shift_inner<'a, 'layout, T>(
+    input: &TradeRoomView<'a, 'layout>,
     table: &SkillTable,
     shift_hours: f64,
     check_exclusivity: bool,
     finalize: impl Fn(
-        &TradeContext<'_>,
+        &TradeEvaluationContext<'a, TradeLayoutView<'layout>>,
         i32,
         OrderMechanicResult,
         TradeEfficiency,
@@ -239,16 +242,16 @@ fn solve_trade_with_shift_inner<T>(
         ));
     }
 
-    let mut ctx = TradeContext::from_view(input);
+    let mut ctx = TradeEvaluationContext::from_view(input);
     apply_trade_phases(&mut ctx, table);
 
     let order_eff_base = ctx.order_eff_base();
     let siracusa_skill_eff = input
         .layout
-        .global_inject
+        .inject()
         .trade_eff_pct_for_family_with_current_room_count(
             "trade_siracusa_scaling",
-            &input.layout.trade_tagged_count_sum,
+            input.layout.tag_counts(),
             |tag| ctx.current_room_tag_count(tag),
         );
     let order_eff_skill = ctx.order_eff_skill() + siracusa_skill_eff;
@@ -267,7 +270,7 @@ fn solve_trade_with_shift_inner<T>(
                 table,
                 order_eff_pre,
                 input.level,
-                &input.layout.global_inject,
+                input.layout.inject(),
             )
         } else {
             shortcut::resolve_trade_shortcut_prevalidated_refs(
@@ -275,7 +278,7 @@ fn solve_trade_with_shift_inner<T>(
                 table,
                 order_eff_pre,
                 input.level,
-                &input.layout.global_inject,
+                input.layout.inject(),
             )
         };
         if let Some(sc) = sc {

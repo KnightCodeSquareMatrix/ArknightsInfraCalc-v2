@@ -40,6 +40,8 @@ pool builder 负责设施、tier、skill binding、人数和输入匹配；Plan 
 
 `search_trade_triples`、`search_manufacture_triples`、`search_power_assignment` 和 `search_control_combos` 只比较已经通过 admission 的组合。域 solver 结算实际组合并返回 breakdown；`layout/assign` 将命中提交到 assignment 后才允许下一阶段重新 resolve。候选搜索不负责 export 或 MAA 文本。
 
+贸易组合准备在本地生成TradeLayoutProjection，再以TradeLayoutView借用固定布局及按需复制的动态字段。禁配预筛、候选顺序、Global贡献扣回先于L1/L2/L3；完整命中与联合效率评分走同一结算内核。公开自持TradeRoomInput经同一view适配，投影不写回assignment，也不负责候选准入。
+
 跨设施 producer 候选必须在当前 assignment 中同时满足 source、admission、target 和 relation；只存在 tag、能力或拥有名单不能提交 dependency。中枢 policy 读取冻结 ledger，不以跨域匿名总分替代 hard anchor。
 
 ## Bake 分支

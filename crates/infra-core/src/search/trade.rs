@@ -16,6 +16,7 @@ use crate::trade::input::{
     TradeOperator, TradeOperatorRef, TradeOrderKind, TradeRoomView, TradeSearchOrderMode,
     TradeStationScenario,
 };
+use crate::trade::layout::TradeLayoutProjection;
 use crate::trade::shortcut::trade_station_exclusive_violation_refs;
 use crate::trade::solver::{
     solve_trade_with_shift_prevalidated_view, solve_trade_with_shift_prevalidated_view_efficiency,
@@ -634,7 +635,7 @@ impl TradeSearchOptions {
         combo: &[usize],
         must_name: Option<&str>,
         override_op: Option<&TradeOperator>,
-        finish: impl FnOnce(&TradeRoomView<'_>, &SkillTable, f64) -> Result<T>,
+        finish: impl FnOnce(&TradeRoomView<'_, '_>, &SkillTable, f64) -> Result<T>,
     ) -> Option<T> {
         let ops = build_trade_combo_operator_refs(pool, combo, must_name, override_op);
         if trade_station_exclusive_violation_refs(&ops, table) {
@@ -655,7 +656,7 @@ impl TradeSearchOptions {
             gold_production_lines: Some(gold_lines),
             durin_virtual_lines: None,
             human_fireworks: None,
-            layout: &projected_layout,
+            layout: projected_layout.as_view(),
             active_order_kind: order_kind,
         };
         finish(&input, table, shift_hours).ok()
@@ -732,18 +733,21 @@ fn eval_combo_hit(
         .map(|(hit, _result)| hit)
 }
 
-fn trade_combo_layout(base: &SharedLayout, operators: &[TradeOperatorRef<'_>]) -> SharedLayout {
+fn trade_combo_layout<'a>(
+    base: &'a SharedLayout,
+    operators: &[TradeOperatorRef<'a>],
+) -> TradeLayoutProjection<'a> {
     let changes_dynamic_tag_count = base.global_inject.trade_tagged().iter().any(|rule| {
         operators
             .iter()
             .any(|operator| operator.tags.contains(&rule.target_tag))
     });
-    let projected = if changes_dynamic_tag_count
+    let mut projected = if changes_dynamic_tag_count
         || trade_operator_refs_require_candidate_projection(operators)
     {
         project_trade_combo_layout(base, operators)
     } else {
-        Arc::clone(base)
+        TradeLayoutProjection::new(base)
     };
     let mut accounted_atoms = operators
         .iter()
@@ -761,9 +765,8 @@ fn trade_combo_layout(base: &SharedLayout, operators: &[TradeOperatorRef<'_>]) -
     if accounted_atoms.peek().is_none() {
         return projected;
     }
-    let mut room_layout = (*projected).clone();
-    crate::layout::deduct_room_global_atoms(&mut room_layout, accounted_atoms, &projected);
-    Arc::new(room_layout)
+    crate::layout::deduct_room_global_atoms(projected.global.to_mut(), accounted_atoms, base);
+    projected
 }
 
 /// 把尚未提交的当前贸易房候选投影进跨设施上下文。
@@ -771,37 +774,34 @@ fn trade_combo_layout(base: &SharedLayout, operators: &[TradeOperatorRef<'_>]) -
 /// 搜索候选在 `resolve_base` 的 assignment 中尚不存在；依赖“在基建内”、
 /// 贸易 workforce 或 `TaggedCountInTradeSum` 的机制必须看到候选本身。
 /// 已经存在于贸易 workforce 的 anchor 不重复计数；本 helper 不负责
-/// `TradeStationsWithTaggedGte` 的逐房门槛投影。
-fn project_trade_combo_layout(
-    base: &LayoutContext,
-    operators: &[TradeOperatorRef<'_>],
-) -> SharedLayout {
-    let mut layout = base.clone();
-    // Membership borrows the immutable input and candidate names; the projected
-    // layout owns only the names that actually need to be appended.
-    let mut base_names: HashSet<&str> = base.base_workforce.iter().map(String::as_str).collect();
-    let mut trade_names: HashSet<&str> = base.trade_workforce.iter().map(String::as_str).collect();
-
+/// 选人或跨房可行性裁决。
+fn project_trade_combo_layout<'a>(
+    base: &'a LayoutContext,
+    operators: &[TradeOperatorRef<'a>],
+) -> TradeLayoutProjection<'a> {
+    let mut layout = TradeLayoutProjection::new(base);
+    let mut durin_in_base = base.durin_in_base;
     for operator in operators {
-        if base_names.insert(operator.name) {
-            layout.base_workforce.push(operator.name.to_owned());
+        if !layout.as_view().base_contains(operator.name) {
+            layout.base_names.push(operator.name);
             if operator
                 .tags
                 .iter()
                 .any(|tag| tag == crate::layout::TAG_DURIN)
             {
-                layout.durin_in_base = layout.durin_in_base.saturating_add(1).min(4);
+                durin_in_base = durin_in_base.saturating_add(1).min(4);
             }
         }
     }
+    layout.durin_lines = u32::from(durin_in_base).min(4);
     let durin_delta = layout
-        .durin_virtual_lines()
+        .durin_lines
         .saturating_sub(base.durin_virtual_lines());
-    if durin_delta > 0 {
-        for (_, amount, durin_scaled) in &mut layout.trade_gold_line_sources {
+    if durin_delta > 0 && layout.gold_sources.iter().any(|(_, _, scaled)| *scaled) {
+        for (_, amount, durin_scaled) in layout.gold_sources.to_mut() {
             if *durin_scaled {
                 *amount += durin_delta;
-                layout.global.add(
+                layout.global.to_mut().add(
                     crate::global_resource::GlobalResourceKey::VirtualGoldLines,
                     durin_delta as f64,
                 );
@@ -809,16 +809,16 @@ fn project_trade_combo_layout(
         }
     }
     for operator in operators {
-        if !trade_names.insert(operator.name) {
+        if layout.as_view().trade_contains(operator.name) {
             continue;
         }
         let amount = crate::trade::gold_flow::virtual_line_yield(
             operator.buff_ids,
-            layout.gold_manu_line_count,
-            layout.durin_virtual_lines(),
+            base.gold_manu_line_count,
+            layout.durin_lines,
         );
         if amount > 0 {
-            layout.trade_gold_line_sources.push((
+            layout.gold_sources.to_mut().push((
                 operator.name.to_owned(),
                 amount,
                 operator
@@ -826,24 +826,21 @@ fn project_trade_combo_layout(
                     .iter()
                     .any(|id| id == "trade_ord_line_durin[010]"),
             ));
-            layout.global.add(
+            layout.global.to_mut().add(
                 crate::global_resource::GlobalResourceKey::VirtualGoldLines,
                 amount as f64,
             );
         }
-        layout.trade_workforce.push(operator.name.to_owned());
+        layout.trade_names.push(operator.name);
         let mut seen_tags = HashSet::new();
         for tag in operator.tags {
             if seen_tags.insert(tag.as_str()) {
-                *layout
-                    .trade_tagged_count_sum
-                    .entry(tag.clone())
-                    .or_insert(0) += 1;
+                *layout.tag_counts.to_mut().entry(tag.clone()).or_insert(0) += 1;
             }
         }
     }
 
-    let threshold_rules: Vec<_> = layout
+    let threshold_rules: Vec<_> = base
         .global_inject
         .trade_tagged()
         .iter()
@@ -854,6 +851,7 @@ fn project_trade_combo_layout(
             _ => None,
         })
         .collect();
+    let refresh_qualified = !threshold_rules.is_empty();
     for (tag, min) in threshold_rules {
         let count = operators
             .iter()
@@ -861,14 +859,17 @@ fn project_trade_combo_layout(
             .count();
         if count >= usize::from(min) {
             let key = crate::layout::trade_station_tagged_gte_key(&tag, min);
-            *layout.trade_stations_tagged_gte.entry(key).or_insert(0) += 1;
+            *layout.qualified_counts.to_mut().entry(key).or_insert(0) += 1;
         }
     }
-    layout
-        .global_inject
-        .refresh_qualified_trade_counts(&layout.trade_stations_tagged_gte);
+    if refresh_qualified {
+        layout
+            .inject
+            .to_mut()
+            .refresh_qualified_trade_counts(&layout.qualified_counts);
+    }
 
-    Arc::new(layout)
+    layout
 }
 
 pub fn hit_witch_shortcut(hit: &TradeSearchHit) -> bool {

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use smallvec::SmallVec;
 
+use super::layout::{TradeLayout, TradeLayoutView};
 use crate::global_resource::{GlobalResourceKey, RoomState};
 use crate::layout::SharedLayout;
 use crate::skill_table::SkillTable;
@@ -24,10 +25,10 @@ pub struct OperatorRuntime<'a> {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct TradeContext<'a> {
+pub struct TradeEvaluationContext<'a, L> {
     pub operators: SmallVec<[OperatorRuntime<'a>; 5]>,
     pub facility_level: u8,
-    pub layout: SharedLayout,
+    pub layout: L,
     pub facility_base_limit: i32,
     pub limit_gross: i32,
     pub limit_compression: i32,
@@ -46,6 +47,9 @@ pub struct TradeContext<'a> {
     pub active_order_kind: crate::trade::input::TradeOrderKind,
 }
 
+/// Public owned context; keeps default construction and the SharedLayout field type.
+pub type TradeContext<'a> = TradeEvaluationContext<'a, SharedLayout>;
+
 #[derive(Debug, Clone, Default)]
 pub struct MechanicCaps {
     pub law: bool,
@@ -55,10 +59,18 @@ pub struct MechanicCaps {
 
 impl<'a> TradeContext<'a> {
     pub fn from_room(input: &'a TradeRoomInput) -> Self {
-        Self::from_view(&input.as_view())
+        Self::from_view_with_layout(&input.as_view(), Arc::clone(&input.layout))
     }
+}
 
-    pub(crate) fn from_view(input: &TradeRoomView<'a>) -> Self {
+impl<'a, 'layout> TradeEvaluationContext<'a, TradeLayoutView<'layout>> {
+    pub(crate) fn from_view(input: &TradeRoomView<'a, 'layout>) -> Self {
+        Self::from_view_with_layout(input, input.layout)
+    }
+}
+
+impl<'a, L: TradeLayout> TradeEvaluationContext<'a, L> {
+    fn from_view_with_layout(input: &TradeRoomView<'a, '_>, layout: L) -> Self {
         let facility_base_limit = facility_base_limit(input.level);
         let operators = input
             .operators
@@ -76,24 +88,29 @@ impl<'a> TradeContext<'a> {
         let mut ctx = Self {
             operators,
             facility_level: input.level,
-            layout: Arc::clone(input.layout),
+            layout,
             facility_base_limit,
             final_order_limit: facility_base_limit,
             order_count,
             mood: input.mood,
             real_gold_lines: input
                 .gold_production_lines
-                .unwrap_or(input.layout.gold_manu_line_count),
+                .unwrap_or(input.layout.base.gold_manu_line_count),
             virtual_gold_lines: input
                 .layout
-                .global
+                .global()
                 .get_u32(GlobalResourceKey::VirtualGoldLines),
             durin_virtual_lines: input
                 .durin_virtual_lines
-                .unwrap_or_else(|| input.layout.durin_virtual_lines()),
+                .unwrap_or_else(|| input.layout.durin_lines()),
             active_order_kind: input.active_order_kind,
-            state_pool: input.layout.global.to_fixed_room_state(),
-            ..Default::default()
+            state_pool: input.layout.global().to_fixed_room_state(),
+            limit_gross: 0,
+            limit_compression: 0,
+            order_tags: Vec::new(),
+            breach_gold_add: 0,
+            law_active: false,
+            order_lmd_bonus: 0,
         };
         if let Some(fw) = input.human_fireworks {
             ctx.state_pool[StateKey::HumanFireworks] = fw;
@@ -107,7 +124,7 @@ impl<'a> TradeContext<'a> {
     /// 故市井之道 `ReduceLimit` 读 `other_ops_settled_eff` 时已含 −效率，
     /// `recompute_limit` 汇总 `limit_contrib` 时已含 +上限，交互与游戏一致。
     fn seed_karlan_precision(&mut self) {
-        let Some(kp) = self.layout.global_inject.karlan_precision() else {
+        let Some(kp) = self.layout.trade_layout().inject().karlan_precision() else {
             return;
         };
         for op in &mut self.operators {
@@ -162,10 +179,12 @@ impl<'a> TradeContext<'a> {
             + self.order_eff_skill()
             + self
                 .layout
-                .global_inject
-                .trade_eff_pct_with_current_room_count(&self.layout.trade_tagged_count_sum, |tag| {
-                    self.current_room_tag_count(tag)
-                })
+                .trade_layout()
+                .inject()
+                .trade_eff_pct_with_current_room_count(
+                    self.layout.trade_layout().tag_counts(),
+                    |tag| self.current_room_tag_count(tag),
+                )
     }
 
     /// Count every tag occurrence, matching the former per-room u8 map.
@@ -206,13 +225,16 @@ pub fn facility_base_limit(level: u8) -> i32 {
     }
 }
 
-fn recompute_limit(ctx: &mut TradeContext<'_>) {
+fn recompute_limit(ctx: &mut TradeEvaluationContext<'_, impl TradeLayout>) {
     ctx.limit_gross = ctx.operators.iter().map(|o| o.limit_contrib).sum();
     ctx.final_order_limit =
         (ctx.facility_base_limit + ctx.limit_gross - ctx.limit_compression).max(1);
 }
 
-pub fn apply_trade_phases(ctx: &mut TradeContext<'_>, table: &SkillTable) {
+pub fn apply_trade_phases(
+    ctx: &mut TradeEvaluationContext<'_, impl TradeLayout>,
+    table: &SkillTable,
+) {
     // Hand-built operators may lack prepared atoms. Only those operators need
     // temporary Arc owners; the table caches compilation, including empty results.
     let missing: SmallVec<[(usize, Arc<[CompiledAtom]>); 5]> = ctx
@@ -288,7 +310,12 @@ pub fn apply_trade_phases(ctx: &mut TradeContext<'_>, table: &SkillTable) {
     recompute_limit(ctx);
 }
 
-fn condition_met(cond: &Option<Condition>, ctx: &TradeContext<'_>, owner: &str) -> bool {
+fn condition_met(
+    cond: &Option<Condition>,
+    ctx: &TradeEvaluationContext<'_, impl TradeLayout>,
+    owner: &str,
+) -> bool {
+    let layout = ctx.layout.trade_layout();
     let Some(cond) = cond else { return true };
     match cond {
         Condition::GoldDeliveryBelow { n } => {
@@ -328,28 +355,30 @@ fn condition_met(cond: &Option<Condition>, ctx: &TradeContext<'_>, owner: &str) 
             .operators
             .iter()
             .any(|o| o.name != owner && o.tags.iter().any(|t| t == tag)),
-        Condition::OperatorInBase { name } => ctx.layout.base_workforce.iter().any(|n| n == name),
-        Condition::OperatorInPower { name } => ctx.layout.power_workforce.iter().any(|n| n == name),
+        Condition::OperatorInBase { name } => layout.base_contains(name),
+        Condition::OperatorInPower { name } => {
+            layout.base.power_workforce.iter().any(|n| n == name)
+        }
         Condition::OperatorInManufacture { name } => {
-            ctx.layout.manu_workforce.iter().any(|n| n == name)
+            layout.base.manu_workforce.iter().any(|n| n == name)
         }
         Condition::OperatorInTraining { name } => {
-            ctx.layout.training_assist.iter().any(|n| n == name)
+            layout.base.training_assist.iter().any(|n| n == name)
         }
-        Condition::OperatorInTrade { name } => ctx.layout.trade_workforce.iter().any(|n| n == name),
-        Condition::NoPlatformInOtherPower {} => !ctx.layout.other_power_has_platform,
-        Condition::OtherPlatformInPower {} => ctx.layout.other_platform_in_power,
-        Condition::OtherLateranoInPower {} => ctx.layout.other_laterano_in_power,
+        Condition::OperatorInTrade { name } => layout.trade_contains(name),
+        Condition::NoPlatformInOtherPower {} => !layout.base.other_power_has_platform,
+        Condition::OtherPlatformInPower {} => layout.base.other_platform_in_power,
+        Condition::OtherLateranoInPower {} => layout.base.other_laterano_in_power,
         Condition::TiandaoEffVarAllowed {} => tiandao_eff_var_allowed(ctx),
         Condition::ActiveRecipe { kind } => ctx.active_order_kind.as_recipe_kind() == *kind,
         Condition::OwnerLacksBuff { .. } => false,
         Condition::ExternalMomentumGteField {} => {
-            ctx.layout.external_momentum() >= ctx.layout.field_momentum()
+            layout.base.external_momentum() >= layout.base.field_momentum()
         }
         Condition::FieldMomentumGtExternal {} => {
-            ctx.layout.field_momentum() > ctx.layout.external_momentum()
+            layout.base.field_momentum() > layout.base.external_momentum()
         }
-        Condition::PlatformCountGte { min } => ctx.layout.platform_count_in_power >= *min,
+        Condition::PlatformCountGte { min } => layout.base.platform_count_in_power >= *min,
         Condition::OfficeHireSpeedBelow { .. } => false,
     }
 }
@@ -363,7 +392,7 @@ fn has_buff_stem(buff_ids: &[String], stem: &str) -> bool {
 }
 
 /// 市井之道 + 天道酬勤不可单独互叠；有第三方 settled 贡献时天道酬勤才生效。
-fn tiandao_eff_var_allowed(ctx: &TradeContext<'_>) -> bool {
+fn tiandao_eff_var_allowed(ctx: &TradeEvaluationContext<'_, impl TradeLayout>) -> bool {
     let has_jie = ctx
         .operators
         .iter()
@@ -387,18 +416,22 @@ fn tiandao_eff_var_allowed(ctx: &TradeContext<'_>) -> bool {
     third_party_settled > 0.0
 }
 
-fn order_has_tag(ctx: &TradeContext<'_>, tag: &str) -> bool {
+fn order_has_tag(ctx: &TradeEvaluationContext<'_, impl TradeLayout>, tag: &str) -> bool {
     ctx.order_tags.iter().any(|t| t == tag)
 }
 
-fn default_gold_delivery(ctx: &TradeContext<'_>) -> f64 {
+fn default_gold_delivery(ctx: &TradeEvaluationContext<'_, impl TradeLayout>) -> f64 {
     if order_has_tag(ctx, "closure_special") {
         return 2.0;
     }
     3.0
 }
 
-fn apply_atom(ctx: &mut TradeContext<'_>, atom: &EffectAtom, owner: &str) {
+fn apply_atom(
+    ctx: &mut TradeEvaluationContext<'_, impl TradeLayout>,
+    atom: &EffectAtom,
+    owner: &str,
+) {
     match atom.phase {
         Phase::StateWrite => apply_state_write(ctx, atom, owner),
         Phase::Constant | Phase::PeerShare | Phase::EffVar | Phase::OrderVar | Phase::LimitVar => {
@@ -425,7 +458,11 @@ fn apply_atom(ctx: &mut TradeContext<'_>, atom: &EffectAtom, owner: &str) {
     }
 }
 
-fn apply_peer_absorb(ctx: &mut TradeContext<'_>, action: &Action, owner: &str) {
+fn apply_peer_absorb(
+    ctx: &mut TradeEvaluationContext<'_, impl TradeLayout>,
+    action: &Action,
+    owner: &str,
+) {
     let Action::PeerEffAbsorb { rate_per_peer } = action else {
         return;
     };
@@ -442,7 +479,11 @@ fn apply_peer_absorb(ctx: &mut TradeContext<'_>, action: &Action, owner: &str) {
     }
 }
 
-fn apply_mood_action(ctx: &mut TradeContext<'_>, action: &Action, owner: &str) {
+fn apply_mood_action(
+    ctx: &mut TradeEvaluationContext<'_, impl TradeLayout>,
+    action: &Action,
+    owner: &str,
+) {
     match action {
         Action::MoodDrainDelta { delta, scope } => match scope {
             crate::types::MoodDrainScope::SelfOp => {
@@ -488,7 +529,11 @@ fn apply_mood_action(ctx: &mut TradeContext<'_>, action: &Action, owner: &str) {
     }
 }
 
-fn apply_state_write(ctx: &mut TradeContext<'_>, atom: &EffectAtom, _owner: &str) {
+fn apply_state_write(
+    ctx: &mut TradeEvaluationContext<'_, impl TradeLayout>,
+    atom: &EffectAtom,
+    _owner: &str,
+) {
     match &atom.action {
         Action::StateProduce { key, amount } => {
             if let Some(sk) = StateKey::parse(key) {
@@ -512,7 +557,11 @@ fn apply_state_write(ctx: &mut TradeContext<'_>, atom: &EffectAtom, _owner: &str
     }
 }
 
-fn apply_eff_action(ctx: &mut TradeContext<'_>, atom: &EffectAtom, owner: &str) {
+fn apply_eff_action(
+    ctx: &mut TradeEvaluationContext<'_, impl TradeLayout>,
+    atom: &EffectAtom,
+    owner: &str,
+) {
     let idx = ctx.operators.iter().position(|o| o.name == owner);
     let Some(idx) = idx else { return };
     let value = resolve_eff_value(ctx, atom, owner);
@@ -540,7 +589,11 @@ fn apply_eff_action(ctx: &mut TradeContext<'_>, atom: &EffectAtom, owner: &str) 
     }
 }
 
-fn resolve_eff_value(ctx: &TradeContext<'_>, atom: &EffectAtom, owner: &str) -> f64 {
+fn resolve_eff_value(
+    ctx: &TradeEvaluationContext<'_, impl TradeLayout>,
+    atom: &EffectAtom,
+    owner: &str,
+) -> f64 {
     match &atom.action {
         Action::AddFlatEff { value, .. } => *value,
         Action::AddPerGapEff { rate } => *rate * ctx.order_gap() as f64,
@@ -586,7 +639,12 @@ fn resolve_eff_value(ctx: &TradeContext<'_>, atom: &EffectAtom, owner: &str) -> 
     }
 }
 
-fn resolve_selector_value(ctx: &TradeContext<'_>, selector: Option<&Selector>, owner: &str) -> f64 {
+fn resolve_selector_value(
+    ctx: &TradeEvaluationContext<'_, impl TradeLayout>,
+    selector: Option<&Selector>,
+    owner: &str,
+) -> f64 {
+    let layout = ctx.layout.trade_layout();
     match selector {
         Some(Selector::FinalOrderLimit) => ctx.final_order_limit as f64,
         Some(Selector::LimitExcess) => {
@@ -599,8 +657,8 @@ fn resolve_selector_value(ctx: &TradeContext<'_>, selector: Option<&Selector>, o
             .iter()
             .filter(|o| o.tags.iter().any(|t| t == tag))
             .count() as f64,
-        Some(Selector::TaggedCountInBase { tag }) => ctx
-            .layout
+        Some(Selector::TaggedCountInBase { tag }) => layout
+            .base
             .base_tagged_members
             .get(tag)
             .map_or(0.0, |members| members.len() as f64),
@@ -610,15 +668,15 @@ fn resolve_selector_value(ctx: &TradeContext<'_>, selector: Option<&Selector>, o
             .map(|o| o.limit_contrib)
             .sum::<i32>()
             .max(0) as f64,
-        Some(Selector::MeetingMaxLevel) => f64::from(ctx.layout.meeting_max_level),
-        Some(Selector::DormLevelSum) => f64::from(ctx.layout.dorm_level_sum),
-        Some(Selector::ManuRecipeKinds) => f64::from(ctx.layout.manu_recipe_kinds),
-        Some(Selector::EliteFacilityCount) => f64::from(ctx.layout.elite_facility_count),
-        Some(Selector::SuiFacilityCount) => f64::from(ctx.layout.sui_facility_count),
+        Some(Selector::MeetingMaxLevel) => f64::from(layout.base.meeting_max_level),
+        Some(Selector::DormLevelSum) => f64::from(layout.base.dorm_level_sum),
+        Some(Selector::ManuRecipeKinds) => f64::from(layout.base.manu_recipe_kinds),
+        Some(Selector::EliteFacilityCount) => f64::from(layout.base.elite_facility_count),
+        Some(Selector::SuiFacilityCount) => f64::from(layout.base.sui_facility_count),
         Some(Selector::CappedSuiFacilityCount { max }) => {
-            f64::from(ctx.layout.sui_facility_count.min(*max))
+            f64::from(layout.base.sui_facility_count.min(*max))
         }
-        Some(Selector::DormOccupantCount) => f64::from(ctx.layout.dorm_occupant_count),
+        Some(Selector::DormOccupantCount) => f64::from(layout.base.dorm_occupant_count),
         Some(Selector::OrderGap) => ctx.order_gap() as f64,
         // 市井之道读取实际订单数；与摊贩经济共存时，两者分别覆盖
         // current_count 与 final_limit-current_count，合计恒为 final_limit × 4%。
@@ -639,24 +697,24 @@ fn resolve_selector_value(ctx: &TradeContext<'_>, selector: Option<&Selector>, o
         Some(Selector::RoomOperatorCount) => ctx.operators.len() as f64,
         Some(Selector::Mood) => ctx.mood,
         Some(Selector::OwnerMoodGap) => 0.0,
-        Some(Selector::TradeStationCount) => f64::from(ctx.layout.trade_station_count),
-        Some(Selector::PowerStationCount) => f64::from(ctx.layout.effective_power_station_count()),
-        Some(Selector::PlatformCountInPower) => f64::from(ctx.layout.platform_count_in_power),
+        Some(Selector::TradeStationCount) => f64::from(layout.base.trade_station_count),
+        Some(Selector::PowerStationCount) => f64::from(layout.power_station_count()),
+        Some(Selector::PlatformCountInPower) => f64::from(layout.base.platform_count_in_power),
         Some(Selector::TaggedCountInControl { .. }) | Some(Selector::ControlOperatorCount) => 0.0,
-        Some(Selector::DroneCap) => ctx.layout.drone_cap as f64,
+        Some(Selector::DroneCap) => layout.base.drone_cap as f64,
         // 未封顶（最大 6）；目前只有制造站的娜斯提消费，已在制造解释器里截到 5。
-        Some(Selector::RhineLifeInBase) => f64::from(ctx.layout.rhine_life_in_base),
+        Some(Selector::RhineLifeInBase) => f64::from(layout.base.rhine_life_in_base),
         // 贸易站没有技能使用“除自身外”的莱茵口径。
         Some(Selector::RhineLifeInBaseExcludingSelf) => 0.0,
         Some(Selector::GoldDeliveryCount) => default_gold_delivery(ctx),
         Some(Selector::MetalFormulaSkillCountInRoom) => 0.0,
         Some(Selector::StandardSkillCountInRoom) | Some(Selector::RhineSkillCountInRoom) => 0.0,
-        Some(Selector::TrainingRoomLevel) => f64::from(ctx.layout.training_room_level),
+        Some(Selector::TrainingRoomLevel) => f64::from(layout.base.training_room_level),
         Some(Selector::FacilityLevelSumExclMeeting) => {
-            f64::from(ctx.layout.facility_level_sum_excl_meeting).min(64.0)
+            f64::from(layout.base.facility_level_sum_excl_meeting).min(64.0)
         }
         Some(Selector::TaggedCountInTradeSum { tag }) => {
-            f64::from(*ctx.layout.trade_tagged_count_sum.get(tag).unwrap_or(&0))
+            f64::from(*layout.tag_counts().get(tag).unwrap_or(&0))
         }
         Some(Selector::TaggedCountInCurrentTradeRoom { tag }) => ctx
             .operators
@@ -664,20 +722,24 @@ fn resolve_selector_value(ctx: &TradeContext<'_>, selector: Option<&Selector>, o
             .filter(|operator| operator.tags.iter().any(|candidate| candidate == tag))
             .count() as f64,
         Some(Selector::TradeStationsWithTaggedGte { tag, min }) => f64::from(
-            *ctx.layout
-                .trade_stations_tagged_gte
+            *layout
+                .qualified_counts()
                 .get(&crate::layout::trade_station_tagged_gte_key(tag, *min))
                 .unwrap_or(&0),
         ),
         Some(Selector::TaggedCountInManuSum { tag }) => {
-            f64::from(*ctx.layout.manu_tagged_count_sum.get(tag).unwrap_or(&0))
+            f64::from(*layout.base.manu_tagged_count_sum.get(tag).unwrap_or(&0))
         }
         Some(Selector::StatePoolFloored { .. }) => 0.0,
         None => 0.0,
     }
 }
 
-fn apply_limit_action(ctx: &mut TradeContext<'_>, atom: &EffectAtom, owner: &str) {
+fn apply_limit_action(
+    ctx: &mut TradeEvaluationContext<'_, impl TradeLayout>,
+    atom: &EffectAtom,
+    owner: &str,
+) {
     match &atom.action {
         Action::ReduceLimit { div, min: _ } => {
             let eff = resolve_selector_value(ctx, atom.selector.as_ref(), owner);
@@ -699,7 +761,7 @@ fn apply_limit_action(ctx: &mut TradeContext<'_>, atom: &EffectAtom, owner: &str
     }
 }
 
-fn apply_order_mechanic(ctx: &mut TradeContext<'_>, atom: &EffectAtom) {
+fn apply_order_mechanic(ctx: &mut TradeEvaluationContext<'_, impl TradeLayout>, atom: &EffectAtom) {
     match &atom.action {
         Action::TagOrder { tag } => {
             if !ctx.order_tags.contains(tag) {

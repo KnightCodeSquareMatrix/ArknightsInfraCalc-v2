@@ -699,7 +699,7 @@ fn effective_dorm_occupants(blueprint: &BaseBlueprint, _assignment: &BaseAssignm
 /// 编排层已统一执行这些 atom 并将结果写入 `layout.global`。
 /// Per-room 求解时相同 atom 会再次执行，故须扣回编排层已计数的分量。
 pub(crate) fn deduct_room_global_atoms<I>(
-    room_layout: &mut LayoutContext,
+    room_global: &mut crate::global_resource::GlobalResourcePool,
     compiled_atoms_iter: I,
     layout: &LayoutContext,
 ) where
@@ -714,7 +714,7 @@ pub(crate) fn deduct_room_global_atoms<I>(
             if let crate::types::Action::StateProduce { key, .. } = &ca.atom.action {
                 let contribution = scope_global_contribution(&ca.atom, layout);
                 if let Some(gk) = crate::global_resource::GlobalResourceKey::parse(key.as_str()) {
-                    room_layout.global.add(gk, -contribution);
+                    room_global.add(gk, -contribution);
                 }
             }
         }
@@ -748,7 +748,7 @@ fn room_layout_for_trade(layout: &LayoutContext, operators: &[TradeOperator]) ->
     crate::profile::record_resolve_construction(0, 1, 0, 0, 1);
     let mut room_layout = layout.clone();
     deduct_room_global_atoms(
-        &mut room_layout,
+        &mut room_layout.global,
         operators.iter().map(|op| &op.compiled_atoms),
         layout,
     );
@@ -766,7 +766,7 @@ fn room_layout_for_manu(
     if let Some(table) = table {
         for op in operators {
             let atoms = compile_operator_atoms(&op.buff_ids, table);
-            deduct_room_global_atoms(&mut room_layout, std::iter::once(&atoms), layout);
+            deduct_room_global_atoms(&mut room_layout.global, std::iter::once(&atoms), layout);
         }
     }
     room_layout

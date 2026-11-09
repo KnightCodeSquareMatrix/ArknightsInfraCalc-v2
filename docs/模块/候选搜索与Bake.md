@@ -89,6 +89,10 @@ runtime、CLI 默认输出和 debug 的 manifest 发现共用 `default_baked_out
 
 请求scope覆盖整个 `schedule_timed_rotation_request`、ABC候选共同入口、独立assignment入口以及CLI单次plan/profile run；嵌套搜索只复用外层scope。因此N/A/B候选和各房间搜索可复用完整输入一致的叶报告，请求结束即释放；不传播到Rayon组合评估线程，不跨请求缓存。此阶段仅编译，真实命中率及性能留最终统一包。
 
+## 贸易候选布局的借用边界
+
+实时与Bake生成仍经同一贸易组合准备入口，禁配和有序成员不变。搜索准备的TradeLayoutProjection只持候选新增姓名及发生写入的动态字段；TradeRoomView借用该投影和固定LayoutContext，完整命中与联合效率评分进入同一参数化结算内核。固定设施/名单不随候选复制，全局资源扣回沿layout::resolve的原贡献owner。公开自持输入继续可用，投影不跨组合或请求缓存。该优化不扩大跨state评分复用，也不改变allowed/required、候选数量、比较键和已有safe reduction保证。详细字段责任见[贸易求解](贸易求解.md)。
+
 ## Bake 诊断计数
 
 query miss 只在两域 `try_baked_*` 入口按固定枚举累计一次；compatibility 一次返回 typed 原因，Required 才延迟格式化原错误，Auto 不构造 miss 诊断字符串。制造搜索不再在此入口之前单独跳过 peer-reset 池，由同一兼容门禁记原因并保证 Required 严格报错。内部 report helper、load 和 warm 不再计 query miss；加载中的 `generating` 与缓存失效/不可用的 `unavailable` 分开。rank sentinel 跳过和制造成功空报告不计 miss，rank/row 越界或物化等原 Err 继续传播，另记 `query_errors`，不能改成成功回退。

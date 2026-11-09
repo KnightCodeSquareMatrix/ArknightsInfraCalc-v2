@@ -1,11 +1,12 @@
 //! **L2 域短路**（见 `docs/机制/EFFECT_ATOM_DESIGN.md` §8.6）：订单类型与分布 → 等效贸易效率%。
 //! L1 `order_mechanic` phase 只打 tag；本模块算分布、单位产出与 `mechanic_equiv_eff_pct`。
 
+use super::layout::TradeLayout;
 use serde::Serialize;
 
 use crate::efficiency::Efficiency;
 
-use super::interpreter::{MechanicCaps, TradeContext};
+use super::interpreter::{MechanicCaps, TradeEvaluationContext};
 use crate::trade::input::TradeOrderKind;
 
 const LMD_PER_GOLD: f64 = 500.0;
@@ -148,7 +149,7 @@ impl OrderMechanicResult {
 }
 
 pub fn resolve_order_mechanic(
-    ctx: &TradeContext<'_>,
+    ctx: &TradeEvaluationContext<'_, impl TradeLayout>,
     order_eff_total_pct: f64,
 ) -> OrderMechanicResult {
     if ctx.active_order_kind == TradeOrderKind::Originium {
