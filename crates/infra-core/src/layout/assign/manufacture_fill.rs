@@ -36,7 +36,6 @@ pub(super) fn assign_manufacture_lines(
     instances: &crate::instances::OperatorInstances,
     pool: &ManuPool,
     table: &SkillTable,
-    _layout: &LayoutContext,
     options: &AssignBaseOptions,
     forbid_same_room: &[(String, String)],
     assignment: &mut BaseAssignment,
@@ -154,7 +153,17 @@ pub(super) fn refresh_manufacture_efficiency_snapshots(
         options.mood,
         durin_dorm_planning,
     )?;
-    for room in final_resolved.manu_rooms {
+    refresh_resolved_manufacture_efficiencies(assignment, final_resolved.manu_rooms, table, options)
+}
+
+/// Refresh only efficiency snapshots; room membership and mechanism inputs stay unchanged.
+pub(super) fn refresh_resolved_manufacture_efficiencies(
+    assignment: &mut BaseAssignment,
+    rooms: Vec<crate::layout::resolve::ResolvedManuRoom>,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+) -> Result<()> {
+    for room in rooms {
         if assignment.operators_in(&room.id).is_empty() {
             continue;
         }

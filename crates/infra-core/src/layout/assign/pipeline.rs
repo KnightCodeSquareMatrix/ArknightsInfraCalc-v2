@@ -44,7 +44,10 @@ use super::trade_fill::{
     assign_trade_remainder, assign_trade_remainder_with_plan_anchors, pick_trade_meta_then_plain,
     refresh_trade_efficiency_snapshots, take_next_trade_room, trade_order_from_room,
 };
-use super::{inject_search_anchor_pool_entries, tag_pool_from_plan, AssignBaseOptions};
+use super::{
+    inject_search_anchor_pool_entries, refresh_production_efficiency_snapshots, tag_pool_from_plan,
+    AssignBaseOptions,
+};
 
 const SPHINX_NAME: &str = "深巡";
 const ULPIANUS_NAME: &str = "乌尔比安";
@@ -240,17 +243,16 @@ fn run_shift_pipeline_with_producer_pruning(
                     )?;
                 }
                 timer.mark("peak_prepare_control");
-                run = finish_peak_prefix(
-                    run,
+                finish_peak_trade_prefix(
+                    &mut run,
                     plan,
                     &control_pool,
                     &control_exclusions,
                     &trade_pool,
-                    &manu_pool,
                     &power_pool,
                     gold_lines,
-                    &forbid_same_room,
                 )?;
+                fill_peak_manufacture(&mut run, &manu_pool, &forbid_same_room)?;
             } else {
                 let dynamic_producers =
                     dynamic_producer_candidates(&control_pool, &trade_pool, &manu_pool, table)?;
@@ -261,6 +263,13 @@ fn run_shift_pipeline_with_producer_pruning(
                 }
                 let all_dynamic: HashSet<_> = dynamic_producers.iter().cloned().collect();
                 let producer_layout = run.resolve_snapshot(false)?;
+                let initial_control_names: HashSet<_> = run
+                    .assignment
+                    .control_operators()
+                    .into_iter()
+                    .map(|operator| operator.name)
+                    .collect();
+                let saileach_best_office_pct = best_available_office_pct(&run, &producer_layout)?;
                 let mut prepared = Vec::new();
                 for mask in 0..(1usize << dynamic_producers.len()) {
                     let required: HashSet<_> = dynamic_producers
@@ -277,13 +286,29 @@ fn run_shift_pipeline_with_producer_pruning(
                         excluded_log.sort();
                         observe!("producer_mask mask={mask} required={required_log:?} excluded={excluded_log:?}");
                     }
+                    // Pins cannot be replaced by fill. Reject impossible masks before
+                    // cloning the run, filtering the pool, or settling control candidates.
+                    if !initial_control_names.is_disjoint(&excluded) {
+                        observe!(
+                            "prepare_return_none mask={mask} reason=dynamic_fixed_prefix_conflict"
+                        );
+                        continue;
+                    }
+                    if initial_control_names.union(&required).count() > 5 {
+                        observe!(
+                            "prepare_return_none mask={mask} reason=dynamic_required_over_capacity"
+                        );
+                        continue;
+                    }
                     if let Some(candidate) = prepare_peak_control_candidate(
                         &run,
                         plan,
                         &control_pool,
                         &producer_layout,
                         &control_exclusions,
-                        Some((&required, &excluded)),
+                        (&required, &excluded),
+                        &initial_control_names,
+                        saileach_best_office_pct,
                         mask,
                     )? {
                         prepared.push(candidate);
@@ -1045,22 +1070,12 @@ fn fill_manufacture_remainder(
     assignment: &mut BaseAssignment,
     used: &mut HashSet<String>,
 ) -> Result<()> {
-    let layout = crate::layout::resolve_base(
-        run.blueprint,
-        assignment,
-        Some(run.instances),
-        Some(run.table),
-        run.options.mood,
-        Some(run.durin_plan),
-    )?
-    .layout;
     assign_manufacture_lines(
         run.blueprint,
         run.operbox,
         run.instances,
         manu_pool,
         run.table,
-        &layout,
         run.options,
         forbid_same_room,
         assignment,
@@ -1161,15 +1176,7 @@ fn settle_shadow_branch(
     mut assignment: BaseAssignment,
     used: HashSet<String>,
 ) -> Result<ShadowBranch> {
-    refresh_manufacture_efficiency_snapshots(
-        run.blueprint,
-        &mut assignment,
-        run.instances,
-        run.table,
-        run.options,
-        Some(run.durin_plan),
-    )?;
-    refresh_trade_efficiency_snapshots(
+    refresh_production_efficiency_snapshots(
         run.blueprint,
         &mut assignment,
         run.instances,
@@ -1578,22 +1585,18 @@ fn best_available_office_pct(
     Ok(best_office_pct)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_peak_control_candidate<'a>(
     run: &AssignmentRun<'a>,
     plan: &AssignmentPlan,
     control_pool: &ControlPool,
     producer_layout: &crate::layout::LayoutContext,
     control_exclusions: &HashSet<String>,
-    dynamic_set: Option<(&HashSet<String>, &HashSet<String>)>,
+    dynamic_set: (&HashSet<String>, &HashSet<String>),
+    initial_control_names: &HashSet<String>,
+    saileach_best_office_pct: Option<f64>,
     stable_order: usize,
 ) -> Result<Option<PreparedPeakControlCandidate<'a>>> {
-    let initial_control_names: HashSet<_> = run
-        .assignment
-        .control_operators()
-        .iter()
-        .map(|op| op.name.clone())
-        .collect();
-    let saileach_best_office_pct = best_available_office_pct(&run, producer_layout)?;
     let Some(run) = run.try_candidate(|trial| {
         fill_peak_control(
             trial,
@@ -1601,7 +1604,7 @@ fn prepare_peak_control_candidate<'a>(
             control_pool,
             producer_layout,
             control_exclusions,
-            dynamic_set,
+            Some(dynamic_set),
             saileach_best_office_pct,
             stable_order,
         )
@@ -1744,7 +1747,7 @@ fn fill_peak_control(
 
 #[allow(clippy::too_many_arguments)]
 fn finish_peak_prefix_candidate<'a>(
-    run: AssignmentRun<'a>,
+    mut run: AssignmentRun<'a>,
     plan: &AssignmentPlan,
     control_pool: &ControlPool,
     control_exclusions: &HashSet<String>,
@@ -1756,16 +1759,14 @@ fn finish_peak_prefix_candidate<'a>(
     stable_order: usize,
     optional_precision: bool,
 ) -> Result<Option<PeakPrefixCandidate<'a>>> {
-    let mut run = finish_peak_prefix(
-        run,
+    finish_peak_trade_prefix(
+        &mut run,
         plan,
         control_pool,
         control_exclusions,
         base_trade_pool,
-        manu_pool,
         power_pool,
         gold_lines,
-        forbid_same_room,
     )?;
     if optional_precision
         && crate::response_dependency::karlan_precision_consumer_rooms(
@@ -1780,31 +1781,28 @@ fn finish_peak_prefix_candidate<'a>(
         }
         return Ok(None);
     }
+    // Manufacturing cannot change the completed trade consumer witness above.
+    fill_peak_manufacture(&mut run, manu_pool, forbid_same_room)?;
     let policy_sort_key = match run.options.dynamic_producer_policy {
         ScoringPolicyId::ControlInjectRawSumV0 => {
-            let final_layout = run.resolve_snapshot(true)?;
-            let precision_gain = if final_layout.global_inject.karlan_precision().is_some() {
-                karlan_precision_trade_gain_pct(&run)?
-            } else {
-                0.0
-            };
-            control_inject_policy_sort_key_for_assignment(
-                &final_layout,
+            let resolved = crate::layout::resolve_base(
+                run.blueprint,
+                &run.assignment,
+                Some(run.instances),
+                Some(run.table),
+                run.options.mood,
+                Some(run.durin_plan),
+            )?;
+            let inject_score = control_inject_policy_sort_key_for_assignment(
+                &resolved.layout,
                 run.blueprint,
                 &run.assignment,
                 run.instances,
-            ) + precision_gain
+            );
+            inject_score + karlan_precision_trade_gain_pct(&run, resolved)?
         }
         ScoringPolicyId::TradeManufactureWeightedEfficiencyV1 => {
-            refresh_manufacture_efficiency_snapshots(
-                run.blueprint,
-                &mut run.assignment,
-                run.instances,
-                run.table,
-                run.options,
-                Some(run.durin_plan),
-            )?;
-            refresh_trade_efficiency_snapshots(
+            refresh_production_efficiency_snapshots(
                 run.blueprint,
                 &mut run.assignment,
                 run.instances,
@@ -1831,17 +1829,15 @@ fn finish_peak_prefix_candidate<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_peak_prefix<'a>(
-    mut run: AssignmentRun<'a>,
+fn finish_peak_trade_prefix(
+    run: &mut AssignmentRun<'_>,
     plan: &AssignmentPlan,
     control_pool: &ControlPool,
     control_exclusions: &HashSet<String>,
     base_trade_pool: &TradePool,
-    manu_pool: &crate::pool::ManuPool,
     power_pool: &PowerPool,
     gold_lines: u32,
-    forbid_same_room: &[(String, String)],
-) -> Result<AssignmentRun<'a>> {
+) -> Result<()> {
     place_system_producers(
         run.blueprint,
         run.operbox,
@@ -1907,36 +1903,35 @@ fn finish_peak_prefix<'a>(
         )?;
     }
     cleanup_unused_sphinx_urrbian_dorm_anchor(run.blueprint, &mut run.assignment, &mut run.used);
-    finalize_deferred_monster_claim(&mut run, plan, control_pool, control_exclusions)?;
+    finalize_deferred_monster_claim(run, plan, control_pool, control_exclusions)?;
+    Ok(())
+}
 
-    let manu_layout = run.resolve_snapshot(true)?;
+fn fill_peak_manufacture(
+    run: &mut AssignmentRun<'_>,
+    manu_pool: &crate::pool::ManuPool,
+    forbid_same_room: &[(String, String)],
+) -> Result<()> {
     assign_manufacture_lines(
         run.blueprint,
         run.operbox,
         run.instances,
         manu_pool,
         run.table,
-        &manu_layout,
         run.options,
         forbid_same_room,
         &mut run.assignment,
         &mut run.used,
-    )?;
-    Ok(run)
+    )
 }
 
 /// ControlInjectRawSumV0 extension for precision: settle the same actual
 /// workforce with and without its coefficients, and add the final trade gain
 /// in percentage points. No teammate search or opportunity-cost claim here.
-fn karlan_precision_trade_gain_pct(run: &AssignmentRun<'_>) -> Result<f64> {
-    let resolved = crate::layout::resolve_base(
-        run.blueprint,
-        &run.assignment,
-        Some(run.instances),
-        Some(run.table),
-        run.options.mood,
-        Some(run.durin_plan),
-    )?;
+fn karlan_precision_trade_gain_pct(
+    run: &AssignmentRun<'_>,
+    resolved: crate::layout::resolve::ResolvedBase,
+) -> Result<f64> {
     if resolved.layout.global_inject.karlan_precision().is_none() {
         return Ok(0.0);
     }

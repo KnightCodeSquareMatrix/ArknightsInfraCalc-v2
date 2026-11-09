@@ -50,11 +50,15 @@
 
 中枢 producer 的 admission、target、relation 由 `data/producer_rules.json`/Plan 解析；动态mask从已完成初次ETA筛选的control pool枚举required，不在mask或落位阶段重算工作预算。source 只有实际 assignment 在场时才进入 manifest，producer 变化触发 resolve 和下阶段搜索。当前 selector 不生成旧 ProducerSlot；该接口若被使用仍检查恢复owner冲突与占用，不复筛工作预算，不构成免准入入口。
 
+同一次Peak流水线的mask准备共用初始中枢名单、producer快照与办公室最佳加成；状态只读，不跨Plan房位方案或班次共享。排除集合与固定中枢成员冲突、或固定成员加必选超过五席的mask，在复制试案和中枢搜索前结束；保留其余mask原序号与决胜顺序。这是既有约束的safe reduction，候选全部失败仍保留普通完成路径，不新增质量拒绝。
+
 ## 灵知可选协同（2026-10-30）
 
 用户裁决采用部分搜索：“它的队友落选就丢弃掉”。灵知不再由 `ling_jie_karlan` registry 提前认领中枢、孑和喀兰成员，旧 registry 及其生成脚本模板已删除。`trade_karlan_precision` 在 producer 目录声明为 deferred optional；普通中枢补位仍排除该技能，仅显式试算分支或既有硬 pin 可以进入。
 
 Peak 复用动态中枢 presence 枚举，每个分支按当前贸易 role/房间顺序选人，不固定孑、银灰或第三人。移除喀兰 role 可用就优先返回的补位路径；贸易填完后，实际同房没有市井孑与喀兰成员的可选灵知分支直接淘汰，不重排其他房间、不回头抢队友。实际 Box 练度固定。第三人不要求喀兰；缺银灰的低档合法协同也不按技能非法排除。
+
+消费者检查位于贸易完成及延迟怪猎认领确定之后、制造填房之前；制造只改变制造房，不能恢复已失去的贸易搭档，因此被淘汰分支不再执行制造搜索。普通auto和Plan已固定的精密计算来源不套用可选分支淘汰条件。增益比较与注入评分消费同一次完整resolve；有／无精密计算的真实贸易对照结算仍分别执行。
 
 `ControlInjectRawSumV0` 保留原注入比较项，并加入灵知在完整实际贸易名单上的边际 final 效率百分点：同一名单分别由贸易 solver 按有/无精密计算结算，差值求和。该差值不是队友重新优化收益，也不代表全基建机会成本；`TradeManufactureWeightedEfficiencyV1` 保留原比较口径。旧正注入上界不覆盖此交互，有精密计算的分支不走该上界剪枝。整体仍是 **heuristic / 部分搜索**，不声称全局最优。
 

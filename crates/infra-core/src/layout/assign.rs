@@ -454,15 +454,7 @@ pub(crate) fn refresh_standalone_efficiency(
     options: &AssignBaseOptions,
     assignment: &mut BaseAssignment,
 ) -> Result<()> {
-    manufacture_fill::refresh_manufacture_efficiency_snapshots(
-        blueprint,
-        assignment,
-        instances,
-        table,
-        options,
-        Some(operbox.durin_dorm_planning_count(instances)),
-    )?;
-    trade_fill::refresh_trade_efficiency_snapshots(
+    refresh_production_efficiency_snapshots(
         blueprint,
         assignment,
         instances,
@@ -502,6 +494,39 @@ pub(crate) fn refresh_standalone_efficiency(
         }
     }
     Ok(())
+}
+
+/// Share one resolved environment only while membership and operator order stay fixed.
+fn refresh_production_efficiency_snapshots(
+    blueprint: &BaseBlueprint,
+    assignment: &mut BaseAssignment,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+    durin_dorm_planning: Option<u8>,
+) -> Result<()> {
+    let resolved = crate::layout::resolve_base(
+        blueprint,
+        assignment,
+        Some(instances),
+        Some(table),
+        options.mood,
+        durin_dorm_planning,
+    )?;
+    let gold_lines = resolved.gold_manu_line_count();
+    manufacture_fill::refresh_resolved_manufacture_efficiencies(
+        assignment,
+        resolved.manu_rooms,
+        table,
+        options,
+    )?;
+    trade_fill::refresh_resolved_trade_efficiencies(
+        assignment,
+        resolved.trade_rooms,
+        gold_lines,
+        table,
+        options,
+    )
 }
 
 fn four_gold_selected(plan: &AssignmentPlan) -> bool {

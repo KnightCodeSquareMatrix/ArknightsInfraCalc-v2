@@ -422,7 +422,23 @@ pub(super) fn refresh_trade_efficiency_snapshots(
         durin_dorm_planning,
     )?;
     let gold_lines = resolved.gold_manu_line_count();
-    for room in resolved.trade_rooms {
+    refresh_resolved_trade_efficiencies(
+        assignment,
+        resolved.trade_rooms,
+        gold_lines,
+        table,
+        options,
+    )
+}
+
+pub(super) fn refresh_resolved_trade_efficiencies(
+    assignment: &mut BaseAssignment,
+    rooms: Vec<crate::layout::resolve::ResolvedTradeRoom>,
+    gold_lines: u32,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+) -> Result<()> {
+    for room in rooms {
         if room.operators.is_empty() {
             continue;
         }
