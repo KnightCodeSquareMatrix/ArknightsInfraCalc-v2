@@ -94,7 +94,33 @@ cargo run -q -p infra-cli -- bake validate
 
 `plan`、`layout team-rotation`、`layout eval`、`trade yield` 等完整参数见 [docs/接入与前端/INFRA_CLI.md](docs/接入与前端/INFRA_CLI.md)。
 
-## Rust 开发容器（WSL）
+## 本机开发与验证
+
+本机在 Windows 的 `D:\Project\ArkInfraCalc` 编辑代码、管理 Git；WSL 2 的 `Ubuntu-24.04` 直接读取这份工作树，不需要第二次 clone、同步源码或启动 Docker。从 Windows 终端进入：
+
+```powershell
+wsl.exe -d Ubuntu-24.04 --cd /mnt/d/Project/ArkInfraCalc
+```
+
+在 Ubuntu 中构建 release 并用仓库自带的 243 满练度账号验证排班。Rust/Cargo 1.96.0 已验证；依赖已缓存时可给构建命令加 `--offline`。
+
+```bash
+source "$HOME/.cargo/env"
+export CARGO_TARGET_DIR="$HOME/.cache/arkinfra-v2/target"
+cargo build --release --locked -p infra-cli
+"$CARGO_TARGET_DIR/release/infra-cli" plan \
+  --operbox data/fixtures/243/operbox_full_e2.json \
+  --profile-out out/wsl-smoke/profile.json \
+  --rotation-out out/wsl-smoke/rotation.json \
+  --maa-out out/wsl-smoke/maa.json --assert-invariants
+```
+
+编译产物仅在 WSL 缓存中；上述排班结果位于 Windows 工作树的 `out/wsl-smoke/`。项目验证使用真实 CLI、终态断言和文档检查，不运行源码单元或集成测试。
+
+<details>
+<summary>历史记录：2026-11-04 的 Docker 开发容器（已停用）</summary>
+
+以下命令和“源码卷为开发真源”的描述仅记录当时环境，不是当前操作步骤。
 
 本配置只提供开发工具链，不是生产镜像，不增加 HTTP 服务，也不修改求解器接口。Docker Desktop 使用独立 WSL 2 后端；不在 Ubuntu 中安装 Engine。源码与运行时数据位于外部命名卷 `arknights-v2-source`，挂载到容器 `/workspace`；日常启动和开发不依赖 Ubuntu。修改源码不需要重建镜像。容器默认使用 UID/GID 1000 的普通用户，包含固定 Rust 1.96.0 工具链、Git、C/C++ 构建工具、GDB、Python 3 与 venv。
 
@@ -226,6 +252,8 @@ Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Princi
 脚本只补起未在监听的端口，重复执行不会起第二份；`codex-dev.ps1` 检测到端口已监听时也只复用、退出时不会停掉自启的实例。
 
 验证状态（2026-11-04）：已安装并启动 Docker Desktop 4.98.0（当前用户安装，WSL 2 后端）；Windows 控制目录为 `<control-dir>/arknights-v2-container`。已复制源码、Git 与未提交改动（本地运行时密钥另存，不进入仓库），未复制根 target、虚拟环境和 Python 缓存；原 Ubuntu 项目保留。镜像构建、普通用户卷权限、容器内 release 构建、Worker ping（v1–v7）通过。归档流 SHA256 核对 37908 个文件无内容差异（排除可变 Git index），但核对期间原 `.git` 目录变化导致 tar 非零退出，不宣称严格冻结快照。Agent 路由和文档清单检查通过；repository facts 检查因历史 Ubuntu 绝对链接及未迁移 target 证据失败，未改写历史文档。完整 plan 求解、批量终态验收和 GDB 调试尚未运行；不修改机制，不新增或运行源码测试。后续开发只在卷内进行，原 Ubuntu 仓库不会自动同步。
+
+</details>
 
 ## 正确性优先，也认真对待性能
 
