@@ -28,15 +28,11 @@ use crate::layout::{AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKin
 use crate::skill_table::SkillTable;
 use crate::tier::PromotionTier;
 
-pub(crate) fn rank_candidates(
+pub(crate) fn eligible_candidates(
     operbox: &crate::operbox::OperBox,
-    layout: &LayoutContext,
-    mood: f64,
-    shift_hours: f64,
     excluded: &std::collections::HashSet<String>,
 ) -> Vec<AssignedOperator> {
     let roster = operbox.roster_for_facility(FacilityKind::Office);
-    let mut registry = None;
     let winter_available = roster.names().any(|name| {
         !excluded.contains(name.as_str())
             && name == "忍冬"
@@ -44,12 +40,31 @@ pub(crate) fn rank_candidates(
                 .progress(name)
                 .is_some_and(|progress| progress.elite >= 2)
     });
-    let mut candidates: Vec<(f64, AssignedOperator)> = roster
+    let mut candidates: Vec<_> = roster
         .names()
         .filter(|name| !excluded.contains(name.as_str()))
         .filter(|name| name.as_str() != "铃兰" || winter_available)
         .filter_map(|name| {
-            let progress = roster.progress(name)?;
+            roster
+                .progress(name)
+                .map(|progress| AssignedOperator::from_progress(name, progress))
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.name.cmp(&b.name));
+    candidates
+}
+
+pub(crate) fn rank_candidates(
+    operbox: &crate::operbox::OperBox,
+    layout: &LayoutContext,
+    mood: f64,
+    shift_hours: f64,
+    excluded: &std::collections::HashSet<String>,
+) -> Vec<AssignedOperator> {
+    let mut registry = None;
+    let mut candidates: Vec<_> = eligible_candidates(operbox, excluded)
+        .into_iter()
+        .filter_map(|op| {
             let registry = registry.get_or_insert_with(|| {
                 SupportRegistry::load_default_shared()
                     .expect("support registry loads in office candidate build")
@@ -59,10 +74,10 @@ pub(crate) fn rank_candidates(
                 &SupportRoomInput {
                     facility: SupportFacility::Office,
                     operators: vec![crate::support_facility::SupportOperator {
-                        name: name.clone(),
-                        elite: progress.elite,
-                        rarity: progress.rarity,
-                        level: progress.level,
+                        name: op.name.clone(),
+                        elite: op.elite,
+                        rarity: op.rarity,
+                        level: op.level,
                         mood: mood.max(0.0),
                     }],
                     capacity: 1,
@@ -75,7 +90,7 @@ pub(crate) fn rank_candidates(
             )
             .map(|result| result.skill_speed_bonus_pct)
             .unwrap_or(0.0);
-            Some((score, AssignedOperator::from_progress(name, progress)))
+            Some((score, op))
         })
         .collect();
     candidates.sort_by(|(left_score, left), (right_score, right)| {

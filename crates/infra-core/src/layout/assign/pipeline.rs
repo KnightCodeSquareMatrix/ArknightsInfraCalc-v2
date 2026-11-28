@@ -200,7 +200,11 @@ fn run_shift_pipeline_with_producer_pruning(
     let mut manu_pool =
         build_manufacture_pool(&operbox.manufacture_roster(instances), instances, table)?;
     let mut power_pool = build_power_pool_with_fillers(operbox, instances, table)?;
-    let control_exclusions: HashSet<_> = plan.control_exclusions.iter().cloned().collect();
+    let control_exclusions = if options.auto_rotation {
+        plan.control_exclusions.iter().cloned().collect()
+    } else {
+        super::office_control::control_exclusions(blueprint, &run.assignment, plan)
+    };
     tag_pool_from_plan(plan, &mut control_pool);
     tag_pool_from_plan(plan, &mut trade_pool);
     tag_pool_from_plan(plan, &mut manu_pool);
@@ -262,15 +266,37 @@ fn run_shift_pipeline_with_producer_pruning(
                     ));
                 }
                 let all_dynamic: HashSet<_> = dynamic_producers.iter().cloned().collect();
-                let producer_layout = run.resolve_snapshot(false)?;
+                let joint = !blueprint.rooms_of(FacilityKind::Office).is_empty();
+                let producer_layout = if joint {
+                    crate::layout::resolve_control_input_layout(
+                        blueprint,
+                        &run.assignment,
+                        instances,
+                        table,
+                        options.mood,
+                        Some(run.durin_plan),
+                    )?
+                } else {
+                    run.resolve_snapshot(false)?
+                };
                 let initial_control_names: HashSet<_> = run
                     .assignment
                     .control_operators()
                     .into_iter()
                     .map(|operator| operator.name)
                     .collect();
-                let saileach_best_office_pct = best_available_office_pct(&run, &producer_layout)?;
+                let offices = if joint {
+                    super::office_control::office_roster(operbox, plan)
+                } else {
+                    Vec::new()
+                };
+                let han_bit = dynamic_producers
+                    .iter()
+                    .position(|n| n == "八幡海铃")
+                    .map_or(0, |i| 1usize << i);
                 let mut prepared = Vec::new();
+                let mut office_winners =
+                    std::collections::BTreeMap::<usize, PeakPrefixCandidate<'_>>::new();
                 for mask in 0..(1usize << dynamic_producers.len()) {
                     let required: HashSet<_> = dynamic_producers
                         .iter()
@@ -300,7 +326,76 @@ fn run_shift_pipeline_with_producer_pruning(
                         );
                         continue;
                     }
-                    if let Some(candidate) = prepare_peak_control_candidate(
+                    if joint {
+                        let all_excluded = excluded.union(&control_exclusions).cloned().collect();
+                        let winner = super::office_control::choose(
+                            blueprint,
+                            &run.assignment,
+                            plan,
+                            operbox,
+                            &control_pool,
+                            table,
+                            &producer_layout,
+                            options,
+                            &offices,
+                            &run.used,
+                            &required,
+                            &all_excluded,
+                            &plan.control_candidate_requirements,
+                            false,
+                            |assignment, used, nominees| {
+                                let mut trial = run.clone();
+                                trial.assignment = assignment;
+                                trial.used = used;
+                                trial.peak_control_dynamic_set =
+                                    Some((required.clone(), excluded.clone()));
+                                let precision =
+                                    has_optional_precision(&trial, &initial_control_names);
+                                let Some(mut candidate) = finish_peak_prefix_candidate(
+                                    trial,
+                                    plan,
+                                    &control_pool,
+                                    &control_exclusions,
+                                    &trade_pool,
+                                    &manu_pool,
+                                    &power_pool,
+                                    gold_lines,
+                                    &forbid_same_room,
+                                    mask,
+                                    precision,
+                                )?
+                                else {
+                                    return Ok(None);
+                                };
+                                let office = settle_peak_office(
+                                    &mut candidate.run,
+                                    plan,
+                                    &offices,
+                                    nominees,
+                                )?;
+                                candidate.office_key = super::office_control::actual_key(
+                                    blueprint,
+                                    &mut candidate.run.assignment,
+                                    instances,
+                                    table,
+                                    options,
+                                    candidate.run.durin_plan,
+                                    office.speed,
+                                )?;
+                                Ok(Some((candidate.office_key, candidate, office)))
+                            },
+                        )?;
+                        if let Some((_, candidate)) = winner {
+                            let group = mask & !han_bit;
+                            if office_winners.get(&group).is_none_or(|old| {
+                                candidate.office_key > old.office_key
+                                    || (candidate.office_key == old.office_key
+                                        && candidate.stable_order < old.stable_order)
+                            }) {
+                                office_winners.insert(group, candidate);
+                            }
+                        }
+                    } else if let Some(candidate) = prepare_peak_control_candidate(
                         &run,
                         plan,
                         &control_pool,
@@ -308,7 +403,7 @@ fn run_shift_pipeline_with_producer_pruning(
                         &control_exclusions,
                         (&required, &excluded),
                         &initial_control_names,
-                        saileach_best_office_pct,
+                        None,
                         mask,
                     )? {
                         prepared.push(candidate);
@@ -360,6 +455,15 @@ fn run_shift_pipeline_with_producer_pruning(
                         candidate.policy_sort_key > best.policy_sort_key
                             || (candidate.policy_sort_key == best.policy_sort_key
                                 && candidate.stable_order < best.stable_order)
+                    }) {
+                        best = Some(candidate);
+                    }
+                }
+                for candidate in office_winners.into_values() {
+                    if best.as_ref().is_none_or(|old| {
+                        candidate.policy_sort_key > old.policy_sort_key
+                            || (candidate.policy_sort_key == old.policy_sort_key
+                                && candidate.stable_order < old.stable_order)
                     }) {
                         best = Some(candidate);
                     }
@@ -660,7 +764,14 @@ fn try_commit_deferred_control_claim(
             Err(error) => return Err(error),
         }
     }
-    let producer_layout = trial.resolve_snapshot(true)?;
+    let producer_layout = crate::layout::resolve_control_input_layout(
+        run.blueprint,
+        &trial.assignment,
+        run.instances,
+        run.table,
+        run.options.mood,
+        Some(run.durin_plan),
+    )?;
     let saileach_required = required.contains("琴柳")
         || trial
             .assignment
@@ -1466,6 +1577,7 @@ fn assign_meeting_rooms(
 }
 
 struct PeakPrefixCandidate<'a> {
+    office_key: [i64; 4],
     run: AssignmentRun<'a>,
     policy_sort_key: f64,
     stable_order: usize,
@@ -1613,7 +1725,19 @@ fn prepare_peak_control_candidate<'a>(
         return Ok(None);
     };
 
-    let optional_precision = run.assignment.control_operators().iter().any(|op| {
+    Ok(Some(prepared_control(
+        run,
+        producer_layout,
+        initial_control_names,
+        stable_order,
+    )))
+}
+
+fn has_optional_precision(
+    run: &AssignmentRun<'_>,
+    initial_control_names: &HashSet<String>,
+) -> bool {
+    run.assignment.control_operators().iter().any(|op| {
         !initial_control_names.contains(&op.name)
             && crate::response_dependency::control_buffs_have_karlan_precision(
                 run.table,
@@ -1622,9 +1746,17 @@ fn prepare_peak_control_candidate<'a>(
                     .iter()
                     .map(String::as_str),
             )
-    });
+    })
+}
+fn prepared_control<'a>(
+    run: AssignmentRun<'a>,
+    producer_layout: &crate::layout::LayoutContext,
+    initial_control_names: &HashSet<String>,
+    stable_order: usize,
+) -> PreparedPeakControlCandidate<'a> {
+    let optional_precision = has_optional_precision(&run, initial_control_names);
     let control_layout = control_layout_for_upper_bound(&run, producer_layout);
-    Ok(Some(PreparedPeakControlCandidate {
+    PreparedPeakControlCandidate {
         policy_upper_bound: control_inject_policy_sort_key_upper_bound(
             &control_layout,
             run.blueprint,
@@ -1633,7 +1765,7 @@ fn prepare_peak_control_candidate<'a>(
         stable_order,
         optional_precision,
         run,
-    }))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1814,6 +1946,7 @@ fn finish_peak_prefix_candidate<'a>(
         }
     };
     Ok(Some(PeakPrefixCandidate {
+        office_key: [0; 4],
         policy_sort_key,
         stable_order,
         optional_precision,
@@ -1898,6 +2031,42 @@ fn finish_peak_trade_prefix(
     cleanup_unused_sphinx_urrbian_dorm_anchor(run.blueprint, &mut run.assignment, &mut run.used);
     finalize_deferred_monster_claim(run, plan, control_pool, control_exclusions)?;
     Ok(())
+}
+
+fn settle_peak_office(
+    run: &mut AssignmentRun<'_>,
+    plan: &AssignmentPlan,
+    offices: &[crate::layout::AssignedOperator],
+    nominees: &std::collections::BTreeSet<String>,
+) -> Result<super::office_control::OfficeSettlement> {
+    let ctx = crate::layout::resolve_control_input_layout(
+        run.blueprint,
+        &run.assignment,
+        run.instances,
+        run.table,
+        run.options.mood,
+        Some(run.durin_plan),
+    )?;
+    let office = super::office_control::final_office(
+        run.blueprint,
+        &mut run.assignment,
+        offices,
+        &run.used,
+        nominees,
+        &ctx,
+        run.instances,
+        run.table,
+        run.options.mood,
+        run.options.shift_hours,
+        |a, r, o| crate::layout::plan_admits_workplace_candidate(run.blueprint, plan, a, r, o),
+    )?;
+    for r in run
+        .assignment
+        .rooms_of_kind(run.blueprint, FacilityKind::Office)
+    {
+        run.used.extend(r.operators.iter().map(|o| o.name.clone()));
+    }
+    Ok(office)
 }
 
 fn fill_peak_manufacture(

@@ -355,12 +355,17 @@ pub(crate) fn fill_workplace_vacancies(
 }
 
 pub(crate) fn plan_admits_workplace_candidate(
+    blueprint: &BaseBlueprint,
     plan: &super::AssignmentPlan,
     assignment: &BaseAssignment,
     room: &RoomBlueprint,
     candidate: &AssignedOperator,
 ) -> bool {
-    !(room.kind == FacilityKind::ControlCenter && plan.control_exclusions.contains(&candidate.name))
+    !(room.kind == FacilityKind::ControlCenter
+        && (plan.control_exclusions.contains(&candidate.name)
+            || (candidate.name == "琴柳"
+                && !super::assign::office_control::required_saileach(plan)
+                && !super::assign::office_control::allows_saileach(blueprint, assignment, plan))))
         && !plan.constraints.iter().any(|constraint| match constraint {
             super::SystemConstraint::ForbidSameRoom { a: left, b: right }
             | super::SystemConstraint::ForbidSameStation { a: left, b: right } => {

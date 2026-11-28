@@ -20,6 +20,36 @@ pub use ledger::{
 use crate::layout::LayoutContext;
 use crate::skill_table::SkillTable;
 
+/// Project the current control workforce and resources for a single office
+/// evaluation. Never feed the projected resource pool back into solve_control.
+pub(crate) fn project_office_inputs(
+    layout: &LayoutContext,
+    ops: &[ControlOperator],
+    mood: f64,
+    table: &SkillTable,
+) -> LayoutContext {
+    let mut base = layout.clone();
+    base.control_office_hire_spd_pct = 0.;
+    base.office_hire_spd_pct = 0.;
+    base.control_workforce = ops.iter().map(|op| op.name.clone()).collect();
+    base.control_operators = ops.iter().map(|op| (op.name.clone(), op.elite)).collect();
+    base.control_buffs = ops
+        .iter()
+        .flat_map(|op| op.buff_ids.iter().map(|id| (op.name.clone(), id.clone())))
+        .collect();
+    let r = solve_control(
+        &ControlRoomInput {
+            operators: ops.to_vec(),
+            layout: base.clone(),
+            mood,
+        },
+        table,
+    );
+    base.global = r.global;
+    base.global_inject = r.inject;
+    base
+}
+
 /// 在中枢编制上求值，将资源池与全局注入写回 `layout`。
 pub fn apply_control_to_layout(
     layout: &mut LayoutContext,

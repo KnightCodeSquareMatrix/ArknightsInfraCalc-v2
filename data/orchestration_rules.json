@@ -292,8 +292,7 @@
           "roles": [
             { "id": "rosemary", "facility": "factory", "candidates": [{ "name": "迷迭香", "elite": 2 }] },
             { "id": "blackkey", "facility": "trade_post", "candidates": [{ "name": "黑键", "elite": 2 }] },
-            { "id": "xuyu", "facility": "office", "candidates": [{ "name": "絮雨", "elite": 2 }] },
-            { "id": "saileach", "facility": "control_center", "candidates": [{ "name": "琴柳", "elite": 0 }] }
+            { "id": "xuyu", "facility": "office", "candidates": [{ "name": "絮雨", "elite": 2 }] }
           ],
           "relations": [
             { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },

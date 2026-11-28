@@ -1458,11 +1458,7 @@ pub(crate) fn search_control_combos_with_eligibility(
                     .effect_ledger
                     .value(ControlEffectKey::MANUFACTURE_GLOBAL_PRODUCTIVITY),
                 office_global_pct: if layout.office_room_count > 0 {
-                    {
-                        result
-                            .effect_ledger
-                            .value(ControlEffectKey::OFFICE_HIRE_SPEED)
-                    }
+                    result.office_hire_spd_pct
                 } else {
                     0.0
                 },

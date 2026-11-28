@@ -937,6 +937,25 @@ fn assign_office_for_shift(
     candidates: &[AssignedOperator],
     budget: Option<&AuxiliaryShiftBudget<'_>>,
 ) -> Result<()> {
+    place_bound_office(assignment, blueprint, active_bound_names, candidates);
+    crate::office::fill_vacancies(
+        assignment,
+        blueprint,
+        candidates,
+        |_, trial, room, candidate| {
+            !bound_names.contains(&candidate.name)
+                && budget.is_none_or(|budget| budget.fits_room(trial, &room.id))
+        },
+    );
+    Ok(())
+}
+
+fn place_bound_office(
+    assignment: &mut BaseAssignment,
+    blueprint: &BaseBlueprint,
+    active_bound_names: &HashSet<String>,
+    candidates: &[AssignedOperator],
+) {
     let available_candidates = office_remainder_pool(candidates, assignment);
     let mut used = assignment.occupied_operator_names();
     let mut active_bound: Vec<&String> = active_bound_names.iter().collect();
@@ -957,6 +976,14 @@ fn assign_office_for_shift(
     // A bound office member cannot be replaced independently: place every active
     // member first, then use ordinary candidates for the remaining seats.
     for name in active_bound {
+        if office_rooms.iter().any(|(id, _)| {
+            assignment
+                .operators_in(id)
+                .iter()
+                .any(|op| op.name == *name)
+        }) {
+            continue;
+        }
         if used.contains(name.as_str()) {
             assignment.construction_warnings.push(format!(
                 "active bound office operator {name} is already occupied in the current shift"
@@ -986,17 +1013,6 @@ fn assign_office_for_shift(
         assignment.set_room(room_id.clone(), operators);
         used.insert(candidate.name.clone());
     }
-
-    crate::office::fill_vacancies(
-        assignment,
-        blueprint,
-        &available_candidates,
-        |_, trial, room, candidate| {
-            !bound_names.contains(&candidate.name)
-                && budget.is_none_or(|budget| budget.fits_room(trial, &room.id))
-        },
-    );
-    Ok(())
 }
 
 fn active_bound_office_names(
@@ -1493,7 +1509,9 @@ fn rotation_vacancy_commit(
         instances,
         table,
         |trial, room, candidate| {
-            if !crate::layout::plan_admits_workplace_candidate(plan, trial, room, candidate) {
+            if !crate::layout::plan_admits_workplace_candidate(
+                blueprint, plan, trial, room, candidate,
+            ) {
                 return false;
             }
             if let Some(budget) = budget
@@ -4374,7 +4392,7 @@ fn collect_recycle_rotation_issues(
                         members.push(candidate.clone());
                         trial.set_room(room.id.clone(), members);
                         if crate::layout::plan_admits_workplace_candidate(
-                            plan, &trial, room, &candidate,
+                            blueprint, plan, &trial, room, &candidate,
                         ) {
                             return Err(Error::msg(format!(
                                 "recycle_support_priority: shift {} support {} occupies an available skilled seat for {}",
@@ -5259,6 +5277,23 @@ pub fn collect_final_rotation_issues(
                 }
             });
             let control = shift.assignment.control_operators();
+            check!("office_control_system", {
+                if control.iter().any(|op| op.name == "琴柳") {
+                    let p = report
+                        .assignment_plans
+                        .get(shift.plan_index)
+                        .ok_or_else(|| Error::msg("office_control_system: missing Plan"))?;
+                    // Inspect actual room assignments and the owning Plan separately from candidate admission.
+                    let witness=p.activated.iter().any(|sys|{
+                        let expected=match sys.system_id.as_str(){"rosemary_perception"=>"絮雨","human_fireworks_pure"=>"桑葚",_=>return false};
+                        sys.slots.iter().any(|slot|matches!(slot,crate::layout::SlotFill::Fixed{operator,facility:FacilityKind::Office,..} if operator==expected))
+                            && shift.assignment.room_of_operator(expected).is_some_and(|room|blueprint.room(&room.room_id).is_some_and(|bp|bp.kind==FacilityKind::Office))
+                    });
+                    if !witness && !crate::layout::assign::office_control::required_saileach(p) {
+                        return Err(Error::msg(format!("office_control_system: optional 琴柳 without the active system office in shift {}",shift.index+1)));
+                    }
+                }
+            });
             let control_capacity = blueprint
                 .rooms_of(FacilityKind::ControlCenter)
                 .first()
@@ -8486,47 +8521,49 @@ fn schedule_abc_rotation_once(
         };
         // Control candidates were admitted and frozen before entering the shift loop.
         control_options.mood = options.mood;
-        let assign_ctrl =
-            |a: &mut BaseAssignment, used: &mut HashSet<String>, extra_control_pins: &[&str]| {
-                let control_admission =
-                    control_closure.admission(index, &active, extra_control_pins)?;
-                let final_pool = match control_admission.prepare(a, &HashSet::new()) {
-                    Ok(pool) => Some(pool),
-                    Err(Error::ScheduleQuality(message)) => {
-                        a.construction_warnings.push(message);
-                        a.control_rotation_admission = Some(control_admission.clone());
-                        None
-                    }
-                    Err(error @ Error::ControlRotationRequiredAnchorsExceedCapacity { .. })
-                        if !peak_plan
-                            .registry_claims
-                            .iter()
-                            .any(|claim| claim.system_id == "pozyomka_durin") =>
-                    {
-                        a.construction_warnings.push(error.to_string());
-                        a.control_rotation_admission = Some(control_admission.clone());
-                        None
-                    }
-                    Err(error) => return Err(error),
-                };
-                *used = a.operator_names();
-                assign_office_for_shift(
-                    a,
-                    blueprint,
-                    &active_bound_office_names(&bound_office_team, &active),
-                    &bound_office_names,
-                    &office_ranked_pool,
-                    Some(&auxiliary_budget),
-                )?;
-                *used = a.operator_names();
-                let current_layout = crate::layout::resolve_control_input_layout(
-                    blueprint,
-                    a,
-                    instances,
-                    table,
-                    control_options.mood,
-                    Some(durin_plan),
-                )?;
+        control_options.shift_hours = hours;
+        let assign_ctrl = |a: &mut BaseAssignment,
+                           used: &mut HashSet<String>,
+                           extra_control_pins: &[&str]| {
+            let control_admission =
+                control_closure.admission(index, &active, extra_control_pins)?;
+            let final_pool = match control_admission.prepare(a, &HashSet::new()) {
+                Ok(pool) => Some(pool),
+                Err(Error::ScheduleQuality(message)) => {
+                    a.construction_warnings.push(message);
+                    a.control_rotation_admission = Some(control_admission.clone());
+                    None
+                }
+                Err(error @ Error::ControlRotationRequiredAnchorsExceedCapacity { .. })
+                    if !peak_plan
+                        .registry_claims
+                        .iter()
+                        .any(|claim| claim.system_id == "pozyomka_durin") =>
+                {
+                    a.construction_warnings.push(error.to_string());
+                    a.control_rotation_admission = Some(control_admission.clone());
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            place_bound_office(
+                a,
+                blueprint,
+                &active_bound_office_names(&bound_office_team, &active),
+                &office_ranked_pool,
+            );
+            *used = a.operator_names();
+            let current_layout = crate::layout::resolve_control_input_layout(
+                blueprint,
+                a,
+                instances,
+                table,
+                control_options.mood,
+                Some(durin_plan),
+            )?;
+            let selection_exclusions =
+                crate::layout::assign::office_control::control_exclusions(blueprint, a, &peak_plan);
+            if current_layout.office_room_count == 0 {
                 if let Some(final_pool) = final_pool {
                     crate::layout::assign_control_with_saileach(
                         a,
@@ -8535,38 +8572,114 @@ fn schedule_abc_rotation_once(
                         &current_layout,
                         &control_options,
                         &control_admission.requirements(),
-                        &HashSet::new(),
-                        (current_layout.office_room_count > 0)
-                            .then_some(current_layout.office_hire_spd_pct),
+                        &selection_exclusions,
+                        None,
                         control_admission.required_names().contains("琴柳"),
                         None,
                         used,
                     )?;
                 }
-                if let Err(error) = control_admission.validate(a) {
-                    a.construction_warnings.push(error.to_string());
-                }
-                {
-                    assign_meetings_for_shift(
-                        a,
+            } else {
+                let office_pool: Vec<_> = office_ranked_pool
+                    .iter()
+                    .filter(|o| !bound_office_names.contains(&o.name))
+                    .cloned()
+                    .collect();
+                let settle =
+                    |candidate: &mut BaseAssignment,
+                     nominated: &std::collections::BTreeSet<String>| {
+                        crate::layout::assign::office_control::final_office(
+                            blueprint,
+                            candidate,
+                            &office_pool,
+                            &bound_office_names,
+                            nominated,
+                            &current_layout,
+                            instances,
+                            table,
+                            options.mood,
+                            hours,
+                            |trial, room, op| {
+                                crate::layout::plan_admits_workplace_candidate(
+                                    blueprint, &peak_plan, trial, room, op,
+                                ) && auxiliary_budget.fits_room(trial, &room.id)
+                            },
+                        )
+                    };
+                let winner = if let Some(final_pool) = final_pool {
+                    crate::layout::assign::office_control::choose(
                         blueprint,
-                        &active,
-                        &rotating_meeting_team,
-                        &meeting_pool,
-                        &reserved,
-                        &auxiliary_budget,
+                        a,
+                        &peak_plan,
+                        operbox,
+                        &final_pool,
+                        table,
                         &current_layout,
-                    )?;
-                    assign_rotating_recycle(
-                        a,
-                        blueprint,
-                        &active,
-                        &rotating_recycle_team,
-                        &recycle_skill_pool,
-                    );
-                    Ok(())
+                        &control_options,
+                        &office_pool,
+                        used,
+                        &HashSet::new(),
+                        &selection_exclusions,
+                        &control_admission.requirements(),
+                        true,
+                        |mut candidate, _, nominees| {
+                            let office = settle(&mut candidate, nominees)?;
+                            let key = crate::layout::assign::office_control::actual_key(
+                                blueprint,
+                                &mut candidate,
+                                instances,
+                                table,
+                                &control_options,
+                                durin_plan,
+                                office.speed,
+                            )?;
+                            Ok(Some((key, candidate, office)))
+                        },
+                    )?
+                } else {
+                    None
+                };
+                if let Some((_, candidate)) = winner {
+                    *a = candidate;
+                } else {
+                    a.construction_warnings
+                        .push("control: no legal fill combo".into());
+                    settle(a, &Default::default())?;
                 }
-            };
+            }
+            *used = a.operator_names();
+            if let Err(error) = control_admission.validate(a) {
+                a.construction_warnings.push(error.to_string());
+            }
+            {
+                let current_layout = crate::layout::resolve_control_input_layout(
+                    blueprint,
+                    a,
+                    instances,
+                    table,
+                    options.mood,
+                    Some(durin_plan),
+                )?;
+                assign_meetings_for_shift(
+                    a,
+                    blueprint,
+                    &active,
+                    &rotating_meeting_team,
+                    &meeting_pool,
+                    &reserved,
+                    &auxiliary_budget,
+                    &current_layout,
+                )?;
+                assign_rotating_recycle(
+                    a,
+                    blueprint,
+                    &active,
+                    &rotating_recycle_team,
+                    &recycle_skill_pool,
+                );
+                Ok(())
+            }
+        };
 
         let mut assignment;
         if index == 1 && abyssal_policy == AbyssalShortShiftPolicy::Opportunistic {

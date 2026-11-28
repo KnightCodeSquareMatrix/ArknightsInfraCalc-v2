@@ -4,6 +4,7 @@ use std::time::Instant;
 mod commit;
 mod control_fill;
 mod manufacture_fill;
+pub(crate) mod office_control;
 mod pipeline;
 mod power_fill;
 mod producer_fill;
@@ -403,7 +404,13 @@ pub(crate) fn complete_standalone_assignment(
         blueprint,
         &office_candidates,
         |_, trial, room, candidate| {
-            crate::layout::plan_admits_workplace_candidate(&result.plan, trial, room, candidate)
+            crate::layout::plan_admits_workplace_candidate(
+                blueprint,
+                &result.plan,
+                trial,
+                room,
+                candidate,
+            )
         },
     );
     let roster = operbox.roster_excluding(&excluded);
@@ -431,7 +438,13 @@ pub(crate) fn complete_standalone_assignment(
             {
                 return false;
             }
-            crate::layout::plan_admits_workplace_candidate(&result.plan, trial, room, candidate)
+            crate::layout::plan_admits_workplace_candidate(
+                blueprint,
+                &result.plan,
+                trial,
+                room,
+                candidate,
+            )
         },
     )?;
     refresh_standalone_efficiency(

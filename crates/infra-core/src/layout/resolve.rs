@@ -226,8 +226,25 @@ fn resolve_base_core(
         // 琴柳的中枢条件读取办公室当前联络速度。办公室的实际技能值必须在
         // 中枢结算前可见，避免把后续办公室成员错误地当成不存在。
         let support_started = Instant::now();
+        let control_ops: Vec<ControlOperator> = assignment
+            .control_operators()
+            .iter()
+            .map(|op| to_control_operator(instances, op))
+            .collect::<Result<_>>()?;
+        let office_projection;
+        let office_input = if !control_ops.is_empty()
+            && assignment
+                .rooms_of_kind(blueprint, FacilityKind::Office)
+                .any(|r| !r.operators.is_empty())
+        {
+            office_projection =
+                crate::control::project_office_inputs(&layout, &control_ops, mood, table);
+            &office_projection
+        } else {
+            &layout
+        };
         layout.office_hire_spd_pct =
-            support_office_hire_speed(blueprint, assignment, &layout, mood)?;
+            support_office_hire_speed(blueprint, assignment, office_input, mood)?;
         crate::profile::record_resolve_phase(
             crate::profile::ResolvePhase::Support,
             support_started.elapsed(),
@@ -240,11 +257,6 @@ fn resolve_base_core(
                 trace,
             });
         }
-        let control_ops: Vec<ControlOperator> = assignment
-            .control_operators()
-            .iter()
-            .map(|op| to_control_operator(instances, op))
-            .collect::<Result<Vec<_>>>()?;
         if !control_ops.is_empty() {
             if trace_enabled {
                 let (_, control_trace) =
