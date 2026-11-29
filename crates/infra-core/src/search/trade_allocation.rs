@@ -1,6 +1,7 @@
 //! Complete room candidates and exact joint selection under a supplied shared state.
 //! Plan owns admission/room bindings; the caller owns construction of shared states.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -68,15 +69,17 @@ pub(crate) struct TradeAllocationResult {
     pub score: TradeAllocationScore,
 }
 
-#[derive(Clone)]
-struct Candidate {
-    members: SmallVec<[usize; 3]>,
+struct Candidate<'a> {
+    members: &'a [usize],
     score: Efficiency,
 }
 
 struct ScoreGroup {
     representative_room: usize,
     combinations: Vec<SmallVec<[usize; 3]>>,
+    // Rank -> original slot. The union's insertion order depends on room
+    // constraints, so it cannot serve as the members' lexicographic rank.
+    lex_order: Vec<usize>,
     room_slots: Vec<Vec<usize>>,
     // Maximum capacity outside any room that admits this combination. Using
     // the maximum is optimistic when a score is shared by several rooms.
@@ -160,11 +163,11 @@ fn room_combinations(
 
 struct JointSearch<'a> {
     request: &'a TradeAllocationRequest,
-    lists: &'a [Vec<Candidate>],
+    lists: &'a [Vec<Candidate<'a>>],
     required: &'a [usize],
     suffix: Vec<TradeAllocationScore>,
     used: Vec<bool>,
-    selected: Vec<SmallVec<[usize; 3]>>,
+    selected: Vec<&'a [usize]>,
     best: &'a mut Option<TradeAllocationResult>,
     state: usize,
 }
@@ -182,7 +185,11 @@ impl JointSearch<'_> {
             if self.required.iter().all(|&index| self.used[index]) {
                 *self.best = Some(TradeAllocationResult {
                     state: self.state,
-                    rooms: self.selected.clone(),
+                    rooms: self
+                        .selected
+                        .iter()
+                        .map(|members| SmallVec::from_slice(members))
+                        .collect(),
                     score,
                 });
             }
@@ -200,13 +207,13 @@ impl JointSearch<'_> {
             if candidate.members.iter().any(|&index| self.used[index]) {
                 continue;
             }
-            for &index in &candidate.members {
+            for &index in candidate.members {
                 self.used[index] = true;
             }
-            self.selected.push(candidate.members.clone());
+            self.selected.push(candidate.members);
             self.visit(room_index + 1, next);
             self.selected.pop();
-            for &index in &candidate.members {
+            for &index in candidate.members {
                 self.used[index] = false;
             }
         }
@@ -238,6 +245,7 @@ pub(crate) fn search_trade_allocation(
             groups.push(ScoreGroup {
                 representative_room: room_index,
                 combinations: Vec::new(),
+                lex_order: Vec::new(),
                 room_slots: vec![Vec::new(); request.rooms.len()],
                 other_capacity: Vec::new(),
             });
@@ -265,6 +273,10 @@ pub(crate) fn search_trade_allocation(
     drop(group_by_context);
     drop(group_slots);
     for group in &mut groups {
+        group.lex_order = (0..group.combinations.len()).collect();
+        group
+            .lex_order
+            .sort_unstable_by(|&a, &b| group.combinations[a].cmp(&group.combinations[b]));
         group.other_capacity = vec![0; group.combinations.len()];
         for (room_index, slots) in group.room_slots.iter().enumerate() {
             let capacity = total_capacity - request.rooms[room_index].options.operator_capacity;
@@ -362,20 +374,27 @@ pub(crate) fn search_trade_allocation(
         let started = Instant::now();
         // A room's sorted subset is the stable projection of this same total
         // order. Group members are unique, so the comparator has no equal keys.
-        let sorted_by_group: Vec<Vec<(usize, Efficiency)>> = groups
+        let sorted_by_group: Vec<Vec<(Reverse<Efficiency>, usize)>> = groups
             .iter()
             .enumerate()
             .map(|(group_index, group)| {
-                let mut sorted: Vec<_> = scores_by_group[group_index]
+                let mut sorted: Vec<_> = group
+                    .lex_order
                     .iter()
                     .enumerate()
-                    .filter_map(|(slot, (score, _))| score.map(|score| (slot, score)))
+                    .filter_map(|(rank, &slot)| {
+                        scores_by_group[group_index][slot]
+                            .0
+                            .map(|score| (Reverse(score), rank))
+                    })
                     .collect();
-                sorted.sort_unstable_by(|(a_slot, a_score), (b_slot, b_score)| {
-                    b_score
-                        .cmp(a_score)
-                        .then_with(|| group.combinations[*a_slot].cmp(&group.combinations[*b_slot]))
-                });
+                // The rank makes every key unique, including equal scores.
+                // Parallel sorting therefore preserves the exact traversal order.
+                if rayon::current_num_threads() > 1 {
+                    sorted.par_sort_unstable();
+                } else {
+                    sorted.sort_unstable();
+                }
                 sorted
             })
             .collect();
@@ -397,9 +416,9 @@ pub(crate) fn search_trade_allocation(
             }
             let list = sorted_by_group[group_index]
                 .iter()
-                .filter(|(slot, _)| allowed_slots[*slot])
-                .map(|&(slot, score)| Candidate {
-                    members: group.combinations[slot].clone(),
+                .filter(|(_, rank)| allowed_slots[group.lex_order[*rank]])
+                .map(|&(Reverse(score), rank)| Candidate {
+                    members: &group.combinations[group.lex_order[rank]],
                     score,
                 })
                 .collect();

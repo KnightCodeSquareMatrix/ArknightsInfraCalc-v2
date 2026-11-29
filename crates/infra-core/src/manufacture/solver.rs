@@ -1,11 +1,12 @@
 use serde::Serialize;
 use smallvec::SmallVec;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use crate::eff_ramp::{manufacture_eff_ramp_cap_time, EffRampStyle, MANU_RAMP_HOURS};
 use crate::efficiency::Efficiency;
 use crate::error::{Error, Result};
-use crate::layout::FacilityKind;
+use crate::layout::{FacilityKind, LayoutContext};
 use crate::manufacture::input::{ManuLineScenario, ManuOperatorRef, ManuRoomInput, ManuRoomView};
 use crate::manufacture::interpreter::{
     apply_manu_phases, apply_manu_phases_timed, ManuAtomKey, ManuBucketTrace, ManuContext,
@@ -311,7 +312,7 @@ impl ManuTimeEffects {
         !self.ramps.is_empty()
     }
 
-    fn from_prepared(input: &ManuRoomView<'_>) -> Self {
+    fn from_prepared(input: &ManuRoomView<'_>) -> Result<Self> {
         let mut effects = Self::default();
         let mut consumers: SmallVec<[((_, _, _, _), ManuAtomKey); 5]> = SmallVec::new();
         for (owner, operator) in input.operators.iter().enumerate() {
@@ -371,7 +372,12 @@ impl ManuTimeEffects {
         }
         consumers.sort_by_key(|(rank, _)| *rank);
         effects.peer_buckets = consumers.into_iter().map(|(_, key)| key).collect();
-        effects
+        if effects.has_ramp() && effects.unsupported {
+            return Err(Error::msg(
+                "unsupported manufacture warm-up consumer or non-finite ramp parameters",
+            ));
+        }
+        Ok(effects)
     }
 }
 
@@ -392,6 +398,9 @@ fn with_manufacture_time<T>(
         .filter(|(_, operator)| operator.compiled_atoms.is_none())
         .map(|(idx, operator)| (idx, table.compile_manufacture_atoms(operator.buff_ids)))
         .collect();
+    if missing.is_empty() {
+        return solve(input, &ManuTimeEffects::from_prepared(input)?);
+    }
     let prepared = ManuRoomView {
         level: input.level,
         operators: input
@@ -415,12 +424,7 @@ fn with_manufacture_time<T>(
         mood: input.mood,
         layout: input.layout,
     };
-    let effects = ManuTimeEffects::from_prepared(&prepared);
-    if effects.has_ramp() && effects.unsupported {
-        return Err(Error::msg(
-            "unsupported manufacture warm-up consumer or non-finite ramp parameters",
-        ));
-    }
+    let effects = ManuTimeEffects::from_prepared(&prepared)?;
     solve(&prepared, &effects)
 }
 
@@ -535,7 +539,7 @@ fn timed_manufacture_context<'a, O: ManuObserver>(
     elapsed: f64,
     sample: ManuRampSample,
     observer: &mut O,
-) -> ManuContext<'a> {
+) -> ManuContext<'a, &'a LayoutContext> {
     let mut ctx = ManuContext::from_view(input);
     ctx.ramp_sample = sample;
     if let Some(timeline) = timeline {
@@ -725,7 +729,9 @@ fn summarize_warm_averages(
     }
 }
 
-fn context_mood_drains(ctx: &ManuContext<'_>) -> Vec<OperatorMoodDrain> {
+fn context_mood_drains(
+    ctx: &ManuContext<'_, impl Deref<Target = LayoutContext>>,
+) -> Vec<OperatorMoodDrain> {
     ctx.mood_drain_summary()
         .into_iter()
         .map(|(name, drain_delta_per_hour)| OperatorMoodDrain {

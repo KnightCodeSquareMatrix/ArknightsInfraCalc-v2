@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -596,17 +597,17 @@ fn manufacture_operator_resets_peers(operator: &ManuOperatorRef<'_>, table: &Ski
     })
 }
 
-fn manufacture_combo_layout(
-    base: &SharedLayout,
+fn manufacture_combo_layout<'a>(
+    base: &'a SharedLayout,
     operators: &[ManuOperatorRef<'_>],
-) -> SharedLayout {
+) -> Cow<'a, SharedLayout> {
     let changes_dynamic_count = base.global_inject.manu_count_scaled().iter().any(|rule| {
         operators
             .iter()
             .any(|operator| operator.tags.iter().any(|tag| tag == &rule.target_tag))
     });
     if !changes_dynamic_count {
-        return Arc::clone(base);
+        return Cow::Borrowed(base);
     }
 
     let mut layout = (**base).clone();
@@ -639,7 +640,7 @@ fn manufacture_combo_layout(
     layout
         .global_inject
         .refresh_manu_count_scaled(&layout.manu_tagged_count_sum);
-    Arc::new(layout)
+    Cow::Owned(Arc::new(layout))
 }
 
 fn filter_recipe_productive_pool(

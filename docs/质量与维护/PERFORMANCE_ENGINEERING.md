@@ -62,6 +62,10 @@
 
 性能报告至少记录 commit、输入 OperBox、pool size、组合数、evaluated、命中模式和 stage timing。正确性用真实 CLI 结果对比和最终 assignment gate；性能数据不能证明机制覆盖，有限结果对比不能证明未覆盖查询上下文或全部子集排序的全局等价。
 
+release 配置启用 ThinLTO 和单 codegen unit，让编译器跨模块优化；不设置机器专属指令或 fast-math。此配置增加构建成本，性能验收须比较冻结的 release 二进制，且在构建与批量求解结束后串行测量，不能将资源竞争当作收益。
+
+2026-11-10 的联合贸易标量排序和制造布局借用边界分别由[贸易求解](../模块/贸易求解.md)与[制造求解](../模块/制造求解.md)维护。前者先对唯一成员向量建精确rank，再按原效率/rank排序；后者只减少不可变布局引用计数及已编译视图重建。未缩减合法求值集合、改变缓存范围或引入第二套公式。验收进度见[运行速度优化](../TODO/详情/性能质量/运行速度优化-20261110.md)。
+
 ## 常驻性能汇总
 
 启用 trace 的求解在 stderr 输出一条 `[perf]` JSON，诊断 schema 为 2、`event` 为 `solver_summary`；求解结果 JSON 不增加字段。trace guard 结束时集中格式化和写出，错误和提前返回也会释放；嵌套 trace 结束后恢复外层 trace，`serve` 每次请求单独汇总。`profile layout-full` 每次 run 建立自己的 trace，标签使用实际 layout 和 OperBox 路径。独立自动轮换 plan 也在加载前建立同一 trace，消除提前分派缺失性能汇总的问题。

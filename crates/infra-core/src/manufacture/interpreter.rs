@@ -1,10 +1,11 @@
+use std::ops::Deref;
 use std::sync::Arc;
 
 use smallvec::SmallVec;
 
 use crate::eff_ramp::{manufacture_eff_ramp_at, manufacture_eff_ramp_avg, MANU_RAMP_HOURS};
 use crate::global_resource::RoomState;
-use crate::layout::SharedLayout;
+use crate::layout::{LayoutContext, SharedLayout};
 use crate::manufacture::input::{ManuRoomInput, ManuRoomView};
 use crate::skill_table::SkillTable;
 use crate::types::{
@@ -97,13 +98,15 @@ impl ManuOperatorRuntime<'_> {
 }
 
 #[derive(Debug, Clone)]
-pub struct ManuContext<'a> {
+/// Public contexts own a SharedLayout by default. Solver views borrow the same
+/// immutable LayoutContext, keeping per-combination evaluation free of Arc traffic.
+pub struct ManuContext<'a, L = SharedLayout> {
     pub operators: SmallVec<[ManuOperatorRuntime<'a>; 5]>,
     /// 制造站房间级生产力加成（冬时 per-op +10% 等固定数值，非「干员技能面」）。
     pub station_eff: RecipeEff,
     pub facility_level: u8,
     pub active_recipe: RecipeKind,
-    pub layout: SharedLayout,
+    pub layout: L,
     pub facility_base_storage: i32,
     pub mood: f64,
     /// 定时制造入口的真实进驻时间或解析平均区间。
@@ -113,10 +116,16 @@ pub struct ManuContext<'a> {
 
 impl<'a> ManuContext<'a> {
     pub fn from_room(input: &'a ManuRoomInput) -> Self {
-        Self::from_view(&input.as_view())
+        Self::with_layout(&input.as_view(), Arc::clone(&input.layout))
     }
 
-    pub(crate) fn from_view(input: &ManuRoomView<'a>) -> Self {
+    pub(crate) fn from_view(input: &ManuRoomView<'a>) -> ManuContext<'a, &'a LayoutContext> {
+        ManuContext::with_layout(input, input.layout.as_ref())
+    }
+}
+
+impl<'a, L: Deref<Target = LayoutContext>> ManuContext<'a, L> {
+    fn with_layout(input: &ManuRoomView<'a>, layout: L) -> Self {
         let operators = input
             .operators
             .iter()
@@ -135,7 +144,7 @@ impl<'a> ManuContext<'a> {
             station_eff: RecipeEff::default(),
             facility_level: input.level,
             active_recipe: input.active_recipe,
-            layout: Arc::clone(input.layout),
+            layout,
             facility_base_storage: facility_base_storage(input.level),
             mood: input.mood,
             ramp_sample: ManuRampSample::Average(0.0, f64::from(MANU_RAMP_HOURS)),
@@ -244,12 +253,15 @@ impl ManuObserver for Vec<ManuBucketTrace> {
     }
 }
 
-pub fn apply_manu_phases(ctx: &mut ManuContext<'_>, table: &SkillTable) {
+pub fn apply_manu_phases(
+    ctx: &mut ManuContext<'_, impl Deref<Target = LayoutContext>>,
+    table: &SkillTable,
+) {
     apply_manu_phases_inner::<false, _>(ctx, table, &mut NoManuObserver);
 }
 
 pub(crate) fn apply_manu_phases_timed<O: ManuObserver>(
-    ctx: &mut ManuContext<'_>,
+    ctx: &mut ManuContext<'_, impl Deref<Target = LayoutContext>>,
     table: &SkillTable,
     observer: &mut O,
 ) {
@@ -257,7 +269,7 @@ pub(crate) fn apply_manu_phases_timed<O: ManuObserver>(
 }
 
 fn apply_manu_phases_inner<const TIMED: bool, O: ManuObserver>(
-    ctx: &mut ManuContext<'_>,
+    ctx: &mut ManuContext<'_, impl Deref<Target = LayoutContext>>,
     table: &SkillTable,
     observer: &mut O,
 ) {
@@ -333,9 +345,8 @@ fn apply_manu_phases_inner<const TIMED: bool, O: ManuObserver>(
     apply_abyssal_hunters_control(ctx);
 }
 
-fn apply_tagged_control_injects(ctx: &mut ManuContext<'_>) {
-    let layout = Arc::clone(&ctx.layout);
-    let rules = layout.global_inject.manu_tagged();
+fn apply_tagged_control_injects(ctx: &mut ManuContext<'_, impl Deref<Target = LayoutContext>>) {
+    let rules = ctx.layout.global_inject.manu_tagged();
     for op in &mut ctx.operators {
         for rule in rules {
             if rule.recipe.is_none_or(|recipe| recipe == ctx.active_recipe)
@@ -347,7 +358,7 @@ fn apply_tagged_control_injects(ctx: &mut ManuContext<'_>) {
     }
 }
 
-fn apply_abyssal_hunters_control(ctx: &mut ManuContext<'_>) {
+fn apply_abyssal_hunters_control(ctx: &mut ManuContext<'_, impl Deref<Target = LayoutContext>>) {
     const GLADIIA_ALPHA: &str = "control_mp_aegir2[000]";
     const GLADIIA_BETA: &str = "control_mp_aegir2[010]";
     const TAG_ABYSSAL: &str = "cc.g.abyssal";
@@ -394,7 +405,7 @@ fn apply_abyssal_hunters_control(ctx: &mut ManuContext<'_>) {
     ctx.station_eff.add(None, bonus);
 }
 
-fn room_has_peer_eff_absorb(ctx: &ManuContext<'_>) -> bool {
+fn room_has_peer_eff_absorb(ctx: &ManuContext<'_, impl Deref<Target = LayoutContext>>) -> bool {
     ctx.operators.iter().any(|op| {
         op.buff_ids.iter().any(|buff_id| {
             buff_id == "manu_prod_spd&power[000]"
@@ -404,7 +415,11 @@ fn room_has_peer_eff_absorb(ctx: &ManuContext<'_>) -> bool {
     })
 }
 
-fn condition_met(cond: &Option<Condition>, ctx: &ManuContext<'_>, owner: &str) -> bool {
+fn condition_met(
+    cond: &Option<Condition>,
+    ctx: &ManuContext<'_, impl Deref<Target = LayoutContext>>,
+    owner: &str,
+) -> bool {
     let Some(cond) = cond else { return true };
     match cond {
         Condition::ActiveRecipe { kind } => ctx.active_recipe == *kind,
@@ -444,14 +459,14 @@ fn condition_met(cond: &Option<Condition>, ctx: &ManuContext<'_>, owner: &str) -
 
 const BUFF_PAOPAO_LIMIT_VAR: &str = "manu_prod_spd_variable3[000]";
 
-fn room_has_buff(ctx: &ManuContext<'_>, buff_id: &str) -> bool {
+fn room_has_buff(ctx: &ManuContext<'_, impl Deref<Target = LayoutContext>>, buff_id: &str) -> bool {
     ctx.operators
         .iter()
         .any(|o| o.buff_ids.iter().any(|b| b == buff_id))
 }
 
 fn apply_atom<const TIMED: bool, O: ManuObserver>(
-    ctx: &mut ManuContext<'_>,
+    ctx: &mut ManuContext<'_, impl Deref<Target = LayoutContext>>,
     atom: &EffectAtom,
     owner: &str,
     key: ManuAtomKey,
@@ -488,7 +503,11 @@ fn eff_target_is_layout(atom: &EffectAtom) -> bool {
     )
 }
 
-fn apply_peer_absorb(ctx: &mut ManuContext<'_>, action: &Action, owner: &str) {
+fn apply_peer_absorb(
+    ctx: &mut ManuContext<'_, impl Deref<Target = LayoutContext>>,
+    action: &Action,
+    owner: &str,
+) {
     let Action::PeerEffAbsorb { rate_per_peer } = action else {
         return;
     };
@@ -508,7 +527,7 @@ fn apply_peer_absorb(ctx: &mut ManuContext<'_>, action: &Action, owner: &str) {
 }
 
 fn apply_eff_action<const TIMED: bool, O: ManuObserver>(
-    ctx: &mut ManuContext<'_>,
+    ctx: &mut ManuContext<'_, impl Deref<Target = LayoutContext>>,
     atom: &EffectAtom,
     owner: &str,
     key: ManuAtomKey,
@@ -535,7 +554,11 @@ fn apply_eff_action<const TIMED: bool, O: ManuObserver>(
     target.add(recipe, value);
 }
 
-fn apply_limit_action(ctx: &mut ManuContext<'_>, atom: &EffectAtom, owner: &str) {
+fn apply_limit_action(
+    ctx: &mut ManuContext<'_, impl Deref<Target = LayoutContext>>,
+    atom: &EffectAtom,
+    owner: &str,
+) {
     let Some(idx) = ctx.operators.iter().position(|o| o.name == owner) else {
         return;
     };
@@ -560,7 +583,11 @@ fn apply_limit_action(ctx: &mut ManuContext<'_>, atom: &EffectAtom, owner: &str)
     }
 }
 
-fn apply_mood_action(ctx: &mut ManuContext<'_>, action: &Action, owner: &str) {
+fn apply_mood_action(
+    ctx: &mut ManuContext<'_, impl Deref<Target = LayoutContext>>,
+    action: &Action,
+    owner: &str,
+) {
     match action {
         Action::MoodDrainDelta { delta, scope } => match scope {
             crate::types::MoodDrainScope::SelfOp => {
@@ -606,7 +633,11 @@ fn apply_mood_action(ctx: &mut ManuContext<'_>, action: &Action, owner: &str) {
     }
 }
 
-fn apply_state_write(ctx: &mut ManuContext<'_>, atom: &EffectAtom, owner: &str) {
+fn apply_state_write(
+    ctx: &mut ManuContext<'_, impl Deref<Target = LayoutContext>>,
+    atom: &EffectAtom,
+    owner: &str,
+) {
     match &atom.action {
         Action::StateProduce { key, amount } => {
             if let Some(sk) = StateKey::parse(key) {
@@ -646,7 +677,7 @@ fn eff_from_limit_contrib_tiered(
 }
 
 fn resolve_eff_value<const TIMED: bool, O: ManuObserver>(
-    ctx: &ManuContext<'_>,
+    ctx: &ManuContext<'_, impl Deref<Target = LayoutContext>>,
     atom: &EffectAtom,
     owner: &str,
     key: ManuAtomKey,
@@ -761,7 +792,10 @@ fn is_rhine_skill_buff(buff_id: &str) -> bool {
     )
 }
 
-fn manu_skill_family_count_in_room(ctx: &ManuContext<'_>, pred: fn(&str) -> bool) -> f64 {
+fn manu_skill_family_count_in_room(
+    ctx: &ManuContext<'_, impl Deref<Target = LayoutContext>>,
+    pred: fn(&str) -> bool,
+) -> f64 {
     ctx.operators
         .iter()
         .flat_map(|o| o.buff_ids.iter())
@@ -775,14 +809,14 @@ fn is_pinecone_skill_buff(buff_id: &str) -> bool {
 
 const BUFF_HIGHMORE_COMPAT: &str = "manu_skill_change[000]";
 
-fn room_has_highmore_compat(ctx: &ManuContext<'_>) -> bool {
+fn room_has_highmore_compat(ctx: &ManuContext<'_, impl Deref<Target = LayoutContext>>) -> bool {
     ctx.operators
         .iter()
         .flat_map(|o| o.buff_ids.iter())
         .any(|b| b == BUFF_HIGHMORE_COMPAT)
 }
 
-fn standard_skill_count_in_room(ctx: &ManuContext<'_>) -> f64 {
+fn standard_skill_count_in_room(ctx: &ManuContext<'_, impl Deref<Target = LayoutContext>>) -> f64 {
     let mut count = manu_skill_family_count_in_room(ctx, is_standard_skill_buff);
     if room_has_highmore_compat(ctx) {
         count += manu_skill_family_count_in_room(ctx, is_rhine_skill_buff);
@@ -791,11 +825,17 @@ fn standard_skill_count_in_room(ctx: &ManuContext<'_>) -> f64 {
     count
 }
 
-fn metal_formula_skill_count_in_room(ctx: &ManuContext<'_>) -> f64 {
+fn metal_formula_skill_count_in_room(
+    ctx: &ManuContext<'_, impl Deref<Target = LayoutContext>>,
+) -> f64 {
     manu_skill_family_count_in_room(ctx, is_metal_formula_buff)
 }
 
-fn resolve_selector_value(ctx: &ManuContext<'_>, selector: Option<&Selector>, owner: &str) -> f64 {
+fn resolve_selector_value(
+    ctx: &ManuContext<'_, impl Deref<Target = LayoutContext>>,
+    selector: Option<&Selector>,
+    owner: &str,
+) -> f64 {
     match selector {
         Some(Selector::FacilityLevel) => f64::from(ctx.facility_level),
         Some(Selector::FacilityLevelMinusOne) => f64::from(ctx.facility_level.saturating_sub(1)),
