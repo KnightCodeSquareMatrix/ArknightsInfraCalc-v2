@@ -7,7 +7,6 @@ pub(crate) use orchestrate::auto_support::claim_support_rooms;
 pub(crate) use orchestrate::{assert_auto_rotation_plan_policy, assert_support_combination_policy};
 mod resolve;
 mod shift;
-mod system;
 pub mod tier;
 mod vacancy_fill;
 mod workforce;
@@ -39,7 +38,8 @@ pub use orchestrate::{
     build_plan, build_plan_with_runtime, execute_plan, ActivatedSystem, ActiveDependency,
     AnchorFillPolicy, AssignmentPlan, ContinuousRole, ControlCandidateRequirement, ExecuteResult,
     ReserveReusePolicy, ResolvedRoleReserve, SelectedRuleAlternative, ShiftBind, SlotFill,
-    SystemAnchor, SystemConstraint,
+    SystemAnchor, SystemConstraint, SystemExplainEntry, SystemExplainReason, SystemExplainReport,
+    SystemExplainStatus, SystemSlotExplain,
 };
 pub(crate) use resolve::{
     deduct_room_global_atoms, resolve_control_input_layout, resolve_layout_snapshot,
@@ -52,12 +52,6 @@ pub use resolve::{
     ResolvedTradeRoom,
 };
 pub use shift::AssignShiftMode;
-pub(crate) use system::SlotFillMode;
-pub use system::{
-    apply_registry_system_claim, claim_base_systems, default_base_systems_path, load_base_systems,
-    select_registry_systems, RegistrySlotClaim, RegistrySystemClaim, SystemExplainEntry,
-    SystemExplainReason, SystemExplainReport, SystemExplainStatus, SystemSlotExplain,
-};
 pub use tier::OperatorTier;
 pub(crate) use vacancy_fill::plan_admits_workplace_candidate;
 pub(crate) use vacancy_fill::{

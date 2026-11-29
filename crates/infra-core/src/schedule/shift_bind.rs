@@ -210,13 +210,6 @@ fn plan_dorm_support(plan: &AssignmentPlan) -> HashSet<&str> {
         .iter()
         .filter(|anchor| anchor.facility == FacilityKind::Dormitory)
         .map(|anchor| anchor.operator.as_str())
-        .chain(
-            plan.registry_claims
-                .iter()
-                .flat_map(|claim| &claim.slots)
-                .filter(|slot| slot.facility == FacilityKind::Dormitory)
-                .flat_map(|slot| slot.operators.iter().map(|operator| operator.name.as_str())),
-        )
         .collect()
 }
 

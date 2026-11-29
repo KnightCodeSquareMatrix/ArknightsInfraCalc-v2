@@ -1,5 +1,4 @@
 mod advice;
-mod bake;
 mod debug;
 mod layout;
 mod plan;
@@ -10,7 +9,6 @@ mod serve;
 pub(crate) mod verify;
 
 pub use advice::advice_cmd;
-pub use bake::bake_cmd;
 pub use debug::debug_cmd;
 pub use layout::layout_cmd;
 pub use plan::plan_cmd;

@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::bake::BakeMode;
 use crate::error::Result;
 use crate::layout::{LayoutContext, SharedLayout};
 use crate::pool::{ManuPool, TradePool};
@@ -315,23 +314,6 @@ impl From<crate::roster::OperatorProgress> for ProgressKey {
 }
 
 #[derive(Serialize)]
-enum BakeKey {
-    Auto,
-    Disabled,
-    Required,
-}
-
-impl From<BakeMode> for BakeKey {
-    fn from(mode: BakeMode) -> Self {
-        match mode {
-            BakeMode::Auto => Self::Auto,
-            BakeMode::Disabled => Self::Disabled,
-            BakeMode::Required => Self::Required,
-        }
-    }
-}
-
-#[derive(Serialize)]
 struct TradeEntryKey<'a> {
     name: &'a str,
     elite: u8,
@@ -375,7 +357,6 @@ struct TradeOptionsKey {
     layout: usize,
     shift_hours: f64,
     order_mode: TradeSearchOrderMode,
-    bake_mode: BakeKey,
     full_pool: bool,
 }
 
@@ -396,7 +377,7 @@ struct TradeKey<'a> {
     filter: TradeFilterKey<'a>,
 }
 
-/// 完整贸易叶键。Required 和任意 predicate 查询不缓存；无 scope 时不编码。
+/// 完整贸易叶键。任意 predicate 查询不缓存；无 scope 时不编码。
 pub(crate) fn trade_key(
     pool: &TradePool,
     table: &SkillTable,
@@ -404,7 +385,7 @@ pub(crate) fn trade_key(
     order_kind: TradeOrderKind,
     filter: &SearchTripleFilter,
 ) -> Result<Option<Vec<u8>>> {
-    if options.bake_mode == BakeMode::Required || filter.hit_filter.is_some() {
+    if filter.hit_filter.is_some() {
         return Ok(None);
     }
     SEARCH_MEMO.with(|memo| {
@@ -447,7 +428,6 @@ pub(crate) fn trade_key(
                 layout: memo.layout_id(&options.layout)?,
                 shift_hours: options.shift_hours,
                 order_mode: options.order_mode,
-                bake_mode: options.bake_mode.into(),
                 full_pool: options.full_pool,
             },
             order_kind,
@@ -485,7 +465,6 @@ struct ManuOptionsKey<'a> {
     layout: usize,
     shift_hours: Option<f64>,
     must_include_name: Option<&'a str>,
-    bake_mode: BakeKey,
     full_pool: bool,
 }
 
@@ -504,9 +483,6 @@ pub(crate) fn manu_key(
     options: &ManuSearchOptions,
     recipe: RecipeKind,
 ) -> Result<Option<Vec<u8>>> {
-    if options.bake_mode == BakeMode::Required {
-        return Ok(None);
-    }
     SEARCH_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
         let Some(memo) = memo.as_mut() else {
@@ -546,7 +522,6 @@ pub(crate) fn manu_key(
                 layout: memo.layout_id(&options.layout)?,
                 shift_hours: options.shift_hours,
                 must_include_name: options.must_include_name.as_deref(),
-                bake_mode: options.bake_mode.into(),
                 full_pool: options.full_pool,
             },
             recipe,
@@ -611,13 +586,6 @@ pub(crate) fn trade_allocation_key(
     table: &SkillTable,
     request: &TradeAllocationRequest,
 ) -> Result<Option<Vec<u8>>> {
-    if request
-        .rooms
-        .iter()
-        .any(|room| room.options.bake_mode == BakeMode::Required)
-    {
-        return Ok(None);
-    }
     SEARCH_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
         let Some(memo) = memo.as_mut() else {
@@ -654,7 +622,6 @@ pub(crate) fn trade_allocation_key(
                         layout: memo.layout_id(&room.options.layout)?,
                         shift_hours: room.options.shift_hours,
                         order_mode: room.options.order_mode,
-                        bake_mode: room.options.bake_mode.into(),
                         full_pool: room.options.full_pool,
                     },
                     order: room.order,

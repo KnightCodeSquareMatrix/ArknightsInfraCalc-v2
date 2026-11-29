@@ -8,9 +8,7 @@ use std::sync::Arc;
 
 use std::path::PathBuf;
 
-use commands::{
-    advice_cmd, bake_cmd, debug_cmd, layout_cmd, plan_cmd, profile_cmd, serve_cmd, verify_cmd,
-};
+use commands::{advice_cmd, debug_cmd, layout_cmd, plan_cmd, profile_cmd, serve_cmd, verify_cmd};
 use infra_core::instances::{default_instances_path, OperatorInstances};
 use infra_core::layout::LayoutContext;
 use infra_core::manufacture::ManuSearchRecipeMode;
@@ -48,7 +46,6 @@ fn run() -> Result<(), Error> {
         return Ok(());
     }
 
-    infra_core::bake::set_bake_enabled(false);
     let perf_enabled = !args[2..].iter().any(|arg| arg == "--no-perf");
     infra_core::profile::set_solver_perf_enabled(perf_enabled);
     infra_core::profile::set_solver_perf_detail_enabled(
@@ -68,7 +65,6 @@ fn run() -> Result<(), Error> {
         "search" => search_cmd(&command_args)?,
         "trade" => trade_cmd(&command_args)?,
         "bench" => bench_cmd(&command_args)?,
-        "bake" => bake_cmd(&command_args)?,
         "debug" => debug_cmd(&command_args)?,
         "serve" => serve_cmd(&command_args)?,
         "layout" => layout_cmd(&command_args)?,
@@ -96,7 +92,6 @@ fn print_usage() {
     eprintln!("  infra-cli search trade [--roster <path>] [--operbox <path>] [--top <n>] [-o <file.csv>] [--text|--json]");
     eprintln!("  infra-cli bench --operbox <path> [--recipe gold|battle_record|originium] [--top <n>] [--runs <n>] [-o <file.csv>] [--text]");
     eprintln!("      (default manufacture: 4 lines = 2 gold + 2 battle_record; --recipe = single-line debug)");
-    eprintln!("  infra-cli bake [all|trade|manufacture] [--out <dir>] [--limit-per-signature <n>]");
     eprintln!("  infra-cli debug rerun --bundle <debug-bundle.json> [--top <n>] [--rotation <named|main-backup@H1/H2|abc@H1/H2/H3>] [--room <room_id> | --operator <name>] [--shift <1-based>] [--output-dir <new-dir>] [--pretty]");
     eprintln!("  infra-cli serve");
     eprintln!("  infra-cli layout test --layout <path> --operbox <path> [--assignment <path>] [--top <n>] [-o <file.csv>] [--text]");
@@ -107,10 +102,9 @@ fn print_usage() {
     eprintln!("  infra-cli layout team-rotation --layout <path> --operbox <path> [--top <n>] [--rotation <named|main-backup@H1/H2|abc@H1/H2/H3>] [--no-fiammetta] [--prefix-shadow-out <file.json>] [--output-dir <dir>] [--maa-out <file.json>] [--maa-title <title>] [-o <file.csv>] [--text|--json]");
     eprintln!("  infra-cli profile layout-full [--layout <path>] [--operbox <path>] [--top <n>] [--runs <n>] [--label <name>]");
     eprintln!("  infra-cli profile analyze-compare [--layout <path>] [--operbox <path>] [--schedule <path>] [--runs <n>]");
-    eprintln!("  infra-cli profile bake-dependencies [--layout <path>] [-o <report.json>]");
     eprintln!("  infra-cli trade yield <fixture> [--level <n>] [--shift <hours>] [-o <file.csv>] [--text]");
     eprintln!();
-    eprintln!("Global: runtime Bake loading and lookup are temporarily disabled; --no-bake remains accepted; explicit bake generation is available; [perf] stderr summary is enabled; --perf-detail adds buffered events; --no-perf disables both");
+    eprintln!("Global: [perf] stderr summary is enabled; --perf-detail adds buffered events; --no-perf disables both; --no-bake remains accepted");
     eprintln!("Output: CSV by default (UTF-8 BOM when writing to file). Use --text for human-readable stderr.");
 }
 

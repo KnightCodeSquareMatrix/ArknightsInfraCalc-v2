@@ -33,16 +33,6 @@ const GOLD_ORDER_CORE_NAMES: [&str; 4] = [
     WITCH_TRADE_NAME,
     TEQUILA_TRADE_NAME,
 ];
-/// 这些 `base_systems` 条目是 L3/兼容锚点或贸易 role 目录，不再由 registry fixed 早占岗位。
-/// 主路径的可露希尔/但书 required anchor 来自 `orchestration_rules.json`；
-/// 这里只跳过仍由贸易 role 搜索消费的旧 registry 条目，不声明跨体系总优先级。
-const TRADE_ROLE_MANAGED_REGISTRY_SYSTEMS: [&str; 5] = [
-    "blackkey_closure",
-    "witch_long_beta",
-    "penguin_exusiai_lemuen",
-    "penguin_texangel_e2",
-    "penguin_texlap_e0",
-];
 
 /// 黑键贸站不得与巫恋同房（含巫恋 shortcut 三人组）。
 pub fn blackkey_witch_same_trade_room(
@@ -501,12 +491,6 @@ pub(super) fn trade_order_from_room(room: &RoomBlueprint) -> Result<TradeOrderKi
             "trade room {} missing product",
             room.id.0
         ))),
-    }
-}
-
-pub(super) fn skip_trade_core_registry_systems(skip: &mut HashSet<String>) {
-    for id in TRADE_ROLE_MANAGED_REGISTRY_SYSTEMS {
-        skip.insert(id.to_string());
     }
 }
 

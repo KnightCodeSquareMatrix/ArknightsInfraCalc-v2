@@ -25,9 +25,7 @@
 //! can retain typed sources; domain validation, unsupported states, and contextualized failures use
 //! [`Error::Msg`].
 
-pub mod bake;
 pub mod box_profile;
-pub mod candidate;
 pub mod cross_facility;
 pub mod eff_ramp;
 pub mod efficiency;
@@ -60,17 +58,10 @@ pub mod office;
 pub mod power;
 pub mod trade;
 
-pub use bake::{
-    bake_and_publish_catalogs, bake_catalogs, default_baked_out_dir,
-    load_complete_baked_trade_catalog, resolved_baked_catalog_dir, warm_runtime_baked_table,
-    BakeMode, BakeOptions, BakeProgressEvent, BakeReport, BakedTradeRowId,
-    CompleteBakedTradeCatalog, CompleteBakedTradeRow, CompleteBakedTradeRows, BAKE_SCHEMA_VERSION,
-};
 pub use box_profile::{
     baseline_path_or_default, build_box_profile, render_box_profile_narrative, ActionKind,
     BoxProfile, BoxProfileOptions, GapSeverity, ProfileAction,
 };
-pub use candidate::{CandidateSource, CandidateStationKind, TeamCandidate, TeamMetric};
 pub use control::{
     apply_control_to_layout, solve_control, ControlCenterResult, ControlOperator, ControlRoomInput,
 };
@@ -117,16 +108,9 @@ pub use power::{
     PowerOperator, PowerResult, PowerRoomInput,
 };
 pub use response_dependency::{
-    build_response_dependency_report, build_response_dependency_report_for_blueprint,
     default_producer_rules_path, deferred_producer_rules_for_buffs, load_producer_rule_catalog,
-    producer_rule_catalog, resolve_assignment_producer_dependencies, DependencyScenario,
-    DependencyScope, DomainDependencyContributor, DomainDependencyInput, DomainDependencyInputDecl,
-    DomainInputSource, ProducerAdmission, ProducerRule, ProducerRuleCatalog,
-    ResolvedProducerDependency, ResourceClosureEdge, ResourceClosureEdgeKind,
-    ResourceConversionDependency, ResourceEquivalenceClass, ResourceReachableRange,
-    ResourceReadFormula, ResourceReverseClosure, ResourceValueDomainFact, ResponseDependencyReport,
-    ResponseDependencyRow, ResponseField, ScheduleDependencyRelation,
-    UnresolvedDelegatedDependency,
+    producer_rule_catalog, resolve_assignment_producer_dependencies, ProducerAdmission,
+    ProducerRule, ProducerRuleCatalog, ResolvedProducerDependency, ScheduleDependencyRelation,
 };
 pub use roster::{OperatorProgress, Roster};
 pub use schedule::{

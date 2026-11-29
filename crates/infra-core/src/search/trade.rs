@@ -109,7 +109,6 @@ pub struct TradeSearchOptions {
     /// 上班时长（小时）；产量公式用 `eff × (shift/24) × 单位产出`。
     pub shift_hours: f64,
     pub order_mode: TradeSearchOrderMode,
-    pub bake_mode: crate::bake::BakeMode,
     pub full_pool: bool,
 }
 
@@ -124,7 +123,6 @@ impl Default for TradeSearchOptions {
             layout: Arc::new(LayoutContext::search_baseline()),
             shift_hours: 24.0,
             order_mode: TradeSearchOrderMode::default(),
-            bake_mode: crate::bake::BakeMode::Auto,
             full_pool: false,
         }
     }
@@ -282,7 +280,7 @@ fn search_trade_single_order(
     );
     if let Some(mut report) = cached_report {
         report.elapsed = leaf_started.elapsed();
-        perf.finish(0, 0, 0, report.top.len() as u64, false, Default::default());
+        perf.finish(0, 0, 0, report.top.len() as u64, Default::default());
         return Ok(report);
     }
     let setup_started = Instant::now();
@@ -361,40 +359,6 @@ fn search_trade_single_order(
     );
 
     let start = Instant::now();
-    let bake_started = Instant::now();
-    let baked_report = if options.bake_mode != crate::bake::BakeMode::Disabled {
-        crate::bake::try_baked_trade_search(
-            &sub,
-            table,
-            options,
-            order_kind,
-            &filter,
-            combo_count,
-            start,
-        )?
-    } else {
-        None
-    };
-    let bake_lookup_elapsed = bake_started.elapsed();
-    if let Some(report) = baked_report {
-        if let Some(key) = memo_key {
-            super::memo::trade_insert(key, &report);
-        }
-        perf.finish(
-            combo_count,
-            0,
-            report.evaluated,
-            report.top.len() as u64,
-            true,
-            crate::profile::SearchPhaseDurations {
-                prepare: setup_elapsed,
-                bake_lookup: bake_lookup_elapsed,
-                ..Default::default()
-            },
-        );
-        return Ok(report);
-    }
-
     let prepare_started = Instant::now();
     let override_op = filter.must_operator_override.clone();
     let must_name = filter.must_include_name.clone();
@@ -409,7 +373,6 @@ fn search_trade_single_order(
         0,
         crate::profile::SearchPhaseDurations {
             prepare: prepare_elapsed,
-            bake_lookup: bake_lookup_elapsed,
             ..Default::default()
         },
     );
@@ -449,7 +412,6 @@ fn search_trade_single_order(
         evaluated,
         crate::profile::SearchPhaseDurations {
             prepare: prepare_elapsed,
-            bake_lookup: bake_lookup_elapsed,
             evaluate: evaluate_elapsed,
             ..Default::default()
         },
@@ -490,10 +452,8 @@ fn search_trade_single_order(
         candidate_attempts,
         evaluated,
         report.top.len() as u64,
-        false,
         crate::profile::SearchPhaseDurations {
             prepare: prepare_elapsed,
-            bake_lookup: bake_lookup_elapsed,
             evaluate: evaluate_elapsed,
             sort_topk: sort_topk_elapsed,
         },
@@ -615,7 +575,6 @@ impl TradeSearchOptions {
             layout: _,
             shift_hours,
             order_mode: _,
-            bake_mode: _,
             full_pool: _,
         } = self;
         TradeAllocationScoreContext {

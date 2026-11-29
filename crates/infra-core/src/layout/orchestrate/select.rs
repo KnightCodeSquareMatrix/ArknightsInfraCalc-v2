@@ -5,7 +5,6 @@ use crate::instances::{default_instances_path, OperatorInstances};
 use crate::layout::assignment::BaseAssignment;
 use crate::layout::blueprint::BaseBlueprint;
 use crate::layout::shift::AssignShiftMode;
-use crate::layout::system::SlotFillMode;
 use crate::layout::tier::OperatorTier;
 use crate::operbox::OperBox;
 use crate::skill_table::{default_skill_table_path, SkillTable};
@@ -13,10 +12,10 @@ use crate::skill_table::{default_skill_table_path, SkillTable};
 const ABYSSAL_CONTROL_BETA_BUFF: &str = "control_mp_aegir2[010]";
 const ABYSSAL_TAG: &str = "cc.g.abyssal";
 
-use super::plan::{registry_as_activated, AssignmentPlan};
+use super::plan::AssignmentPlan;
 use super::rules::{
     compile_rule_specs, compile_rules, default_rule_catalog, validate_rule_preferences,
-    RuleCatalog, RuleCompileContext,
+    CompiledRules, RuleCatalog, RuleCompileContext,
 };
 
 /// 根据 operbox / 蓝图 / 班次模式 / 种子编制构建编排计划。
@@ -194,6 +193,29 @@ pub(crate) fn build_plan_with_runtime_and_disabled_packs(
     }
 }
 
+fn merge_compiled_rules(dst: &mut CompiledRules, src: CompiledRules) {
+    dst.activated.extend(src.activated);
+    dst.selected.extend(src.selected);
+    dst.anchors.extend(src.anchors);
+    dst.constraints.extend(src.constraints);
+    dst.excluded_operators.extend(src.excluded_operators);
+    dst.inactive_control_exclusions
+        .extend(src.inactive_control_exclusions);
+    dst.shift_binds.extend(src.shift_binds);
+    dst.active_dependencies.extend(src.active_dependencies);
+    dst.continuous_roles.extend(src.continuous_roles);
+    dst.rotation_reserves.extend(src.rotation_reserves);
+    dst.control_candidate_requirements
+        .extend(src.control_candidate_requirements);
+    dst.search_anchors.extend(src.search_anchors);
+    dst.deferred_control_claims
+        .extend(src.deferred_control_claims);
+    dst.skip_rule_ids.extend(src.skip_rule_ids);
+    dst.claimed_exclusive_groups
+        .extend(src.claimed_exclusive_groups);
+    dst.scratch = src.scratch;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_plan_once(
     catalog: &RuleCatalog,
@@ -208,9 +230,10 @@ fn compile_plan_once(
     skip_system_ids: &std::collections::HashSet<String>,
     disabled_conditional_packs: &std::collections::HashSet<String>,
     registry_sustain_hours: Option<f64>,
-    control_work_hours: Option<f64>,
+    _control_work_hours: Option<f64>,
 ) -> Result<(AssignmentPlan, BaseAssignment)> {
-    // 先行体系含感知18；保证叙拉古/焰尾19、感知18先于龙门14、怪猎三人11。
+    let shift_hours = seed.work_hours.unwrap_or(24.0);
+    // 阶段 A（>=18）：先行体系（含 4gold/trade_core/automation_group/pinus/rosemary/human_fireworks_perception）。
     let mut compiled = compile_rules(
         catalog,
         &RuleCompileContext {
@@ -220,7 +243,8 @@ fn compile_plan_once(
             table,
             mode,
             mood,
-            shift_hours: seed.work_hours.unwrap_or(24.0),
+            shift_hours,
+            sustain_hours: None,
             preferences,
         },
         seed,
@@ -230,75 +254,38 @@ fn compile_plan_once(
         disabled_conditional_packs,
         18..=i32::MAX,
     )?;
-    let mut registry_skip = skip_system_ids.clone();
-    registry_skip.extend(compiled.skip_registry_ids.iter().cloned());
-
-    // Registry only sees the already resolved rule plan, so capacity and operator ownership have
-    // a single ordering source.
-    let mut scratch = compiled.scratch.clone();
-    let mut used = scratch.operator_names();
-    let inherited_excluded: std::collections::HashSet<_> =
+    let mut rule_skip = skip_system_ids.clone();
+    rule_skip.extend(compiled.skip_rule_ids.iter().cloned());
+    let mut inherited_excluded: std::collections::HashSet<_> =
         compiled.excluded_operators.iter().cloned().collect();
-    used.extend(inherited_excluded.iter().cloned());
-    let registry_selection = if seed.auto_rotation {
-        // Auto's restricted catalog has already removed the searchable systems; retrying the
-        // legacy registry can only prepare and reject the remaining cross/same-station entries.
-        crate::layout::system::RegistrySystemSelection {
-            selected: Vec::new(),
-            deferred: Vec::new(),
-        }
-    } else {
-        let mut mood_admission = registry_mood_admission(
-            control_work_hours.or(registry_sustain_hours),
-            instances,
-            mood,
-        )?;
-        let mut admission = |claim: &mut crate::layout::system::RegistrySystemClaim,
-                             trial: &BaseAssignment| {
-            mood_admission
-                .as_deref_mut()
-                .is_none_or(|admit| admit(claim, trial))
-        };
-        crate::layout::system::select_registry_systems_with_admission(
+
+    // 阶段 B（15..=17）：峰值专用组合（纯人间烟火 17 -> 龙门 16 -> 怪猎延迟双路径 15）。
+    let mid = compile_rules(
+        catalog,
+        &RuleCompileContext {
             blueprint,
             operbox,
+            instances,
+            table,
             mode,
-            &scratch,
-            &used,
-            &registry_skip,
-            &compiled.claimed_exclusive_groups,
-            registry_sustain_hours.filter(|_| mode == AssignShiftMode::Peak),
-            &mut admission,
-        )
-    };
-    let registry_claims = registry_selection.selected;
-    let deferred_registry_claims = registry_selection.deferred;
-    for claim in &registry_claims {
-        crate::layout::system::apply_registry_system_claim(
-            blueprint,
-            claim,
-            &mut scratch,
-            &mut used,
-        )?;
-    }
-    if let Some(trial) = deferred_registry_claims.iter().find(|claim| {
-        matches!(
-            claim.system_id.as_str(),
-            "snhunt_monhun_control" | "snhunt_monhun_control_factory"
-        )
-    }) {
-        crate::layout::system::apply_registry_system_claim(
-            blueprint,
-            trial,
-            &mut scratch,
-            &mut used,
-        )?;
-    }
-    let deferred_claimed_exclusive_groups: std::collections::HashSet<_> = deferred_registry_claims
-        .iter()
-        .filter_map(|claim| claim.exclusive_group.clone())
-        .collect();
-    // priority <= 17 的后序候选只读取先行体系和 registry 落位后的真实空位。
+            mood,
+            shift_hours,
+            sustain_hours: registry_sustain_hours.filter(|_| mode == AssignShiftMode::Peak),
+            preferences,
+        },
+        &compiled.scratch,
+        &inherited_excluded,
+        &compiled.claimed_exclusive_groups,
+        &rule_skip,
+        disabled_conditional_packs,
+        15..=17,
+    )?;
+    merge_compiled_rules(&mut compiled, mid);
+    rule_skip.extend(compiled.skip_rule_ids.iter().cloned());
+    inherited_excluded.extend(compiled.excluded_operators.iter().cloned());
+
+    // 阶段 C（<=14）：后序挂件体系只读取先行体系与阶段 B 落位后的真实空位。
+    let mid_scratch = compiled.scratch.clone();
     let late = compile_rules(
         catalog,
         &RuleCompileContext {
@@ -308,65 +295,52 @@ fn compile_plan_once(
             table,
             mode,
             mood,
-            shift_hours: seed.work_hours.unwrap_or(24.0),
+            shift_hours,
+            sustain_hours: None,
             preferences,
         },
-        &scratch,
+        &compiled.scratch,
         &inherited_excluded,
-        &compiled
-            .claimed_exclusive_groups
-            .iter()
-            .cloned()
-            .chain(
-                registry_claims
-                    .iter()
-                    .filter_map(|claim| claim.exclusive_group.clone()),
-            )
-            .chain(deferred_claimed_exclusive_groups.iter().cloned())
-            .collect(),
-        &registry_skip,
+        &compiled.claimed_exclusive_groups,
+        &rule_skip,
         disabled_conditional_packs,
-        i32::MIN..=17,
+        i32::MIN..=14,
     )?;
-    let mut late = late;
+    merge_compiled_rules(&mut compiled, late);
+    rule_skip.extend(compiled.skip_rule_ids.iter().cloned());
+    inherited_excluded.extend(compiled.excluded_operators.iter().cloned());
+
     // Mujica is the lowest-priority complete control combination: any other
     // combination that can claim control, including ABC's deferred Abyssal
     // branch, must suppress it. Generic bonuses do not set this flag.
-    let has_other_cross_station = registry_claims
-        .iter()
-        .chain(deferred_registry_claims.iter())
-        .any(|claim| {
+    let has_other_cross_station = !compiled.control_candidate_requirements.is_empty()
+        || compiled.deferred_control_claims.iter().any(|claim| {
             claim.tier == OperatorTier::CrossStation
-                && claim.system_id != "trade_core"
                 && claim
-                    .slots
+                    .anchors
                     .iter()
-                    .any(|slot| slot.facility == crate::layout::FacilityKind::ControlCenter)
+                    .any(|anchor| anchor.facility == crate::layout::FacilityKind::ControlCenter)
         })
-        || compiled
-            .activated
-            .iter()
-            .chain(late.activated.iter())
-            .any(|system| {
-                system.tier == OperatorTier::CrossStation
-                    && system.system_id != "trade_core"
-                    && system.slots.iter().any(|slot| {
-                        matches!(
-                            slot,
-                            super::plan::SlotFill::Fixed {
-                                facility: crate::layout::FacilityKind::ControlCenter,
-                                ..
-                            } | super::plan::SlotFill::OptionalFixed {
-                                facility: crate::layout::FacilityKind::ControlCenter,
-                                ..
-                            } | super::plan::SlotFill::PickOne {
-                                facility: crate::layout::FacilityKind::ControlCenter,
-                                ..
-                            }
-                        )
-                    })
-            })
-        || has_usable_abyssal_combination(operbox, instances, &scratch);
+        || compiled.activated.iter().any(|system| {
+            system.tier == OperatorTier::CrossStation
+                && system.system_id != "trade_core"
+                && system.slots.iter().any(|slot| {
+                    matches!(
+                        slot,
+                        super::plan::SlotFill::Fixed {
+                            facility: crate::layout::FacilityKind::ControlCenter,
+                            ..
+                        } | super::plan::SlotFill::OptionalFixed {
+                            facility: crate::layout::FacilityKind::ControlCenter,
+                            ..
+                        } | super::plan::SlotFill::PickOne {
+                            facility: crate::layout::FacilityKind::ControlCenter,
+                            ..
+                        }
+                    )
+                })
+        })
+        || has_usable_abyssal_combination(operbox, instances, &mid_scratch);
     let mujica_rules: Vec<_> = catalog
         .rules
         .iter()
@@ -374,6 +348,7 @@ fn compile_plan_once(
         .collect();
     let mujica_inactive = compile_rule_specs(
         &mujica_rules,
+        &catalog.rules,
         &RuleCompileContext {
             blueprint,
             operbox,
@@ -381,27 +356,19 @@ fn compile_plan_once(
             table,
             mode,
             mood,
-            shift_hours: seed.work_hours.unwrap_or(24.0),
+            shift_hours,
+            sustain_hours: None,
             preferences: &std::collections::HashMap::new(),
         },
-        &late.scratch,
+        &compiled.scratch,
         &inherited_excluded,
-        &compiled
-            .claimed_exclusive_groups
-            .iter()
-            .cloned()
-            .chain(
-                registry_claims
-                    .iter()
-                    .filter_map(|claim| claim.exclusive_group.clone()),
-            )
-            .chain(deferred_claimed_exclusive_groups.iter().cloned())
-            .collect(),
-        &registry_skip,
+        &compiled.claimed_exclusive_groups,
+        &rule_skip,
         disabled_conditional_packs,
         i32::MIN..=i32::MAX,
     )?;
-    late.inactive_control_exclusions
+    compiled
+        .inactive_control_exclusions
         .extend(mujica_inactive.inactive_control_exclusions);
 
     if !has_other_cross_station {
@@ -409,6 +376,7 @@ fn compile_plan_once(
         mujica_preferences.insert("mujica_fallback".to_string(), "full_mujica".to_string());
         let mujica = compile_rule_specs(
             &mujica_rules,
+            &catalog.rules,
             &RuleCompileContext {
                 blueprint,
                 operbox,
@@ -416,85 +384,24 @@ fn compile_plan_once(
                 table,
                 mode,
                 mood,
-                shift_hours: seed.work_hours.unwrap_or(24.0),
+                shift_hours,
+                sustain_hours: None,
                 preferences: &mujica_preferences,
             },
-            &late.scratch,
+            &compiled.scratch,
             &inherited_excluded,
-            &compiled
-                .claimed_exclusive_groups
-                .iter()
-                .cloned()
-                .chain(
-                    registry_claims
-                        .iter()
-                        .filter_map(|claim| claim.exclusive_group.clone()),
-                )
-                .chain(deferred_claimed_exclusive_groups.iter().cloned())
-                .collect(),
-            &registry_skip,
+            &compiled.claimed_exclusive_groups,
+            &rule_skip,
             disabled_conditional_packs,
             i32::MIN..=i32::MAX,
         )?;
-        late.activated.extend(mujica.activated);
-        late.selected.extend(mujica.selected);
-        late.anchors.extend(mujica.anchors);
-        late.constraints.extend(mujica.constraints);
-        late.excluded_operators.extend(mujica.excluded_operators);
-        late.inactive_control_exclusions
-            .extend(mujica.inactive_control_exclusions);
-        late.shift_binds.extend(mujica.shift_binds);
-        late.active_dependencies.extend(mujica.active_dependencies);
-        late.continuous_roles.extend(mujica.continuous_roles);
-        late.rotation_reserves.extend(mujica.rotation_reserves);
-        late.skip_registry_ids.extend(mujica.skip_registry_ids);
-        late.claimed_exclusive_groups
-            .extend(mujica.claimed_exclusive_groups);
-        late.scratch = mujica.scratch;
+        merge_compiled_rules(&mut compiled, mujica);
     }
-    let final_scratch = late.scratch.clone();
-    compiled.activated.extend(late.activated);
-    compiled.selected.extend(late.selected);
-    compiled.anchors.extend(late.anchors);
-    compiled.constraints.extend(late.constraints);
-    compiled.excluded_operators.extend(late.excluded_operators);
-    compiled
-        .inactive_control_exclusions
-        .extend(late.inactive_control_exclusions);
-    compiled.shift_binds.extend(late.shift_binds);
-    compiled
-        .active_dependencies
-        .extend(late.active_dependencies);
-    compiled.continuous_roles.extend(late.continuous_roles);
-    compiled.rotation_reserves.extend(late.rotation_reserves);
-    let mut activated: Vec<_> = registry_claims.iter().map(registry_as_activated).collect();
-    activated.extend(compiled.activated);
-    let control_candidate_requirements = registry_claims
-        .iter()
-        .flat_map(|claim| &claim.slots)
-        .filter(|slot| {
-            slot.facility == crate::layout::FacilityKind::ControlCenter
-                && slot.fill == SlotFillMode::Search
-                && slot.required_count > 0
-        })
-        .map(|slot| super::plan::ControlCandidateRequirement {
-            candidates: slot.operators.iter().map(|op| op.name.clone()).collect(),
-            min_count: slot.required_count,
-        })
-        .collect();
+    let final_scratch = compiled.scratch.clone();
 
     // 有序集合：该列表会原样写入 rotation 输出，HashSet 的迭代顺序每次运行都不同。
     let mut control_exclusions: std::collections::BTreeSet<_> =
         compiled.inactive_control_exclusions.into_iter().collect();
-    let mut registry_scope = registry_claims.clone();
-    registry_scope.extend(deferred_registry_claims.iter().cloned());
-    control_exclusions
-        .extend(crate::layout::system::control_exclusions_for_unclaimed_systems(&registry_scope));
-    for claim in &registry_claims {
-        for operator in &claim.control_allowed_operators {
-            control_exclusions.remove(operator);
-        }
-    }
     for anchor in compiled
         .anchors
         .iter()
@@ -507,10 +414,11 @@ fn compile_plan_once(
         trade_placement_domains: Vec::new(),
         support_combinations_enable: false,
         auto_rotation: seed.auto_rotation,
+        committed_deferred_claims: Vec::new(),
         mode,
-        activated,
-        registry_claims,
-        deferred_registry_claims,
+        activated: compiled.activated,
+        deferred_control_claims: compiled.deferred_control_claims,
+        search_anchors: compiled.search_anchors,
         selected_rules: compiled.selected,
         anchors: compiled.anchors,
         producers: Vec::new(),
@@ -523,84 +431,10 @@ fn compile_plan_once(
         resolved_producer_dependencies: Vec::new(),
         continuous_roles: compiled.continuous_roles,
         rotation_reserves: compiled.rotation_reserves,
-        control_candidate_requirements,
+        control_candidate_requirements: compiled.control_candidate_requirements,
     };
     super::trade_placement::retain_trade_domains(catalog, blueprint, &mut plan);
-    plan.control_requirement_sources()?;
     Ok((plan, final_scratch))
-}
-
-fn registry_mood_admission<'a>(
-    hours: Option<f64>,
-    instances: &'a OperatorInstances,
-    initial_mood: f64,
-) -> Result<
-    Option<
-        Box<
-            dyn FnMut(&mut crate::layout::system::RegistrySystemClaim, &BaseAssignment) -> bool
-                + 'a,
-        >,
-    >,
-> {
-    let Some(hours) = hours else {
-        return Ok(None);
-    };
-    let model = crate::mood::default_mood_model()?;
-    const ABYSSAL_CONTROL_DRAIN_BUFF: &str = "control_mp_aegir2[010]";
-    Ok(Some(Box::new(move |claim, _trial| {
-        // Search groups promise a count, not every name. Filter choices before
-        // committing the claim; later control fill consumes this qualified set.
-        for slot in claim.slots.iter_mut().filter(|slot| {
-            slot.facility == crate::layout::FacilityKind::ControlCenter
-                && slot.fill == SlotFillMode::Search
-        }) {
-            slot.operators.retain(|op| {
-                let contextual = instances
-                    .resolve_control_buff_ids(&op.name, op.tier())
-                    .iter()
-                    .any(|id| id == ABYSSAL_CONTROL_DRAIN_BUFF);
-                contextual
-                    || crate::mood::control_roster_fits(
-                        &model,
-                        &op.name,
-                        op.elite,
-                        initial_mood,
-                        hours,
-                    )
-            });
-            if slot.operators.len() < usize::from(slot.required_count) {
-                return false;
-            }
-        }
-        let control_claims: Vec<_> = claim
-            .slots
-            .iter()
-            .filter(|slot| slot.facility == crate::layout::FacilityKind::ControlCenter)
-            .collect();
-        if !control_claims
-            .iter()
-            .any(|slot| slot.fill != SlotFillMode::Search && !slot.operators.is_empty())
-        {
-            return true;
-        }
-        let available = initial_mood.min(model.mood_cap);
-        control_claims
-            .iter()
-            .filter(|slot| slot.fill != SlotFillMode::Search)
-            .flat_map(|slot| &slot.operators)
-            .all(|op| {
-                // Abyssal drain depends on outside-dorm presence, which is not
-                // a fixed per-operator fact at registry selection time.
-                if instances
-                    .resolve_control_buff_ids(&op.name, op.tier())
-                    .iter()
-                    .any(|buff_id| buff_id == ABYSSAL_CONTROL_DRAIN_BUFF)
-                {
-                    return true;
-                }
-                crate::mood::control_roster_fits(&model, &op.name, op.elite, available, hours)
-            })
-    })))
 }
 
 fn has_usable_abyssal_combination(

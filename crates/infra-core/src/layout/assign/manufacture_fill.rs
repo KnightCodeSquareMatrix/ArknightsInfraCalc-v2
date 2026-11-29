@@ -327,7 +327,6 @@ pub(crate) fn refill_manu_room_with_core(
             recipe_mode: crate::manufacture::ManuSearchRecipeMode::Single(*recipe),
             must_include_name: Some(core.to_string()),
             full_pool: true,
-            bake_mode: crate::bake::BakeMode::Disabled,
         },
         &used,
         options.top_k,

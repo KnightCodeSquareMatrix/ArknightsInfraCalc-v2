@@ -1,0 +1,147 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::Result;
+use crate::skill_table::data_path;
+
+use super::TradeShortcutEntry;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TradeShortcutFile {
+    pub version: u32,
+    pub source: String,
+    pub entries: Vec<TradeShortcutEntry>,
+}
+
+pub fn load_trade_shortcuts(path: &Path) -> Result<Vec<TradeShortcutEntry>> {
+    crate::profile::record_shortcut_json_load();
+    let raw = std::fs::read_to_string(path)?;
+    let file: TradeShortcutFile = serde_json::from_str(&raw)?;
+    if file.version != 4 {
+        return Err(crate::error::Error::msg(format!(
+            "unsupported trade_shortcuts version {}, expected 4",
+            file.version
+        )));
+    }
+    if file.source.trim().is_empty() {
+        return Err(crate::error::Error::msg(
+            "trade_shortcuts source must not be empty",
+        ));
+    }
+    validate_trade_shortcuts(&file.entries).map_err(crate::error::Error::msg)?;
+    Ok(file.entries)
+}
+
+fn entry_requires_community_unit_output(entry: &TradeShortcutEntry) -> bool {
+    matches!(
+        entry.r#match.as_ref().map(|rule| rule.kind.as_str()),
+        Some("witch" | "closure" | "blackkey_closure" | "docus" | "docus_syracusa")
+    )
+}
+
+fn validate_trade_shortcuts(entries: &[TradeShortcutEntry]) -> std::result::Result<(), String> {
+    let mut ids = std::collections::HashSet::new();
+    for entry in entries {
+        if !ids.insert(entry.id.as_str()) {
+            return Err(format!("duplicate trade shortcut id {}", entry.id));
+        }
+        if entry_requires_community_unit_output(entry) && entry.unit_output.is_none() {
+            return Err(format!(
+                "{} changes trade unit output but has no community unit_output",
+                entry.id
+            ));
+        }
+        if let Some(rule) = &entry.unit_output {
+            rule.validate()
+                .map_err(|reason| format!("{}: {reason}", entry.id))?;
+            if entry
+                .unit_output_source
+                .as_deref()
+                .is_none_or(|source| source.trim().is_empty())
+            {
+                return Err(format!("{} has unit_output without source", entry.id));
+            }
+            if entry.unit_output_precision.is_none() {
+                return Err(format!("{} has unit_output without precision", entry.id));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn default_shortcuts_path() -> Result<std::path::PathBuf> {
+    data_path("trade_shortcuts.json")
+}
+
+pub(crate) struct TradeShortcutCache {
+    entries: Vec<TradeShortcutEntry>,
+    by_id: HashMap<String, usize>,
+    closure_indices: Vec<usize>,
+}
+
+impl TradeShortcutCache {
+    fn build(entries: Vec<TradeShortcutEntry>) -> Self {
+        let mut by_id = HashMap::new();
+        let mut closure_indices = Vec::new();
+        for (i, entry) in entries.iter().enumerate() {
+            by_id.insert(entry.id.clone(), i);
+            if entry.r#match.as_ref().is_some_and(|m| m.kind == "closure") {
+                closure_indices.push(i);
+            }
+        }
+        Self {
+            entries,
+            by_id,
+            closure_indices,
+        }
+    }
+
+    pub(crate) fn get_by_id(&self, id: &str) -> Option<&TradeShortcutEntry> {
+        self.by_id.get(id).map(|&i| &self.entries[i])
+    }
+
+    pub(super) fn closure_entries(&self) -> impl Iterator<Item = &TradeShortcutEntry> {
+        self.closure_indices.iter().map(|&i| &self.entries[i])
+    }
+}
+
+pub(crate) fn required_community_unit_trade_per_day_by_id(
+    id: &str,
+    level: u8,
+    reference: f64,
+) -> Result<f64> {
+    let cache = trade_shortcut_cache_result()?;
+    let entry = cache
+        .get_by_id(id)
+        .ok_or_else(|| crate::error::Error::msg(format!("missing trade shortcut {id}")))?;
+    entry
+        .unit_output
+        .as_ref()
+        .map(|rule| rule.unit_trade_per_day(level, reference))
+        .ok_or_else(|| crate::error::Error::msg(format!("{id} has no community unit_output")))
+}
+
+static TRADE_SHORTCUT_CACHE: OnceLock<std::result::Result<TradeShortcutCache, String>> =
+    OnceLock::new();
+
+fn trade_shortcut_cache_result() -> Result<&'static TradeShortcutCache> {
+    TRADE_SHORTCUT_CACHE
+        .get_or_init(|| {
+            let path = default_shortcuts_path().map_err(|err| err.to_string())?;
+            let entries = load_trade_shortcuts(&path).map_err(|err| err.to_string())?;
+            Ok(TradeShortcutCache::build(entries))
+        })
+        .as_ref()
+        .map_err(|message| crate::error::Error::msg(message.clone()))
+}
+
+pub(crate) fn ensure_trade_shortcuts_loaded() -> Result<()> {
+    trade_shortcut_cache_result().map(|_| ())
+}
+
+pub(crate) fn trade_shortcut_cache() -> Option<&'static TradeShortcutCache> {
+    trade_shortcut_cache_result().ok()
+}

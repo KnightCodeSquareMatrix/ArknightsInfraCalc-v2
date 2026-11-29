@@ -589,7 +589,7 @@ impl ScoringPolicy for DefaultScoringPolicy {
 
 ### 6.4 简化 `claim_base_systems`
 
-当前 [`claim_base_systems`](../../../crates/infra-core/src/layout/system.rs#L226) 是单 pass 的 "全有全无" 贪心认领。需要改为：
+当前 `claim_base_systems`（原 `crates/infra-core/src/layout/system.rs#L226`，已收敛移除）是单 pass 的 "全有全无" 贪心认领。需要改为：
 
 1. **第一阶段**：system 枚举 + 降级判断 + 互斥裁决 → 生成 `Vec<ResolvedSystem>`
 2. **第二阶段**：锚点落位 + 候选方案展开
@@ -709,7 +709,7 @@ L4 orchestrate                   跨房方案枚举+评分裁决    新增
 
 | 接口 | 当前代码 | 适配方式 |
 |------|---------|---------|
-| `claim_base_systems` | [`system.rs:226`](../../../crates/infra-core/src/layout/system.rs#L226) 全有全无贪心认领 | 改为两步：① 编排引擎选 tier ② system.rs 只做实体的 set_room + used.insert。核心逻辑 `slot_resolvable`/`resolve_slot_operators` 可复用 |
+| `claim_base_systems` | `system.rs:226`（原路径已收敛移除） 全有全无贪心认领 | 改为两步：① 编排引擎选 tier ② system.rs 只做实体的 set_room + used.insert。核心逻辑 `slot_resolvable`/`resolve_slot_operators` 可复用 |
 | `assign_shift` | [`assign.rs:72`](../../../crates/infra-core/src/layout/assign.rs#L72) ~180 行流水线 | 编排引擎接管前半（claim_system→锚点落位），后半（assign_power/manu_remainder）复用现有函数。`assign_shift` 变为编排引擎的薄 wrapper |
 | `prerequisite 推导` | [`context.rs:26`](../../../crates/infra-core/src/layout/context.rs#L26) 有 `power_station_count`，`global` 池有 `VirtualPower` | 新增 `effective_power_stations()` 辅助函数给 `PrerequisiteDef` 的 `source: "layout"` 分支 |
 

@@ -20,7 +20,6 @@ pub(crate) use power_fill::filter_power_pool;
 pub use power_fill::{assign_power_rooms, assign_power_stations};
 pub use team_fill::{assign_team_gamma_half, assign_team_producer_rooms};
 pub use trade_fill::blackkey_witch_same_trade_room;
-use trade_fill::skip_trade_core_registry_systems;
 pub(crate) use trade_fill::{
     beta_tailor_names, refill_trade_room_with_core, refill_witch_room_with_tailor,
 };
@@ -29,9 +28,10 @@ use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::assignment::BaseAssignment;
 use crate::layout::blueprint::{BaseBlueprint, FacilityKind};
-use crate::layout::orchestrate::AssignmentPlan;
+use crate::layout::orchestrate::{
+    explain_orchestration_rules, AssignmentPlan, SystemExplainReport,
+};
 use crate::layout::shift::AssignShiftMode;
-use crate::layout::system::{explain_registry_systems, SlotFillMode, SystemExplainReport};
 use crate::notes::annotate_assignment;
 use crate::operbox::OperBox;
 use crate::pool::{compile_operator_atoms, ManuPoolEntry, TradePoolEntry};
@@ -144,19 +144,39 @@ pub fn assign_shift(
     )
 }
 
-/// 解释主路径 `assign_shift` 会如何认领 registry systems。
+/// 解释主路径 `assign_shift` 会如何编译编排规则。
 ///
-/// 这会套用与实际排班一致的 trade role registry skip 规则，但不执行设施搜索或效率结算。
+/// 不执行设施搜索或效率结算。
 pub fn explain_assignment_systems(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     mode: AssignShiftMode,
     seed: &BaseAssignment,
 ) -> SystemExplainReport {
-    let mut skip_system_ids = HashSet::new();
-    skip_trade_core_registry_systems(&mut skip_system_ids);
-    let used = seed.operator_names();
-    explain_registry_systems(blueprint, operbox, mode, seed, &used, &skip_system_ids)
+    let used_skip = HashSet::new();
+    let Ok(instances) =
+        crate::instances::default_instances_path().and_then(|path| OperatorInstances::load(&path))
+    else {
+        return SystemExplainReport {
+            mode,
+            systems: Vec::new(),
+        };
+    };
+    let Ok(table) =
+        crate::skill_table::default_skill_table_path().and_then(|path| SkillTable::load(&path))
+    else {
+        return SystemExplainReport {
+            mode,
+            systems: Vec::new(),
+        };
+    };
+    explain_orchestration_rules(
+        blueprint, operbox, &instances, &table, mode, seed, &used_skip,
+    )
+    .unwrap_or(SystemExplainReport {
+        mode,
+        systems: Vec::new(),
+    })
 }
 
 /// 从编排计划提取 claimed 干员名并按 tier 标注池条目。
@@ -164,17 +184,35 @@ pub(super) fn tag_pool_from_plan<T: crate::pool::HasName + crate::pool::TierTagg
     plan: &AssignmentPlan,
     pool: &mut crate::pool::PoolCore<T>,
 ) {
-    for claim in plan
-        .registry_claims
-        .iter()
-        .chain(plan.deferred_registry_claims.iter())
-    {
+    for system in &plan.activated {
         let mut names = HashSet::new();
-        for slot in &claim.slots {
-            for op in &slot.operators {
-                names.insert(op.name.clone());
+        for slot in &system.slots {
+            match slot {
+                crate::layout::orchestrate::SlotFill::Fixed { operator, .. }
+                | crate::layout::orchestrate::SlotFill::OptionalFixed { operator, .. } => {
+                    names.insert(operator.clone());
+                }
+                crate::layout::orchestrate::SlotFill::PickOne { candidates, .. } => {
+                    names.extend(candidates.iter().cloned());
+                }
             }
         }
+        pool.tag_tier(&names, system.tier);
+    }
+    for req in &plan.control_candidate_requirements {
+        let names: HashSet<String> = req.candidates.iter().cloned().collect();
+        pool.tag_tier(&names, crate::layout::tier::OperatorTier::CrossStation);
+    }
+    for anchor in plan.search_anchors.iter().chain(
+        plan.deferred_control_claims
+            .iter()
+            .flat_map(|c| &c.search_anchors),
+    ) {
+        let names: HashSet<String> = anchor.candidates.iter().cloned().collect();
+        pool.tag_tier(&names, anchor.tier);
+    }
+    for claim in &plan.deferred_control_claims {
+        let names: HashSet<String> = claim.anchors.iter().map(|a| a.operator.clone()).collect();
         pool.tag_tier(&names, claim.tier);
     }
 }
@@ -187,25 +225,20 @@ pub(super) fn inject_search_anchor_pool_entries(
     trade_pool: &mut crate::pool::TradePool,
     manu_pool: &mut crate::pool::ManuPool,
 ) {
-    for claim in plan
-        .registry_claims
-        .iter()
-        .chain(plan.deferred_registry_claims.iter())
-    {
-        for slot in &claim.slots {
-            if slot.fill != SlotFillMode::Search {
-                continue;
-            }
-            for op in &slot.operators {
-                match slot.facility {
-                    FacilityKind::TradePost => {
-                        inject_trade_anchor(op.name.as_str(), operbox, instances, table, trade_pool)
-                    }
-                    FacilityKind::Factory => {
-                        inject_manu_anchor(op.name.as_str(), operbox, instances, table, manu_pool)
-                    }
-                    _ => {}
+    for anchor in plan.search_anchors.iter().chain(
+        plan.deferred_control_claims
+            .iter()
+            .flat_map(|claim| &claim.search_anchors),
+    ) {
+        for name in &anchor.candidates {
+            match anchor.facility {
+                FacilityKind::TradePost => {
+                    inject_trade_anchor(name.as_str(), operbox, instances, table, trade_pool)
                 }
+                FacilityKind::Factory => {
+                    inject_manu_anchor(name.as_str(), operbox, instances, table, manu_pool)
+                }
+                _ => {}
             }
         }
     }
@@ -788,7 +821,6 @@ where
     }
 
     let mut skip_system_ids = skip_system_ids.clone();
-    skip_trade_core_registry_systems(&mut skip_system_ids);
     let mut disabled_conditional_packs = HashSet::new();
     let mut skipped_optional_trade_roles = HashSet::new();
     loop {
@@ -898,7 +930,7 @@ where
             stage_before,
             stage_after,
         );
-        let (assignment, deferred_registry_claim) = match assignment_result {
+        let (assignment, deferred_control_claim) = match assignment_result {
             Ok(result) => result,
             Err(Error::OptionalTradeRoleInfeasible {
                 system_id,
@@ -929,7 +961,7 @@ where
             }
             Err(error) => return Err(error),
         };
-        plan.commit_deferred_registry_claim(deferred_registry_claim);
+        plan.commit_deferred_control_claim(deferred_control_claim);
 
         let requires_final_pack_check = plan.rotation_reserves.iter().any(|reserve| {
             reserve.require_pre_split_halves

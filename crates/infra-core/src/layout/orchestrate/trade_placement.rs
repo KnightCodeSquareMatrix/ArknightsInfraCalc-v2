@@ -22,15 +22,20 @@ pub(super) fn retain_trade_domains(
 ) {
     let mut groups: BTreeMap<String, TradePlacementDomain> = BTreeMap::new();
     for selected in &plan.selected_rules {
-        let Some(alternative) = catalog
+        let Some(rule) = catalog
             .rules
             .iter()
             .find(|rule| rule.id == selected.rule_id)
-            .and_then(|rule| {
-                rule.alternatives
-                    .iter()
-                    .find(|alternative| alternative.id == selected.alternative_id)
-            })
+        else {
+            continue;
+        };
+        if rule.peak_only {
+            continue;
+        }
+        let Some(alternative) = rule
+            .alternatives
+            .iter()
+            .find(|alternative| alternative.id == selected.alternative_id)
         else {
             continue;
         };

@@ -119,7 +119,6 @@ pub struct ManuSearchOptions {
     /// 定时班次平均效率窗口；`None` 保持独立探索的静态纸面口径。
     pub shift_hours: Option<f64>,
     pub must_include_name: Option<String>,
-    pub bake_mode: crate::bake::BakeMode,
     pub full_pool: bool,
 }
 
@@ -134,53 +133,8 @@ impl Default for ManuSearchOptions {
             layout: Arc::new(LayoutContext::search_baseline()),
             shift_hours: None,
             must_include_name: None,
-            bake_mode: crate::bake::BakeMode::Auto,
             full_pool: false,
         }
-    }
-}
-
-impl ManuSearchOptions {
-    /// 单个组合的 live 命中构造（含同房兼容、候选投影与实际窗口结算）。
-    ///
-    /// 实时搜索、Bake 行生成与 Bake 行级对账共用同一入口，保证三者对同一组合
-    /// 产出的 `ManuSearchHit` 逐字段一致。
-    pub(crate) fn solve_manufacture_combo(
-        &self,
-        pool: &ManuPool,
-        table: &SkillTable,
-        recipe: RecipeKind,
-        combo: &[usize],
-    ) -> Option<ManuSearchHit> {
-        let operators: SmallVec<[_; 5]> = combo
-            .iter()
-            .map(|idx| pool.entries[*idx].as_manu_operator_ref())
-            .collect();
-        let shift_hours = if self.layout.auto_rotation {
-            Some(
-                self.layout
-                    .evaluation_hours(self.shift_hours.unwrap_or(24.0))
-                    .ok()?,
-            )
-        } else {
-            self.shift_hours
-        };
-        let layout = manufacture_combo_layout(&self.layout, &operators);
-        let base = ManuRoomView {
-            level: self.level,
-            operators,
-            active_recipe: recipe,
-            mood: self.mood,
-            layout: &layout,
-        };
-        evaluate_manufacture_room_view_with_shift(&base, table, recipe, shift_hours)
-    }
-
-    /// 池内是否有清零同伴产出的干员；Bake 查表在存在这类干员时不可用。
-    pub(crate) fn pool_has_peer_reset(&self, pool: &ManuPool, table: &SkillTable) -> bool {
-        pool.entries
-            .iter()
-            .any(|entry| manufacture_operator_resets_peers(&entry.as_manu_operator_ref(), table))
     }
 }
 
@@ -296,7 +250,7 @@ fn search_manufacture_single_recipe(
     );
     if let Some(mut report) = cached_report {
         report.elapsed = leaf_started.elapsed();
-        perf.finish(0, 0, 0, report.top.len() as u64, false, Default::default());
+        perf.finish(0, 0, 0, report.top.len() as u64, Default::default());
         return Ok(report);
     }
     let prepare_started = Instant::now();
@@ -346,46 +300,12 @@ fn search_manufacture_single_recipe(
     );
     let start = Instant::now();
 
-    let bake_started = Instant::now();
-    let baked_report = if options.bake_mode != crate::bake::BakeMode::Disabled {
-        crate::bake::try_baked_manufacture_search(
-            &sub,
-            table,
-            options,
-            recipe,
-            combinations,
-            start,
-        )?
-    } else {
-        None
-    };
-    let bake_lookup_elapsed = bake_started.elapsed();
-    if let Some(report) = baked_report {
-        if let Some(key) = memo_key {
-            super::memo::manu_insert(key, &report);
-        }
-        perf.finish(
-            combinations,
-            0,
-            report.evaluated,
-            report.top.len() as u64,
-            true,
-            crate::profile::SearchPhaseDurations {
-                prepare: prepare_elapsed,
-                bake_lookup: bake_lookup_elapsed,
-                ..Default::default()
-            },
-        );
-        return Ok(report);
-    }
-
     perf.set_progress(
         combinations,
         combinations,
         0,
         crate::profile::SearchPhaseDurations {
             prepare: prepare_elapsed,
-            bake_lookup: bake_lookup_elapsed,
             ..Default::default()
         },
     );
@@ -497,7 +417,6 @@ fn search_manufacture_single_recipe(
         accepted_hits,
         crate::profile::SearchPhaseDurations {
             prepare: prepare_elapsed,
-            bake_lookup: bake_lookup_elapsed,
             evaluate: evaluate_elapsed,
             ..Default::default()
         },
@@ -580,10 +499,8 @@ fn search_manufacture_single_recipe(
         combinations,
         evaluated,
         report.top.len() as u64,
-        false,
         crate::profile::SearchPhaseDurations {
             prepare: prepare_elapsed,
-            bake_lookup: bake_lookup_elapsed,
             evaluate: evaluate_elapsed,
             sort_topk: sort_topk_elapsed,
         },

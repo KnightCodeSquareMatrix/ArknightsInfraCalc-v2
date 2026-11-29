@@ -20,7 +20,6 @@ pub struct SkillTableFile {
 #[derive(Debug, Clone)]
 pub struct SkillTable {
     identity: u64,
-    source_json: Arc<str>,
     by_id: HashMap<String, BuffDenseId>,
     skills: Vec<SkillDef>,
     // Only for the process-frozen default producer catalog and this immutable table.
@@ -117,7 +116,6 @@ impl SkillTable {
                 )
                 .map_err(|_| Error::msg("skill_table identity capacity exhausted"))?,
             by_id,
-            source_json: raw.into(),
             skills: file.skills,
             default_producer_validation: OnceLock::new(),
             compiled_atoms,
@@ -136,11 +134,6 @@ impl SkillTable {
 
     pub(crate) fn identity(&self) -> u64 {
         self.identity
-    }
-
-    /// 加载时的原文字节；Bake 保守地要求完全相同，不以 hash 代替相等。
-    pub(crate) fn source_json(&self) -> &Arc<str> {
-        &self.source_json
     }
 
     pub fn get_by_dense_id(&self, id: BuffDenseId) -> Option<&SkillDef> {
@@ -460,10 +453,6 @@ fn exact_embedded_data(name: &str) -> Option<(&'static str, &'static [u8])> {
             env!("CARGO_MANIFEST_DIR"),
             "/../../data/standalone_roster.json"
         )) as &[u8],
-        "base_systems.json" => include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../data/base_systems.json"
-        )) as &[u8],
         "orchestration_rules.json" => include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../data/orchestration_rules.json"
@@ -573,7 +562,6 @@ fn exact_embedded_data(name: &str) -> Option<(&'static str, &'static [u8])> {
             "producer_rules.json" => "producer_rules.json",
             "mood_model.json" => "mood_model.json",
             "standalone_roster.json" => "standalone_roster.json",
-            "base_systems.json" => "base_systems.json",
             "orchestration_rules.json" => "orchestration_rules.json",
             "trade_segments.json" => "trade_segments.json",
             "trade_shortcuts.json" => "trade_shortcuts.json",

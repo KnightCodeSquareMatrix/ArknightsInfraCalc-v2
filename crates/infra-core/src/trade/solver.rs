@@ -147,15 +147,6 @@ pub fn solve_trade(input: &TradeRoomInput, table: &SkillTable) -> Result<TradeRe
     solve_trade_with_shift(input, table, 24.0)
 }
 
-/// 搜索热路径：调用方已做 `trade_station_exclusive_violation` 预筛时跳过重复校验。
-pub(crate) fn solve_trade_with_shift_prevalidated(
-    input: &TradeRoomInput,
-    table: &SkillTable,
-    shift_hours: f64,
-) -> Result<TradeResult> {
-    solve_trade_with_shift_prevalidated_view(&input.as_view(), table, shift_hours)
-}
-
 pub(crate) fn solve_trade_with_shift_prevalidated_view(
     input: &TradeRoomView<'_, '_>,
     table: &SkillTable,

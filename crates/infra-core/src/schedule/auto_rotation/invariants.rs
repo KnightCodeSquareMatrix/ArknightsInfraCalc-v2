@@ -1,0 +1,554 @@
+use crate::error::{Error, Result};
+use crate::instances::OperatorInstances;
+use crate::layout::{
+    AssignBaseOptions, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
+    RoomProduct,
+};
+use crate::operbox::OperBox;
+use crate::skill_table::SkillTable;
+
+use super::{continuous_target_drains, AutoControlEffects, AutoRotationReport, FALLBACK_WARNING};
+
+pub fn assert_auto_rotation_invariants(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    report: &AutoRotationReport,
+    fiammetta_enabled: bool,
+) -> Result<()> {
+    if report.mode != "auto_rotation" || report.assignment_plans.len() != 2 {
+        return Err(Error::msg("assert-invariants auto_report_shape failed"));
+    }
+    crate::layout::assert_auto_rotation_plan_policy(&report.assignment_plans)?;
+    report.timing.validate()?;
+    let targets = report
+        .fiammetta
+        .targets
+        .iter()
+        .map(|target| (target.target.clone(), target.room_id.clone()))
+        .collect::<Vec<_>>();
+    let priority = super::super::fiammetta_return_priority(blueprint);
+    let mut last_priority = None;
+    for target in &report.fiammetta.targets {
+        let position = priority
+            .iter()
+            .position(|name| *name == target.target)
+            .ok_or_else(|| Error::msg("assert-invariants auto_fiammetta_priority failed"))?;
+        if last_priority.is_some_and(|last| position <= last)
+            || target.state != "continuous"
+            || [&report.main_assignment, &report.backup_assignment]
+                .iter()
+                .any(|assignment| {
+                    super::super::team_rotation::fiammetta_assignment_target_room(
+                        blueprint,
+                        assignment,
+                        &target.target,
+                    )
+                    .as_ref()
+                        != Some(&target.room_id)
+                })
+            || report.assignment_plans.iter().any(|plan| {
+                !plan.active_dependencies.iter().any(|dependency| {
+                    dependency.consumers.contains(&target.target)
+                        && dependency
+                            .required
+                            .iter()
+                            .any(|name| name == super::super::fiammetta_events::FIAMMETTA_NAME)
+                })
+            })
+            || !report.assignment_plans[1].anchors.iter().any(|anchor| {
+                anchor.system_id == "fiammetta_continuous"
+                    && anchor.operator == target.target
+                    && anchor.room_id.as_ref() == Some(&target.room_id)
+            })
+        {
+            return Err(Error::msg(
+                "assert-invariants auto_fiammetta_continuous_placement failed",
+            ));
+        }
+        last_priority = Some(position);
+    }
+    if !(fiammetta_enabled && operbox.owns(super::super::fiammetta_events::FIAMMETTA_NAME))
+        && !targets.is_empty()
+    {
+        return Err(Error::msg(
+            "assert-invariants auto_fiammetta_disabled failed",
+        ));
+    }
+    if targets.is_empty() != report.fiammetta.dorm_room_id.is_none() {
+        return Err(Error::msg("assert-invariants auto_fiammetta_dorm failed"));
+    }
+    for assignment in [&report.main_assignment, &report.backup_assignment] {
+        let room = assignment.room_of_operator(super::super::fiammetta_events::FIAMMETTA_NAME);
+        if let Some(dorm_id) = &report.fiammetta.dorm_room_id {
+            let dorm = blueprint
+                .room(dorm_id)
+                .ok_or_else(|| Error::msg("assert-invariants auto_fiammetta_dorm failed"))?;
+            if dorm.kind != FacilityKind::Dormitory
+                || room.map(|room| &room.room_id) != Some(dorm_id)
+                || assignment.operators_in(dorm_id).len() >= dorm.operator_capacity()
+            {
+                return Err(Error::msg("assert-invariants auto_fiammetta_dorm failed"));
+            }
+        } else if room.is_some() {
+            return Err(Error::msg("assert-invariants auto_fiammetta_dorm failed"));
+        }
+    }
+    let model = crate::mood::default_mood_model()?;
+    let period = report.timing.shift_hours[0].min(report.timing.shift_hours[1]);
+    if report.fiammetta.enabled != fiammetta_enabled
+        || report.fiammetta.available
+            != operbox.owns(super::super::fiammetta_events::FIAMMETTA_NAME)
+        || report.fiammetta.priority
+            != priority
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        || report.fiammetta.service_period_hours != period
+        || report.fiammetta.recovery_per_hour
+            != super::super::fiammetta_events::recovery_rate(model)
+    {
+        return Err(Error::msg(
+            "assert-invariants auto_fiammetta_exchange_budget failed",
+        ));
+    }
+    let drains = continuous_target_drains(
+        blueprint,
+        instances,
+        [&report.main_assignment, &report.backup_assignment],
+        &targets,
+    )?;
+    super::super::fiammetta_events::validate_continuous_exchanges(
+        model,
+        &drains,
+        period,
+        &report.fiammetta.exchanges,
+    )?;
+    validate_explicit_supports(
+        blueprint,
+        [&report.main_assignment, &report.backup_assignment],
+        [&report.assignment_plans[0], &report.assignment_plans[1]],
+    )?;
+    let expected_rooms = blueprint
+        .rooms
+        .iter()
+        .filter(|room| crate::layout::ordinary_workplace(room.kind))
+        .map(|room| &room.id.0)
+        .collect::<std::collections::BTreeSet<_>>();
+    let actual_rooms = report
+        .rooms
+        .iter()
+        .map(|room| &room.room_id.0)
+        .collect::<std::collections::BTreeSet<_>>();
+    if expected_rooms != actual_rooms || actual_rooms.len() != report.rooms.len() {
+        return Err(Error::msg("assert-invariants auto_room_coverage failed"));
+    }
+    let expected_dorm = blueprint
+        .rooms
+        .iter()
+        .filter(|room| room.kind == FacilityKind::Dormitory)
+        .filter_map(|room| {
+            (!report.main_assignment.operators_in(&room.id).is_empty()).then(|| {
+                (
+                    room.id.clone(),
+                    report.main_assignment.operators_in(&room.id).to_vec(),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    if report.constant_dorm_support != expected_dorm
+        || blueprint
+            .rooms
+            .iter()
+            .filter(|room| room.kind == FacilityKind::Dormitory)
+            .any(|room| {
+                report.main_assignment.operators_in(&room.id)
+                    != report.backup_assignment.operators_in(&room.id)
+            })
+    {
+        return Err(Error::msg("assert-invariants auto_constant_support failed"));
+    }
+    let work = report
+        .main_assignment
+        .work_position_operator_names(blueprint);
+    let backup_work = report
+        .backup_assignment
+        .work_position_operator_names(blueprint);
+    let actual_shared = work
+        .intersection(&backup_work)
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
+    let allowed_shared = targets
+        .iter()
+        .map(|(target, _)| target.clone())
+        .collect::<std::collections::HashSet<_>>();
+    if actual_shared != allowed_shared {
+        return Err(Error::msg("assert-invariants auto_work_disjoint failed"));
+    }
+    for (index, assignment) in [&report.main_assignment, &report.backup_assignment]
+        .into_iter()
+        .enumerate()
+    {
+        let admitted =
+            operbox.with_auto_roster_eta(blueprint, instances, report.timing.shift_hours[index])?;
+        let mut fallback_seen = std::collections::HashSet::new();
+        for name in &assignment.fallback_operators {
+            if !fallback_seen.insert(name)
+                || !blueprint.rooms.iter().any(|room| {
+                    crate::layout::ordinary_workplace(room.kind)
+                        && assignment
+                            .operators_in(&room.id)
+                            .iter()
+                            .any(|op| &op.name == name)
+                })
+            {
+                return Err(Error::msg(
+                    "assert-invariants auto_fallback_identity failed",
+                ));
+            }
+        }
+        for room in &blueprint.rooms {
+            if assignment.operators_in(&room.id).iter().any(|operator| {
+                !assignment.fallback_operators.contains(&operator.name)
+                    && !admitted.admits_facility(&operator.name, room.kind)
+            }) {
+                return Err(Error::msg(format!(
+                    "assert-invariants auto_initial_eta_admission failed: {}",
+                    room.id.0
+                )));
+            }
+        }
+        if !assignment.auto_rotation
+            || assignment.work_hours != Some(report.timing.shift_hours[index])
+        {
+            return Err(Error::msg(
+                "assert-invariants auto_work_duration_input failed",
+            ));
+        }
+        super::super::team_rotation::assert_assignment_identity(
+            blueprint,
+            operbox,
+            assignment,
+            &report.assignment_plans[index],
+        )?;
+        super::super::shift_bind::validate_assignment_dependency_presence(
+            blueprint,
+            assignment,
+            &report.assignment_plans[index],
+        )
+        .map_err(Error::msg)?;
+        for anchor in &report.assignment_plans[index].anchors {
+            if anchor.room_id.as_ref().is_none_or(|room| {
+                !assignment
+                    .operators_in(room)
+                    .iter()
+                    .any(|operator| operator.name == anchor.operator)
+            }) {
+                return Err(Error::msg("assert-invariants auto_plan_placement failed"));
+            }
+        }
+        let model = crate::mood::default_mood_model()?;
+        let eta = crate::mood::shift_eta_with_instances(model, blueprint, assignment, instances);
+        let options = AssignBaseOptions {
+            auto_rotation: true,
+            mood: model.mood_cap,
+            shift_hours: report.timing.shift_hours[index],
+            ..Default::default()
+        };
+        let mut recalculated = assignment.clone();
+        crate::layout::assign::refresh_standalone_efficiency(
+            blueprint,
+            operbox,
+            instances,
+            table,
+            &options,
+            &mut recalculated,
+        )?;
+        let resolved = crate::layout::resolve_base(
+            blueprint,
+            assignment,
+            Some(instances),
+            Some(table),
+            model.mood_cap,
+            None,
+        )?;
+        for room_rotation in &report.rooms {
+            let state = if index == 0 {
+                &room_rotation.main
+            } else {
+                &room_rotation.backup
+            };
+            let room = blueprint
+                .room(&room_rotation.room_id)
+                .ok_or_else(|| Error::msg("assert-invariants auto_room_owner failed"))?;
+            if assignment.operators_in(&room.id) != state.operators
+                || state.missing_seats
+                    != room
+                        .operator_capacity()
+                        .saturating_sub(state.operators.len())
+                || state.complete != (state.missing_seats == 0)
+            {
+                return Err(Error::msg("assert-invariants auto_shortfall failed"));
+            }
+            if room.kind != room_rotation.facility || !crate::layout::ordinary_workplace(room.kind)
+            {
+                return Err(Error::msg("assert-invariants auto_room_owner failed"));
+            }
+            if state.efficiency.as_ref() != recalculated.efficiency_in(&room.id) {
+                return Err(Error::msg(
+                    "assert-invariants auto_efficiency_snapshot failed",
+                ));
+            }
+            let power = (room.kind == FacilityKind::PowerPlant).then(|| {
+                recalculated
+                    .efficiency_in(&room.id)
+                    .map_or(crate::Efficiency::ZERO, |snapshot| {
+                        snapshot.power_final_efficiency
+                    })
+            });
+            let support = resolved
+                .office_rooms
+                .iter()
+                .chain(&resolved.meeting_rooms)
+                .find(|support| support.id == room.id)
+                .and_then(|support| support.result.as_ref())
+                .map(|result| result.total_speed_bonus_pct);
+            let control = (room.kind == FacilityKind::ControlCenter)
+                .then(|| AutoControlEffects::from_layout(&resolved.layout));
+            if state.power_charge_efficiency != power
+                || state.support_speed_bonus_pct != support
+                || state.control_effects != control
+                || state.recycle_efficiency
+                    != (room.kind == FacilityKind::Recycle)
+                        .then(|| {
+                            crate::recycle::evaluate_recycle(
+                                room.level,
+                                &state.operators,
+                                instances,
+                                table,
+                            )
+                        })
+                        .transpose()?
+            {
+                return Err(Error::msg("assert-invariants auto_aux_efficiency failed"));
+            }
+            let first = eta
+                .per_op
+                .iter()
+                .filter(|entry| entry.room_id == room.id.0)
+                .filter(|entry| !allowed_shared.contains(&entry.name))
+                .filter_map(|entry| entry.workable_hours.map(|hours| (&entry.name, hours)))
+                .min_by(|left, right| left.1.total_cmp(&right.1))
+                .map(|(name, _)| name.clone());
+            if state.first_red_face != first {
+                return Err(Error::msg("assert-invariants auto_first_red_face failed"));
+            }
+            let hours = report.timing.shift_hours[index];
+            if !state.evaluation_hours.is_finite() || (hours - state.evaluation_hours).abs() > 1e-8
+            {
+                return Err(Error::msg("assert-invariants auto_room_window failed"));
+            }
+            if let Some(RoomProduct::Factory { .. }) = &room.product {
+                let operators = state
+                    .operators
+                    .iter()
+                    .map(|op| {
+                        crate::manufacture::ManuOperator::new(
+                            &op.name,
+                            op.elite,
+                            instances.resolve_manufacture_buff_ids(&op.name, op.tier()),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if !state
+                    .operators
+                    .iter()
+                    .any(|operator| assignment.fallback_operators.contains(&operator.name))
+                    && !crate::search::manufacture_peers_compatible(&operators, table)
+                {
+                    return Err(Error::msg(
+                        "assert-invariants auto_manufacture_peer_group failed",
+                    ));
+                }
+            }
+        }
+    }
+    let mut expected_warnings = report
+        .rooms
+        .iter()
+        .flat_map(|room| {
+            [("主力", &room.main), ("替补", &room.backup)]
+                .into_iter()
+                .filter(|(_, state)| !state.complete)
+                .map(move |(label, state)| {
+                    format!(
+                        "{} {}缺{}人，排班不完整",
+                        room.room_id.0, label, state.missing_seats
+                    )
+                })
+        })
+        .collect::<Vec<_>>();
+    if !report.main_assignment.fallback_operators.is_empty()
+        || !report.backup_assignment.fallback_operators.is_empty()
+    {
+        expected_warnings.push(FALLBACK_WARNING.to_string());
+    }
+    expected_warnings.extend(auto_work_duration_issues(blueprint, instances, report)?);
+    if report.warnings != expected_warnings {
+        return Err(Error::msg(
+            "assert-invariants auto_quality_annotations failed",
+        ));
+    }
+    if report.complete
+        != report
+            .rooms
+            .iter()
+            .all(|room| room.main.complete && room.backup.complete)
+    {
+        return Err(Error::msg("assert-invariants auto_complete failed"));
+    }
+    Ok(())
+}
+
+/// 显式质量检查以实际两态名单重建完整 ETA，不参与选人。
+pub(super) fn auto_work_duration_issues(
+    blueprint: &BaseBlueprint,
+    instances: &OperatorInstances,
+    report: &AutoRotationReport,
+) -> Result<Vec<String>> {
+    let model = crate::mood::default_mood_model()?;
+    let mut issues = Vec::new();
+    let assignments = [&report.main_assignment, &report.backup_assignment];
+    // 当前唯一外站心情项是深海人数加耗：逐房取人数最多的真实名单，构造可共存混搭。
+    let mut worst_outside = BaseAssignment::default();
+    for room in &blueprint.rooms {
+        if matches!(
+            room.kind,
+            FacilityKind::ControlCenter | FacilityKind::Dormitory
+        ) {
+            continue;
+        }
+        let members = assignments
+            .iter()
+            .map(|assignment| assignment.operators_in(&room.id))
+            .max_by_key(|members| {
+                members
+                    .iter()
+                    .filter(|op| {
+                        instances
+                            .tags_for(&op.name, op.tier())
+                            .iter()
+                            .any(|tag| tag == "cc.g.abyssal")
+                    })
+                    .count()
+            })
+            .unwrap();
+        worst_outside.set_room(room.id.clone(), members.to_vec());
+    }
+    for (index, assignment) in assignments.into_iter().enumerate() {
+        let hours = report.timing.shift_hours[index];
+        // 非中枢成员只依赖本房与当时中枢；检查本态名单在两个实际中枢下的 ETA。
+        for control in assignments {
+            let mut trial = assignment.clone();
+            for room in blueprint
+                .rooms
+                .iter()
+                .filter(|room| room.kind == FacilityKind::ControlCenter)
+            {
+                trial.set_room(room.id.clone(), control.operators_in(&room.id).to_vec());
+            }
+            let eta = crate::mood::shift_eta_with_instances(model, blueprint, &trial, instances);
+            for member in &eta.per_op {
+                if report
+                    .fiammetta
+                    .targets
+                    .iter()
+                    .any(|target| target.target == member.name)
+                {
+                    continue;
+                }
+                if blueprint
+                    .room(&RoomId::from(member.room_id.as_str()))
+                    .is_some_and(|room| room.kind == FacilityKind::ControlCenter)
+                {
+                    continue;
+                }
+                if !crate::mood::fits_work_budget(
+                    model,
+                    model.mood_cap,
+                    member.drain_per_hour,
+                    hours,
+                ) {
+                    issues.push(format!(
+                        "自动轮换心情不足：{} {} 需工作 {hours} 小时，预计可工作 {:?} 小时",
+                        member.room_id, member.name, member.workable_hours,
+                    ));
+                }
+            }
+        }
+        let mut trial = worst_outside.clone();
+        for room in blueprint
+            .rooms
+            .iter()
+            .filter(|room| room.kind == FacilityKind::ControlCenter)
+        {
+            trial.set_room(room.id.clone(), assignment.operators_in(&room.id).to_vec());
+        }
+        let eta = crate::mood::shift_eta_with_instances(model, blueprint, &trial, instances);
+        for member in &eta.per_op {
+            if blueprint
+                .room(&RoomId::from(member.room_id.as_str()))
+                .is_some_and(|room| room.kind == FacilityKind::ControlCenter)
+                && !crate::mood::fits_work_budget(
+                    model,
+                    model.mood_cap,
+                    member.drain_per_hour,
+                    hours,
+                )
+            {
+                issues.push(format!(
+                    "自动轮换混搭中枢心情不足：{} 需工作 {hours} 小时，预计可工作 {:?} 小时",
+                    member.name, member.workable_hours,
+                ));
+            }
+        }
+    }
+    issues.sort();
+    issues.dedup();
+    Ok(issues)
+}
+
+/// 独立从两个最终 Plan 和实际岗位重建显式挂件归属。
+pub(super) fn validate_explicit_supports(
+    blueprint: &BaseBlueprint,
+    assignments: [&BaseAssignment; 2],
+    plans: [&AssignmentPlan; 2],
+) -> Result<()> {
+    let mut claims = std::collections::BTreeMap::new();
+    for (assignment, plan) in assignments.into_iter().zip(plans) {
+        claims = crate::layout::claim_support_rooms(
+            assignment,
+            &plan.anchors,
+            &plan.active_dependencies,
+            &claims,
+        )
+        .ok_or_else(|| Error::msg("assert-invariants auto_explicit_support_ownership failed"))?;
+        for support in claims.keys() {
+            if !blueprint
+                .rooms
+                .iter()
+                .filter(|room| room.kind == FacilityKind::Dormitory)
+                .any(|room| {
+                    assignment
+                        .operators_in(&room.id)
+                        .iter()
+                        .any(|op| op.name == *support)
+                })
+            {
+                return Err(Error::msg("assert-invariants auto_constant_support failed"));
+            }
+        }
+    }
+    Ok(())
+}

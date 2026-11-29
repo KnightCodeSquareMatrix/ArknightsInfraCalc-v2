@@ -333,8 +333,7 @@
       ],
       "entrypoints": [
         "crates/infra-core/src/pool/base.rs::filter_pool",
-        "crates/infra-core/src/search/trade.rs::search_trade_triples",
-        "crates/infra-core/src/bake.rs::bake_and_publish_catalogs"
+        "crates/infra-core/src/search/trade.rs::search_trade_triples"
       ],
       "chain_doc": "docs/调用链/候选搜索与Bake.md",
       "module_docs": [
@@ -350,8 +349,6 @@
         "docs/3-组合库/组合注册表.md"
       ],
       "verification": [
-        "infra-cli bake validate <args>",
-        "infra-cli bake verify <args>",
         "infra-cli plan --assert-invariants"
       ],
       "priority": 85,

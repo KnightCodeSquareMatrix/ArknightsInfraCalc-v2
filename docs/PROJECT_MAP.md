@@ -54,9 +54,7 @@ layout / operbox / runtime data
 
 | 模块 | 职责 |
 |---|---|
-| `bake` | Bake catalog 生成、加载、兼容门禁和 runtime warmup |
 | `box_profile` | 账号练度画像、差距和建议动作投影 |
-| `candidate` | 跨域通用候选来源、设施类型和 metric 载体 |
 | `cross_facility` | 收集并执行 `scope=Global` atom，形成跨设施资源快照 |
 | `eff_ramp` | 时间爬升效率计算 |
 | `efficiency` | 生产域唯一 `Efficiency` 千分整数类型 |
@@ -67,7 +65,7 @@ layout / operbox / runtime data
 | `operbox` | 玩家练度盒 JSON/xlsx 输入与默认 fixture 路径 |
 | `pool` | 各设施候选池和 standalone/full-pool 边界 |
 | `profile` | 供性能画像使用的轻量热路径计数器 |
-| `response_dependency` | 动态 producer 规则、响应依赖与 reverse closure |
+| `response_dependency` | 动态 producer 规则与响应依赖 |
 | `recycle` | 回收站设施容量、技能效率与房间结算参数；选人由 schedule 普通房间 admission 负责 |
 | `roster` | 维护用设施 roster CSV 输入 |
 | `schedule` | timed profiles、ABC、shift bind、班次结算和报告 |
@@ -98,11 +96,10 @@ layout / operbox / runtime data
 | `layout/assign/commit.rs` | assignment 提交和 `used` 同步 |
 | `layout/assign/{control_fill,producer_fill,power_fill,trade_fill,manufacture_fill,team_fill}.rs` | 各设施或队伍的实际填房 owner |
 | `layout/orchestrate/rules.rs` | 声明式 Rule gate/role/relation 编译器 |
-| `layout/orchestrate/select.rs` | 高优先 Rule、legacy registry、late 挂件 Rule 汇合并生成 Plan |
+| `layout/orchestrate/select.rs` | 声明式高优先 Rule、峰值组合与 late 挂件 Rule 汇合并生成 Plan |
 | `layout/orchestrate/plan.rs` | 已解析 `AssignmentPlan`、anchor、bind、dependency 和 reserve |
 | `layout/orchestrate/execute.rs` | 执行已解析 placement；不按 system/rule id 重判 |
 | `layout/resolve.rs` | 蓝图 + assignment -> workforce、全局资源、注入和 resolved rooms |
-| `layout/system.rs` | `base_systems.json` legacy registry 解析与兼容 helper |
 
 ### `trade/` Owner
 
@@ -131,14 +128,13 @@ layout / operbox / runtime data
 | `search trade [--top N]` | 贸易候选搜索 |
 | `trade yield <fixture>` | 单站单位产出探测 |
 | `bench --operbox <path>` | 固定布局的贸易/制造搜索基准 |
-| `bake [all\|trade\|manufacture]` | 生成并发布 Bake catalog；不执行校验 |
 | `debug rerun --bundle <path>` | 重放反馈 debug bundle，并可按房间、干员或班次缩小输出 |
 | `serve` | 启动前端 JSON line 常驻 worker；机器主入口为内联 `plan.compute` |
 | `layout test` | 自定义蓝图的单班搜索或指定 assignment 探测 |
 | `layout team-rotation` | timed rotation 与 MAA 导出，不附带账号画像 |
 | `layout analyze` | 练度 box profile 分析 |
 | `layout eval` | 静态评估指定编制 |
-| `profile layout-full` / `profile analyze-compare` / `profile bake-dependencies` | 性能画像和 Bake 依赖报告 |
+| `profile layout-full` / `profile analyze-compare` | 性能画像与对比报告 |
 
 ### `infra-cli` 源码 Owner
 
@@ -150,9 +146,8 @@ layout / operbox / runtime data
 | `src/commands/serve.rs` | `plan.compute` 内联协议和 legacy 路径适配 |
 | `src/commands/layout.rs` | `layout test` / `team-rotation` / `analyze` / `eval` adapter |
 | `src/commands/advice.rs` | v2 练卡规则和 operbox adapter |
-| `src/commands/bake.rs` | Bake 生成与发布 adapter |
 | `src/commands/debug.rs` | debug bundle 校验、重放和诊断输出 adapter |
-| `src/commands/profile.rs` | layout、analysis 和 Bake dependency profile |
+| `src/commands/profile.rs` | layout 与 analysis 性能画像 |
 | `src/commands/verify.rs` | `expect_rule_id` 回归断言和 fixture 选择 |
 | `src/verify/{cases,fixtures}.rs` | CSV case 加载与硬编码最小房间 fixture |
 | `src/output.rs` | CSV/text/JSON 格式化；不求解或重排候选 |
@@ -170,7 +165,6 @@ layout / operbox / runtime data
 | `skill_table.json` | `buff_id -> SkillDef / EffectAtom[]`；空 atoms 表示委托领域引擎 |
 | `operator_instances.json` | 干员、练度档、设施和 buff 的归属映射 |
 | `orchestration_rules.json` | 当前声明式 Rule/alternative/role/relation catalog |
-| `base_systems.json` | 未迁移体系的 legacy compatibility registry |
 | `producer_rules.json` | 动态 producer 响应依赖声明 |
 | `trade_segments.json` / `trade_shortcuts.json` | L2/L3 链段、core role 和实际组合结算表 |
 | `standalone_roster.json` | 具名 standalone 搜索边界；不替代普通制造 full pool |
@@ -218,7 +212,7 @@ layout / operbox / runtime data
 |---|---|---|
 | EffectAtom/L1 机制 | [EFFECT_ATOM_DESIGN.md](机制/EFFECT_ATOM_DESIGN.md) | `types.rs`、对应 interpreter、skill/instance 数据 |
 | 贸易 L2/L3 | [INTERNAL/TRADE_INTERPRETER.md](INTERNAL/TRADE_INTERPRETER.md)、[INTERNAL/SHORTCUT_MATCHING.md](INTERNAL/SHORTCUT_MATCHING.md) | `trade/{gold_flow,order_mechanic,shortcut,segment}.rs` |
-| 制造 full_pool / standalone 与填房 | [MANUFACTURE_STATUS.md](机制/MANUFACTURE_STATUS.md)、[PERFORMANCE_ENGINEERING.md](质量与维护/PERFORMANCE_ENGINEERING.md) | `layout/assign/manufacture_fill.rs::manu_options` 设置排班 `full_pool=true`；`search/manufacture.rs::search_manufacture_single_recipe` 只在 `false` 应用 standalone；体系 required 路径见 `layout/orchestrate/rules.rs`，Bake gate 见 `bake.rs` |
+| 制造 full_pool / standalone 与填房 | [MANUFACTURE_STATUS.md](机制/MANUFACTURE_STATUS.md)、[PERFORMANCE_ENGINEERING.md](质量与维护/PERFORMANCE_ENGINEERING.md) | `layout/assign/manufacture_fill.rs::manu_options` 设置排班 `full_pool=true`；`search/manufacture.rs::search_manufacture_single_recipe` 只在 `false` 应用 standalone；体系 required 路径见 `layout/orchestrate/rules.rs` |
 | 中枢求值 / 普通补位 | [CONTROL_CENTER_ASSIGNMENT.md](机制/CONTROL_CENTER_ASSIGNMENT.md) | `control/`、`search/control.rs` |
 | 动态 producer admission / 依赖 / 同班 | [CONTROL_CENTER_ASSIGNMENT.md](机制/CONTROL_CENTER_ASSIGNMENT.md)、[SCHEDULE_ROTATION.md](排班/SCHEDULE_ROTATION.md) | `data/producer_rules.json` 声明 admission/target/relation → `response_dependency.rs` 加载并规范化依赖 → `layout/assign/pipeline.rs` / `layout/orchestrate/plan.rs` 产出事实 → `schedule/shift_bind.rs` 消费 |
 | 办公室/会客室静态求值与出口 | [EFFECT_ATOM_DESIGN.md](机制/EFFECT_ATOM_DESIGN.md)、[FRONTEND_CLI.md](接入与前端/FRONTEND_CLI.md) | 当前 `support_facility.rs` → `layout/resolve.rs` → `commands/layout.rs::layout_eval_cmd`；未实现的 `plan.compute` 扩展点是 `schedule/rotation_types.rs::TeamShiftResult` → `commands/serve.rs::RotationShiftSummary` |
@@ -226,7 +220,7 @@ layout / operbox / runtime data
 | timed rotation/MAA | [排班模式](排班/排班模式.md)、[SCHEDULE_ROTATION.md](排班/SCHEDULE_ROTATION.md)、[排班职责地图](模块/排班职责地图.md) | `schedule/team_rotation.rs` 调度；`rotation_types.rs` 公共报告；`rotation_scoring.rs` 菲亚后的普通班次重算；`shift_bind.rs`、`cycle_mood.rs`、`dorm_finalizer.rs` 分别负责绑定、周期心情、宿舍；`export/maa.rs` 只投影 |
 | argv/Worker Plan 汇合 | [INFRA_CLI.md](接入与前端/INFRA_CLI.md) | `commands/{plan,plan_compute,serve}.rs` |
 | 练卡推荐 | [练卡推荐相关](产品与训练/README.md) | `training_advice/`、`commands/advice.rs`；旧 `training_recommendations.json` 仅 diagnose |
-| Bake/性能 | [PERFORMANCE_ENGINEERING.md](质量与维护/PERFORMANCE_ENGINEERING.md) | `bake.rs`、`pool/standalone.rs`、`commands/{bake,profile}.rs` |
+| 性能/独立搜索 | [PERFORMANCE_ENGINEERING.md](质量与维护/PERFORMANCE_ENGINEERING.md) | `pool/standalone.rs`、`commands/profile.rs` |
 | 文档角色/关闭任务 | [文档生命周期](文档生命周期.md) | `docs_inventory.py` 与 generated INDEX/TODO regions |
 
 ## 渐进式读取边界

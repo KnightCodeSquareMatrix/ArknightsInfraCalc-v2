@@ -179,7 +179,7 @@ impl TradePoolEntry {
 }
 
 /// 当前贸易候选投影只改变在基建/贸易名单与贸易标签总数；读取这些字段的 atom
-/// 必须看到尚未提交的当前组合。这个判定同时供实时搜索 fast path 与旧 bake gate 使用。
+/// 必须看到尚未提交的当前组合。这个判定供实时搜索 fast path 使用。
 pub(crate) fn trade_atom_requires_candidate_projection(atom: &EffectAtom) -> bool {
     matches!(
         atom.condition.as_ref(),

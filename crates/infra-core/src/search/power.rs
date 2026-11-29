@@ -178,7 +178,6 @@ pub fn search_power_assignment(
         evaluated,
         evaluated,
         report.assignments.len() as u64,
-        false,
         crate::profile::SearchPhaseDurations {
             evaluate: report.elapsed,
             ..Default::default()

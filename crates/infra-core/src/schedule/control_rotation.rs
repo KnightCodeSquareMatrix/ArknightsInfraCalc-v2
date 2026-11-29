@@ -38,10 +38,7 @@ impl WorkScope {
 enum CandidateOrigin {
     Ordinary,
     PlanRequired,
-    Group {
-        claim_index: usize,
-        slot_index: usize,
-    },
+    Group { requirement_index: usize },
     ShortBranch,
 }
 
@@ -54,8 +51,7 @@ struct Candidate {
 
 #[derive(Debug, Clone)]
 struct ResolvedRequirement {
-    claim_index: usize,
-    slot_index: usize,
+    requirement_index: usize,
     scope: WorkScope,
     requirement: ControlCandidateRequirement,
 }
@@ -167,12 +163,14 @@ impl ControlRotationClosure {
             .flat_map(|bind| bind.operators.iter())
             .collect();
         let actual_peak = peak.operator_names();
-        for ((claim_index, slot_index), requirement) in plan
-            .control_requirement_sources()?
-            .into_iter()
-            .zip(&plan.control_candidate_requirements)
+        for (requirement_index, requirement) in
+            plan.control_candidate_requirements.iter().enumerate()
         {
-            let claim = &plan.registry_claims[claim_index];
+            let source_id = if requirement.system_id.is_empty() {
+                format!("group_{requirement_index}")
+            } else {
+                requirement.system_id.clone()
+            };
             let peak_members: Vec<_> = peak
                 .control_operators()
                 .into_iter()
@@ -180,19 +178,16 @@ impl ControlRotationClosure {
                 .collect();
             if peak_members.len() < usize::from(requirement.min_count) {
                 closure.issues.push(format!(
-                    "control_plan_requirement: peak violates {}/slot {}",
-                    claim.system_id, slot_index
+                    "control_plan_requirement: peak violates {source_id}/requirement {requirement_index}",
                 ));
             }
             // Actual non-control roles own the work scope when available. Pure
             // control groups inherit their preassigned actual peak cohort.
-            let mut owners: HashSet<_> = claim
-                .slots
+            let mut owners: HashSet<_> = requirement
+                .peer_operators
                 .iter()
-                .filter(|slot| slot.facility != FacilityKind::ControlCenter)
-                .flat_map(|slot| &slot.operators)
-                .filter(|op| actual_peak.contains(&op.name))
-                .filter_map(|op| production_teams.get(&op.name).copied())
+                .filter(|name| actual_peak.contains(*name))
+                .filter_map(|name| production_teams.get(name).copied())
                 .collect();
             if owners.is_empty() {
                 owners.extend(
@@ -214,9 +209,7 @@ impl ControlRotationClosure {
                 WorkScope::Team(*owners.iter().next().expect("one owner"))
             } else {
                 closure.issues.push(format!(
-                    "control_requirement_scope_unresolved: {}/slot {} has {} cohorts",
-                    claim.system_id,
-                    slot_index,
+                    "control_requirement_scope_unresolved: {source_id}/requirement {requirement_index} has {} cohorts",
                     owners.len()
                 ));
                 continue;
@@ -250,14 +243,10 @@ impl ControlRotationClosure {
                     continue;
                 }
                 candidate.scope = scope;
-                candidate.origin = CandidateOrigin::Group {
-                    claim_index,
-                    slot_index,
-                };
+                candidate.origin = CandidateOrigin::Group { requirement_index };
             }
             closure.requirements.push(ResolvedRequirement {
-                claim_index,
-                slot_index,
+                requirement_index,
                 scope,
                 requirement: requirement.clone(),
             });
@@ -514,19 +503,19 @@ pub(crate) fn assert_final_control_rotation(
                 Error::msg("assert-invariants control_plan_requirement: missing Plan")
             })?;
         for group in &admission.closure.requirements {
-            let slot = plan
-                .registry_claims
-                .get(group.claim_index)
-                .and_then(|claim| claim.slots.get(group.slot_index))
+            let source = plan
+                .control_candidate_requirements
+                .get(group.requirement_index)
                 .ok_or_else(|| {
-                    Error::msg("assert-invariants control_plan_requirement: missing source slot")
+                    Error::msg(
+                        "assert-invariants control_plan_requirement: missing source requirement",
+                    )
                 })?;
-            let names: Vec<_> = slot.operators.iter().map(|op| op.name.clone()).collect();
-            if names != group.requirement.candidates
-                || slot.required_count != group.requirement.min_count
+            if source.candidates != group.requirement.candidates
+                || source.min_count != group.requirement.min_count
             {
                 return Err(Error::msg(
-                    "assert-invariants control_plan_requirement: changed source slot",
+                    "assert-invariants control_plan_requirement: changed source requirement",
                 ));
             }
         }
@@ -546,15 +535,11 @@ pub(crate) fn assert_final_control_rotation(
                     op.name, entry.progress, progress, entry.buff_ids, actual_buffs, entry.tags, actual_tags
                 )));
             }
-            if let CandidateOrigin::Group {
-                claim_index,
-                slot_index,
-            } = entry_origin(admission, &op.name)
+            if let CandidateOrigin::Group { requirement_index } = entry_origin(admission, &op.name)
             {
                 if plan
-                    .registry_claims
-                    .get(*claim_index)
-                    .and_then(|claim| claim.slots.get(*slot_index))
+                    .control_candidate_requirements
+                    .get(*requirement_index)
                     .is_none()
                 {
                     return Err(Error::msg(

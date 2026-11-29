@@ -205,7 +205,7 @@
       "id": "rosemary_perception",
       "priority": 18,
       "tier": "cross_station",
-      "skip_registry_ids": ["human_fireworks_pure"],
+      "skip_rule_ids": ["human_fireworks_pure"],
       "alternatives": [
         {
           "id": "recruit_refresh",
@@ -362,7 +362,6 @@
       "id": "automation_group",
       "priority": 20,
       "tier": "cross_station",
-      "skip_registry_ids": ["automation_group", "gongsun_greyy2_power_line"],
       "alternatives": [
         {
           "id": "two_power_control_eunectes",
@@ -1260,6 +1259,145 @@
               ]
             }
           ]
+        }
+      ]
+    },
+    {
+      "id": "human_fireworks_pure",
+      "priority": 17,
+      "tier": "cross_station",
+      "peak_only": true,
+      "alternatives": [
+        {
+          "id": "pure_human_fireworks",
+          "roles": [
+            {
+              "id": "control_search",
+              "facility": "control_center",
+              "fill": "search",
+              "required_count": 1,
+              "candidates": [
+                { "name": "重岳", "elite": 0 },
+                { "name": "令", "elite": 2 }
+              ]
+            },
+            {
+              "id": "trade_core",
+              "facility": "trade_post",
+              "one_per_room": true,
+              "candidates": [{ "name": "乌有", "elite": 2 }]
+            },
+            {
+              "id": "office_core",
+              "facility": "office",
+              "one_per_room": true,
+              "candidates": [{ "name": "桑葚", "elite": 2 }]
+            }
+          ],
+          "bind_all": true,
+          "on_shifts": 2,
+          "off_shifts": 1
+        }
+      ]
+    },
+    {
+      "id": "lungmen_manu_pair",
+      "priority": 16,
+      "tier": "cross_station",
+      "peak_only": true,
+      "exclusive_group": "control_global_effect",
+      "alternatives": [
+        {
+          "id": "lungmen_control_pair",
+          "roles": [
+            {
+              "id": "control_cores",
+              "facility": "control_center",
+              "candidates": [
+                { "name": "斩业星熊", "elite": 2 },
+                { "name": "诗怀雅", "elite": 0 }
+              ],
+              "min_count": 2,
+              "max_count": 2,
+              "selection": "all_available",
+              "same_room": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "snhunt_monhun_control",
+      "priority": 15,
+      "tier": "cross_station",
+      "peak_only": true,
+      "deferred": true,
+      "deferred_fallback_rule_id": "lungmen_manu_pair",
+      "exclusive_group": "control_global_effect",
+      "alternatives": [
+        {
+          "id": "monhun_trade_consumer",
+          "roles": [
+            {
+              "id": "control_cores",
+              "facility": "control_center",
+              "candidates": [
+                { "name": "火龙S黑角", "elite": 0 },
+                { "name": "麒麟R夜刀", "elite": 0 }
+              ],
+              "min_count": 2,
+              "max_count": 2,
+              "selection": "all_available",
+              "same_room": true
+            },
+            {
+              "id": "trade_consumer",
+              "facility": "trade_post",
+              "fill": "search",
+              "required_count": 1,
+              "candidates": [
+                { "name": "泰拉大陆调查团", "elite": 0 }
+              ]
+            }
+          ],
+          "bind_all": true
+        }
+      ]
+    },
+    {
+      "id": "snhunt_monhun_control_factory",
+      "priority": 15,
+      "tier": "cross_station",
+      "peak_only": true,
+      "deferred": true,
+      "deferred_fallback_rule_id": "lungmen_manu_pair",
+      "exclusive_group": "control_global_effect",
+      "alternatives": [
+        {
+          "id": "monhun_factory_consumer",
+          "roles": [
+            {
+              "id": "control_cores",
+              "facility": "control_center",
+              "candidates": [
+                { "name": "火龙S黑角", "elite": 0 },
+                { "name": "麒麟R夜刀", "elite": 0 }
+              ],
+              "min_count": 2,
+              "max_count": 2,
+              "selection": "all_available",
+              "same_room": true
+            },
+            {
+              "id": "factory_consumer",
+              "facility": "factory",
+              "one_per_room": true,
+              "candidates": [
+                { "name": "泰拉大陆调查团", "elite": 0, "min_level": 30 }
+              ]
+            }
+          ],
+          "bind_all": true
         }
       ]
     }

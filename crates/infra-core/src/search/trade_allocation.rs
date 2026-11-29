@@ -241,7 +241,7 @@ pub(crate) fn search_trade_allocation(
         memo_key.as_ref().map(|_| cached_result.is_some()),
     );
     if let Some(cached) = cached_result {
-        perf.finish(0, 0, 0, 1, false, Default::default());
+        perf.finish(0, 0, 0, 1, Default::default());
         let result = Ok(cached);
         stage.record_result(&result);
         return result;
@@ -469,7 +469,6 @@ pub(crate) fn search_trade_allocation(
         attempts,
         evaluated,
         u64::from(best.is_some()),
-        false,
         crate::profile::SearchPhaseDurations {
             prepare,
             evaluate,

@@ -2,7 +2,6 @@
 
 use crate::layout::blueprint::{FacilityKind, RoomId};
 use crate::layout::shift::AssignShiftMode;
-use crate::layout::system::{RegistrySystemClaim, SlotFillMode};
 use crate::layout::tier::OperatorTier;
 use crate::trade::input::TradeOrderKind;
 use crate::types::RecipeKind;
@@ -32,7 +31,7 @@ pub enum SlotFill {
     },
 }
 
-/// 已选中的成套体系（来自 `base_systems` 认领）。
+/// 已选中的成套体系。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ActivatedSystem {
     pub system_id: String,
@@ -286,8 +285,46 @@ pub(crate) fn pack_production_components<'a>(
 /// 中枢搜索候选组约束：由 solver 在候选中至少选择 `min_count` 人。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ControlCandidateRequirement {
+    #[serde(skip)]
+    pub system_id: String,
     pub candidates: Vec<String>,
     pub min_count: u8,
+    #[serde(skip)]
+    pub peer_operators: Vec<String>,
+    #[serde(skip)]
+    pub bind_all: bool,
+    #[serde(skip)]
+    pub on_shifts: u8,
+    #[serde(skip)]
+    pub off_shifts: u8,
+}
+
+/// 非固定落位的 Search role 候选锚点，供生产池注入与 tier 标注消费。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SearchRoleAnchor {
+    pub system_id: String,
+    pub tier: OperatorTier,
+    pub facility: FacilityKind,
+    #[serde(skip)]
+    pub room_id: Option<RoomId>,
+    pub candidates: Vec<String>,
+    pub required_count: u8,
+}
+
+/// 依赖生产填充结果再行决策的延迟中枢体系（如怪猎双变体与龙门回退）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeferredControlClaim {
+    pub system_id: String,
+    pub priority: i32,
+    pub tier: OperatorTier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclusive_group: Option<String>,
+    pub bind_all: bool,
+    pub on_shifts: u8,
+    pub off_shifts: u8,
+    pub anchors: Vec<SystemAnchor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search_anchors: Vec<SearchRoleAnchor>,
 }
 
 /// 单班进驻前的编排计划；`execute_plan` 将其落成 `BaseAssignment`。
@@ -301,20 +338,21 @@ pub struct AssignmentPlan {
     pub(crate) support_combinations_enable: bool,
     #[serde(skip)]
     pub(crate) auto_rotation: bool,
+    #[serde(skip)]
+    pub(crate) committed_deferred_claims: Vec<DeferredControlClaim>,
     pub mode: AssignShiftMode,
-    /// 计划阶段已确定的规则 alternatives 与兼容 registry claims 的统一视图。
+    /// 计划阶段已确定的规则 alternatives 统一视图。
     pub activated: Vec<ActivatedSystem>,
-    /// `base_systems.json` 认领明细（`execute_plan` 落位用）。
-    pub registry_claims: Vec<RegistrySystemClaim>,
-    /// Serial candidates whose control commitment depends on production evidence from
-    /// the trade fill. These are intentionally absent from `registry_claims` until the
-    /// facade commits the single result selected from the actual assignment.
+    /// 依赖生产填充证据后再行落位的延迟中枢候选。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) deferred_registry_claims: Vec<RegistrySystemClaim>,
+    pub(crate) deferred_control_claims: Vec<DeferredControlClaim>,
+    /// Search role 候选声明（非固定 anchor），供生产池注入消费。
+    #[serde(skip)]
+    pub(crate) search_anchors: Vec<SearchRoleAnchor>,
     /// 声明式规则编译结果；一条 rule 最多选择一个 finite alternative。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_rules: Vec<SelectedRuleAlternative>,
-    /// 规则编译器与兼容 registry 汇合后的实际 required placements；room 已解析。
+    /// 规则编译器产出的实际 required placements；room 已解析。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anchors: Vec<SystemAnchor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -351,10 +389,11 @@ impl AssignmentPlan {
             trade_placement_domains: Vec::new(),
             support_combinations_enable: false,
             auto_rotation: false,
+            committed_deferred_claims: Vec::new(),
             mode: AssignShiftMode::Peak,
             activated: Vec::new(),
-            registry_claims: Vec::new(),
-            deferred_registry_claims: Vec::new(),
+            deferred_control_claims: Vec::new(),
+            search_anchors: Vec::new(),
             selected_rules: Vec::new(),
             anchors: Vec::new(),
             producers: Vec::new(),
@@ -371,47 +410,6 @@ impl AssignmentPlan {
         }
     }
 
-    /// Recover exact provenance from the retained, ordered registry claims.
-    /// A Search group is never matched by the members chosen in a final shift.
-    pub(crate) fn control_requirement_sources(&self) -> crate::error::Result<Vec<(usize, usize)>> {
-        let sources: Vec<_> = self
-            .registry_claims
-            .iter()
-            .enumerate()
-            .flat_map(|(claim_index, claim)| {
-                claim
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .filter_map(move |(slot_index, slot)| {
-                        (slot.facility == FacilityKind::ControlCenter
-                            && slot.fill == crate::layout::system::SlotFillMode::Search
-                            && slot.required_count > 0)
-                            .then_some((claim_index, slot_index))
-                    })
-            })
-            .collect();
-        if sources.len() != self.control_candidate_requirements.len() {
-            return Err(crate::error::Error::msg(
-                "control_requirement_scope_unresolved: missing registry provenance",
-            ));
-        }
-        for ((claim_index, slot_index), requirement) in
-            sources.iter().zip(&self.control_candidate_requirements)
-        {
-            let slot = &self.registry_claims[*claim_index].slots[*slot_index];
-            let candidates: Vec<_> = slot.operators.iter().map(|op| op.name.clone()).collect();
-            if candidates != requirement.candidates || slot.required_count != requirement.min_count
-            {
-                return Err(crate::error::Error::msg(format!(
-                    "control_requirement_scope_unresolved: changed group in {}/slot {}",
-                    self.registry_claims[*claim_index].system_id, slot_index
-                )));
-            }
-        }
-        Ok(sources)
-    }
-
     /// 把声明式 hard 关系与 winner 的实际 producer/consumer 统一为排班事实。
     pub fn resolve_actual_producer_dependencies(
         &mut self,
@@ -425,7 +423,7 @@ impl AssignmentPlan {
             ScheduleDependencyRelation,
         };
 
-        self.derive_registry_binds_from_actual_assignment(assignment);
+        self.derive_binds_from_actual_assignment(assignment);
         let room_ids_for = |names: &[String]| {
             let mut rooms: Vec<_> = assignment
                 .iter_rooms()
@@ -450,26 +448,10 @@ impl AssignmentPlan {
                 })
                 .map(|selected| selected.rule_id.clone())
                 .or_else(|| {
-                    self.registry_claims
-                        .iter()
-                        .find(|claim| {
-                            let operators: HashSet<_> = claim
-                                .slots
-                                .iter()
-                                .flat_map(|slot| &slot.operators)
-                                .map(|operator| operator.name.as_str())
-                                .collect();
-                            members
-                                .iter()
-                                .all(|member| operators.contains(member.as_str()))
-                        })
-                        .map(|claim| claim.system_id.clone())
-                })
-                .or_else(|| {
                     self.activated
                         .iter()
                         .find(|system| {
-                            let operators: HashSet<_> = system
+                            let mut operators: HashSet<&str> = system
                                 .slots
                                 .iter()
                                 .flat_map(|slot| match slot {
@@ -482,6 +464,21 @@ impl AssignmentPlan {
                                     }
                                 })
                                 .collect();
+                            for anchor in self
+                                .search_anchors
+                                .iter()
+                                .filter(|anchor| anchor.system_id == system.system_id)
+                            {
+                                operators.extend(anchor.candidates.iter().map(String::as_str));
+                            }
+                            for req in self
+                                .control_candidate_requirements
+                                .iter()
+                                .filter(|req| req.system_id == system.system_id)
+                            {
+                                operators.extend(req.candidates.iter().map(String::as_str));
+                                operators.extend(req.peer_operators.iter().map(String::as_str));
+                            }
                             members
                                 .iter()
                                 .all(|member| operators.contains(member.as_str()))
@@ -537,31 +534,31 @@ impl AssignmentPlan {
     }
 
     /// Replace deferred candidates with the one claim selected from the completed
-    /// trade assignment. This runs before registry bind derivation.
-    pub(crate) fn commit_deferred_registry_claim(&mut self, selected: Option<RegistrySystemClaim>) {
-        self.deferred_registry_claims.clear();
+    /// trade assignment. This runs before bind derivation.
+    pub(crate) fn commit_deferred_control_claim(&mut self, selected: Option<DeferredControlClaim>) {
+        self.deferred_control_claims.clear();
         let Some(claim) = selected else {
             return;
         };
         self.activated
             .retain(|system| system.system_id != claim.system_id);
-        self.activated.push(registry_as_activated(&claim));
-        self.registry_claims
+        self.activated.push(deferred_claim_as_activated(&claim));
+        self.anchors
+            .retain(|anchor| anchor.system_id != claim.system_id);
+        self.anchors.extend(claim.anchors.clone());
+        self.search_anchors
+            .retain(|anchor| anchor.system_id != claim.system_id);
+        self.search_anchors.extend(claim.search_anchors.clone());
+        self.committed_deferred_claims
             .retain(|existing| existing.system_id != claim.system_id);
-        self.registry_claims.push(claim);
+        self.committed_deferred_claims.push(claim);
     }
 
-    fn derive_registry_binds_from_actual_assignment(
-        &mut self,
-        assignment: &crate::layout::BaseAssignment,
-    ) {
+    fn derive_binds_from_actual_assignment(&mut self, assignment: &crate::layout::BaseAssignment) {
         let actual = assignment.operator_names();
-        for claim in self.registry_claims.iter().filter(|claim| claim.bind_all) {
-            let mut operators: Vec<_> = claim
-                .slots
-                .iter()
-                .flat_map(|slot| &slot.operators)
-                .map(|operator| operator.name.clone())
+        let mut push_bind = |candidates: Vec<String>, on_shifts: u8, off_shifts: u8| {
+            let mut operators: Vec<_> = candidates
+                .into_iter()
                 .filter(|name| actual.contains(name))
                 .collect();
             operators.sort();
@@ -574,96 +571,105 @@ impl AssignmentPlan {
                             .all(|operator| bind.operators.contains(operator))
                 })
             {
-                continue;
+                return;
             }
             self.shift_binds.push(ShiftBind {
                 operators,
-                on_shifts: claim.on_shifts,
-                off_shifts: claim.off_shifts,
+                on_shifts,
+                off_shifts,
             });
+        };
+
+        let requirements = self.control_candidate_requirements.clone();
+        for requirement in requirements.into_iter().filter(|req| req.bind_all) {
+            let mut members = requirement.candidates;
+            members.extend(requirement.peer_operators);
+            push_bind(members, requirement.on_shifts, requirement.off_shifts);
+        }
+
+        let committed = self.committed_deferred_claims.clone();
+        for claim in committed.into_iter().filter(|claim| claim.bind_all) {
+            let mut members: Vec<_> = claim
+                .anchors
+                .into_iter()
+                .map(|anchor| anchor.operator)
+                .collect();
+            members.extend(
+                claim
+                    .search_anchors
+                    .into_iter()
+                    .flat_map(|anchor| anchor.candidates),
+            );
+            push_bind(members, claim.on_shifts, claim.off_shifts);
         }
     }
 
-    /// 已选 `base_systems` 体系 id（按 priority 降序）。
-    pub fn registry_system_ids(&self) -> Vec<&str> {
-        let mut claims: Vec<_> = self.registry_claims.iter().collect();
-        claims.sort_by_key(|c| std::cmp::Reverse(c.priority));
-        claims.into_iter().map(|c| c.system_id.as_str()).collect()
-    }
-
-    /// 编排认领的贸易站房间（meta 锚点；余站由 `assign_trade_remainder` 填）。
-    pub fn registry_trade_room_ids(&self) -> HashSet<RoomId> {
-        self.registry_claims
+    /// 编排认领的贸易站房间（用于 CLI 摘要展示）。
+    pub fn meta_trade_room_ids(&self) -> HashSet<RoomId> {
+        const MIGRATED_REGISTRY_SYSTEM_IDS: [&str; 2] =
+            ["human_fireworks_pure", "snhunt_monhun_control"];
+        self.anchors
             .iter()
-            .flat_map(|c| &c.slots)
-            .filter(|s| s.facility == FacilityKind::TradePost)
-            .map(|s| s.room_id.clone())
+            .filter(|anchor| {
+                anchor.facility == FacilityKind::TradePost
+                    && MIGRATED_REGISTRY_SYSTEM_IDS.contains(&anchor.system_id.as_str())
+            })
+            .filter_map(|anchor| anchor.room_id.clone())
+            .chain(
+                self.search_anchors
+                    .iter()
+                    .filter(|anchor| {
+                        anchor.facility == FacilityKind::TradePost
+                            && MIGRATED_REGISTRY_SYSTEM_IDS.contains(&anchor.system_id.as_str())
+                    })
+                    .filter_map(|anchor| anchor.room_id.clone()),
+            )
             .collect()
     }
 
-    /// 编排认领的全部干员名（registry fixed/pick 落位结果）。
-    pub fn registry_operator_names(&self) -> HashSet<String> {
-        self.registry_claims
-            .iter()
-            .flat_map(|c| &c.slots)
-            .flat_map(|s| s.operators.iter().map(|o| o.name.clone()))
-            .collect()
-    }
-
-    /// peak 切半后，registry 贸易 meta 房间与干员应落在 α 或 β（不在 γ 替补池）。
-    pub fn verify_registry_trade_in_alpha_beta(
+    /// peak 切半后，固定贸易锚点应落在 α 或 β（不在 γ 替补池）。
+    pub fn verify_trade_anchors_in_alpha_beta(
         &self,
         alpha: &crate::layout::BaseAssignment,
         beta: &crate::layout::BaseAssignment,
     ) -> Result<(), String> {
-        for claim in &self.registry_claims {
-            for slot in &claim.slots {
-                if slot.facility != FacilityKind::TradePost {
-                    continue;
-                }
-                if slot.fill == SlotFillMode::Search {
-                    // Search slots declare eligible cross-station members, not required anchors.
-                    // Only operators selected into peak are expected to appear in an alpha/beta
-                    // slice; absence is valid and must not fail rotation verification.
-                    continue;
-                }
-                let room = &slot.room_id;
-                let alpha_ops = alpha.operators_in(room);
-                let beta_ops = beta.operators_in(room);
-                if alpha_ops.is_empty() && beta_ops.is_empty() {
-                    return Err(format!(
-                        "registry trade {} @ {} missing from α/β",
-                        claim.system_id, room.0
-                    ));
-                }
-                for op in &slot.operators {
-                    let in_ab = alpha_ops.iter().any(|a| a.name == op.name)
-                        || beta_ops.iter().any(|a| a.name == op.name);
-                    if !in_ab {
-                        return Err(format!(
-                            "registry operator {} @ {} not in α/β slice",
-                            op.name, room.0
-                        ));
-                    }
-                }
+        for anchor in &self.anchors {
+            if anchor.facility != FacilityKind::TradePost || anchor.optional_trade_role.is_some() {
+                continue;
+            }
+            let Some(room) = &anchor.room_id else {
+                continue;
+            };
+            let alpha_ops = alpha.operators_in(room);
+            let beta_ops = beta.operators_in(room);
+            if alpha_ops.is_empty() && beta_ops.is_empty() {
+                return Err(format!(
+                    "trade anchor {} @ {} missing from α/β",
+                    anchor.system_id, room.0
+                ));
+            }
+            let in_ab = alpha_ops.iter().any(|a| a.name == anchor.operator)
+                || beta_ops.iter().any(|a| a.name == anchor.operator);
+            if !in_ab {
+                return Err(format!(
+                    "trade anchor operator {} @ {} not in α/β slice",
+                    anchor.operator, room.0
+                ));
             }
         }
         Ok(())
     }
 }
 
-pub fn registry_as_activated(claim: &RegistrySystemClaim) -> ActivatedSystem {
+pub fn deferred_claim_as_activated(claim: &DeferredControlClaim) -> ActivatedSystem {
     let slots = claim
-        .slots
+        .anchors
         .iter()
-        .filter(|slot| slot.fill != SlotFillMode::Search)
-        .flat_map(|slot| {
-            slot.operators.iter().map(|op| SlotFill::Fixed {
-                operator: op.name.clone(),
-                elite: op.elite,
-                facility: slot.facility,
-                room_id: Some(slot.room_id.clone()),
-            })
+        .map(|anchor| SlotFill::Fixed {
+            operator: anchor.operator.clone(),
+            elite: anchor.elite,
+            facility: anchor.facility,
+            room_id: anchor.room_id.clone(),
         })
         .collect();
     ActivatedSystem {

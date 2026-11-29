@@ -10,45 +10,6 @@ use super::layout::TradeLayout;
 use crate::skill_table::SkillTable;
 use crate::trade::interpreter::TradeEvaluationContext;
 
-use crate::response_dependency::{DomainDependencyInputDecl, DomainInputSource};
-
-const DEPENDENCY_INPUTS: &[DomainDependencyInputDecl] = &[
-    DomainDependencyInputDecl {
-        name: "real_gold_lines",
-        source: DomainInputSource::Blueprint,
-        external_signature: true,
-        note: "physical gold factory count",
-    },
-    DomainDependencyInputDecl {
-        name: "virtual_gold_lines",
-        source: DomainInputSource::GlobalResource,
-        external_signature: true,
-        note: "initial global virtual gold lines before room-local transitions",
-    },
-    DomainDependencyInputDecl {
-        name: "durin_virtual_lines",
-        source: DomainInputSource::LayoutStatistic,
-        external_signature: true,
-        note: "Durin operators in base, capped at four",
-    },
-    DomainDependencyInputDecl {
-        name: "ordered_gold_flow_roles",
-        source: DomainInputSource::CandidateRow,
-        external_signature: false,
-        note: "ordered L2 buff roles carried by the room candidate",
-    },
-    DomainDependencyInputDecl {
-        name: "active_order_kind",
-        source: DomainInputSource::RoomContext,
-        external_signature: false,
-        note: "gold-flow executes only for gold orders",
-    },
-];
-
-pub fn dependency_inputs() -> &'static [DomainDependencyInputDecl] {
-    DEPENDENCY_INPUTS
-}
-
 /// 候选准入消费本域委托技能的外部虚拟线读取事实，不重新实现赤金公式。
 pub(crate) fn reads_virtual_lines(buff_ids: &[String]) -> bool {
     buff_ids.iter().any(|buff| {

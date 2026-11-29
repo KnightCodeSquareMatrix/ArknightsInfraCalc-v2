@@ -188,35 +188,6 @@ def _top_level_match_positions(
     ], None
 
 
-def parse_bake_actions(text: str) -> tuple[set[str], str | None]:
-    marker = "match args[i].as_str()"
-    match_body, block_error = _extract_rust_match_body(text, marker)
-    if block_error:
-        return set(), block_error
-    fallback, fallback_error = _top_level_arm_position(match_body, "other")
-    if fallback_error or fallback is None:
-        return set(), fallback_error
-    match_body = match_body[:fallback]
-    labels: set[str] = set()
-    arm_re = re.compile(r'^\s*((?:"[^"]+"\s*\|\s*)*"[^"]+")\s*=>', re.MULTILINE)
-    arm_positions, arm_error = _top_level_match_positions(match_body, arm_re)
-    if arm_error:
-        return set(), arm_error
-    comment_free, comment_error = _mask_rust_noncode(match_body, keep_strings=True)
-    if comment_error:
-        return set(), comment_error
-    for position in arm_positions:
-        arm = arm_re.match(comment_free, position)
-        if arm:
-            labels.update(re.findall(r'"([^"]+)"', arm.group(1)))
-    if not labels.intersection({"--help", "-h"}):
-        return set(), "bake action match has no help arm"
-    actions = {label for label in labels if not label.startswith("-")}
-    if not actions:
-        return set(), "bake action match has no actions"
-    return actions, None
-
-
 def parse_profile_actions(text: str) -> tuple[set[str], str | None]:
     marker = "match args.first().map(String::as_str)"
     match_body, block_error = _extract_rust_match_body(text, marker)
@@ -442,15 +413,13 @@ def check_cli_help_map(repo: Path) -> list[str]:
 def check_project_map_owner_contract(repo: Path) -> list[str]:
     errors: list[str] = []
     lib_path = repo / "crates/infra-core/src/lib.rs"
-    bake_path = repo / "crates/infra-cli/src/commands/bake.rs"
     profile_path = repo / "crates/infra-cli/src/commands/profile.rs"
     map_path = repo / doc_layout.PROJECT_MAP
-    for path in (lib_path, bake_path, profile_path, map_path):
+    for path in (lib_path, profile_path, map_path):
         if not path.is_file():
             return [f"project-map owner input is missing: {path}"]
 
     lib_text = lib_path.read_text(encoding="utf-8")
-    bake_text = bake_path.read_text(encoding="utf-8")
     profile_text = profile_path.read_text(encoding="utf-8")
     map_text = map_path.read_text(encoding="utf-8")
     source_modules = set(re.findall(r"^pub mod ([a-z_]+);", lib_text, re.MULTILINE))
@@ -488,27 +457,6 @@ def check_project_map_owner_contract(repo: Path) -> list[str]:
             if len(words) == 2 and words[0] == command:
                 actions.update(re.findall(r"[a-z][a-z-]*", words[1]))
         return actions
-
-    source_bake_actions, bake_parse_error = parse_bake_actions(bake_text)
-    if bake_parse_error:
-        errors.append(bake_parse_error)
-    else:
-        usage_bake_actions: set[str] = set()
-        for value in re.findall(r"infra-cli bake (\[[^\]]+\]|[a-z][a-z-]*)", bake_text):
-            usage_bake_actions.update(re.findall(r"[a-z][a-z-]*", value))
-        if source_bake_actions != usage_bake_actions:
-            errors.append(
-                "bake source/help mismatch: "
-                f"source_only={sorted(source_bake_actions - usage_bake_actions)} "
-                f"help_only={sorted(usage_bake_actions - source_bake_actions)}"
-            )
-        doc_bake_actions = documented_actions("bake")
-        if source_bake_actions != doc_bake_actions:
-            errors.append(
-                "bake CLI map mismatch: "
-                f"source_only={sorted(source_bake_actions - doc_bake_actions)} "
-                f"docs_only={sorted(doc_bake_actions - source_bake_actions)}"
-            )
 
     source_profile_actions, profile_parse_error = parse_profile_actions(profile_text)
     if profile_parse_error:

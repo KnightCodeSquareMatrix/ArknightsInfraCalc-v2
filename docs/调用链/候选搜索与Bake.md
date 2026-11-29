@@ -4,9 +4,9 @@
 > 生命周期状态：current
 > 当前真源：docs/模块/候选搜索与Bake.md
 > 摘要：从输入池、Plan 门禁和域搜索追踪到 comparator、Bake 命中或 live fallback
-> 代码范围：crates/infra-core/src/{pool,search,bake.rs,candidate.rs}; crates/infra-cli/src/commands/{bake,profile}.rs
+> 代码范围：crates/infra-core/src/{pool,search}; crates/infra-cli/src/commands/profile.rs
 > 机制依赖：docs/机制/知识库引用.md；vault:docs/1-基础设定/设施与进驻/基建总览.md；vault:docs/3-组合库/组合注册表.md
-> 代码锚点：crates/infra-core/src/pool/base.rs::{build_roster_pool,filter_pool}; crates/infra-core/src/search/trade.rs::search_trade_triples; crates/infra-core/src/search/manufacture.rs::search_manufacture_triples; crates/infra-core/src/bake.rs::{bake_catalogs,load_baked_catalog,try_baked_trade_search}
+> 代码锚点：crates/infra-core/src/pool/base.rs::{build_roster_pool,filter_pool}; crates/infra-core/src/search/trade.rs::search_trade_triples; crates/infra-core/src/search/manufacture.rs::search_manufacture_triples
 > 关联链路：docs/模块/候选搜索与Bake.md; docs/模块/中枢与跨设施状态.md; docs/调用链/跨设施状态刷新.md
 > 核验基线：真实 CLI 结果对比、domain search report、plan --assert-invariants
 

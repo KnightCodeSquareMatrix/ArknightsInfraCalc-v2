@@ -18,7 +18,6 @@ CATALOGS = {
     "operator_instances.json": ("instances", dict),
     "skill_table.json": ("skills", list),
     "orchestration_rules.json": ("rules", list),
-    "base_systems.json": ("systems", list),
     "producer_rules.json": ("rules", list),
     "trade_shortcuts.json": ("entries", list),
     "trade_segments.json": ("segments", list),
@@ -87,7 +86,7 @@ def exact_references(value: Any, target: str, path: str = "") -> list[str]:
 
 def query(records: list[dict[str, Any]], kind: str, target: str) -> tuple[list[dict[str, Any]], list[str]]:
     targets = {"buff": "skill_table.json", "rule": "orchestration_rules.json",
-               "system": "base_systems.json", "shortcut": "trade_shortcuts.json"}
+               "system": "orchestration_rules.json", "shortcut": "trade_shortcuts.json"}
     selected, buffs = [], set()
     for record in records:
         value = record["record"]

@@ -215,7 +215,7 @@
 
 **判别**：候选未入池、排序/剪枝或 Bake catalog 异常时选择；若已选组合结算错误转到对应 SOLVER。
 
-**入口**：`crates/infra-core/src/pool/base.rs::filter_pool`；`crates/infra-core/src/search/trade.rs::search_trade_triples`；`crates/infra-core/src/bake.rs::bake_and_publish_catalogs`
+**入口**：`crates/infra-core/src/pool/base.rs::filter_pool`；`crates/infra-core/src/search/trade.rs::search_trade_triples`
 
 **完整调用链**：[docs/调用链/候选搜索与Bake.md](../调用链/候选搜索与Bake.md)
 
@@ -225,7 +225,7 @@
 
 **知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/1-基础设定/设施与进驻/基建总览.md`；`docs/3-组合库/组合注册表.md`
 
-**验证**：`infra-cli bake validate <args>`；`infra-cli bake verify <args>`；`infra-cli plan --assert-invariants`
+**验证**：`infra-cli plan --assert-invariants`
 
 ## `MOOD.SUPPORT`：心情与辅助设施
 

@@ -1,0 +1,593 @@
+use std::collections::HashSet;
+
+use crate::error::{Error, Result};
+use crate::instances::OperatorInstances;
+use crate::layout::{AssignBaseOptions, BaseBlueprint, FacilityKind, TradeRolePreference};
+use crate::mood::default_mood_model;
+use crate::operbox::OperBox;
+use crate::pool::build_trade_pool;
+use crate::skill_table::SkillTable;
+use crate::trade::legality::witch_core_station_ok;
+use crate::trade::shortcut::match_witch_group_shortcut;
+
+use super::super::fiammetta_events;
+use super::super::rotation_types::{TeamRotationReport, TeamShiftResult, TimedRotationProfile};
+use super::*;
+
+/// N/A/B 三候选各自独立完整求解后的唯一策略价值。
+///
+/// 三项产物先按完整轮换周期归一为 daily.production，再按用户裁决的策略权重
+/// 统一为可比较的值。该值只用于菲亚候选比较，不改变报告中的原始产物字段。
+pub(super) fn fiammetta_candidate_value(report: &TeamRotationReport) -> f64 {
+    let production = &report.daily.production;
+    production.lmd + production.pure_gold + production.battle_records * 1.25
+}
+
+/// A 分支 trade_core 偏好的 alternative id。按 D4 降级：单金单贸易站 153 布局优先
+/// 可露希尔；其余布局优先但书；以候选干员实际拥有情况为准（但书任意练度或
+/// 可露希尔精二）。返回 None 表示无合法单核心目标。
+pub(super) fn fiammetta_a_core_preference(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+) -> Option<(&'static str, &'static str)> {
+    let single_gold_trade = blueprint.count_facility(FacilityKind::TradePost) == 1
+        && blueprint.trade_station_scenario().gold_order_stations == 1;
+    let closure_ready = operbox.elite_of("可露希尔").is_some_and(|elite| elite >= 2);
+    let docus_ready = operbox.owns("但书");
+    if single_gold_trade {
+        if closure_ready {
+            return Some(("trade_core", "single_trade_closure"));
+        }
+        if docus_ready {
+            return Some(("trade_core", "single_trade_docus_fallback"));
+        }
+        return None;
+    }
+    if docus_ready {
+        return Some(("trade_core", "multi_trade_docus"));
+    }
+    if closure_ready {
+        return Some(("trade_core", "multi_trade_closure_fallback"));
+    }
+    None
+}
+
+/// B 分支资格（D5）：存在三级金单贸易站，且 `match_witch_group_shortcut` 能判定
+/// 合法完整龙巫组（巫恋 + 龙舌兰 + 合法裁缝 β/α/白板）。合法组合判定完全复用
+/// 既有 shortcut，不手搓第二套条件；条件不足直接放弃 B，不降级单人。
+pub(super) fn fiammetta_b_eligible(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+) -> Result<bool> {
+    if !operbox.owns("巫恋") || !operbox.owns("龙舌兰") {
+        return Ok(false);
+    }
+    let trade_pool = build_trade_pool(&operbox.trade_roster(instances), instances, table)?;
+    let Some(witch) = trade_pool.entry("巫恋") else {
+        return Ok(false);
+    };
+    let Some(tequila) = trade_pool.entry("龙舌兰") else {
+        return Ok(false);
+    };
+    let witch_op = witch.to_trade_operator();
+    let tequila_op = tequila.to_trade_operator();
+    let room_exists = blueprint
+        .rooms
+        .iter()
+        .any(|room| room.kind == FacilityKind::TradePost && witch_core_station_ok(room));
+    if !room_exists {
+        return Ok(false);
+    }
+    let has_tailor = trade_pool.entries.iter().any(|entry| {
+        entry.name != "巫恋"
+            && entry.name != "龙舌兰"
+            && match_witch_group_shortcut(
+                &[
+                    witch_op.clone(),
+                    tequila_op.clone(),
+                    entry.to_trade_operator(),
+                ],
+                table,
+                3,
+            )
+            .is_some()
+    });
+    Ok(has_tailor)
+}
+
+/// A 分支资格（D5）：存在金单贸易站，且但书任意练度或可露希尔精二至少其一。
+pub(super) fn fiammetta_a_eligible(blueprint: &BaseBlueprint, operbox: &OperBox) -> bool {
+    if blueprint.trade_station_scenario().gold_order_stations == 0 {
+        return false;
+    }
+    operbox.owns("但书") || operbox.elite_of("可露希尔").is_some_and(|elite| elite >= 2)
+}
+
+pub(super) fn validate_relaxed_action_dependencies(
+    blueprint: &BaseBlueprint,
+    report: &TeamRotationReport,
+    relaxed: &[&str],
+) -> Result<()> {
+    for target in relaxed {
+        let owners = report
+            .teams
+            .iter()
+            .filter(|team| team.operators.iter().any(|name| name == target))
+            .count();
+        let works = report
+            .shifts
+            .iter()
+            .filter(|shift| {
+                shift
+                    .assignment
+                    .work_position_operator_names(blueprint)
+                    .contains(*target)
+            })
+            .count();
+        if owners > 1 || works == report.shifts.len() {
+            if !report.shifts.iter().any(|shift| {
+                shift
+                    .fiammetta
+                    .as_ref()
+                    .is_some_and(|action| action.target == *target)
+            }) {
+                return Err(Error::FiammettaCandidateUnavailable(format!(
+                    "relaxed target {target} has no accepted action"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn reject_fiammetta_candidate(error: Error) -> Result<()> {
+    match error {
+        Error::FiammettaCandidateUnavailable(_) => Ok(()),
+        error => Err(error),
+    }
+}
+
+/// ABC 三班菲亚固定策略分支适配层。
+///
+/// N/A/B 各自完整求解并通过最终化后才比较；合法 N 在平局时优先。
+/// 无合法 N 时继续独立 A/B，但未知错误不能被当作候选不可行吞掉。
+/// `gamma_relaxed` 放行续命目标，A 的 `system_preferences` 偏好贸易核心。
+pub fn schedule_abc_rotation_candidates(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+    profile: TimedRotationProfile,
+) -> Result<TeamRotationReport> {
+    let shift_hours = match profile {
+        TimedRotationProfile::Abc12_6_6 => [12.0, 6.0, 6.0],
+        TimedRotationProfile::Abc12_12_12 => [12.0, 12.0, 12.0],
+        _ => {
+            return Err(Error::msg(
+                "schedule_abc_rotation_candidates only supports ABC profiles",
+            ))
+        }
+    };
+    schedule_abc_rotation_candidates_with_timing(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        options,
+        shift_hours,
+        profile,
+        None,
+    )
+}
+
+pub(super) fn schedule_abc_rotation_candidates_with_timing(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+    shift_hours: [f64; 3],
+    profile: TimedRotationProfile,
+    input_order_offset: Option<usize>,
+) -> Result<TeamRotationReport> {
+    let _memo_scope = crate::search::ensure_search_memo_scope();
+    let a_eligible = fiammetta_a_eligible(blueprint, operbox);
+    let b_eligible = fiammetta_b_eligible(blueprint, operbox, instances, table)?;
+    let finish_candidate = |mut report: RotationDraft, fiammetta_enable: bool| {
+        if let Some(offset) = input_order_offset {
+            restore_input_shift_order(&mut report, offset)?;
+        }
+        complete_timed_rotation(
+            blueprint,
+            operbox,
+            instances,
+            table,
+            options.mood,
+            fiammetta_enable,
+            report,
+        )
+    };
+    if !options.fiammetta_enable || !operbox.owns(FIAMMETTA_NAME) || (!a_eligible && !b_eligible) {
+        let mut baseline_options = options.clone();
+        baseline_options.fiammetta_enable = false;
+        let report = schedule_abc_rotation(
+            blueprint,
+            operbox,
+            instances,
+            table,
+            &baseline_options,
+            shift_hours,
+            false,
+            AbyssalShortShiftPolicy::default_for(profile),
+            profile,
+            &[],
+            &[],
+            true,
+            input_order_offset,
+        )
+        .and_then(|report| finish_candidate(report, false))?;
+        write_candidate_report(options.fiammetta_candidates_out.as_deref(), "N", &report);
+        return Ok(report);
+    }
+
+    let mut baseline_options = options.clone();
+    baseline_options.fiammetta_enable = false;
+    let baseline_result = schedule_abc_rotation(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        &baseline_options,
+        shift_hours,
+        false,
+        AbyssalShortShiftPolicy::default_for(profile),
+        profile,
+        &[],
+        &[],
+        true,
+        input_order_offset,
+    )
+    .and_then(|report| finish_candidate(report, false));
+    let (mut winner, baseline_error) = match baseline_result {
+        Ok(baseline) => {
+            write_candidate_report(options.fiammetta_candidates_out.as_deref(), "N", &baseline);
+            let value = fiammetta_candidate_value(&baseline);
+            eprintln!(
+                "[fiammetta-candidate] N {} trade={} manufacture={} production={:?} value={value:.3} targets=[]",
+                profile.cli_name(),
+                baseline.daily.trade,
+                baseline.daily.manufacture,
+                baseline.daily.production,
+            );
+            (Some(baseline), None)
+        }
+        Err(error) => return Err(error),
+    };
+    let baseline_for_tie = winner.clone();
+    let mut winner_value = winner
+        .as_ref()
+        .map_or(f64::NEG_INFINITY, fiammetta_candidate_value);
+    let mut winner_value_tied = false;
+    let mut winner_targets = Vec::<String>::new();
+
+    if a_eligible {
+        let mut a_options = options.clone();
+        if let Some((system, alternative)) = fiammetta_a_core_preference(blueprint, operbox) {
+            a_options
+                .system_preferences
+                .insert(system.to_string(), alternative.to_string());
+        }
+        let relaxed: Vec<&str> = if operbox.owns("但书") {
+            vec!["但书", "可露希尔"]
+        } else {
+            vec!["可露希尔"]
+        };
+        let a_targets: Vec<&str> = if operbox.owns("但书") {
+            vec!["但书", "可露希尔"]
+        } else {
+            vec!["可露希尔"]
+        };
+        match schedule_abc_rotation(
+            blueprint,
+            operbox,
+            instances,
+            table,
+            &a_options,
+            shift_hours,
+            false,
+            AbyssalShortShiftPolicy::default_for(profile),
+            profile,
+            &relaxed,
+            &[],
+            true,
+            input_order_offset,
+        )
+        .and_then(|mut candidate| {
+            attach_fiammetta_target_actions(
+                blueprint,
+                operbox,
+                instances,
+                profile,
+                &a_targets,
+                &mut candidate.shifts,
+            )
+            .and_then(|_| {
+                if let Some(offset) = input_order_offset {
+                    restore_input_shift_order(&mut candidate, offset)?;
+                }
+                prepare_rotation_state(blueprint, operbox, instances, table, &mut candidate, true)?;
+                validate_relaxed_action_dependencies(blueprint, &candidate, &a_targets)?;
+                finalize_timed_rotation(
+                    blueprint,
+                    operbox,
+                    instances,
+                    table,
+                    options.mood,
+                    true,
+                    candidate,
+                )
+            })
+        }) {
+            Ok(candidate) => {
+                write_candidate_report(
+                    options.fiammetta_candidates_out.as_deref(),
+                    "A",
+                    &candidate,
+                );
+                let value = fiammetta_candidate_value(&candidate);
+                let targets = candidate_target_names(&candidate);
+                eprintln!(
+                    "[fiammetta-candidate] A {} trade={} manufacture={} production={:?} value={value:.3} targets={targets:?}",
+                    profile.cli_name(),
+                    candidate.daily.trade,
+                    candidate.daily.manufacture,
+                    candidate.daily.production,
+                );
+                if value > winner_value + 1e-9 {
+                    winner = Some(candidate);
+                    winner_value = value;
+                    winner_value_tied = false;
+                    winner_targets = targets;
+                } else if (value - winner_value).abs() <= 1e-9 {
+                    winner_value_tied = true;
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "[fiammetta-candidate] A {} rejected reason={error}",
+                    profile.cli_name()
+                );
+                reject_fiammetta_candidate(error)?;
+            }
+        }
+    }
+
+    if b_eligible {
+        let mut b_options = options.clone();
+        b_options.trade_role_preference = Some(TradeRolePreference::Witch);
+        let relaxed: Vec<&str> = vec!["巫恋", "龙舌兰"];
+        match schedule_abc_rotation(
+            blueprint,
+            operbox,
+            instances,
+            table,
+            &b_options,
+            shift_hours,
+            false,
+            AbyssalShortShiftPolicy::default_for(profile),
+            profile,
+            &relaxed,
+            &["trade_core"],
+            true,
+            input_order_offset,
+        )
+        .and_then(|mut candidate| {
+            attach_fiammetta_target_actions(
+                blueprint,
+                operbox,
+                instances,
+                profile,
+                &relaxed,
+                &mut candidate.shifts,
+            )
+            .and_then(|_| {
+                if let Some(offset) = input_order_offset {
+                    restore_input_shift_order(&mut candidate, offset)?;
+                }
+                prepare_rotation_state(blueprint, operbox, instances, table, &mut candidate, true)?;
+                validate_relaxed_action_dependencies(blueprint, &candidate, &relaxed)?;
+                finalize_timed_rotation(
+                    blueprint,
+                    operbox,
+                    instances,
+                    table,
+                    options.mood,
+                    true,
+                    candidate,
+                )
+            })
+        }) {
+            Ok(candidate) => {
+                write_candidate_report(
+                    options.fiammetta_candidates_out.as_deref(),
+                    "B",
+                    &candidate,
+                );
+                let value = fiammetta_candidate_value(&candidate);
+                let targets = candidate_target_names(&candidate);
+                eprintln!(
+                    "[fiammetta-candidate] B {} trade={} manufacture={} production={:?} value={value:.3} targets={targets:?}",
+                    profile.cli_name(),
+                    candidate.daily.trade,
+                    candidate.daily.manufacture,
+                    candidate.daily.production,
+                );
+                if value > winner_value + 1e-9 {
+                    winner = Some(candidate);
+                    winner_value = value;
+                    winner_value_tied = false;
+                    winner_targets = targets;
+                } else if (value - winner_value).abs() <= 1e-9 {
+                    winner_value_tied = true;
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "[fiammetta-candidate] B {} rejected reason={error}",
+                    profile.cli_name()
+                );
+                reject_fiammetta_candidate(error)?;
+            }
+        }
+    }
+
+    if let Some(baseline) = baseline_for_tie {
+        if winner_value_tied && (winner_value - fiammetta_candidate_value(&baseline)).abs() <= 1e-9
+        {
+            winner = Some(baseline);
+            winner_targets.clear();
+        }
+    }
+    let winner = winner.ok_or_else(|| {
+        baseline_error.unwrap_or_else(|| Error::msg("no legal baseline or Fiammetta candidate"))
+    })?;
+    let value = fiammetta_candidate_value(&winner);
+    eprintln!(
+        "[fiammetta-candidate] winner {} trade={} manufacture={} production={:?} value={value:.3} targets={winner_targets:?}",
+        winner.profile.cli_name(),
+        winner.daily.trade,
+        winner.daily.manufacture,
+        winner.daily.production,
+    );
+    Ok(winner)
+}
+
+pub(super) fn candidate_target_names(report: &TeamRotationReport) -> Vec<String> {
+    report
+        .shifts
+        .iter()
+        .filter_map(|shift| shift.fiammetta.as_ref())
+        .map(|action| action.target.clone())
+        .collect()
+}
+
+/// 把最终化后的候选排班报告写入指定目录（N.json / A.json / B.json）。
+/// 仅用于调试与对比；目录不存在时创建，写入失败不阻断主流程。
+pub(super) fn write_candidate_report(
+    directory: Option<&std::path::Path>,
+    name: &str,
+    report: &TeamRotationReport,
+) {
+    let Some(directory) = directory else {
+        return;
+    };
+    let Ok(()) = std::fs::create_dir_all(directory) else {
+        return;
+    };
+    let value = fiammetta_candidate_value(report);
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "candidate": name,
+        "value_policy": {
+            "lmd": 1.0,
+            "pure_gold": 1.0,
+            "battle_records": 1.25
+        },
+        "value": value,
+        "daily_production": report.daily.production,
+        "report": report
+    });
+    let Ok(json) = serde_json::to_string_pretty(&payload) else {
+        return;
+    };
+    let _ = std::fs::write(directory.join(format!("{name}.json")), json);
+}
+
+/// 对固定目标各写一次菲亚换心情动作，不改 assignment、不 refill。
+/// 用 `fiammetta_ready_events` 校验（菲亚按自律速率攒满 + 目标当班在岗才 ready），ready 即每班
+/// 在岗保证由 L1 shortcut 自然选中 + `validate_fiammetta_continuous_targets` 兜底。
+pub(super) fn attach_fiammetta_target_actions(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    profile: TimedRotationProfile,
+    targets: &[&str],
+    shifts: &mut [TeamShiftResult],
+) -> Result<()> {
+    if !operbox.owns(FIAMMETTA_NAME) {
+        return Err(Error::msg(
+            "fiammetta target actions require owned Fiammetta",
+        ));
+    }
+    let slots = fiammetta_action_slots_for_shifts(profile, shifts);
+    if slots.is_empty() || targets.is_empty() {
+        return Ok(());
+    }
+    let mood_model = default_mood_model()?;
+    let action_budget = slots.len();
+    let action_indices = if matches!(
+        profile,
+        TimedRotationProfile::GenericMainBackup | TimedRotationProfile::GenericAbc
+    ) {
+        slots
+    } else {
+        (0..shifts.len()).collect()
+    };
+    let mut used_slots = 0usize;
+    let mut consumed_shifts = HashSet::new();
+    for target in targets {
+        if used_slots >= action_budget {
+            break;
+        }
+        let Some(slot) = action_indices.iter().copied().find(|slot| {
+            !consumed_shifts.contains(slot)
+                && shifts[*slot].assignment.iter_rooms().any(|room| {
+                    blueprint.room(&room.room_id).is_some_and(|spec| {
+                        matches!(spec.kind, FacilityKind::TradePost | FacilityKind::Factory)
+                    }) && room
+                        .operators
+                        .iter()
+                        .any(|operator| operator.name == *target)
+                })
+        }) else {
+            continue;
+        };
+        let Some(room_id) = shifts[slot].assignment.iter_rooms().find_map(|room| {
+            blueprint
+                .room(&room.room_id)
+                .filter(|spec| matches!(spec.kind, FacilityKind::TradePost | FacilityKind::Factory))
+                .and_then(|_| {
+                    room.operators
+                        .iter()
+                        .any(|operator| operator.name == *target)
+                        .then(|| room.room_id.clone())
+                })
+        }) else {
+            continue;
+        };
+        if !fiammetta_events::try_accept_action(
+            shifts,
+            slot,
+            target,
+            &room_id,
+            &mood_model,
+            blueprint,
+            instances,
+        ) {
+            continue;
+        }
+        consumed_shifts.insert(slot);
+        used_slots += 1;
+    }
+    if used_slots == 0 {
+        return Err(Error::FiammettaCandidateUnavailable(
+            "no ready fiammetta target action".into(),
+        ));
+    }
+    validate_fiammetta_continuous_targets(blueprint, profile, shifts)
+        .map_err(|error| Error::FiammettaCandidateUnavailable(error.to_string()))?;
+    Ok(())
+}
