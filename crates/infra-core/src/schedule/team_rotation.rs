@@ -8585,34 +8585,21 @@ fn schedule_abc_rotation_once(
                     .filter(|o| !bound_office_names.contains(&o.name))
                     .cloned()
                     .collect();
-                let settle =
-                    |candidate: &mut BaseAssignment,
-                     nominated: &std::collections::BTreeSet<String>| {
-                        crate::layout::assign::office_control::final_office(
-                            blueprint,
-                            candidate,
-                            &office_pool,
-                            &bound_office_names,
-                            nominated,
-                            &current_layout,
-                            instances,
-                            table,
-                            options.mood,
-                            hours,
-                            |trial, room, op| {
-                                crate::layout::plan_admits_workplace_candidate(
-                                    blueprint, &peak_plan, trial, room, op,
-                                ) && auxiliary_budget.fits_room(trial, &room.id)
-                            },
-                        )
-                    };
-                let winner = if let Some(final_pool) = final_pool {
+                let accepts = |trial: &BaseAssignment,
+                               room: &crate::layout::RoomBlueprint,
+                               op: &AssignedOperator| {
+                    crate::layout::plan_admits_workplace_candidate(
+                        blueprint, &peak_plan, trial, room, op,
+                    ) && auxiliary_budget.fits_room(trial, &room.id)
+                };
+                let choice = if let Some(final_pool) = final_pool {
                     crate::layout::assign::office_control::choose(
                         blueprint,
                         a,
                         &peak_plan,
                         operbox,
                         &final_pool,
+                        instances,
                         table,
                         &current_layout,
                         &control_options,
@@ -8622,29 +8609,23 @@ fn schedule_abc_rotation_once(
                         &selection_exclusions,
                         &control_admission.requirements(),
                         true,
-                        |mut candidate, _, nominees| {
-                            let office = settle(&mut candidate, nominees)?;
-                            let key = crate::layout::assign::office_control::actual_key(
-                                blueprint,
-                                &mut candidate,
-                                instances,
-                                table,
-                                &control_options,
-                                durin_plan,
-                                office.speed,
-                            )?;
-                            Ok(Some((key, candidate, office)))
-                        },
+                        accepts,
                     )?
                 } else {
                     None
                 };
-                if let Some((_, candidate)) = winner {
-                    *a = candidate;
+                if let Some(choice) = choice {
+                    *a = choice.assignment;
+                    choice.nomination.place(blueprint, a);
                 } else {
                     a.construction_warnings
                         .push("control: no legal fill combo".into());
-                    settle(a, &Default::default())?;
+                    crate::office::fill_vacancies(
+                        a,
+                        blueprint,
+                        &office_pool,
+                        |_, trial, room, op| accepts(trial, room, op),
+                    );
                 }
             }
             *used = a.operator_names();

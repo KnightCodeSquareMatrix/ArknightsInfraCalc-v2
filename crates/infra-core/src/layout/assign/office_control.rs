@@ -2,8 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::control::{
-    project_office_inputs as projection, solve_control, ControlEffectKey, ControlOperator,
-    ControlRoomInput,
+    project_office_inputs as projection, solve_control, ControlEffectKey, ControlRoomInput,
 };
 use crate::error::Result;
 use crate::layout::{
@@ -111,17 +110,74 @@ fn speed(
 }
 
 pub(crate) type List = BTreeMap<Vec<String>, BTreeSet<String>>;
-pub(crate) struct Offer {
+struct Offer {
+    assignment: BaseAssignment,
+    used: HashSet<String>,
+    offices: BTreeSet<String>,
+    seats: usize,
+}
+/// A nomination is not an assigned office or a reserved worker.
+#[derive(Clone, Default)]
+pub(crate) struct Nomination {
+    pub operator: Option<AssignedOperator>,
+    pub contact: i64,
+}
+impl Nomination {
+    pub fn place(&self, bp: &BaseBlueprint, assignment: &mut BaseAssignment) {
+        if let (Some(room), Some(op)) = (bp.rooms_of(FacilityKind::Office).first(), &self.operator)
+        {
+            if assignment.operators_in(&room.id).is_empty() {
+                assignment.set_room(room.id.clone(), vec![op.clone()]);
+            }
+        }
+    }
+}
+pub(crate) struct Choice {
     pub assignment: BaseAssignment,
     pub used: HashSet<String>,
-    offices: BTreeSet<String>,
+    pub nomination: Nomination,
 }
-#[derive(Default)]
-pub(crate) struct OfficeSettlement {
-    pub speed: f64,
-    lost: BTreeSet<String>,
+
+#[derive(Clone, Copy)]
+struct PaperEffects {
+    trade: i64,
+    manufacture: i64,
+    contact: i64,
+    tagged: i64,
+    legal: bool,
 }
-pub(crate) type ProductionKey = [i64; 4];
+fn effects(
+    input: &mut ControlRoomInput,
+    own: f64,
+    occupied_office: bool,
+    pinned_saileach: bool,
+    table: &SkillTable,
+) -> PaperEffects {
+    input.layout.office_hire_spd_pct = own;
+    let r = solve_control(input, table);
+    let ledger = &r.effect_ledger;
+    PaperEffects {
+        trade: units(ledger.value(ControlEffectKey::TRADE_GLOBAL_EFFICIENCY)),
+        manufacture: units(ledger.value(ControlEffectKey::MANUFACTURE_GLOBAL_PRODUCTIVITY)),
+        contact: if occupied_office {
+            units(5. + own + r.office_hire_spd_pct)
+        } else {
+            0
+        },
+        tagged: r
+            .inject
+            .trade_tagged()
+            .iter()
+            .filter(|r| r.family == "trade_siracusa_scaling")
+            .map(|r| units(r.value_per_operator))
+            .max()
+            .unwrap_or(0),
+        legal: !ledger.has_conflicting_effect_sources()
+            && (pinned_saileach
+                || !input.operators.iter().any(|o| o.name == "琴柳")
+                || ledger.value(ControlEffectKey::OFFICE_CONDITIONAL_HIRE_SPEED) > 0.),
+    }
+}
 #[derive(Default)]
 struct Bin {
     best: Option<[i64; 4]>,
@@ -143,6 +199,7 @@ fn scenarios(
     bp: &BaseBlueprint,
     a: &BaseAssignment,
     bx: &OperBox,
+    plan: &AssignmentPlan,
     used: &HashSet<String>,
     fixed_trade: bool,
 ) -> Vec<Scenario> {
@@ -156,6 +213,11 @@ fn scenarios(
             choices[i] = vec![Some(r)];
         } else if !fixed_trade
             && !used.contains(*name)
+            && !plan.excluded_operators.iter().any(|n| n == name)
+            && !plan
+                .rotation_reserves
+                .iter()
+                .any(|r| r.operators.iter().any(|n| n == name))
             && bx.owns(name)
             && bx.admits_facility(name, FacilityKind::TradePost)
         {
@@ -336,41 +398,20 @@ fn paper(
                     &registry,
                 )?,
             };
-            let (legal, trade, manu, contact, bonus) =
-                *scored.entry(own.to_bits()).or_insert_with(|| {
-                    input.layout.office_hire_spd_pct = own;
-                    let r = solve_control(&input, table);
-                    let l = &r.effect_ledger;
-                    let bonus = r
-                        .inject
-                        .trade_tagged()
-                        .iter()
-                        .filter(|r| r.family == "trade_siracusa_scaling")
-                        .map(|r| units(r.value_per_operator))
-                        .max()
-                        .unwrap_or(0);
-                    (
-                        !l.has_conflicting_effect_sources()
-                            && (core.contains("琴柳")
-                                || !input.operators.iter().any(|o| o.name == "琴柳")
-                                || l.value(ControlEffectKey::OFFICE_CONDITIONAL_HIRE_SPEED) > 0.),
-                        units(l.value(ControlEffectKey::TRADE_GLOBAL_EFFICIENCY)),
-                        units(l.value(ControlEffectKey::MANUFACTURE_GLOBAL_PRODUCTIVITY)),
-                        units(5. + own + r.office_hire_spd_pct),
-                        bonus,
-                    )
-                });
-            if !legal {
+            let e = *scored.entry(own.to_bits()).or_insert_with(|| {
+                effects(&mut input, own, o.is_some(), core.contains("琴柳"), table)
+            });
+            if !e.legal {
                 continue;
             }
             let identities = 3
                 & !o.map_or(0, |o| named(&o.name))
                 & !input.operators.iter().fold(0, |m, o| m | named(&o.name));
-            let b = &mut bins[8 * seats + identities + 4 * usize::from(bonus > 0)];
-            let key = [trade, manu, contact, -(seats as i64)];
+            let b = &mut bins[8 * seats + identities + 4 * usize::from(e.tagged > 0)];
+            let key = [e.trade, e.manufacture, e.contact, -(seats as i64)];
             if b.best.is_none_or(|old| key > old) {
                 b.best = Some(key);
-                b.bonus = bonus;
+                b.bonus = e.tagged;
                 b.members.clear()
             }
             if b.best == Some(key) {
@@ -380,7 +421,7 @@ fn paper(
     }
     let tagged = bins.iter().any(|b| b.best.is_some() && b.bonus > 0);
     let mut keep = BTreeSet::new();
-    for scenario in scenarios(bp, a, bx, used, fixed_trade || !tagged) {
+    for scenario in scenarios(bp, a, bx, plan, used, fixed_trade || !tagged) {
         let valid: Vec<_> = bins
             .iter()
             .enumerate()
@@ -453,12 +494,13 @@ fn completions(
         excluded,
         fixed_trade,
     )?;
-    let mut seen = BTreeMap::<Vec<String>, usize>::new();
+    let mut seen = BTreeMap::<_, usize>::new();
     let mut out: Vec<Offer> = Vec::new();
     for (add, office) in lists
         .into_iter()
         .chain(std::iter::once((vec![], BTreeSet::new())))
     {
+        let seats = add.len();
         let mut need = required.clone();
         need.extend(add);
         let mut reject = excluded.clone();
@@ -511,14 +553,18 @@ fn completions(
                 );
             }
             if office.is_empty() || office.iter().any(|n| !ids.contains(n)) {
-                if let Some(&index) = seen.get(&ids) {
+                // An ordinary fill (no nominated office) and a paid prefix have
+                // different eligibility and seat cost even if control is identical.
+                let id = (ids, seats, office.is_empty());
+                if let Some(&index) = seen.get(&id) {
                     out[index].offices.extend(office.iter().cloned());
                 } else {
-                    seen.insert(ids, out.len());
+                    seen.insert(id, out.len());
                     out.push(Offer {
                         assignment: trial,
                         used: occupied,
                         offices: office.clone(),
+                        seats,
                     });
                 }
             }
@@ -527,15 +573,17 @@ fn completions(
     Ok(out)
 }
 
-/// Only unavailable paper winners trigger another search. The exclusion set is local to
-/// this paper branch and grows strictly on retry; no physical job is reserved by it.
+/// Compare full control rosters using their effects on the known jobs, never by
+/// searching or settling production rooms. Unknown named receivers only enlarge
+/// the paper frontier; the caller's existing producer branches own real output.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn choose<T>(
+pub(crate) fn choose(
     bp: &BaseBlueprint,
     a: &BaseAssignment,
     plan: &AssignmentPlan,
     bx: &OperBox,
     pool: &ControlPool,
+    instances: &crate::instances::OperatorInstances,
     table: &SkillTable,
     layout: &LayoutContext,
     options: &super::AssignBaseOptions,
@@ -545,13 +593,18 @@ pub(crate) fn choose<T>(
     excluded: &HashSet<String>,
     groups: &[crate::layout::ControlCandidateRequirement],
     fixed_trade: bool,
-    mut settle: impl FnMut(
-        BaseAssignment,
-        HashSet<String>,
-        &BTreeSet<String>,
-    ) -> Result<Option<(ProductionKey, T, OfficeSettlement)>>,
-) -> Result<Option<(ProductionKey, T)>> {
-    let mut best = None;
+    accepts: impl Fn(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> bool,
+) -> Result<Option<Choice>> {
+    let mut stage = crate::profile::start_solver_stage("office_control", "paper_choice");
+    let Some(room) = bp.rooms_of(FacilityKind::Office).into_iter().next() else {
+        stage.finish();
+        return Ok(None);
+    };
+    let fixed = a.operators_in(&room.id).first();
+    let registry = SupportRegistry::load_default_shared()?;
+    let pinned_saileach =
+        a.control_operators().iter().any(|o| o.name == "琴柳") || required_saileach(plan);
+    let mut best: Option<([i64; 4], Choice)> = None;
     let mut tried = BTreeSet::new();
     let mut pending = vec![BTreeSet::<String>::new()];
     while let Some(skip) = pending.pop() {
@@ -560,7 +613,7 @@ pub(crate) fn choose<T>(
         }
         let available: Vec<_> = offices
             .iter()
-            .filter(|o| !skip.contains(&o.name))
+            .filter(|o| !skip.contains(&o.name) && !used.contains(&o.name))
             .cloned()
             .collect();
         for offer in completions(
@@ -579,141 +632,98 @@ pub(crate) fn choose<T>(
             groups,
             fixed_trade,
         )? {
-            if let Some((key, value, result)) =
-                settle(offer.assignment, offer.used, &offer.offices)?
-            {
-                if !result.lost.is_empty() {
-                    let retry = skip.union(&result.lost).cloned().collect::<BTreeSet<_>>();
+            let ops: Vec<_> = offer
+                .assignment
+                .control_operators()
+                .iter()
+                .filter_map(|op| pool.entry(&op.name).map(|e| e.to_control_operator()))
+                .collect();
+            let projected = projection(layout, &ops, options.mood, table);
+            let footprint =
+                crate::search::project_control_inject(&projected, bp, &offer.assignment, instances);
+            let trade = units(footprint.room_trade);
+            let manu = units(footprint.room_manufacture);
+            let mut input = ControlRoomInput {
+                operators: ops,
+                layout: layout.clone(),
+                mood: options.mood,
+            };
+            input.layout.control_office_hire_spd_pct = 0.;
+            let mut scores = HashMap::new();
+            let mut ranked = Vec::new();
+            let names = &offer.offices;
+            for op in fixed.into_iter().chain(available.iter().filter(|op| {
+                fixed.is_none()
+                    && !offer.used.contains(&op.name)
+                    && (names.is_empty() || names.contains(&op.name))
+            })) {
+                let own = speed(
+                    op,
+                    room,
+                    &projected,
+                    options.mood,
+                    options.shift_hours,
+                    &registry,
+                )?;
+                let e = *scores
+                    .entry(own.to_bits())
+                    .or_insert_with(|| effects(&mut input, own, true, pinned_saileach, table));
+                if e.legal {
+                    ranked.push((e.contact, op));
+                }
+            }
+            ranked.sort_by(|(s, a), (t, b)| t.cmp(s).then_with(|| a.name.cmp(&b.name)));
+            let mut pick = None;
+            let mut could_win = true;
+            for (contact, op) in ranked {
+                let key = [trade, manu, contact, -(offer.seats as i64)];
+                if best.as_ref().is_some_and(|(old, _)| *old >= key) {
+                    could_win = false;
+                    break;
+                }
+                if fixed.is_none() {
+                    let mut trial = offer.assignment.clone();
+                    trial.set_room(room.id.clone(), vec![op.clone()]);
+                    if !accepts(&trial, room, op) {
+                        continue;
+                    }
+                }
+                pick = Some((
+                    key,
+                    Nomination {
+                        operator: Some(op.clone()),
+                        contact,
+                    },
+                ));
+                break;
+            }
+            if pick.is_none() && could_win && fixed.is_none() {
+                if !names.is_empty() {
+                    let retry: BTreeSet<_> = skip.union(names).cloned().collect();
                     if retry.len() > skip.len() && !tried.contains(&retry) {
                         pending.push(retry);
                     }
+                } else if effects(&mut input, 0., false, pinned_saileach, table).legal {
+                    pick = Some((
+                        [trade, manu, 0, -(offer.seats as i64)],
+                        Nomination::default(),
+                    ));
                 }
+            }
+            if let Some((key, nomination)) = pick {
                 if best.as_ref().is_none_or(|(old, _)| key > *old) {
-                    best = Some((key, value));
+                    best = Some((
+                        key,
+                        Choice {
+                            assignment: offer.assignment,
+                            used: offer.used,
+                            nomination,
+                        },
+                    ));
                 }
             }
         }
     }
-    Ok(best)
-}
-
-pub(crate) fn final_office(
-    bp: &BaseBlueprint,
-    a: &mut BaseAssignment,
-    pool: &[AssignedOperator],
-    excluded: &HashSet<String>,
-    nominated: &BTreeSet<String>,
-    layout: &LayoutContext,
-    instances: &crate::instances::OperatorInstances,
-    table: &SkillTable,
-    mood: f64,
-    hours: f64,
-    mut accepts: impl FnMut(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> bool,
-) -> Result<OfficeSettlement> {
-    let Some(room) = bp.rooms_of(FacilityKind::Office).into_iter().next() else {
-        return Ok(OfficeSettlement::default());
-    };
-    let registry = SupportRegistry::load_default_shared()?;
-    let ops = a
-        .control_operators()
-        .into_iter()
-        .map(|o| ControlOperator {
-            name: o.name.clone(),
-            elite: o.elite,
-            buff_ids: instances.resolve_control_buff_ids(&o.name, o.tier()),
-            tags: instances.tags_for(&o.name, o.tier()),
-        })
-        .collect::<Vec<_>>();
-    let projected = projection(layout, &ops, mood, table);
-    let mut input = ControlRoomInput {
-        operators: ops,
-        layout: layout.clone(),
-        mood,
-    };
-    input.layout.control_office_hire_spd_pct = 0.;
-    let mut values = HashMap::new();
-    let fixed = a.operators_in(&room.id).first();
-    let occupied = a.occupied_operator_names();
-    let mut ranked = Vec::new();
-    for op in
-        fixed.into_iter().chain(pool.iter().filter(|o| {
-            fixed.is_none() && !occupied.contains(&o.name) && !excluded.contains(&o.name)
-        }))
-    {
-        let own = speed(op, room, &projected, mood, hours, &registry)?;
-        let pct = *values.entry(own.to_bits()).or_insert_with(|| {
-            input.layout.office_hire_spd_pct = own;
-            5. + own + solve_control(&input, table).office_hire_spd_pct
-        });
-        ranked.push((pct, op.clone()));
-    }
-    ranked.sort_by(|(s, a), (t, b)| t.total_cmp(s).then_with(|| a.name.cmp(&b.name)));
-    if fixed.is_some() {
-        return Ok(OfficeSettlement {
-            speed: ranked.first().map_or(0., |r| r.0),
-            ..Default::default()
-        });
-    }
-    let mut selected = None;
-    let mut witness = nominated.is_empty();
-    for (score, op) in ranked {
-        let nominee = nominated.contains(&op.name);
-        if selected.is_some() && !nominee {
-            continue;
-        }
-        let mut trial = a.clone();
-        trial.set_room(room.id.clone(), vec![op.clone()]);
-        if !accepts(&trial, room, &op) {
-            continue;
-        }
-        witness |= nominee;
-        if selected.is_none() {
-            selected = Some((score, trial));
-        }
-        if witness {
-            break;
-        }
-    }
-    let speed = selected.map_or(0., |(score, trial)| {
-        *a = trial;
-        score
-    });
-    Ok(OfficeSettlement {
-        speed,
-        lost: if witness {
-            BTreeSet::new()
-        } else {
-            nominated.clone()
-        },
-    })
-}
-
-/// Actual production, never the hypothetical receiver count. Existing room
-/// owners settle the chosen roster, with its real order/unit-output changes.
-pub(crate) fn actual_key(
-    bp: &BaseBlueprint,
-    a: &mut BaseAssignment,
-    instances: &crate::instances::OperatorInstances,
-    table: &SkillTable,
-    options: &super::AssignBaseOptions,
-    durin: u8,
-    contact: f64,
-) -> Result<[i64; 4]> {
-    super::refresh_production_efficiency_snapshots(bp, a, instances, table, options, Some(durin))?;
-    let mut lmd = 0.;
-    let mut shards = 0.;
-    let mut manu = crate::Efficiency::ZERO;
-    for r in a.iter_rooms() {
-        if let Some(e) = &r.efficiency {
-            lmd += e.trade_output_per_day;
-            shards += e.trade_originium_shards_per_day;
-            manu += e.manufacture_total_efficiency;
-        }
-    }
-    Ok([
-        units(lmd),
-        units(shards),
-        units(manu.as_f64()),
-        units(contact),
-    ])
+    stage.finish();
+    Ok(best.map(|(_, choice)| choice))
 }

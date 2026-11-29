@@ -307,7 +307,11 @@ pub fn producer_rule_catalog(table: &SkillTable) -> Result<&'static ProducerRule
         })
         .as_ref()
         .map_err(|message| Error::msg(message.clone()))?;
-    validate_producer_rule_catalog(catalog, table).map_err(Error::msg)?;
+    table
+        .default_producer_validation
+        .get_or_init(|| validate_producer_rule_catalog(catalog, table))
+        .as_ref()
+        .map_err(|message| Error::msg(message.clone()))?;
     Ok(catalog)
 }
 

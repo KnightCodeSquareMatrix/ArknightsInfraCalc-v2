@@ -147,6 +147,8 @@ python3 scripts/assert_rotation_invariants.py \
 
 ## 完成检查
 
+手动三班且有办公室的批次可额外运行 `python3 scripts/codex/check_office_paper_cost.py <批次目录> --compare <同输入旧批次> --output <明细.json>`。按 Box 区分纸算与整班计时；若纸算或占用重试内调用贸易、制造或发电搜索则报错。两个阶段计时有包含关系，不相加。
+
 ### 文档信息架构与生成导航
 
 文档入口按“问题 → 当前 owner → 代码/证据”组织：[文档总入口](../../docs/INDEX.md) 提供症状、七个主题领域、代码/协议、活动和历史路径；七个主题目录的 `README.md` 是领域入口，`docs/TODO/README.md` 汇总五个工作流，具体活动只放在 `docs/TODO/详情/<工作流>/`。不确定领域时先查生成的 Agent 路由，已知代码入口时查 `docs/PROJECT_MAP.md`，仍无法定位时才浏览全量文档目录。

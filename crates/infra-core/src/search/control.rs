@@ -524,18 +524,26 @@ pub(crate) fn control_inject_policy_sort_key_for_assignment(
     assignment: &crate::layout::BaseAssignment,
     instances: &crate::instances::OperatorInstances,
 ) -> f64 {
-    evaluate_control_inject_policy(control_inject_components_for_assignment(
-        layout, blueprint, assignment, instances,
-    ))
+    evaluate_control_inject_policy(
+        project_control_inject(layout, blueprint, assignment, instances).raw,
+    )
     .sort_key_pct
 }
 
-pub(crate) fn control_inject_components_for_assignment(
+/// The legacy raw policy counts each global source once. The paper policy
+/// compares its footprint on the layout, including each local recipient once.
+pub(crate) struct ControlInjectProjection {
+    raw: TradeManuEfficiencyComponents,
+    pub room_trade: f64,
+    pub room_manufacture: f64,
+}
+
+pub(crate) fn project_control_inject(
     layout: &LayoutContext,
     blueprint: &crate::layout::BaseBlueprint,
     assignment: &crate::layout::BaseAssignment,
     instances: &crate::instances::OperatorInstances,
-) -> TradeManuEfficiencyComponents {
+) -> ControlInjectProjection {
     let empty = std::collections::HashMap::new();
     let global_trade = layout
         .global_inject
@@ -562,6 +570,7 @@ pub(crate) fn control_inject_components_for_assignment(
         .sum();
     let mut gold_manu = layout.global_inject.manu_eff_for(RecipeKind::Gold);
     let mut battle_record_manu = layout.global_inject.manu_eff_for(RecipeKind::BattleRecord);
+    let mut room_manufacture = 0.;
     for room in blueprint
         .rooms
         .iter()
@@ -586,21 +595,26 @@ pub(crate) fn control_inject_components_for_assignment(
                     .map(|rule| rule.value)
             })
             .sum();
+        room_manufacture += layout.global_inject.manu_eff_for(*recipe) + tagged;
         match recipe {
             RecipeKind::Gold => gold_manu += tagged,
             RecipeKind::BattleRecord => battle_record_manu += tagged,
             RecipeKind::All | RecipeKind::Originium => {}
         }
     }
-    TradeManuEfficiencyComponents {
-        trade_eff_pct: global_trade + current_room_increment,
-        gold_manu_eff_pct: gold_manu,
-        battle_record_manu_eff_pct: battle_record_manu,
-        trade_station_count: layout.trade_station_count,
-        gold_line_count: layout.gold_manu_line_count.min(u32::from(u8::MAX)) as u8,
-        battle_record_line_count: layout
-            .manufacture_station_count
-            .saturating_sub(layout.gold_manu_line_count.min(u32::from(u8::MAX)) as u8),
+    ControlInjectProjection {
+        room_trade: global_trade * f64::from(layout.trade_station_count) + current_room_increment,
+        room_manufacture,
+        raw: TradeManuEfficiencyComponents {
+            trade_eff_pct: global_trade + current_room_increment,
+            gold_manu_eff_pct: gold_manu,
+            battle_record_manu_eff_pct: battle_record_manu,
+            trade_station_count: layout.trade_station_count,
+            gold_line_count: layout.gold_manu_line_count.min(u32::from(u8::MAX)) as u8,
+            battle_record_line_count: layout
+                .manufacture_station_count
+                .saturating_sub(layout.gold_manu_line_count.min(u32::from(u8::MAX)) as u8),
+        },
     }
 }
 

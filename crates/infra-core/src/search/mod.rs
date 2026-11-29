@@ -19,7 +19,7 @@ pub use control::{
 };
 pub(crate) use control::{
     control_inject_policy_sort_key_for_assignment, control_inject_policy_sort_key_upper_bound,
-    search_control_combos_with_eligibility,
+    project_control_inject, search_control_combos_with_eligibility,
 };
 pub(crate) use manufacture::{
     compare_manufacture_hits, evaluate_manufacture_room, manufacture_peers_compatible,
