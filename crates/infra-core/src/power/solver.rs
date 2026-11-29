@@ -8,7 +8,7 @@ use crate::instances::OperatorInstances;
 use crate::layout::LayoutContext;
 use crate::layout::{RoomId, WorkforceIndex};
 use crate::power::input::{PowerOperator, PowerRoomInput};
-use crate::power::interpreter::{apply_power_phases, PowerContext};
+use crate::power::interpreter::{apply_power_phases, PowerContext, PowerRoomFlags};
 use crate::skill_table::SkillTable;
 
 const ADDITION_ALPHA: &str = "power_rec_spd&addition[000]";
@@ -48,15 +48,22 @@ pub fn apply_power_to_layout(
 ) -> Result<Vec<PowerResult>> {
     let mut results = Vec::with_capacity(rooms.len());
     for (room_id, operator) in rooms {
-        let room_layout =
-            workforce.layout_for_power_room(layout, room_id, &operator.name, Some(instances));
-        let input = PowerRoomInput {
-            operator: operator.clone(),
-            mood: operator.work_mood.unwrap_or(mood),
-            shift_hours,
-            layout: room_layout,
+        let (other_power_has_platform, other_platform_in_power, other_laterano_in_power) =
+            workforce.power_room_flags(room_id, &operator.name, Some(instances));
+        let flags = PowerRoomFlags {
+            other_power_has_platform,
+            other_platform_in_power,
+            other_laterano_in_power,
+            drone_cap: layout.drone_cap,
         };
-        let result = solve_power(&input, table)?;
+        let result = solve_power_with_layout_and_flags(
+            operator,
+            operator.work_mood.unwrap_or(mood),
+            shift_hours,
+            layout,
+            flags,
+            table,
+        )?;
         if result.virtual_power_produced > 0.0 {
             layout.global.add(
                 GlobalResourceKey::VirtualPower,
@@ -69,7 +76,25 @@ pub fn apply_power_to_layout(
 }
 
 pub fn solve_power(input: &PowerRoomInput, table: &SkillTable) -> Result<PowerResult> {
-    let mut ctx = PowerContext::from_room(input);
+    solve_power_with_layout_and_flags(
+        &input.operator,
+        input.mood,
+        input.shift_hours,
+        &input.layout,
+        PowerRoomFlags::from_layout(&input.layout),
+        table,
+    )
+}
+
+pub(crate) fn solve_power_with_layout_and_flags(
+    operator: &PowerOperator,
+    mood: f64,
+    shift_hours: f64,
+    layout: &LayoutContext,
+    flags: PowerRoomFlags,
+    table: &SkillTable,
+) -> Result<PowerResult> {
+    let mut ctx = PowerContext::from_layout_and_flags(operator, mood, shift_hours, layout, flags);
     let before_vp = ctx
         .state_pool
         .get(&GlobalResourceKey::VirtualPower)
@@ -85,7 +110,7 @@ pub fn solve_power(input: &PowerRoomInput, table: &SkillTable) -> Result<PowerRe
         .copied()
         .unwrap_or(0.0);
 
-    let zero_mood_work = input.operator.work_mood.unwrap_or(input.mood) <= 0.0;
+    let zero_mood_work = operator.work_mood.unwrap_or(mood) <= 0.0;
     let skill_efficiency = if zero_mood_work {
         Efficiency::ZERO
     } else {

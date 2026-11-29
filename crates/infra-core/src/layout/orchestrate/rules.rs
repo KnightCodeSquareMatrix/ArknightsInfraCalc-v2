@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 
@@ -80,7 +80,7 @@ fn control_prefix_is_legal(
         ctx.mood,
         None,
     )?;
-    let operators = assigned
+    let operators: Vec<_> = assigned
         .iter()
         .map(|op| crate::control::ControlOperator {
             name: op.name.clone(),
@@ -89,14 +89,8 @@ fn control_prefix_is_legal(
             tags: ctx.instances.tags_for(&op.name, op.tier()),
         })
         .collect();
-    let result = crate::control::solve_control(
-        &crate::control::ControlRoomInput {
-            operators,
-            mood: ctx.mood,
-            layout,
-        },
-        ctx.table,
-    );
+    let result =
+        crate::control::solve_control_with_layout(&operators, ctx.mood, &layout, ctx.table);
     Ok(!result.effect_ledger.has_conflicting_effect_sources())
 }
 
@@ -366,12 +360,38 @@ pub(super) fn default_rule_catalog_path() -> Result<std::path::PathBuf> {
     crate::skill_table::data_path("orchestration_rules.json")
 }
 
+static DEFAULT_RULE_CATALOG: OnceLock<RuleCatalog> = OnceLock::new();
+static AUTO_ROTATION_RULE_CATALOG: OnceLock<RuleCatalog> = OnceLock::new();
+
+pub(super) fn default_rule_catalog() -> Result<&'static RuleCatalog> {
+    if let Some(catalog) = DEFAULT_RULE_CATALOG.get() {
+        return Ok(catalog);
+    }
+    let path = default_rule_catalog_path()?;
+    let catalog = load_rule_catalog(&path)?;
+    let _ = DEFAULT_RULE_CATALOG.set(catalog);
+    Ok(DEFAULT_RULE_CATALOG
+        .get()
+        .expect("rule catalog OnceLock initialized"))
+}
+
+fn auto_rotation_rule_catalog() -> Result<&'static RuleCatalog> {
+    if let Some(catalog) = AUTO_ROTATION_RULE_CATALOG.get() {
+        return Ok(catalog);
+    }
+    let mut catalog = default_rule_catalog()?.clone();
+    restrict_auto_rotation_catalog(&mut catalog);
+    let _ = AUTO_ROTATION_RULE_CATALOG.set(catalog);
+    Ok(AUTO_ROTATION_RULE_CATALOG
+        .get()
+        .expect("auto rotation rule catalog OnceLock initialized"))
+}
+
 /// 仅显式 gate 检查 Plan 的来源，不在生产候选中重新证明协同。
 pub(crate) fn assert_auto_rotation_plan_policy(
     plans: &[super::plan::AssignmentPlan],
 ) -> Result<()> {
-    let mut catalog = load_rule_catalog(&default_rule_catalog_path()?)?;
-    restrict_auto_rotation_catalog(&mut catalog);
+    let catalog = auto_rotation_rule_catalog()?;
     for plan in plans {
         if !plan.auto_rotation || !plan.registry_claims.is_empty() {
             return Err(Error::msg(
@@ -458,6 +478,7 @@ pub(super) fn validate_rule_preferences(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compile_rules(
     catalog: &RuleCatalog,
     ctx: &RuleCompileContext<'_>,
@@ -468,7 +489,31 @@ pub(super) fn compile_rules(
     disabled_conditional_packs: &HashSet<String>,
     priority_range: std::ops::RangeInclusive<i32>,
 ) -> Result<CompiledRules> {
-    let mut rules: Vec<_> = catalog.rules.iter().collect();
+    let rules: Vec<_> = catalog.rules.iter().collect();
+    compile_rule_specs(
+        &rules,
+        ctx,
+        seed,
+        inherited_excluded,
+        inherited_exclusive_groups,
+        externally_skipped,
+        disabled_conditional_packs,
+        priority_range,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compile_rule_specs(
+    rule_specs: &[&RuleSpec],
+    ctx: &RuleCompileContext<'_>,
+    seed: &BaseAssignment,
+    inherited_excluded: &HashSet<String>,
+    inherited_exclusive_groups: &HashSet<String>,
+    externally_skipped: &HashSet<String>,
+    disabled_conditional_packs: &HashSet<String>,
+    priority_range: std::ops::RangeInclusive<i32>,
+) -> Result<CompiledRules> {
+    let mut rules: Vec<_> = rule_specs.to_vec();
     rules.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
 
     let mut out = CompiledRules {
@@ -953,7 +998,7 @@ fn dynamic_gates_match(
     }) {
         return Ok(Some(Vec::new()));
     }
-    let resolved = crate::layout::resolve_base(
+    let layout = crate::layout::resolve_layout_snapshot(
         ctx.blueprint,
         assignment,
         Some(ctx.instances),
@@ -966,7 +1011,7 @@ fn dynamic_gates_match(
         match gate {
             GateSpec::ResourceAtLeast { resource, value } => {
                 if !GlobalResourceKey::parse(resource)
-                    .is_some_and(|key| resolved.layout.global.get(key) >= *value)
+                    .is_some_and(|key| layout.global.get(key) >= *value)
                 {
                     return Ok(None);
                 }
@@ -999,13 +1044,14 @@ fn dynamic_gates_match(
                 if matching_rooms.is_empty() {
                     return Ok(None);
                 }
+                let shared_layout = Arc::new(layout.clone());
                 let options_for = |room: &RoomBlueprint| crate::search::TradeSearchOptions {
                     trade_level: room.level,
                     operator_capacity: room.operator_capacity(),
                     mood: ctx.mood,
                     top_k: 20,
-                    gold_production_lines: resolved.gold_manu_line_count(),
-                    layout: Arc::new(resolved.layout.clone()),
+                    gold_production_lines: layout.gold_manu_line_count,
+                    layout: Arc::clone(&shared_layout),
                     shift_hours: ctx.shift_hours,
                     order_mode: crate::trade::input::TradeSearchOrderMode::Single(*order),
                     bake_mode: crate::bake::BakeMode::Disabled,
@@ -1020,7 +1066,7 @@ fn dynamic_gates_match(
                     &pool,
                     ctx.table,
                     options_for(first_room),
-                    &resolved.layout,
+                    &layout,
                     used,
                     20,
                 ) else {
@@ -1038,7 +1084,7 @@ fn dynamic_gates_match(
                         &pool,
                         ctx.table,
                         options_for(room),
-                        &resolved.layout,
+                        &layout,
                         used,
                         20,
                         &reserved_operators,
@@ -1471,7 +1517,7 @@ fn manufacture_objective_candidates<'a>(
     if required.len() >= room.operator_capacity() {
         return Vec::new();
     }
-    let Ok(resolved) = crate::layout::resolve_base(
+    let Ok(layout) = crate::layout::resolve_layout_snapshot(
         ctx.blueprint,
         &state.assignment,
         Some(ctx.instances),
@@ -1481,7 +1527,7 @@ fn manufacture_objective_candidates<'a>(
     ) else {
         return Vec::new();
     };
-    let layout = Arc::new(resolved.layout);
+    let layout = Arc::new(layout);
     let eligible: Vec<_> = available
         .into_iter()
         .filter(|(candidate, progress)| {
@@ -1835,7 +1881,7 @@ fn complete_manufacture_role(
     if optional_receiver {
         search_assignment.set_room(room.id.clone(), Vec::new());
     }
-    let Ok(candidate_resolved) = crate::layout::resolve_base(
+    let Ok(candidate_layout) = crate::layout::resolve_layout_snapshot(
         ctx.blueprint,
         &search_assignment,
         Some(ctx.instances),
@@ -1851,7 +1897,7 @@ fn complete_manufacture_role(
         top_k: 20,
         mood: ctx.mood,
         shift_hours: Some(ctx.shift_hours),
-        layout: Arc::new(candidate_resolved.layout),
+        layout: Arc::new(candidate_layout),
         recipe_mode: crate::manufacture::ManuSearchRecipeMode::Single(recipe),
         must_include_name: (!optional_receiver).then(|| required[0].clone()),
         full_pool: true,
@@ -1921,7 +1967,7 @@ fn select_power_role(
     let pool = crate::layout::assign::filter_power_pool(&pool, &excluded);
     let mut search_assignment = assignment.clone();
     search_assignment.set_room(room.id.clone(), Vec::new());
-    let Ok(resolved) = crate::layout::resolve_base(
+    let Ok(layout) = crate::layout::resolve_layout_snapshot(
         ctx.blueprint,
         &search_assignment,
         Some(ctx.instances),
@@ -1938,7 +1984,7 @@ fn select_power_role(
             station_count: 1,
             mood: ctx.mood,
             shift_hours: ctx.shift_hours,
-            layout: resolved.layout,
+            layout,
         },
     )
     .ok()?;
@@ -2178,7 +2224,7 @@ fn complete_trade_role(
             search_used.remove(name);
         }
     }
-    let Ok(layout) = crate::layout::resolve_base(
+    let Ok(layout) = crate::layout::resolve_layout_snapshot(
         ctx.blueprint,
         &search_assignment,
         Some(ctx.instances),
@@ -2197,7 +2243,7 @@ fn complete_trade_role(
     let Ok(hit) = crate::layout::assign::trade_fill::pick_trade_meta_then_plain(
         &pool,
         ctx.table,
-        &layout.layout,
+        &layout,
         ctx.blueprint.gold_manu_line_count(),
         &options,
         order,

@@ -161,21 +161,35 @@ impl<'a, L: Deref<Target = LayoutContext>> ManuContext<'a, L> {
     }
 
     fn effective_rhine_life_in_base(&self) -> u8 {
-        let mut names: std::collections::HashSet<&str> = self
-            .layout
-            .base_workforce
-            .iter()
-            .map(String::as_str)
-            .collect();
         let mut count = usize::from(self.layout.rhine_life_in_base.min(5));
-        for operator in &self.operators {
-            if operator
+        if count >= 5 {
+            return 5;
+        }
+        for (idx, operator) in self.operators.iter().enumerate() {
+            if !operator
                 .tags
                 .iter()
                 .any(|tag| tag == crate::layout::TAG_RHINE)
-                && names.insert(operator.name)
             {
-                count += 1;
+                continue;
+            }
+            if self.operators[..idx].iter().any(|prev| {
+                prev.name == operator.name
+                    && prev.tags.iter().any(|tag| tag == crate::layout::TAG_RHINE)
+            }) {
+                continue;
+            }
+            if self
+                .layout
+                .base_workforce
+                .iter()
+                .any(|name| name == operator.name)
+            {
+                continue;
+            }
+            count += 1;
+            if count >= 5 {
+                return 5;
             }
         }
         count.min(5) as u8
@@ -875,20 +889,23 @@ fn resolve_selector_value(
         Some(Selector::DroneCap) => ctx.layout.drone_cap as f64,
         Some(Selector::RhineLifeInBase) => f64::from(ctx.effective_rhine_life_in_base()),
         Some(Selector::TaggedCountInBase { tag }) => {
-            let mut members: std::collections::HashSet<&str> = ctx
-                .layout
-                .base_tagged_members
-                .get(tag)
-                .into_iter()
-                .flatten()
-                .map(String::as_str)
-                .collect();
-            for operator in &ctx.operators {
-                if operator.tags.iter().any(|candidate| candidate == tag) {
-                    members.insert(&operator.name);
+            let base_members = ctx.layout.base_tagged_members.get(tag);
+            let mut count = base_members.map_or(0, std::collections::HashSet::len);
+            for (idx, operator) in ctx.operators.iter().enumerate() {
+                if !operator.tags.iter().any(|candidate| candidate == tag) {
+                    continue;
                 }
+                if ctx.operators[..idx].iter().any(|prev| {
+                    prev.name == operator.name && prev.tags.iter().any(|candidate| candidate == tag)
+                }) {
+                    continue;
+                }
+                if base_members.is_some_and(|members| members.contains(operator.name)) {
+                    continue;
+                }
+                count += 1;
             }
-            members.len() as f64
+            count as f64
         }
         Some(Selector::MetalFormulaSkillCountInRoom) => metal_formula_skill_count_in_room(ctx),
         Some(Selector::StandardSkillCountInRoom) => standard_skill_count_in_room(ctx),

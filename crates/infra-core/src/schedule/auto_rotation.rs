@@ -220,15 +220,14 @@ pub(crate) fn select_control(
             .map(|op| op.name)
             .collect(),
     )?;
-    let layout = crate::layout::resolve_base(
+    let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         seed,
         Some(instances),
         Some(table),
         options.mood,
         None,
-    )?
-    .layout;
+    )?;
     let mut used = seed.operator_names();
     crate::layout::assign_control_with_saileach(
         seed,

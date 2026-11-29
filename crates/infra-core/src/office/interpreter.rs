@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use crate::office::input::OfficeRoomInput;
+use crate::layout::LayoutContext;
+use crate::office::input::{OfficeOperator, OfficeRoomInput};
 use crate::skill_table::SkillTable;
 use crate::types::{Action, Condition, Phase, StateKey};
 
@@ -11,10 +12,19 @@ pub struct OfficeResult {
 }
 
 pub fn solve_office(input: &OfficeRoomInput, table: &SkillTable) -> OfficeResult {
-    let state_pool: HashMap<StateKey, f64> = input.layout.global.to_room_state();
+    solve_office_with_layout(&input.operators, input.mood, &input.layout, table)
+}
+
+pub(crate) fn solve_office_with_layout(
+    operators: &[OfficeOperator],
+    mood: f64,
+    layout: &LayoutContext,
+    table: &SkillTable,
+) -> OfficeResult {
+    let state_pool: HashMap<StateKey, f64> = layout.global.to_room_state();
     let mut hire_spd_pct = 0.0;
 
-    for op in &input.operators {
+    for op in operators {
         for bid in &op.buff_ids {
             let Some(skill) = table.get(bid) else {
                 continue;
@@ -26,7 +36,7 @@ pub fn solve_office(input: &OfficeRoomInput, table: &SkillTable) -> OfficeResult
                 if atom.phase != Phase::Constant {
                     continue;
                 }
-                if !condition_met(atom.condition.as_ref(), input.mood, op.elite) {
+                if !condition_met(atom.condition.as_ref(), mood, op.elite) {
                     continue;
                 }
                 hire_spd_pct += apply_constant_action(&atom.action, &state_pool);

@@ -10,6 +10,7 @@ mod eta;
 mod recovery;
 
 pub use drain::{operator_net_drain, workable_hours, DrainInputs};
+pub(crate) use drain::{operator_net_drain_refs, DrainInputsRef};
 pub use eta::{
     fits_work_budget, shift_eta, shift_eta_in_context, shift_eta_with_instances, OperatorEta,
     ShiftEta,
@@ -221,13 +222,29 @@ impl MoodModel {
         if facility != FacilityKind::ControlCenter {
             return 0.0;
         }
+        let refs: smallvec::SmallVec<[(&str, u8); 5]> = room_ops
+            .iter()
+            .map(|(name, elite)| (name.as_str(), *elite))
+            .collect();
+        self.control_pair_recovery_for_operator_refs(facility, beneficiary, &refs)
+    }
+
+    pub(crate) fn control_pair_recovery_for_operator_refs(
+        &self,
+        facility: FacilityKind,
+        beneficiary: &str,
+        room_ops: &[(&str, u8)],
+    ) -> f64 {
+        if facility != FacilityKind::ControlCenter {
+            return 0.0;
+        }
         let mut active: HashMap<(&str, &str), &ControlPairRecovery> = HashMap::new();
         for entry in &self.control_pair_recovery {
             if (beneficiary != entry.source && beneficiary != entry.partner)
                 || !room_ops
                     .iter()
-                    .any(|(name, elite)| name == &entry.source && *elite >= entry.elite)
-                || !room_ops.iter().any(|(name, _)| name == &entry.partner)
+                    .any(|(name, elite)| *name == entry.source && *elite >= entry.elite)
+                || !room_ops.iter().any(|(name, _)| *name == entry.partner)
             {
                 continue;
             }

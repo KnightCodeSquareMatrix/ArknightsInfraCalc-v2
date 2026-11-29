@@ -61,15 +61,14 @@ pub(super) fn assign_manufacture_lines(
             Some(RoomProduct::Factory { recipe }) => *recipe,
             _ => continue,
         };
-        let current_layout = crate::layout::resolve_base(
+        let current_layout = crate::layout::resolve_layout_snapshot(
             blueprint,
             assignment,
             Some(instances),
             Some(table),
             options.mood,
             Some(operbox.durin_dorm_planning_count(instances)),
-        )?
-        .layout;
+        )?;
         let opts = manu_options(&current_layout, options, recipe, room.level);
         let existing = assignment.operators_in(&room.id);
         if existing.len() > 1 {
@@ -307,15 +306,14 @@ pub(crate) fn refill_manu_room_with_core(
     assignment.remove_operators_where(|_, operator| operator.name == core);
     assignment.set_room(room_id.clone(), Vec::new());
     let used = assignment.operator_names();
-    let layout = crate::layout::resolve_base(
+    let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
         options.mood,
         durin_dorm_planning,
-    )?
-    .layout;
+    )?;
     let hit = pick_manu_hit_with_anchor(
         pool,
         table,

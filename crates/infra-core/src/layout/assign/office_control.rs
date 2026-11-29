@@ -13,9 +13,7 @@ use crate::mood::default_mood_model;
 use crate::operbox::OperBox;
 use crate::pool::ControlPool;
 use crate::skill_table::SkillTable;
-use crate::support_facility::{
-    SupportEffect, SupportFacility, SupportOperator, SupportRegistry, SupportRoomInput,
-};
+use crate::support_facility::{SupportEffect, SupportFacility, SupportOperator, SupportRegistry};
 
 // A bounded selection policy, not a list of the operators whose skills may settle.
 const CONTRIBUTORS: &[&str] = &[
@@ -88,21 +86,22 @@ fn speed(
     hours: f64,
     registry: &SupportRegistry,
 ) -> Result<f64> {
-    Ok(crate::office::evaluate_office(
-        &SupportRoomInput {
+    let operators = [SupportOperator {
+        name: op.name.clone(),
+        elite: op.elite,
+        level: op.level,
+        rarity: op.rarity,
+        mood,
+    }];
+    Ok(crate::office::evaluate_office_view(
+        &crate::support_facility::SupportRoomView {
             facility: SupportFacility::Office,
-            operators: vec![SupportOperator {
-                name: op.name.clone(),
-                elite: op.elite,
-                level: op.level,
-                rarity: op.rarity,
-                mood,
-            }],
+            operators: &operators,
             capacity: room.operator_capacity(),
             extra_recruit_slots: room.level.saturating_sub(1),
             elapsed_hours: hours,
             external_speed_bonus_pct: 0.,
-            layout: layout.clone(),
+            layout,
         },
         registry,
     )?

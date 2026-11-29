@@ -62,15 +62,14 @@ pub(super) fn assign_trade_joint(
         unavailable.insert("黑键".into());
     }
     let pool = filter_trade_pool(pool, &unavailable);
-    let layout = crate::layout::resolve_base(
+    let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         &fixed,
         Some(instances),
         Some(table),
         options.mood,
         durin_plan,
-    )?
-    .layout;
+    )?;
     if layout.global_inject.trade_tagged().iter().any(|rule| {
         matches!(
             rule.count_scope,
@@ -203,15 +202,14 @@ pub(super) fn assign_trade_joint(
             context.set_room(room.id.clone(), members);
         }
         context.sort_trade_gold_flow_operators(blueprint);
-        let context_layout = crate::layout::resolve_base(
+        let context_layout = crate::layout::resolve_layout_snapshot(
             blueprint,
             &context,
             Some(instances),
             Some(table),
             options.mood,
             durin_plan,
-        )?
-        .layout;
+        )?;
         let mut allowed = vec![true; pool.entries.len()];
         for &index in &sources {
             allowed[index] = selected.contains(&index);

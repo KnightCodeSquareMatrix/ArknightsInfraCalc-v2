@@ -11,10 +11,11 @@ use crate::layout::{
     assign_manu_room_with_anchors, assign_shift_with_plan_skip, assign_shift_with_preclaimed_plan,
     assign_team_gamma_half, beta_tailor_names, fill_workplace_vacancies, ordinary_workplace,
     pinned_assignment_excluding, refill_manu_room_with_core, refill_trade_room_with_core,
-    refill_witch_room_with_tailor, resolve_base, ActivatedSystem, AnchorFillPolicy,
-    AssignBaseOptions, AssignShiftMode, AssignedOperator, AssignmentPlan, BaseAssignment,
-    BaseBlueprint, FacilityKind, LayoutContext, ReserveReusePolicy, ResolvedRoleReserve, RoomId,
-    RoomProduct, SelectedRuleAlternative, ShiftBind, SlotFill, SystemAnchor, TradeRolePreference,
+    refill_witch_room_with_tailor, resolve_base, resolve_layout_snapshot, ActivatedSystem,
+    AnchorFillPolicy, AssignBaseOptions, AssignShiftMode, AssignedOperator, AssignmentPlan,
+    BaseAssignment, BaseBlueprint, FacilityKind, LayoutContext, ReserveReusePolicy,
+    ResolvedRoleReserve, RoomId, RoomProduct, SelectedRuleAlternative, ShiftBind, SlotFill,
+    SystemAnchor, TradeRolePreference,
 };
 use crate::mood::{
     default_mood_model, dorm_recovery_rates, shift_eta_with_instances, DormOccupant, MoodModel,
@@ -1064,24 +1065,25 @@ fn meeting_candidates(
         .filter(|name| name.as_str() != "铃兰" || winter_available)
         .filter_map(|name| {
             let progress = roster.progress(name)?;
-            let score = crate::meeting::evaluate_meeting(
-                &crate::support_facility::SupportRoomInput {
+            let operators = [
+                crate::support_facility::SupportOperator {
+                    name: name.clone(),
+                    elite: progress.elite,
+                    rarity: progress.rarity,
+                    level: progress.level,
+                    mood: 24.0,
+                },
+                partner_sentinel.clone(),
+            ];
+            let score = crate::meeting::evaluate_meeting_view(
+                &crate::support_facility::SupportRoomView {
                     facility: crate::support_facility::SupportFacility::Meeting,
-                    operators: vec![
-                        crate::support_facility::SupportOperator {
-                            name: name.clone(),
-                            elite: progress.elite,
-                            rarity: progress.rarity,
-                            level: progress.level,
-                            mood: 24.0,
-                        },
-                        partner_sentinel.clone(),
-                    ],
+                    operators: &operators,
                     capacity: 2,
                     extra_recruit_slots,
                     elapsed_hours: 24.0,
                     external_speed_bonus_pct: 0.0,
-                    layout: layout.clone(),
+                    layout,
                 },
                 &registry,
             )
@@ -1112,26 +1114,27 @@ fn meeting_pair_score(
         return Ok(0.0);
     }
     let registry = crate::support_facility::SupportRegistry::load_default_shared()?;
-    Ok(crate::meeting::evaluate_meeting(
-        &crate::support_facility::SupportRoomInput {
+    let operators: Vec<_> = members
+        .iter()
+        .map(|member| crate::support_facility::SupportOperator {
+            name: member.name.clone(),
+            elite: member.elite,
+            rarity: member.rarity,
+            level: member.level,
+            mood: mood_state
+                .and_then(|mood| mood.get(&member.name).copied())
+                .unwrap_or(24.0),
+        })
+        .collect();
+    Ok(crate::meeting::evaluate_meeting_view(
+        &crate::support_facility::SupportRoomView {
             facility: crate::support_facility::SupportFacility::Meeting,
-            operators: members
-                .iter()
-                .map(|member| crate::support_facility::SupportOperator {
-                    name: member.name.clone(),
-                    elite: member.elite,
-                    rarity: member.rarity,
-                    level: member.level,
-                    mood: mood_state
-                        .and_then(|mood| mood.get(&member.name).copied())
-                        .unwrap_or(24.0),
-                })
-                .collect(),
+            operators: &operators,
             capacity: 2,
             extra_recruit_slots,
             elapsed_hours: hours,
             external_speed_bonus_pct: 0.0,
-            layout: layout.clone(),
+            layout,
         },
         &registry,
     )?
@@ -1817,15 +1820,14 @@ fn assign_gamma_half(
     assignment: &mut BaseAssignment,
     used: &mut HashSet<String>,
 ) -> Result<()> {
-    let layout = resolve_base(
+    let layout = resolve_layout_snapshot(
         blueprint,
         coexist_assignment,
         Some(instances),
         Some(table),
         options.mood,
         durin_dorm_planning,
-    )?
-    .layout_snapshot();
+    )?;
     let trade_pool = pools.trade.clone();
     assign_team_gamma_half(
         blueprint,
@@ -5359,15 +5361,14 @@ pub fn collect_final_rotation_issues(
                     )));
                 }
             });
-            let final_layout = resolve_base(
+            let final_layout = resolve_layout_snapshot(
                 blueprint,
                 &shift.assignment,
                 Some(instances),
                 Some(table),
                 24.0,
                 Some(operbox.durin_dorm_planning_count(instances)),
-            )
-            .map(|resolved| resolved.layout_snapshot());
+            );
             check!("cuisine", {
                 let final_layout = final_layout.as_ref().map_err(|error| {
                     Error::msg(format!(
@@ -7894,15 +7895,14 @@ fn schedule_abc_rotation_once(
     let m1 = crate::profile::solver_perf_snapshot();
 
     // 2) 以脚手架解算共享 layout；γ 生产搜索稍后按实际 bind 半区构造各自中枢上下文。
-    let layout = resolve_base(
+    let layout = resolve_layout_snapshot(
         blueprint,
         &shared,
         Some(instances),
         Some(table),
         options.mood,
         Some(durin_plan),
-    )?
-    .layout_snapshot();
+    )?;
 
     let pools = ProductionPools {
         trade: build_trade_pool(&operbox.trade_roster(instances), instances, table)?,
@@ -8062,15 +8062,14 @@ fn schedule_abc_rotation_once(
     print_trade_rotation_debug("gamma_h1 after fill", &gamma_h1);
     let mut gamma_h1_full_context = gamma_h1_context.assignment.clone();
     merge_rooms(&mut gamma_h1_full_context, &gamma_h1);
-    let gamma_h1_layout = resolve_base(
+    let gamma_h1_layout = resolve_layout_snapshot(
         blueprint,
         &gamma_h1_full_context,
         Some(instances),
         Some(table),
         options.mood,
         Some(durin_plan),
-    )?
-    .layout_snapshot();
+    )?;
 
     gamma_h1_perf.finish();
     drop(gamma_h1_perf);
@@ -9685,15 +9684,14 @@ fn fill_owner_office_seats(
     }
     let admitted = operbox.with_roster_eta(blueprint, instances, shift_hours)?;
     let operbox = &admitted;
-    let layout = crate::layout::resolve_base(
+    let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         &owner.assignment,
         Some(instances),
         Some(table),
         options.mood,
         Some(operbox.durin_dorm_planning_count(instances)),
-    )?
-    .layout_snapshot();
+    )?;
     let owner_used: HashSet<String> = owner.assignment.operator_names();
     let plan = &owner.plan;
     let mut excluded: HashSet<String> = owner_used

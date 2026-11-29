@@ -4,10 +4,12 @@ mod input;
 mod interpreter;
 
 pub use input::{OfficeOperator, OfficeRoomInput};
+pub(crate) use interpreter::solve_office_with_layout;
 pub use interpreter::{solve_office, OfficeResult};
 
 use crate::support_facility::{
-    evaluate_support_room, SupportFacility, SupportRegistry, SupportRoomInput, SupportRoomResult,
+    evaluate_support_room, evaluate_support_room_view, SupportFacility, SupportRegistry,
+    SupportRoomInput, SupportRoomResult, SupportRoomView,
 };
 
 pub fn evaluate_office(
@@ -20,6 +22,18 @@ pub fn evaluate_office(
         ));
     }
     evaluate_support_room(input, registry)
+}
+
+pub(crate) fn evaluate_office_view(
+    input: &SupportRoomView<'_>,
+    registry: &SupportRegistry,
+) -> Result<SupportRoomResult> {
+    if input.facility != SupportFacility::Office {
+        return Err(crate::error::Error::msg(
+            "office evaluator requires office input",
+        ));
+    }
+    evaluate_support_room_view(input, registry)
 }
 
 use crate::error::Result;
@@ -70,21 +84,22 @@ pub(crate) fn rank_candidates(
                     .expect("support registry loads in office candidate build")
             });
             let hours = layout.evaluation_hours(shift_hours).ok()?;
-            let score = evaluate_office(
-                &SupportRoomInput {
+            let operators = [crate::support_facility::SupportOperator {
+                name: op.name.clone(),
+                elite: op.elite,
+                rarity: op.rarity,
+                level: op.level,
+                mood: mood.max(0.0),
+            }];
+            let score = evaluate_office_view(
+                &SupportRoomView {
                     facility: SupportFacility::Office,
-                    operators: vec![crate::support_facility::SupportOperator {
-                        name: op.name.clone(),
-                        elite: op.elite,
-                        rarity: op.rarity,
-                        level: op.level,
-                        mood: mood.max(0.0),
-                    }],
+                    operators: &operators,
                     capacity: 1,
                     extra_recruit_slots: 0,
                     elapsed_hours: hours,
                     external_speed_bonus_pct: 0.0,
-                    layout: layout.clone(),
+                    layout,
                 },
                 registry,
             )
@@ -127,14 +142,7 @@ pub fn apply_office_to_layout(
         if operators.is_empty() {
             continue;
         }
-        let result = solve_office(
-            &OfficeRoomInput {
-                operators,
-                mood,
-                layout: layout.clone(),
-            },
-            table,
-        );
+        let result = solve_office_with_layout(&operators, mood, layout, table);
         best = best.max(layout.control_office_hire_spd_pct + result.hire_spd_pct);
     }
     layout.office_hire_spd_pct = best;

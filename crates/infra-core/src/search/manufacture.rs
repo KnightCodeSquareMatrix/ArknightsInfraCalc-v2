@@ -14,7 +14,8 @@ use crate::manufacture::input::{
     ManuOperator, ManuOperatorRef, ManuRoomInput, ManuRoomView, ManuSearchRecipeMode,
 };
 use crate::manufacture::solver::{
-    solve_manufacture_light_view, solve_manufacture_view, solve_manufacture_with_shift_view,
+    solve_manufacture_light_fast, solve_manufacture_light_view, solve_manufacture_view,
+    solve_manufacture_with_shift_view, solve_manufacture_without_ramp_with_shift_light,
     ManuProdBreakdown, ManuStorageBreakdown,
 };
 use crate::pool::{
@@ -22,7 +23,7 @@ use crate::pool::{
     StandaloneFilter,
 };
 use crate::skill_table::SkillTable;
-use crate::types::{Action, Condition, EffectAtom, RecipeKind, SkillDef};
+use crate::types::{Action, Condition, EffectAtom, Phase, RecipeKind, Selector, SkillDef};
 use crate::FacilityKind;
 
 use super::enumerate::{evaluate_flat_combinations, flat_combinations};
@@ -396,35 +397,61 @@ fn search_manufacture_single_recipe(
         eff: Efficiency,
         storage: i32,
     }
-    let peer_traits: Vec<_> = sub
+    let entry_traits: Vec<_> = sub
         .entries
         .iter()
-        .map(|entry| ManufacturePeerTraits::from_operator(&entry.as_manu_operator_ref(), table))
+        .map(|entry| ManuEntryTraits::from_entry(entry, &options.layout, table))
         .collect();
+    let shift_hours_res = if options.layout.auto_rotation {
+        options
+            .layout
+            .evaluation_hours(options.shift_hours.unwrap_or(24.0))
+            .ok()
+            .map(Some)
+    } else {
+        Some(options.shift_hours)
+    };
     let k = operator_capacity;
     let mut hits: Vec<Light> = evaluate_flat_combinations(
         &flat,
         k,
         &batch_counters,
         |ci, combo| {
-            if !manufacture_peer_traits_compatible(combo.iter().map(|index| peer_traits[*index])) {
+            if !manufacture_peer_traits_compatible(
+                combo.iter().map(|index| entry_traits[*index].peer),
+            ) {
                 return None;
+            }
+            let shift_hours = shift_hours_res?;
+            if shift_hours.is_some_and(|hours| !hours.is_finite()) {
+                return None;
+            }
+            let mut all_compiled = true;
+            let mut has_ramp = false;
+            let mut has_mood_gap = false;
+            let mut has_limit_from_mood_gap = false;
+            let mut has_state_write_from_mood_gap = false;
+            let mut has_limit_from_state = false;
+            let mut changes_dynamic_count = false;
+            for &index in combo {
+                let t = entry_traits[index];
+                all_compiled &= t.all_compiled;
+                has_ramp |= t.has_ramp;
+                has_mood_gap |= t.has_mood_gap;
+                has_limit_from_mood_gap |= t.has_limit_from_mood_gap;
+                has_state_write_from_mood_gap |= t.has_state_write_from_mood_gap;
+                has_limit_from_state |= t.has_limit_from_state;
+                changes_dynamic_count |= t.changes_manu_dynamic_count;
             }
             let ops: SmallVec<[_; 5]> = combo
                 .iter()
                 .map(|i| sub.entries[*i].as_manu_operator_ref())
                 .collect();
-            let shift_hours = if options.layout.auto_rotation {
-                Some(
-                    options
-                        .layout
-                        .evaluation_hours(options.shift_hours.unwrap_or(24.0))
-                        .ok()?,
-                )
+            let layout = if changes_dynamic_count {
+                Cow::Owned(project_manufacture_combo_layout(&options.layout, &ops))
             } else {
-                options.shift_hours
+                Cow::Borrowed(&options.layout)
             };
-            let layout = manufacture_combo_layout(&options.layout, &ops);
             let base = ManuRoomView {
                 level: options.level,
                 operators: ops,
@@ -432,11 +459,30 @@ fn search_manufacture_single_recipe(
                 mood: options.mood,
                 layout: &layout,
             };
-            let (eff, storage) =
-                evaluate_manufacture_room_light_prevalidated(&base, table, recipe, shift_hours)?;
+            let (final_efficiency, storage_limit) = if all_compiled && !has_ramp {
+                if let Some(hours) = shift_hours.filter(|&h| has_mood_gap && h > 0.0) {
+                    let limit_depends_on_mood_gap = has_limit_from_mood_gap
+                        || (has_state_write_from_mood_gap && has_limit_from_state);
+                    solve_manufacture_without_ramp_with_shift_light(
+                        &base,
+                        table,
+                        hours,
+                        limit_depends_on_mood_gap,
+                    )
+                    .ok()?
+                } else {
+                    solve_manufacture_light_fast(&base, table).ok()?
+                }
+            } else {
+                solve_manufacture_light_view(&base, table, shift_hours).ok()?
+            };
+            let storage = match recipe {
+                RecipeKind::Gold | RecipeKind::BattleRecord => storage_limit.max(0),
+                _ => 0,
+            };
             Some(Light {
                 idx: ci,
-                eff,
+                eff: final_efficiency,
                 storage,
             })
         },
@@ -574,6 +620,70 @@ impl ManufacturePeerTraits {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ManuEntryTraits {
+    peer: ManufacturePeerTraits,
+    all_compiled: bool,
+    has_ramp: bool,
+    has_mood_gap: bool,
+    has_limit_from_mood_gap: bool,
+    has_state_write_from_mood_gap: bool,
+    has_limit_from_state: bool,
+    changes_manu_dynamic_count: bool,
+}
+
+impl ManuEntryTraits {
+    fn from_entry(
+        entry: &crate::pool::ManuPoolEntry,
+        layout: &LayoutContext,
+        table: &SkillTable,
+    ) -> Self {
+        let op_ref = entry.as_manu_operator_ref();
+        let peer = ManufacturePeerTraits::from_operator(&op_ref, table);
+        let mut has_ramp = false;
+        let mut has_mood_gap = false;
+        let mut has_limit_from_mood_gap = false;
+        let mut has_state_write_from_mood_gap = false;
+        let mut has_limit_from_state = false;
+        if let Some(atoms) = entry.compiled_atoms.as_deref() {
+            for compiled in atoms {
+                let atom = &compiled.atom;
+                let reads_mood_gap = atom.selector == Some(Selector::OwnerMoodGap)
+                    || matches!(&atom.condition, Some(Condition::OwnerMoodGapAbove { .. }));
+                has_mood_gap |= reads_mood_gap;
+                if matches!(atom.action, Action::AddEffRamp { .. }) {
+                    has_ramp = true;
+                }
+                if atom.phase == Phase::Limit {
+                    if reads_mood_gap {
+                        has_limit_from_mood_gap = true;
+                    }
+                    if matches!(atom.action, Action::AddLimitFromState { .. }) {
+                        has_limit_from_state = true;
+                    }
+                } else if atom.phase == Phase::StateWrite && reads_mood_gap {
+                    has_state_write_from_mood_gap = true;
+                }
+            }
+        }
+        let changes_manu_dynamic_count = layout
+            .global_inject
+            .manu_count_scaled()
+            .iter()
+            .any(|rule| entry.tags.iter().any(|tag| tag == &rule.target_tag));
+        Self {
+            peer,
+            all_compiled: entry.compiled_atoms.is_some(),
+            has_ramp,
+            has_mood_gap,
+            has_limit_from_mood_gap,
+            has_state_write_from_mood_gap,
+            has_limit_from_state,
+            changes_manu_dynamic_count,
+        }
+    }
+}
+
 fn manufacture_peer_traits_compatible(
     operators: impl Iterator<Item = ManufacturePeerTraits>,
 ) -> bool {
@@ -610,6 +720,13 @@ fn manufacture_combo_layout<'a>(
         return Cow::Borrowed(base);
     }
 
+    Cow::Owned(project_manufacture_combo_layout(base, operators))
+}
+
+fn project_manufacture_combo_layout(
+    base: &SharedLayout,
+    operators: &[ManuOperatorRef<'_>],
+) -> SharedLayout {
     let mut layout = (**base).clone();
     let mut base_names: HashSet<_> = layout.base_workforce.iter().cloned().collect();
     let mut manu_names: HashSet<_> = layout.manu_workforce.iter().cloned().collect();
@@ -640,7 +757,7 @@ fn manufacture_combo_layout<'a>(
     layout
         .global_inject
         .refresh_manu_count_scaled(&layout.manu_tagged_count_sum);
-    Cow::Owned(Arc::new(layout))
+    Arc::new(layout)
 }
 
 fn filter_recipe_productive_pool(
@@ -809,22 +926,6 @@ fn evaluate_manufacture_room_view_with_shift(
         storage,
         breakdown,
     })
-}
-
-/// 调用方已按固定候选特征检查同伴兼容；这里只产出排序需要的数值。
-fn evaluate_manufacture_room_light_prevalidated(
-    base: &ManuRoomView<'_>,
-    table: &SkillTable,
-    recipe: RecipeKind,
-    shift_hours: Option<f64>,
-) -> Option<(Efficiency, i32)> {
-    let (final_efficiency, storage_limit) =
-        solve_manufacture_light_view(base, table, shift_hours).ok()?;
-    let storage = match recipe {
-        RecipeKind::Gold | RecipeKind::BattleRecord => storage_limit.max(0),
-        _ => 0,
-    };
-    Some((final_efficiency, storage))
 }
 
 fn empty_hit() -> ManuSearchHit {

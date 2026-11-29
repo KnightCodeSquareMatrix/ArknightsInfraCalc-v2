@@ -752,13 +752,13 @@ fn trade_combo_layout<'a>(
     let mut accounted_atoms = operators
         .iter()
         .filter(|operator| {
-            operator.compiled_atoms.iter().any(|compiled| {
-                compiled.atom.scope == AtomScope::Global
-                    && matches!(compiled.atom.action, Action::StateProduce { .. })
-            }) && base
-                .trade_workforce
+            base.trade_workforce
                 .iter()
                 .any(|name| name == operator.name)
+                && operator.compiled_atoms.iter().any(|compiled| {
+                    compiled.atom.scope == AtomScope::Global
+                        && matches!(compiled.atom.action, Action::StateProduce { .. })
+                })
         })
         .map(|operator| operator.compiled_atoms)
         .peekable();
@@ -840,25 +840,25 @@ fn project_trade_combo_layout<'a>(
         }
     }
 
-    let threshold_rules: Vec<_> = base
-        .global_inject
-        .trade_tagged()
-        .iter()
-        .filter_map(|rule| match rule.count_scope {
-            crate::global_resource::TradeTaggedCountScope::QualifiedTradeRooms { min } => {
-                Some((rule.target_tag.clone(), min))
-            }
-            _ => None,
-        })
-        .collect();
-    let refresh_qualified = !threshold_rules.is_empty();
-    for (tag, min) in threshold_rules {
+    let mut refresh_qualified = false;
+    for rule in base.global_inject.trade_tagged() {
+        let crate::global_resource::TradeTaggedCountScope::QualifiedTradeRooms { min } =
+            rule.count_scope
+        else {
+            continue;
+        };
+        refresh_qualified = true;
         let count = operators
             .iter()
-            .filter(|operator| operator.tags.iter().any(|candidate| candidate == &tag))
+            .filter(|operator| {
+                operator
+                    .tags
+                    .iter()
+                    .any(|candidate| candidate == &rule.target_tag)
+            })
             .count();
         if count >= usize::from(min) {
-            let key = crate::layout::trade_station_tagged_gte_key(&tag, min);
+            let key = crate::layout::trade_station_tagged_gte_key(&rule.target_tag, min);
             *layout.qualified_counts.to_mut().entry(key).or_insert(0) += 1;
         }
     }

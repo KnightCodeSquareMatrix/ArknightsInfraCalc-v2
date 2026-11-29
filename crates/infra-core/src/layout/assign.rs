@@ -375,15 +375,14 @@ pub(crate) fn complete_standalone_assignment(
             .iter()
             .flat_map(|reserve| reserve.operators.iter().cloned()),
     );
-    let layout = crate::layout::resolve_base(
+    let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         &result.assignment,
         Some(instances),
         Some(table),
         options.mood,
         Some(operbox.durin_dorm_planning_count(instances)),
-    )?
-    .layout;
+    )?;
     excluded.extend(result.assignment.occupied_operator_names());
     let office_operbox = operbox.keeping_only(
         &operbox
@@ -564,6 +563,101 @@ fn trade_assignment_score(
     score
 }
 
+#[allow(clippy::type_complexity)]
+fn trade_variant_symmetry_key(
+    blueprint: &BaseBlueprint,
+    seed: &BaseAssignment,
+    variant: &AssignmentPlan,
+) -> Vec<(
+    (u8, usize, Option<u8>),
+    Vec<(String, u8, Option<u8>)>,
+    Vec<(
+        String,
+        String,
+        bool,
+        Option<String>,
+        u8,
+        Option<u8>,
+        Option<u8>,
+    )>,
+    Vec<(String, bool)>,
+    Vec<(String, String)>,
+)> {
+    let order_key = |order: crate::trade::input::TradeOrderKind| match order {
+        crate::trade::input::TradeOrderKind::Gold => 0u8,
+        crate::trade::input::TradeOrderKind::Originium => 1u8,
+    };
+    let mut rooms: Vec<_> = blueprint
+        .rooms_of(FacilityKind::TradePost)
+        .into_iter()
+        .map(|room| {
+            let order = trade_fill::trade_order_from_room(room).ok().map(order_key);
+            let mut seed_ops: Vec<_> = seed
+                .operators_in(&room.id)
+                .iter()
+                .map(|op| (op.name.clone(), op.elite, op.work_mood))
+                .collect();
+            seed_ops.sort();
+            let mut anchors: Vec<_> = variant
+                .anchors
+                .iter()
+                .filter(|anchor| {
+                    anchor.facility == FacilityKind::TradePost
+                        && anchor.room_id.as_ref() == Some(&room.id)
+                })
+                .map(|anchor| {
+                    (
+                        anchor.operator.clone(),
+                        anchor.system_id.clone(),
+                        anchor.proactive_support,
+                        anchor.optional_trade_role.clone(),
+                        anchor.elite,
+                        anchor.trade_order.map(order_key),
+                        anchor.work_mood,
+                    )
+                })
+                .collect();
+            anchors.sort();
+            let mut roles: Vec<_> = variant
+                .continuous_roles
+                .iter()
+                .filter(|role| role.room_id == room.id)
+                .map(|role| {
+                    (
+                        role.operator.clone(),
+                        role.facility == FacilityKind::TradePost,
+                    )
+                })
+                .collect();
+            roles.sort();
+            let mut fixed: Vec<_> = variant
+                .activated
+                .iter()
+                .flat_map(|system| system.slots.iter().map(move |slot| (system, slot)))
+                .filter_map(|(system, slot)| match slot {
+                    crate::layout::SlotFill::Fixed {
+                        operator,
+                        room_id: Some(rid),
+                        facility: FacilityKind::TradePost,
+                        ..
+                    } if rid == &room.id => Some((operator.clone(), system.system_id.clone())),
+                    _ => None,
+                })
+                .collect();
+            fixed.sort();
+            (
+                (room.level, room.operator_capacity(), order),
+                seed_ops,
+                anchors,
+                roles,
+                fixed,
+            )
+        })
+        .collect();
+    rooms.sort();
+    rooms
+}
+
 fn select_four_gold_trade_winner(
     blueprint: &BaseBlueprint,
     enabled: AssignShiftResult,
@@ -735,8 +829,21 @@ where
         let assignment_result = (|| {
             let mut winner = None;
             let mut first_retry_error = None;
+            let mut shared_pools = None;
+            let mut peak_control_cache = pipeline::PeakControlPrepareCache::default();
+            let mut seen_symmetric_sigs = HashSet::new();
+            let symmetric_eligible = mode == AssignShiftMode::Peak && !options.auto_rotation;
             for variant in variants {
-                match pipeline::run_shift_pipeline(
+                let sym_sig = symmetric_eligible
+                    .then(|| trade_variant_symmetry_key(blueprint, &execution_seed, &variant));
+                if winner.is_some()
+                    && sym_sig
+                        .as_ref()
+                        .is_some_and(|sig| seen_symmetric_sigs.contains(sig))
+                {
+                    continue;
+                }
+                match pipeline::run_shift_pipeline_with_shared(
                     blueprint,
                     operbox,
                     instances,
@@ -745,8 +852,15 @@ where
                     mode,
                     &execution_seed,
                     &variant,
+                    &mut shared_pools,
+                    &mut peak_control_cache,
                 ) {
-                    Ok((assignment, deferred)) => {
+                    Ok((assignment, deferred, symmetric_prunable)) => {
+                        if symmetric_prunable {
+                            if let Some(sig) = sym_sig {
+                                seen_symmetric_sigs.insert(sig);
+                            }
+                        }
                         let score = trade_assignment_score(blueprint, &assignment);
                         if winner.as_ref().is_none_or(|(_, _, _, best)| score > *best) {
                             winner = Some((variant, assignment, deferred, score));

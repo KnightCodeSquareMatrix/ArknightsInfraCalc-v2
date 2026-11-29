@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use crate::types::RecipeKind;
@@ -43,11 +43,11 @@ pub struct KarlanPrecision {
 /// 中枢 `GlobalInject` 汇总：同 `inject_family` 取最高，不同族相加。
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct GlobalInjectManifest {
-    trade_by_family: HashMap<String, f64>,
-    manu_all_by_family: HashMap<String, f64>,
-    manu_gold_by_family: HashMap<String, f64>,
-    manu_battle_record_by_family: HashMap<String, f64>,
-    manu_originium_by_family: HashMap<String, f64>,
+    trade_by_family: BTreeMap<String, f64>,
+    manu_all_by_family: BTreeMap<String, f64>,
+    manu_gold_by_family: BTreeMap<String, f64>,
+    manu_battle_record_by_family: BTreeMap<String, f64>,
+    manu_originium_by_family: BTreeMap<String, f64>,
     trade_tagged: Vec<TaggedTradeInject>,
     manu_tagged: Vec<TaggedManuInject>,
     manu_count_scaled: Vec<TaggedManuCountInject>,
@@ -131,7 +131,7 @@ impl GlobalInjectManifest {
     pub(crate) fn exact_bake_compatible(&self, other: &Self) -> bool {
         let same_float =
             |a: f64, b: f64| a.is_finite() && b.is_finite() && a.to_bits() == b.to_bits();
-        let same_map = |a: &HashMap<String, f64>, b: &HashMap<String, f64>| {
+        let same_map = |a: &BTreeMap<String, f64>, b: &BTreeMap<String, f64>| {
             a.len() == b.len()
                 && a.iter()
                     .zip(b.iter())
@@ -317,7 +317,7 @@ impl GlobalInjectManifest {
     fn manu_eff_for_uncached(&self, recipe: RecipeKind) -> f64 {
         let mut all_by_family = self.manu_all_by_family.clone();
         let mut recipe_by_family = match recipe {
-            RecipeKind::All => HashMap::new(),
+            RecipeKind::All => BTreeMap::new(),
             RecipeKind::Gold => self.manu_gold_by_family.clone(),
             RecipeKind::BattleRecord => self.manu_battle_record_by_family.clone(),
             RecipeKind::Originium => self.manu_originium_by_family.clone(),

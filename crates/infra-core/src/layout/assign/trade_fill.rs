@@ -121,15 +121,14 @@ pub(super) fn assign_trade_remainder_with_plan_anchors(
         .collect();
 
     while let Some(room) = take_next_trade_room(&mut rooms, pool, assignment, used) {
-        let current_layout = crate::layout::resolve_base(
+        let current_layout = crate::layout::resolve_layout_snapshot(
             blueprint,
             assignment,
             Some(instances),
             Some(table),
             options.mood,
             durin_dorm_planning,
-        )?
-        .layout;
+        )?;
         let order = trade_order_from_room(room)?;
         let existing = assignment.operators_in(&room.id);
         let anchors: Vec<_> = existing.iter().map(|op| op.name.clone()).collect();
@@ -219,15 +218,14 @@ pub(crate) fn refill_trade_room_with_core(
     assignment.set_room(room_id.clone(), Vec::new());
     let mut used = assignment.operator_names();
     used.extend(forbidden_names.iter().cloned());
-    let layout = crate::layout::resolve_base(
+    let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
         options.mood,
         durin_dorm_planning,
-    )?
-    .layout;
+    )?;
     let role_id = match core {
         DOCUS_TRADE_NAME => "docus",
         CLOSURE_TRADE_NAME => "closure",
@@ -317,15 +315,14 @@ pub(crate) fn refill_witch_room_with_tailor(
     });
     assignment.set_room(room_id.clone(), Vec::new());
     let used = assignment.operator_names();
-    let layout = crate::layout::resolve_base(
+    let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
         options.mood,
         durin_dorm_planning,
-    )?
-    .layout;
+    )?;
     let required = vec![
         WITCH_TRADE_NAME.to_string(),
         TEQUILA_TRADE_NAME.to_string(),

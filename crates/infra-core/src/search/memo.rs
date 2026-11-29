@@ -5,7 +5,7 @@
 //! 不应把诊断错误变成搜索失败。报告保存内存 Clone，保留响应序列化会省略的字段。
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -22,6 +22,7 @@ use crate::trade::TradeOperator;
 use crate::types::{CompiledAtom, RecipeKind};
 
 use super::exact_key::encode;
+use super::trade_allocation::{TradeAllocationRequest, TradeAllocationResult};
 use super::{
     ManuSearchOptions, ManuSearchReport, SearchTripleFilter, TradeSearchOptions, TradeSearchReport,
 };
@@ -69,6 +70,7 @@ impl Drop for SearchMemoScopeGuard {
 #[derive(Default)]
 struct MemoState {
     trade: HashMap<Vec<u8>, TradeSearchReport>,
+    trade_allocation: HashMap<Vec<u8>, TradeAllocationResult>,
     manufacture: HashMap<Vec<u8>, ManuSearchReport>,
     layouts: ExactIntern<LayoutContext>,
     atoms: ExactIntern<[CompiledAtom]>,
@@ -119,23 +121,15 @@ impl<T: ?Sized> ExactIntern<T> {
     }
 }
 
+pub(crate) fn encode_deterministic_layout(layout: &LayoutContext) -> Result<Vec<u8>> {
+    encode(&DeterministicLayoutKey::from_layout(layout))
+}
+
 impl MemoState {
     fn layout_id(&mut self, layout: &SharedLayout) -> Result<usize> {
         let pointer = Arc::as_ptr(layout) as usize;
         self.layouts.intern(layout, (pointer, 0), |layout| {
-            // 动态规则会 clone family map 后插入；跨实例 seed/capacity 对求和顺序的
-            // 等价性尚未证明，因此即使编码字段相等，也保持不同实例分离。
-            #[derive(Serialize)]
-            struct LayoutKey<'a> {
-                layout: &'a LayoutContext,
-                dynamic_instance: Option<usize>,
-            }
-            let dynamic = !layout.global_inject.trade_tagged().is_empty()
-                || !layout.global_inject.manu_count_scaled().is_empty();
-            encode(&LayoutKey {
-                layout,
-                dynamic_instance: dynamic.then_some(pointer),
-            })
+            encode_deterministic_layout(layout)
         })
     }
 
@@ -146,6 +140,160 @@ impl MemoState {
             atoms.len(),
         );
         self.atoms.intern(atoms, pointer, encode)
+    }
+}
+
+#[derive(Serialize)]
+struct DeterministicLayoutKey<'a> {
+    auto_rotation: bool,
+    work_hours: Option<f64>,
+    meeting_max_level: u8,
+    dorm_level_sum: u16,
+    manu_recipe_kinds: u8,
+    elite_facility_count: u8,
+    sui_facility_count: u8,
+    dorm_occupant_count: u8,
+    trade_station_count: u8,
+    power_station_count: u8,
+    manufacture_station_count: u8,
+    global: &'a crate::global_resource::GlobalResourcePool,
+    global_inject: &'a crate::global_resource::GlobalInjectManifest,
+    power_workforce: Vec<&'a str>,
+    control_workforce: &'a [String],
+    control_operators: &'a [(String, u8)],
+    control_buffs: &'a [(String, String)],
+    drone_cap: u32,
+    platform_count_in_power: u8,
+    rhine_life_in_base: u8,
+    durin_in_base: u8,
+    gold_manu_line_count: u32,
+    trade_gold_line_sources: &'a [(String, u32, bool)],
+    facility_level_sum_excl_meeting: u16,
+    training_assist: &'a [String],
+    other_power_has_platform: bool,
+    other_platform_in_power: bool,
+    other_laterano_in_power: bool,
+    base_workforce: Vec<&'a str>,
+    base_tagged_members: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    trade_workforce: Vec<&'a str>,
+    manu_workforce: Vec<&'a str>,
+    trade_tagged_count_sum: BTreeMap<&'a str, u8>,
+    trade_stations_tagged_gte: BTreeMap<&'a str, u8>,
+    manu_tagged_count_sum: BTreeMap<&'a str, u8>,
+    training_room_level: u8,
+    office_hire_spd_pct: f64,
+    control_office_hire_spd_pct: f64,
+    control_meeting_speed_pct: f64,
+    office_room_count: u8,
+    meeting_room_count: u8,
+}
+
+impl<'a> DeterministicLayoutKey<'a> {
+    fn sorted_strs(values: &'a [String]) -> Vec<&'a str> {
+        let mut out: Vec<&'a str> = values.iter().map(String::as_str).collect();
+        out.sort_unstable();
+        out
+    }
+
+    fn from_layout(layout: &'a LayoutContext) -> Self {
+        let LayoutContext {
+            auto_rotation,
+            work_hours,
+            meeting_max_level,
+            dorm_level_sum,
+            manu_recipe_kinds,
+            elite_facility_count,
+            sui_facility_count,
+            dorm_occupant_count,
+            trade_station_count,
+            power_station_count,
+            manufacture_station_count,
+            global,
+            global_inject,
+            power_workforce,
+            control_workforce,
+            control_operators,
+            control_buffs,
+            drone_cap,
+            platform_count_in_power,
+            rhine_life_in_base,
+            durin_in_base,
+            gold_manu_line_count,
+            trade_gold_line_sources,
+            facility_level_sum_excl_meeting,
+            training_assist,
+            other_power_has_platform,
+            other_platform_in_power,
+            other_laterano_in_power,
+            base_workforce,
+            base_tagged_members,
+            trade_workforce,
+            manu_workforce,
+            trade_tagged_count_sum,
+            trade_stations_tagged_gte,
+            manu_tagged_count_sum,
+            training_room_level,
+            office_hire_spd_pct,
+            control_office_hire_spd_pct,
+            control_meeting_speed_pct,
+            office_room_count,
+            meeting_room_count,
+        } = layout;
+        Self {
+            auto_rotation: *auto_rotation,
+            work_hours: *work_hours,
+            meeting_max_level: *meeting_max_level,
+            dorm_level_sum: *dorm_level_sum,
+            manu_recipe_kinds: *manu_recipe_kinds,
+            elite_facility_count: *elite_facility_count,
+            sui_facility_count: *sui_facility_count,
+            dorm_occupant_count: *dorm_occupant_count,
+            trade_station_count: *trade_station_count,
+            power_station_count: *power_station_count,
+            manufacture_station_count: *manufacture_station_count,
+            global,
+            global_inject,
+            power_workforce: Self::sorted_strs(power_workforce),
+            control_workforce,
+            control_operators,
+            control_buffs,
+            drone_cap: *drone_cap,
+            platform_count_in_power: *platform_count_in_power,
+            rhine_life_in_base: *rhine_life_in_base,
+            durin_in_base: *durin_in_base,
+            gold_manu_line_count: *gold_manu_line_count,
+            trade_gold_line_sources,
+            facility_level_sum_excl_meeting: *facility_level_sum_excl_meeting,
+            training_assist,
+            other_power_has_platform: *other_power_has_platform,
+            other_platform_in_power: *other_platform_in_power,
+            other_laterano_in_power: *other_laterano_in_power,
+            base_workforce: Self::sorted_strs(base_workforce),
+            base_tagged_members: base_tagged_members
+                .iter()
+                .map(|(tag, names)| (tag.as_str(), names.iter().map(String::as_str).collect()))
+                .collect(),
+            trade_workforce: Self::sorted_strs(trade_workforce),
+            manu_workforce: Self::sorted_strs(manu_workforce),
+            trade_tagged_count_sum: trade_tagged_count_sum
+                .iter()
+                .map(|(k, v)| (k.as_str(), *v))
+                .collect(),
+            trade_stations_tagged_gte: trade_stations_tagged_gte
+                .iter()
+                .map(|(k, v)| (k.as_str(), *v))
+                .collect(),
+            manu_tagged_count_sum: manu_tagged_count_sum
+                .iter()
+                .map(|(k, v)| (k.as_str(), *v))
+                .collect(),
+            training_room_level: *training_room_level,
+            office_hire_spd_pct: *office_hire_spd_pct,
+            control_office_hire_spd_pct: *control_office_hire_spd_pct,
+            control_meeting_speed_pct: *control_meeting_speed_pct,
+            office_room_count: *office_room_count,
+            meeting_room_count: *meeting_room_count,
+        }
     }
 }
 
@@ -429,6 +577,123 @@ pub(crate) fn manu_insert(key: Vec<u8>, report: &ManuSearchReport) {
     SEARCH_MEMO.with(|memo| {
         if let Some(memo) = memo.borrow_mut().as_mut() {
             memo.manufacture.insert(key, report.clone());
+        }
+    });
+}
+
+#[derive(Serialize)]
+struct TradeAllocationRoomKey<'a> {
+    options: TradeOptionsKey,
+    order: TradeOrderKind,
+    allowed: &'a [bool],
+    required: &'a [usize],
+}
+
+#[derive(Serialize)]
+struct TradeAllocationStateKey<'a> {
+    layout: usize,
+    allowed: &'a [bool],
+    required: &'a [usize],
+}
+
+#[derive(Serialize)]
+struct TradeAllocationKey<'a> {
+    table_identity: u64,
+    pool: Vec<TradeEntryKey<'a>>,
+    rooms: Vec<TradeAllocationRoomKey<'a>>,
+    states: Vec<TradeAllocationStateKey<'a>>,
+    varying: &'a [bool],
+    forbidden_pairs: &'a [(usize, usize)],
+}
+
+pub(crate) fn trade_allocation_key(
+    pool: &TradePool,
+    table: &SkillTable,
+    request: &TradeAllocationRequest,
+) -> Result<Option<Vec<u8>>> {
+    if request
+        .rooms
+        .iter()
+        .any(|room| room.options.bake_mode == BakeMode::Required)
+    {
+        return Ok(None);
+    }
+    SEARCH_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let Some(memo) = memo.as_mut() else {
+            return Ok(None);
+        };
+        let pool = pool
+            .entries
+            .iter()
+            .map(|entry| {
+                Ok(TradeEntryKey {
+                    name: &entry.name,
+                    elite: entry.elite,
+                    progress: entry.progress.into(),
+                    buff_ids: &entry.buff_ids,
+                    tags: &entry.tags,
+                    compiled_atoms: memo.atoms_id(&entry.compiled_atoms)?,
+                    flat_eff_hint: entry.flat_eff_hint,
+                    is_mechanic: entry.is_mechanic,
+                    tier: entry.tier,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let rooms = request
+            .rooms
+            .iter()
+            .map(|room| {
+                Ok(TradeAllocationRoomKey {
+                    options: TradeOptionsKey {
+                        trade_level: room.options.trade_level,
+                        operator_capacity: room.options.operator_capacity,
+                        mood: room.options.mood,
+                        top_k: room.options.top_k,
+                        gold_production_lines: room.options.gold_production_lines,
+                        layout: memo.layout_id(&room.options.layout)?,
+                        shift_hours: room.options.shift_hours,
+                        order_mode: room.options.order_mode,
+                        bake_mode: room.options.bake_mode.into(),
+                        full_pool: room.options.full_pool,
+                    },
+                    order: room.order,
+                    allowed: &room.allowed,
+                    required: &room.required,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let states = request
+            .states
+            .iter()
+            .map(|state| {
+                Ok(TradeAllocationStateKey {
+                    layout: memo.layout_id(&state.layout)?,
+                    allowed: &state.allowed,
+                    required: &state.required,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        encode(&TradeAllocationKey {
+            table_identity: table.identity(),
+            pool,
+            rooms,
+            states,
+            varying: &request.varying,
+            forbidden_pairs: &request.forbidden_pairs,
+        })
+        .map(Some)
+    })
+}
+
+pub(crate) fn trade_allocation_get(key: &[u8]) -> Option<TradeAllocationResult> {
+    SEARCH_MEMO.with(|memo| memo.borrow().as_ref()?.trade_allocation.get(key).cloned())
+}
+
+pub(crate) fn trade_allocation_insert(key: Vec<u8>, result: &TradeAllocationResult) {
+    SEARCH_MEMO.with(|memo| {
+        if let Some(memo) = memo.borrow_mut().as_mut() {
+            memo.trade_allocation.insert(key, result.clone());
         }
     });
 }

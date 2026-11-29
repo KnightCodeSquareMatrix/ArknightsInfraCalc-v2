@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use crate::error::Result;
 use crate::instances::OperatorInstances;
-use crate::layout::{assign_base_greedy, resolve_base, AssignBaseOptions, BaseBlueprint};
+use crate::layout::{
+    assign_base_greedy, resolve_layout_snapshot, AssignBaseOptions, BaseBlueprint,
+};
 use crate::manufacture::ManuSearchRecipeMode;
 use crate::operbox::OperBox;
 use crate::pool::{build_manufacture_pool, build_trade_pool};
@@ -180,15 +182,14 @@ pub fn run_layout_probe(
         },
     )?;
     let durin_plan = operbox.durin_dorm_planning_count(instances);
-    let resolved = resolve_base(
+    let layout = Arc::new(resolve_layout_snapshot(
         blueprint,
         &assignment,
         Some(instances),
         Some(table),
         24.0,
         Some(durin_plan),
-    )?;
-    let layout = Arc::new(resolved.layout_snapshot());
+    )?);
 
     let trade_scenario = blueprint.trade_station_scenario();
     let trade_order_mode = if trade_scenario.total_stations() == 0 {

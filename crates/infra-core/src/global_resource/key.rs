@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 /// 与 **布局（Blueprint）** 中的物理设施数（真实发电站 3 座等）区分。
 /// `skill_table` 中 `StateProduce` / `StateConvert` / `StateConsumeToEff` 的 `key`
 /// 字段通过 [`Self::parse`] 映射到本枚举。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GlobalResourceKey {
     /// 木天蓼 — 中枢火龙S黑角 / 麒麟R夜刀等 producer。

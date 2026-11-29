@@ -360,12 +360,25 @@ impl WorkforceIndex {
     ) -> LayoutContext {
         crate::profile::record_resolve_construction(0, 1, 0, 0, 1);
         let mut layout = base.clone();
-        layout.other_power_has_platform = self.other_power_has_platform(room_id);
-        layout.other_platform_in_power =
-            self.other_platform_in_power(instances, room_id, operator_name);
-        layout.other_laterano_in_power =
-            self.other_laterano_in_power(instances, room_id, operator_name);
+        let (other_power_has_platform, other_platform_in_power, other_laterano_in_power) =
+            self.power_room_flags(room_id, operator_name, instances);
+        layout.other_power_has_platform = other_power_has_platform;
+        layout.other_platform_in_power = other_platform_in_power;
+        layout.other_laterano_in_power = other_laterano_in_power;
         layout
+    }
+
+    pub(crate) fn power_room_flags(
+        &self,
+        room_id: &RoomId,
+        operator_name: &str,
+        instances: Option<&OperatorInstances>,
+    ) -> (bool, bool, bool) {
+        (
+            self.other_power_has_platform(room_id),
+            self.other_platform_in_power(instances, room_id, operator_name),
+            self.other_laterano_in_power(instances, room_id, operator_name),
+        )
     }
 }
 

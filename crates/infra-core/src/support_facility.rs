@@ -24,23 +24,26 @@ pub struct SupportRegistry {
 static DEFAULT_SUPPORT_REGISTRY: OnceLock<Arc<SupportRegistry>> = OnceLock::new();
 static DEFAULT_SUPPORT_REGISTRY_INIT: Mutex<()> = Mutex::new(());
 
+pub(crate) fn ensure_default_registry_loaded() -> Result<()> {
+    SupportRegistry::get_or_init_default()?;
+    Ok(())
+}
+
 impl SupportRegistry {
     pub fn load_default() -> Result<Self> {
         Self::load_default_shared().map(|registry| (*registry).clone())
     }
 
-    pub fn load_default_shared() -> Result<Arc<Self>> {
+    fn get_or_init_default() -> Result<&'static Arc<Self>> {
         if let Some(registry) = DEFAULT_SUPPORT_REGISTRY.get() {
-            crate::profile::record_support_registry_access();
-            return Ok(Arc::clone(registry));
+            return Ok(registry);
         }
 
         let _init = DEFAULT_SUPPORT_REGISTRY_INIT
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(registry) = DEFAULT_SUPPORT_REGISTRY.get() {
-            crate::profile::record_support_registry_access();
-            return Ok(Arc::clone(registry));
+            return Ok(registry);
         }
 
         let started = Instant::now();
@@ -61,8 +64,15 @@ impl SupportRegistry {
             .set(Arc::clone(&registry))
             .expect("registry initialization lock prevents duplicate support registry");
         crate::profile::record_support_registry_parse(started.elapsed());
+        Ok(DEFAULT_SUPPORT_REGISTRY
+            .get()
+            .expect("registry initialization set default support registry"))
+    }
+
+    pub fn load_default_shared() -> Result<Arc<Self>> {
+        let registry = Self::get_or_init_default()?;
         crate::profile::record_support_registry_access();
-        Ok(registry)
+        Ok(Arc::clone(registry))
     }
 
     fn validate(&self) -> Result<()> {
@@ -206,6 +216,16 @@ pub struct SupportRoomInput {
     pub layout: LayoutContext,
 }
 
+pub(crate) struct SupportRoomView<'a> {
+    pub facility: SupportFacility,
+    pub operators: &'a [SupportOperator],
+    pub capacity: usize,
+    pub extra_recruit_slots: u8,
+    pub elapsed_hours: f64,
+    pub external_speed_bonus_pct: f64,
+    pub layout: &'a LayoutContext,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SupportContribution {
     pub row_id: u16,
@@ -246,6 +266,24 @@ pub struct SupportRoomResult {
 
 pub fn evaluate_support_room(
     input: &SupportRoomInput,
+    registry: &SupportRegistry,
+) -> Result<SupportRoomResult> {
+    evaluate_support_room_view(
+        &SupportRoomView {
+            facility: input.facility,
+            operators: &input.operators,
+            capacity: input.capacity,
+            extra_recruit_slots: input.extra_recruit_slots,
+            elapsed_hours: input.elapsed_hours,
+            external_speed_bonus_pct: input.external_speed_bonus_pct,
+            layout: &input.layout,
+        },
+        registry,
+    )
+}
+
+pub(crate) fn evaluate_support_room_view(
+    input: &SupportRoomView<'_>,
     registry: &SupportRegistry,
 ) -> Result<SupportRoomResult> {
     if input.operators.is_empty() {
@@ -361,11 +399,11 @@ pub fn evaluate_support_room(
 }
 
 fn active_entries<'a>(
-    input: &SupportRoomInput,
+    input: &SupportRoomView<'_>,
     registry: &'a SupportRegistry,
 ) -> Vec<&'a SupportSkillEntry> {
     let mut active = Vec::new();
-    for operator in &input.operators {
+    for operator in input.operators {
         let mut by_slot: HashMap<u8, &SupportSkillEntry> = HashMap::new();
         for entry in registry.entries.iter().filter(|entry| {
             entry.facility == input.facility
@@ -400,7 +438,7 @@ enum EffectTarget {
 
 fn effect_value(
     effect: &SupportEffect,
-    input: &SupportRoomInput,
+    input: &SupportRoomView<'_>,
 ) -> Result<(String, f64, EffectTarget, bool)> {
     let (kind, value, target, active) = match effect {
         SupportEffect::SpeedFlat { value } => ("speed_flat", *value, EffectTarget::Speed, true),

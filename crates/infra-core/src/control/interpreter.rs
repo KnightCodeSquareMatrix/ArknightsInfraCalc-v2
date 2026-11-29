@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 
-use crate::control::input::ControlRoomInput;
+use crate::control::input::{ControlOperator, ControlRoomInput};
 use crate::control::{ControlEffectKey, ControlEffectLedger};
 use crate::global_resource::GlobalResourcePool;
 use crate::global_resource::{
     GlobalInjectManifest, InjectMergeExplanation, ManuInjectCandidate, ManuInjectCandidateKind,
     TradeTaggedCountScope, INJECT_FAMILY_MANU_GLOBAL_ALL, INJECT_FAMILY_TRADE_GLOBAL_FLAT,
 };
-use crate::layout::trade_station_tagged_gte_key;
+use crate::layout::{trade_station_tagged_gte_key, LayoutContext};
 use crate::skill_table::SkillTable;
 use crate::types::{Action, Condition, EffectAtom, Phase, RecipeKind, Selector, StateKey};
 
@@ -20,9 +20,9 @@ struct ControlOperatorRuntime {
 }
 
 #[derive(Debug, Clone)]
-struct ControlContext {
+struct ControlContext<'a> {
     operators: Vec<ControlOperatorRuntime>,
-    layout: crate::layout::LayoutContext,
+    layout: &'a LayoutContext,
     mood: f64,
     state_pool: HashMap<StateKey, f64>,
     inject: GlobalInjectManifest,
@@ -124,25 +124,44 @@ pub struct ControlSettlementTrace {
 }
 
 pub fn solve_control(input: &ControlRoomInput, table: &SkillTable) -> ControlCenterResult {
-    solve_control_inner(input, table, false).0
+    solve_control_with_layout(&input.operators, input.mood, &input.layout, table)
+}
+
+pub(crate) fn solve_control_with_layout(
+    operators: &[ControlOperator],
+    mood: f64,
+    layout: &LayoutContext,
+    table: &SkillTable,
+) -> ControlCenterResult {
+    solve_control_inner(operators, mood, layout, table, false).0
 }
 
 pub fn solve_control_with_trace(
     input: &ControlRoomInput,
     table: &SkillTable,
 ) -> (ControlCenterResult, ControlSettlementTrace) {
-    let (result, trace) = solve_control_inner(input, table, true);
+    solve_control_with_trace_and_layout(&input.operators, input.mood, &input.layout, table)
+}
+
+pub(crate) fn solve_control_with_trace_and_layout(
+    operators: &[ControlOperator],
+    mood: f64,
+    layout: &LayoutContext,
+    table: &SkillTable,
+) -> (ControlCenterResult, ControlSettlementTrace) {
+    let (result, trace) = solve_control_inner(operators, mood, layout, table, true);
     (result, trace.expect("trace requested"))
 }
 
 fn solve_control_inner(
-    input: &ControlRoomInput,
+    operators: &[ControlOperator],
+    mood: f64,
+    layout: &LayoutContext,
     table: &SkillTable,
     trace_enabled: bool,
 ) -> (ControlCenterResult, Option<ControlSettlementTrace>) {
     let mut ctx = ControlContext {
-        operators: input
-            .operators
+        operators: operators
             .iter()
             .map(|o| ControlOperatorRuntime {
                 name: o.name.clone(),
@@ -151,9 +170,9 @@ fn solve_control_inner(
                 mood_drain_delta: 0.0,
             })
             .collect(),
-        layout: input.layout.clone(),
-        mood: input.mood,
-        state_pool: input.layout.global.to_room_state(),
+        layout,
+        mood,
+        state_pool: layout.global.to_room_state(),
         inject: GlobalInjectManifest::default(),
         effect_ledger: ControlEffectLedger::default(),
     };
@@ -226,7 +245,7 @@ fn solve_control_inner(
             .collect::<Vec<_>>()
     });
 
-    let mut global = input.layout.global.clone();
+    let mut global = layout.global.clone();
     for (key, value) in ctx.state_pool {
         if value != 0.0 {
             global.set(key, value);
@@ -296,7 +315,7 @@ fn collect_control_atoms<'a>(
 
 fn evaluate_condition(
     cond: &Option<Condition>,
-    ctx: &ControlContext,
+    ctx: &ControlContext<'_>,
     owner: &str,
 ) -> ControlConditionStatus {
     let Some(cond) = cond else {
@@ -351,7 +370,7 @@ fn evaluate_condition(
     }
 }
 
-fn scaled_inject_value(ctx: &ControlContext, atom: &EffectAtom, base: f64) -> f64 {
+fn scaled_inject_value(ctx: &ControlContext<'_>, atom: &EffectAtom, base: f64) -> f64 {
     if atom.selector.is_some() {
         resolve_selector_value(ctx, atom.selector.as_ref()) * base
     } else {
@@ -360,7 +379,7 @@ fn scaled_inject_value(ctx: &ControlContext, atom: &EffectAtom, base: f64) -> f6
 }
 
 fn apply_atom(
-    ctx: &mut ControlContext,
+    ctx: &mut ControlContext<'_>,
     atom: &EffectAtom,
     atom_id: &str,
     owner: &str,
@@ -380,7 +399,7 @@ fn apply_atom(
     }
 }
 
-fn apply_mood_action(ctx: &mut ControlContext, action: &Action, owner: &str) {
+fn apply_mood_action(ctx: &mut ControlContext<'_>, action: &Action, owner: &str) {
     match action {
         Action::MoodDrainDelta { delta, scope } => match scope {
             crate::types::MoodDrainScope::SelfOp => {
@@ -445,7 +464,7 @@ fn apply_mood_action(ctx: &mut ControlContext, action: &Action, owner: &str) {
 }
 
 fn apply_state_write(
-    ctx: &mut ControlContext,
+    ctx: &mut ControlContext<'_>,
     atom: &EffectAtom,
     trace_enabled: bool,
 ) -> Option<ControlTraceOutcome> {
@@ -475,7 +494,7 @@ fn apply_state_write(
 }
 
 fn apply_global_inject(
-    ctx: &mut ControlContext,
+    ctx: &mut ControlContext<'_>,
     atom: &EffectAtom,
     atom_id: &str,
     owner: &str,
@@ -773,7 +792,7 @@ fn trace_inject_candidate(outcome: &ControlTraceOutcome) -> Option<TraceInjectCa
     }
 }
 
-fn resolve_selector_value(ctx: &ControlContext, selector: Option<&Selector>) -> f64 {
+fn resolve_selector_value(ctx: &ControlContext<'_>, selector: Option<&Selector>) -> f64 {
     match selector {
         Some(Selector::TaggedCountInControl { tag }) => ctx
             .operators

@@ -8,7 +8,7 @@ use crate::efficiency::Efficiency;
 use crate::error::Result;
 use crate::layout::LayoutContext;
 use crate::pool::PowerPool;
-use crate::power::{aggregate_power_efficiency, solve_power, PowerRoomInput};
+use crate::power::aggregate_power_efficiency;
 use crate::skill_table::SkillTable;
 
 /// 虚拟发电站折算为制造纸面效率的历史解释系数。
@@ -125,15 +125,17 @@ pub fn search_power_assignment(
                 continue;
             }
             let shift_hours = options.layout.evaluation_hours(options.shift_hours)?;
-            let mut layout = options.layout.clone();
-            layout.drone_cap = layout.drone_cap.max(135);
-            let input = PowerRoomInput {
-                operator: entry.to_power_operator(),
-                mood: options.mood,
+            let mut flags = crate::power::PowerRoomFlags::from_layout(&options.layout);
+            flags.drone_cap = flags.drone_cap.max(135);
+            let op = entry.to_power_operator();
+            let result = crate::power::solve_power_with_layout_and_flags(
+                &op,
+                options.mood,
                 shift_hours,
-                layout,
-            };
-            let result = solve_power(&input, table)?;
+                &options.layout,
+                flags,
+                table,
+            )?;
             evaluated += 1;
             let hit = PowerSearchHit {
                 name: entry.name.clone(),
@@ -192,20 +194,23 @@ pub fn search_power_top(
     options: &PowerSearchOptions,
     top_k: usize,
 ) -> Result<Vec<PowerSearchHit>> {
-    let mut layout = options.layout.clone();
-    layout.drone_cap = layout.drone_cap.max(135);
+    let mut flags = crate::power::PowerRoomFlags::from_layout(&options.layout);
+    flags.drone_cap = flags.drone_cap.max(135);
 
     let mut hits: Vec<PowerSearchHit> = pool
         .entries
         .par_iter()
         .filter_map(|entry| {
-            let input = PowerRoomInput {
-                operator: entry.to_power_operator(),
-                mood: options.mood,
-                shift_hours: options.shift_hours,
-                layout: layout.clone(),
-            };
-            let result = solve_power(&input, table).ok()?;
+            let op = entry.to_power_operator();
+            let result = crate::power::solve_power_with_layout_and_flags(
+                &op,
+                options.mood,
+                options.shift_hours,
+                &options.layout,
+                flags,
+                table,
+            )
+            .ok()?;
             Some(PowerSearchHit {
                 name: entry.name.clone(),
                 final_efficiency: result.final_efficiency,

@@ -2,7 +2,8 @@
 
 use crate::error::{Error, Result};
 use crate::support_facility::{
-    evaluate_support_room, SupportFacility, SupportRegistry, SupportRoomInput, SupportRoomResult,
+    evaluate_support_room, evaluate_support_room_view, SupportFacility, SupportRegistry,
+    SupportRoomInput, SupportRoomResult, SupportRoomView,
 };
 
 pub fn evaluate_meeting(
@@ -13,4 +14,14 @@ pub fn evaluate_meeting(
         return Err(Error::msg("meeting evaluator requires meeting input"));
     }
     evaluate_support_room(input, registry)
+}
+
+pub(crate) fn evaluate_meeting_view(
+    input: &SupportRoomView<'_>,
+    registry: &SupportRegistry,
+) -> Result<SupportRoomResult> {
+    if input.facility != SupportFacility::Meeting {
+        return Err(Error::msg("meeting evaluator requires meeting input"));
+    }
+    evaluate_support_room_view(input, registry)
 }

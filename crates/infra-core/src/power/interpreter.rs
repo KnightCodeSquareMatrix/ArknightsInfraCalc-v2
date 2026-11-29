@@ -1,8 +1,28 @@
 use std::collections::HashMap;
 
-use crate::power::input::PowerRoomInput;
+use crate::layout::LayoutContext;
+use crate::power::input::PowerOperator;
 use crate::skill_table::SkillTable;
 use crate::types::{Action, Condition, EffectAtom, Phase, Selector, StateKey};
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PowerRoomFlags {
+    pub other_power_has_platform: bool,
+    pub other_platform_in_power: bool,
+    pub other_laterano_in_power: bool,
+    pub drone_cap: u32,
+}
+
+impl PowerRoomFlags {
+    pub(crate) fn from_layout(layout: &LayoutContext) -> Self {
+        Self {
+            other_power_has_platform: layout.other_power_has_platform,
+            other_platform_in_power: layout.other_platform_in_power,
+            other_laterano_in_power: layout.other_laterano_in_power,
+            drone_cap: layout.drone_cap,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct PowerOperatorRuntime {
@@ -14,32 +34,40 @@ pub struct PowerOperatorRuntime {
 }
 
 #[derive(Debug, Clone)]
-pub struct PowerContext {
+pub struct PowerContext<'a> {
     pub operator: PowerOperatorRuntime,
-    pub layout: crate::layout::LayoutContext,
+    pub layout: &'a LayoutContext,
+    pub flags: PowerRoomFlags,
     pub mood: f64,
     pub shift_hours: f64,
     pub state_pool: HashMap<StateKey, f64>,
 }
 
-impl PowerContext {
-    pub fn from_room(input: &PowerRoomInput) -> Self {
+impl<'a> PowerContext<'a> {
+    pub(crate) fn from_layout_and_flags(
+        operator: &PowerOperator,
+        mood: f64,
+        shift_hours: f64,
+        layout: &'a LayoutContext,
+        flags: PowerRoomFlags,
+    ) -> Self {
         Self {
             operator: PowerOperatorRuntime {
-                name: input.operator.name.clone(),
-                buff_ids: input.operator.buff_ids.clone(),
-                tags: input.operator.tags.clone(),
+                name: operator.name.clone(),
+                buff_ids: operator.buff_ids.clone(),
+                tags: operator.tags.clone(),
                 ..Default::default()
             },
-            layout: input.layout.clone(),
-            mood: input.mood,
-            shift_hours: input.shift_hours,
-            state_pool: input.layout.global.to_room_state(),
+            layout,
+            flags,
+            mood,
+            shift_hours,
+            state_pool: layout.global.to_room_state(),
         }
     }
 }
 
-pub fn apply_power_phases(ctx: &mut PowerContext, table: &SkillTable) {
+pub fn apply_power_phases(ctx: &mut PowerContext<'_>, table: &SkillTable) {
     let atoms = collect_power_atoms(&ctx.operator, table);
     for (atom, owner) in atoms {
         if !condition_met(&atom.condition, ctx, &owner) {
@@ -73,7 +101,7 @@ fn collect_power_atoms<'a>(
     atoms
 }
 
-fn condition_met(cond: &Option<Condition>, ctx: &PowerContext, owner: &str) -> bool {
+fn condition_met(cond: &Option<Condition>, ctx: &PowerContext<'_>, owner: &str) -> bool {
     let Some(cond) = cond else { return true };
     match cond {
         Condition::MoodAbove { n } => ctx.mood > *n as f64,
@@ -84,9 +112,9 @@ fn condition_met(cond: &Option<Condition>, ctx: &PowerContext, owner: &str) -> b
         Condition::OperatorInTraining { name } => {
             ctx.layout.training_assist.iter().any(|n| n == name)
         }
-        Condition::NoPlatformInOtherPower {} => !ctx.layout.other_power_has_platform,
-        Condition::OtherPlatformInPower {} => ctx.layout.other_platform_in_power,
-        Condition::OtherLateranoInPower {} => ctx.layout.other_laterano_in_power,
+        Condition::NoPlatformInOtherPower {} => !ctx.flags.other_power_has_platform,
+        Condition::OtherPlatformInPower {} => ctx.flags.other_platform_in_power,
+        Condition::OtherLateranoInPower {} => ctx.flags.other_laterano_in_power,
         Condition::OperatorInPower { name } => ctx.layout.power_workforce.iter().any(|n| n == name),
         Condition::OperatorInManufacture { name } => {
             ctx.layout.manu_workforce.iter().any(|n| n == name)
@@ -97,7 +125,7 @@ fn condition_met(cond: &Option<Condition>, ctx: &PowerContext, owner: &str) -> b
     }
 }
 
-fn apply_atom(ctx: &mut PowerContext, atom: &EffectAtom, owner: &str) {
+fn apply_atom(ctx: &mut PowerContext<'_>, atom: &EffectAtom, owner: &str) {
     match atom.phase {
         Phase::StateWrite => apply_state_write(ctx, atom),
         Phase::Constant | Phase::EffVar => apply_charge_action(ctx, atom, owner),
@@ -106,12 +134,12 @@ fn apply_atom(ctx: &mut PowerContext, atom: &EffectAtom, owner: &str) {
     }
 }
 
-fn apply_charge_action(ctx: &mut PowerContext, atom: &EffectAtom, _owner: &str) {
+fn apply_charge_action(ctx: &mut PowerContext<'_>, atom: &EffectAtom, _owner: &str) {
     let value = resolve_charge_value(ctx, atom);
     ctx.operator.charge_speed_pct += value;
 }
 
-fn resolve_charge_value(ctx: &PowerContext, atom: &EffectAtom) -> f64 {
+fn resolve_charge_value(ctx: &PowerContext<'_>, atom: &EffectAtom) -> f64 {
     match &atom.action {
         Action::AddFlatEff { value, .. } => *value,
         Action::AddFlatEffFromSelector {
@@ -128,9 +156,9 @@ fn resolve_charge_value(ctx: &PowerContext, atom: &EffectAtom) -> f64 {
     }
 }
 
-fn resolve_selector_value(ctx: &PowerContext, selector: Option<&Selector>) -> f64 {
+fn resolve_selector_value(ctx: &PowerContext<'_>, selector: Option<&Selector>) -> f64 {
     match selector {
-        Some(Selector::DroneCap) => ctx.layout.drone_cap as f64,
+        Some(Selector::DroneCap) => ctx.flags.drone_cap as f64,
         Some(Selector::DormLevelSum) => f64::from(ctx.layout.dorm_level_sum),
         Some(Selector::RhineLifeInBase) => f64::from(ctx.layout.rhine_life_in_base),
         Some(Selector::RhineLifeInBaseExcludingSelf) => {
@@ -160,7 +188,7 @@ fn resolve_selector_value(ctx: &PowerContext, selector: Option<&Selector>) -> f6
     }
 }
 
-fn apply_state_write(ctx: &mut PowerContext, atom: &EffectAtom) {
+fn apply_state_write(ctx: &mut PowerContext<'_>, atom: &EffectAtom) {
     if let Action::StateProduce { key, amount } = &atom.action {
         if let Some(sk) = StateKey::parse(key) {
             *ctx.state_pool.entry(sk).or_insert(0.0) += amount;
@@ -168,7 +196,7 @@ fn apply_state_write(ctx: &mut PowerContext, atom: &EffectAtom) {
     }
 }
 
-fn apply_mood_action(ctx: &mut PowerContext, action: &Action, _owner: &str) {
+fn apply_mood_action(ctx: &mut PowerContext<'_>, action: &Action, _owner: &str) {
     if let Action::MoodDrainDelta { delta, scope } = action {
         match scope {
             crate::types::MoodDrainScope::SelfOp => {

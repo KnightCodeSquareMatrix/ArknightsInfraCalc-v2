@@ -15,7 +15,7 @@ const ABYSSAL_TAG: &str = "cc.g.abyssal";
 
 use super::plan::{registry_as_activated, AssignmentPlan};
 use super::rules::{
-    compile_rules, default_rule_catalog_path, load_rule_catalog, validate_rule_preferences,
+    compile_rule_specs, compile_rules, default_rule_catalog, validate_rule_preferences,
     RuleCatalog, RuleCompileContext,
 };
 
@@ -102,7 +102,7 @@ pub(crate) fn build_plan_with_runtime_and_disabled_packs(
         return Err(Error::msg("trade seed cannot colocate 黑键 and 巫恋"));
     }
 
-    let mut catalog = load_rule_catalog(&default_rule_catalog_path()?)?;
+    let mut catalog = default_rule_catalog()?.clone();
     validate_rule_preferences(&catalog, preferences)?;
     if seed.auto_rotation {
         super::rules::restrict_auto_rotation_catalog(&mut catalog);
@@ -367,12 +367,13 @@ fn compile_plan_once(
                     })
             })
         || has_usable_abyssal_combination(operbox, instances, &scratch);
-    let mut mujica_catalog = catalog.clone();
-    mujica_catalog
+    let mujica_rules: Vec<_> = catalog
         .rules
-        .retain(|rule| rule.id == "mujica_fallback");
-    let mujica_inactive = compile_rules(
-        &mujica_catalog,
+        .iter()
+        .filter(|rule| rule.id == "mujica_fallback")
+        .collect();
+    let mujica_inactive = compile_rule_specs(
+        &mujica_rules,
         &RuleCompileContext {
             blueprint,
             operbox,
@@ -406,8 +407,8 @@ fn compile_plan_once(
     if !has_other_cross_station {
         let mut mujica_preferences = preferences.clone();
         mujica_preferences.insert("mujica_fallback".to_string(), "full_mujica".to_string());
-        let mujica = compile_rules(
-            &mujica_catalog,
+        let mujica = compile_rule_specs(
+            &mujica_rules,
             &RuleCompileContext {
                 blueprint,
                 operbox,

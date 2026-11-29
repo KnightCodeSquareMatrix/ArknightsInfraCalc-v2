@@ -6,7 +6,7 @@
 //! 自动模式不搜索 producer 组合，只用一次公共生产填充。每个贸易站在前站提交后重新
 //! resolve，制造只消费选中的前缀。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
@@ -59,11 +59,184 @@ const MONHUN_PAIR_SYSTEM_ID: &str = "snhunt_monhun_control_pair";
 /// 唯一需要贸易/制造跨设施归属比较的干员（能力影子候选适用域，用户裁决 2026-09-01）。
 const SHADOW_TRADE_MANUFACTURE_OPERATOR: &str = "夜烟";
 
+pub(super) struct SharedShiftPools {
+    control_pool: ControlPool,
+    trade_pool: TradePool,
+    manu_pool: crate::pool::ManuPool,
+    power_pool: PowerPool,
+    gold_lines: u32,
+    forbid_same_room: Vec<(String, String)>,
+    dynamic_producers: Option<Vec<String>>,
+    offices: Option<Vec<crate::layout::AssignedOperator>>,
+}
+
+#[derive(Default)]
+pub(super) struct PeakControlPrepareCache {
+    entries: Vec<(
+        PeakControlCacheKey,
+        BTreeMap<usize, Vec<CachedPreparedControl>>,
+    )>,
+}
+
+#[derive(PartialEq, Eq)]
+struct PeakControlCacheKey {
+    producer_layout_bytes: Vec<u8>,
+    non_trade_rooms: Vec<(String, Vec<(String, u8, Option<u8>)>)>,
+    trade_room_tag_multisets: Vec<Vec<(String, u8)>>,
+    used: Vec<String>,
+    control_exclusions: Vec<String>,
+    deferred_monster_provider_active: bool,
+}
+
+#[derive(Clone)]
+struct CachedPreparedControl {
+    nomination: Option<super::office_control::Nomination>,
+    control_rooms: Vec<(crate::layout::RoomId, Vec<crate::layout::AssignedOperator>)>,
+    added_used: Vec<String>,
+    control_skillless_fallback_names: Vec<String>,
+    peak_control_dynamic_set: Option<(HashSet<String>, HashSet<String>)>,
+    peak_control_saileach_best_office_pct: Option<f64>,
+    policy_upper_bound: f64,
+    stable_order: usize,
+    optional_precision: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_shared_shift_pools(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+    mode: AssignShiftMode,
+    plan: &AssignmentPlan,
+    control_operators: &[crate::layout::AssignedOperator],
+) -> Result<SharedShiftPools> {
+    let control_operbox;
+    let control_source = if options.auto_rotation {
+        control_operbox = crate::pool::auto_rotation_control_roster(operbox, instances, table)?;
+        &control_operbox
+    } else {
+        operbox
+    };
+    let mut control_pool = build_control_pool_with_fillers(control_source, instances, table)?;
+    crate::pool::admit_control_roster(
+        &mut control_pool,
+        options.control_work_hours,
+        options.mood,
+        &control_operators.iter().map(|op| op.name.clone()).collect(),
+    )?;
+    let mut trade_pool = build_trade_pool(&operbox.trade_roster(instances), instances, table)?;
+    let mut manu_pool =
+        build_manufacture_pool(&operbox.manufacture_roster(instances), instances, table)?;
+    let mut power_pool = build_power_pool_with_fillers(operbox, instances, table)?;
+    tag_pool_from_plan(plan, &mut control_pool);
+    tag_pool_from_plan(plan, &mut trade_pool);
+    tag_pool_from_plan(plan, &mut manu_pool);
+    tag_pool_from_plan(plan, &mut power_pool);
+    inject_search_anchor_pool_entries(
+        plan,
+        operbox,
+        instances,
+        table,
+        &mut trade_pool,
+        &mut manu_pool,
+    );
+    let gold_lines = blueprint.gold_manu_line_count();
+    let forbid_same_room = forbid_same_room_pairs(plan);
+    let (dynamic_producers, offices) = if mode == AssignShiftMode::Peak && !options.auto_rotation {
+        let dynamic_producers =
+            dynamic_producer_candidates(&control_pool, &trade_pool, &manu_pool, table)?;
+        if dynamic_producers.len() >= usize::BITS as usize {
+            return Err(Error::msg(
+                "too many deferred producer presence combinations",
+            ));
+        }
+        let offices = if !blueprint.rooms_of(FacilityKind::Office).is_empty() {
+            super::office_control::office_roster(operbox, plan)
+        } else {
+            Vec::new()
+        };
+        (Some(dynamic_producers), Some(offices))
+    } else {
+        (None, None)
+    };
+    Ok(SharedShiftPools {
+        control_pool,
+        trade_pool,
+        manu_pool,
+        power_pool,
+        gold_lines,
+        forbid_same_room,
+        dynamic_producers,
+        offices,
+    })
+}
+
+fn build_peak_control_cache_key(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &OperatorInstances,
+    producer_layout: &crate::layout::LayoutContext,
+    used: &HashSet<String>,
+    control_exclusions: &HashSet<String>,
+    deferred_monster_provider_active: bool,
+) -> Result<PeakControlCacheKey> {
+    let producer_layout_bytes = crate::search::memo::encode_deterministic_layout(producer_layout)?;
+    let mut non_trade_rooms: Vec<_> = assignment
+        .iter_rooms()
+        .filter(|room| {
+            blueprint
+                .room(&room.room_id)
+                .is_none_or(|bp| bp.kind != FacilityKind::TradePost)
+        })
+        .map(|room| {
+            let ops = room
+                .operators
+                .iter()
+                .map(|op| (op.name.clone(), op.elite, op.work_mood))
+                .collect::<Vec<_>>();
+            (room.room_id.0.clone(), ops)
+        })
+        .collect();
+    non_trade_rooms.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut trade_room_tag_multisets: Vec<Vec<(String, u8)>> = blueprint
+        .rooms
+        .iter()
+        .filter(|room| room.kind == FacilityKind::TradePost)
+        .map(|room| {
+            let mut counts = BTreeMap::<String, u8>::new();
+            for operator in assignment.operators_in(&room.id) {
+                let mut seen = HashSet::new();
+                for tag in instances.tags_for(&operator.name, operator.tier()) {
+                    if seen.insert(tag.clone()) {
+                        *counts.entry(tag).or_insert(0) += 1;
+                    }
+                }
+            }
+            counts.into_iter().collect()
+        })
+        .collect();
+    trade_room_tag_multisets.sort();
+    let mut used_sorted: Vec<_> = used.iter().cloned().collect();
+    used_sorted.sort();
+    let mut exclusions_sorted: Vec<_> = control_exclusions.iter().cloned().collect();
+    exclusions_sorted.sort();
+    Ok(PeakControlCacheKey {
+        producer_layout_bytes,
+        non_trade_rooms,
+        trade_room_tag_multisets,
+        used: used_sorted,
+        control_exclusions: exclusions_sorted,
+        deferred_monster_provider_active,
+    })
+}
+
 /// 执行单班填房流水线，返回最终编制。
 ///
 /// `plan` 已由调用方通过 `build_plan` 构造（含 trade core registry skip 规则）。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_shift_pipeline(
+pub(super) fn run_shift_pipeline_with_shared(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     instances: &OperatorInstances,
@@ -72,12 +245,25 @@ pub(super) fn run_shift_pipeline(
     mode: AssignShiftMode,
     seed: &BaseAssignment,
     plan: &AssignmentPlan,
+    shared_pools: &mut Option<SharedShiftPools>,
+    peak_control_cache: &mut PeakControlPrepareCache,
 ) -> Result<(
     BaseAssignment,
     Option<crate::layout::system::RegistrySystemClaim>,
+    bool,
 )> {
     run_shift_pipeline_with_producer_pruning(
-        blueprint, operbox, instances, table, options, mode, seed, plan, true,
+        blueprint,
+        operbox,
+        instances,
+        table,
+        options,
+        mode,
+        seed,
+        plan,
+        true,
+        shared_pools,
+        peak_control_cache,
     )
 }
 
@@ -92,9 +278,12 @@ fn run_shift_pipeline_with_producer_pruning(
     seed: &BaseAssignment,
     plan: &AssignmentPlan,
     enable_producer_pruning: bool,
+    shared_pools: &mut Option<SharedShiftPools>,
+    peak_control_cache: &mut PeakControlPrepareCache,
 ) -> Result<(
     BaseAssignment,
     Option<crate::layout::system::RegistrySystemClaim>,
+    bool,
 )> {
     let observe_control =
         std::env::var_os("ARKNIGHTS_INFRA_OBSERVE_CONTROL").is_some_and(|value| value == "1");
@@ -177,55 +366,42 @@ fn run_shift_pipeline_with_producer_pruning(
     activate_deferred_monster_provider(&mut run, plan)?;
     timer.mark("plan_execute");
 
-    // 建池（中枢 / 贸易 / 制造 / 发电）+ tier 标注 + anchor 注入。
-    let control_operbox;
-    let control_source = if options.auto_rotation {
-        control_operbox = crate::pool::auto_rotation_control_roster(operbox, instances, table)?;
-        &control_operbox
-    } else {
-        operbox
+    // 建池（中枢 / 贸易 / 制造 / 发电）+ tier 标注 + anchor 注入（跨变体复用）。
+    let pools = match shared_pools.as_ref() {
+        Some(pools) => pools,
+        None => {
+            let built = build_shared_shift_pools(
+                blueprint,
+                operbox,
+                instances,
+                table,
+                options,
+                mode,
+                plan,
+                &run.assignment.control_operators(),
+            )?;
+            shared_pools.insert(built)
+        }
     };
-    let mut control_pool = build_control_pool_with_fillers(control_source, instances, table)?;
-    crate::pool::admit_control_roster(
-        &mut control_pool,
-        options.control_work_hours,
-        options.mood,
-        &run.assignment
-            .control_operators()
-            .into_iter()
-            .map(|op| op.name)
-            .collect(),
-    )?;
-    let mut trade_pool = build_trade_pool(&operbox.trade_roster(instances), instances, table)?;
-    let mut manu_pool =
-        build_manufacture_pool(&operbox.manufacture_roster(instances), instances, table)?;
-    let mut power_pool = build_power_pool_with_fillers(operbox, instances, table)?;
+    let control_pool = &pools.control_pool;
+    let trade_pool = &pools.trade_pool;
+    let manu_pool = &pools.manu_pool;
+    let power_pool = &pools.power_pool;
     let control_exclusions = if options.auto_rotation {
         plan.control_exclusions.iter().cloned().collect()
     } else {
         super::office_control::control_exclusions(blueprint, &run.assignment, plan)
     };
-    tag_pool_from_plan(plan, &mut control_pool);
-    tag_pool_from_plan(plan, &mut trade_pool);
-    tag_pool_from_plan(plan, &mut manu_pool);
-    tag_pool_from_plan(plan, &mut power_pool);
-    inject_search_anchor_pool_entries(
-        plan,
-        operbox,
-        instances,
-        table,
-        &mut trade_pool,
-        &mut manu_pool,
-    );
-    let gold_lines = blueprint.gold_manu_line_count();
-    // forbid-same-room 约束（迷迭香 ≠ 清流/温蒂同制造站）从统一 plan 提取，供 anchor 房搜索排除。
-    let forbid_same_room = forbid_same_room_pairs(plan);
+    let gold_lines = pools.gold_lines;
+    let forbid_same_room = &pools.forbid_same_room;
     timer.mark("pool_build");
 
+    let symmetric_prunable;
     match mode {
         AssignShiftMode::Peak => {
             let optional_precision;
             let mut peak_office = None;
+            let winner_used_trade_joint;
             if options.auto_rotation {
                 optional_precision = false;
                 // Plan controls are already in the assignment; only fill missing slots before
@@ -239,7 +415,7 @@ fn run_shift_pipeline_with_producer_pruning(
                     fill_peak_control(
                         &mut run,
                         plan,
-                        &control_pool,
+                        control_pool,
                         &producer_layout,
                         &control_exclusions,
                         None,
@@ -248,24 +424,21 @@ fn run_shift_pipeline_with_producer_pruning(
                     )?;
                 }
                 timer.mark("peak_prepare_control");
-                finish_peak_trade_prefix(
+                winner_used_trade_joint = finish_peak_trade_prefix(
                     &mut run,
                     plan,
-                    &control_pool,
+                    control_pool,
                     &control_exclusions,
-                    &trade_pool,
-                    &power_pool,
+                    trade_pool,
+                    power_pool,
                     gold_lines,
                 )?;
-                fill_peak_manufacture(&mut run, &manu_pool, &forbid_same_room)?;
+                fill_peak_manufacture(&mut run, manu_pool, forbid_same_room)?;
             } else {
-                let dynamic_producers =
-                    dynamic_producer_candidates(&control_pool, &trade_pool, &manu_pool, table)?;
-                if dynamic_producers.len() >= usize::BITS as usize {
-                    return Err(Error::msg(
-                        "too many deferred producer presence combinations",
-                    ));
-                }
+                let dynamic_producers = pools
+                    .dynamic_producers
+                    .as_deref()
+                    .expect("peak non-auto pools include dynamic_producers");
                 let all_dynamic: HashSet<_> = dynamic_producers.iter().cloned().collect();
                 let joint = !blueprint.rooms_of(FacilityKind::Office).is_empty();
                 let producer_layout = if joint {
@@ -286,107 +459,207 @@ fn run_shift_pipeline_with_producer_pruning(
                     .into_iter()
                     .map(|operator| operator.name)
                     .collect();
-                let offices = if joint {
-                    super::office_control::office_roster(operbox, plan)
-                } else {
-                    Vec::new()
-                };
+                let offices = pools
+                    .offices
+                    .as_deref()
+                    .expect("peak non-auto pools include offices")
+                    .to_vec();
                 let han_bit = dynamic_producers
                     .iter()
                     .position(|n| n == "八幡海铃")
                     .map_or(0, |i| 1usize << i);
-                // Only the original dynamic-producer masks may reach production.
-                let mut groups = std::collections::BTreeMap::<
-                    usize,
-                    Vec<PreparedPeakControlCandidate<'_>>,
-                >::new();
-                for mask in 0..(1usize << dynamic_producers.len()) {
-                    let required: HashSet<_> = dynamic_producers
+                let cache_key = build_peak_control_cache_key(
+                    blueprint,
+                    &run.assignment,
+                    instances,
+                    &producer_layout,
+                    &run.used,
+                    &control_exclusions,
+                    run.deferred_monster_provider_active,
+                )?;
+                let groups: BTreeMap<usize, Vec<PreparedPeakControlCandidate<'_>>> = if let Some(
+                    (_, cached_groups),
+                ) =
+                    peak_control_cache
+                        .entries
                         .iter()
-                        .enumerate()
-                        .filter(|(index, _)| mask & (1usize << index) != 0)
-                        .map(|(_, producer)| producer.clone())
-                        .collect();
-                    let excluded: HashSet<_> = all_dynamic.difference(&required).cloned().collect();
-                    if observe_control {
-                        let mut required_log: Vec<_> = required.iter().cloned().collect();
-                        required_log.sort();
-                        let mut excluded_log: Vec<_> = excluded.iter().cloned().collect();
-                        excluded_log.sort();
-                        observe!("producer_mask mask={mask} required={required_log:?} excluded={excluded_log:?}");
-                    }
-                    // Pins cannot be replaced by fill. Reject impossible masks before
-                    // cloning the run, filtering the pool, or settling control candidates.
-                    if !initial_control_names.is_disjoint(&excluded) {
-                        observe!(
-                            "prepare_return_none mask={mask} reason=dynamic_fixed_prefix_conflict"
-                        );
-                        continue;
-                    }
-                    if initial_control_names.union(&required).count() > 5 {
-                        observe!(
-                            "prepare_return_none mask={mask} reason=dynamic_required_over_capacity"
-                        );
-                        continue;
-                    }
-                    let candidate = if joint {
-                        let all_excluded = excluded.union(&control_exclusions).cloned().collect();
-                        super::office_control::choose(
-                            blueprint,
-                            &run.assignment,
-                            plan,
-                            operbox,
-                            &control_pool,
-                            instances,
-                            table,
-                            &producer_layout,
-                            options,
-                            &offices,
-                            &run.used,
-                            &required,
-                            &all_excluded,
-                            &plan.control_candidate_requirements,
-                            false,
-                            |a, r, o| {
-                                crate::layout::plan_admits_workplace_candidate(
-                                    blueprint, plan, a, r, o,
-                                )
-                            },
-                        )?
-                        .map(|choice| {
-                            let mut trial = run.clone();
-                            trial.assignment = choice.assignment;
-                            trial.used = choice.used;
-                            trial.peak_control_dynamic_set = Some((required, excluded));
-                            let mut candidate = prepared_control(
-                                trial,
-                                &producer_layout,
-                                &initial_control_names,
-                                mask,
-                            );
-                            candidate.nomination = Some(choice.nomination);
-                            candidate
+                        .find(|(key, _)| *key == cache_key)
+                {
+                    cached_groups
+                        .iter()
+                        .map(|(&group_key, items)| {
+                            let restored = items
+                                .iter()
+                                .map(|cached| {
+                                    let mut trial = run.clone();
+                                    for (room_id, ops) in &cached.control_rooms {
+                                        trial.assignment.set_room(room_id.clone(), ops.clone());
+                                    }
+                                    trial.used.extend(cached.added_used.iter().cloned());
+                                    trial.assignment.note_facts.control_skillless_fallback_names =
+                                        cached.control_skillless_fallback_names.clone();
+                                    trial.peak_control_dynamic_set =
+                                        cached.peak_control_dynamic_set.clone();
+                                    trial.peak_control_saileach_best_office_pct =
+                                        cached.peak_control_saileach_best_office_pct;
+                                    PreparedPeakControlCandidate {
+                                        nomination: cached.nomination.clone(),
+                                        run: trial,
+                                        policy_upper_bound: cached.policy_upper_bound,
+                                        stable_order: cached.stable_order,
+                                        optional_precision: cached.optional_precision,
+                                    }
+                                })
+                                .collect();
+                            (group_key, restored)
                         })
-                    } else {
-                        prepare_peak_control_candidate(
-                            &run,
-                            plan,
-                            &control_pool,
-                            &producer_layout,
-                            &control_exclusions,
-                            (&required, &excluded),
-                            &initial_control_names,
-                            None,
-                            mask,
-                        )?
-                    };
-                    if let Some(candidate) = candidate {
-                        groups
-                            .entry(if joint { mask & !han_bit } else { mask })
-                            .or_default()
-                            .push(candidate);
+                        .collect()
+                } else {
+                    // Only the original dynamic-producer masks may reach production.
+                    let mut built_groups = std::collections::BTreeMap::<
+                        usize,
+                        Vec<PreparedPeakControlCandidate<'_>>,
+                    >::new();
+                    for mask in 0..(1usize << dynamic_producers.len()) {
+                        let required: HashSet<_> = dynamic_producers
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| mask & (1usize << index) != 0)
+                            .map(|(_, producer)| producer.clone())
+                            .collect();
+                        let excluded: HashSet<_> =
+                            all_dynamic.difference(&required).cloned().collect();
+                        if observe_control {
+                            let mut required_log: Vec<_> = required.iter().cloned().collect();
+                            required_log.sort();
+                            let mut excluded_log: Vec<_> = excluded.iter().cloned().collect();
+                            excluded_log.sort();
+                            observe!("producer_mask mask={mask} required={required_log:?} excluded={excluded_log:?}");
+                        }
+                        // Pins cannot be replaced by fill. Reject impossible masks before
+                        // cloning the run, filtering the pool, or settling control candidates.
+                        if !initial_control_names.is_disjoint(&excluded) {
+                            observe!(
+                                    "prepare_return_none mask={mask} reason=dynamic_fixed_prefix_conflict"
+                                );
+                            continue;
+                        }
+                        if initial_control_names.union(&required).count() > 5 {
+                            observe!(
+                                    "prepare_return_none mask={mask} reason=dynamic_required_over_capacity"
+                                );
+                            continue;
+                        }
+                        let candidate = if joint {
+                            let all_excluded =
+                                excluded.union(&control_exclusions).cloned().collect();
+                            super::office_control::choose(
+                                blueprint,
+                                &run.assignment,
+                                plan,
+                                operbox,
+                                control_pool,
+                                instances,
+                                table,
+                                &producer_layout,
+                                options,
+                                &offices,
+                                &run.used,
+                                &required,
+                                &all_excluded,
+                                &plan.control_candidate_requirements,
+                                false,
+                                |a, r, o| {
+                                    crate::layout::plan_admits_workplace_candidate(
+                                        blueprint, plan, a, r, o,
+                                    )
+                                },
+                            )?
+                            .map(|choice| {
+                                let mut trial = run.clone();
+                                trial.assignment = choice.assignment;
+                                trial.used = choice.used;
+                                trial.peak_control_dynamic_set = Some((required, excluded));
+                                let mut candidate = prepared_control(
+                                    trial,
+                                    &producer_layout,
+                                    &initial_control_names,
+                                    mask,
+                                );
+                                candidate.nomination = Some(choice.nomination);
+                                candidate
+                            })
+                        } else {
+                            prepare_peak_control_candidate(
+                                &run,
+                                plan,
+                                control_pool,
+                                &producer_layout,
+                                &control_exclusions,
+                                (&required, &excluded),
+                                &initial_control_names,
+                                None,
+                                mask,
+                            )?
+                        };
+                        if let Some(candidate) = candidate {
+                            built_groups
+                                .entry(if joint { mask & !han_bit } else { mask })
+                                .or_default()
+                                .push(candidate);
+                        }
                     }
-                }
+                    let cached_groups = built_groups
+                        .iter()
+                        .map(|(&group_key, items)| {
+                            let cached_items = items
+                                .iter()
+                                .map(|candidate| {
+                                    let control_rooms = blueprint
+                                        .rooms_of(FacilityKind::ControlCenter)
+                                        .into_iter()
+                                        .map(|room| {
+                                            (
+                                                room.id.clone(),
+                                                candidate
+                                                    .run
+                                                    .assignment
+                                                    .operators_in(&room.id)
+                                                    .to_vec(),
+                                            )
+                                        })
+                                        .collect();
+                                    let added_used =
+                                        candidate.run.used.difference(&run.used).cloned().collect();
+                                    CachedPreparedControl {
+                                        nomination: candidate.nomination.clone(),
+                                        control_rooms,
+                                        added_used,
+                                        control_skillless_fallback_names: candidate
+                                            .run
+                                            .assignment
+                                            .note_facts
+                                            .control_skillless_fallback_names
+                                            .clone(),
+                                        peak_control_dynamic_set: candidate
+                                            .run
+                                            .peak_control_dynamic_set
+                                            .clone(),
+                                        peak_control_saileach_best_office_pct: candidate
+                                            .run
+                                            .peak_control_saileach_best_office_pct,
+                                        policy_upper_bound: candidate.policy_upper_bound,
+                                        stable_order: candidate.stable_order,
+                                        optional_precision: candidate.optional_precision,
+                                    }
+                                })
+                                .collect();
+                            (group_key, cached_items)
+                        })
+                        .collect();
+                    peak_control_cache.entries.push((cache_key, cached_groups));
+                    built_groups
+                };
                 timer.mark("peak_prepare_control");
                 let mut groups: Vec<_> = groups.into_values().collect();
                 // A retry can change the control ledger. Its previous score is not
@@ -428,13 +701,13 @@ fn run_shift_pipeline_with_producer_pruning(
                         let Some(candidate) = finish_peak_prefix_candidate(
                             prepared.run,
                             plan,
-                            &control_pool,
+                            control_pool,
                             &control_exclusions,
-                            &trade_pool,
-                            &manu_pool,
-                            &power_pool,
+                            trade_pool,
+                            manu_pool,
+                            power_pool,
                             gold_lines,
-                            &forbid_same_room,
+                            forbid_same_room,
                             prepared.stable_order,
                             prepared.optional_precision,
                             &offices,
@@ -469,13 +742,13 @@ fn run_shift_pipeline_with_producer_pruning(
                         finish_peak_prefix_candidate(
                             run,
                             plan,
-                            &control_pool,
+                            control_pool,
                             &control_exclusions,
-                            &trade_pool,
-                            &manu_pool,
-                            &power_pool,
+                            trade_pool,
+                            manu_pool,
+                            power_pool,
                             gold_lines,
-                            &forbid_same_room,
+                            forbid_same_room,
                             0,
                             false,
                             &offices,
@@ -498,6 +771,7 @@ fn run_shift_pipeline_with_producer_pruning(
                         .collect::<Vec<_>>()
                 );
                 optional_precision = best.optional_precision;
+                winner_used_trade_joint = best.used_trade_joint;
                 peak_office = best.nomination.map(|n| (n, offices));
                 run = best.run;
             }
@@ -514,12 +788,13 @@ fn run_shift_pipeline_with_producer_pruning(
                     run.table,
                 );
             }
+            let mut shadow_applied = false;
             if let Some((assignment, used)) = apply_shadow_trade_manufacture_pair(
                 &run,
                 &winner_trade_pool,
-                &manu_pool,
+                manu_pool,
                 gold_lines,
-                &forbid_same_room,
+                forbid_same_room,
             )? {
                 if (!optional_precision
                     || !crate::response_dependency::karlan_precision_consumer_rooms(
@@ -532,13 +807,16 @@ fn run_shift_pipeline_with_producer_pruning(
                 {
                     run.assignment = assignment;
                     run.used = used;
+                    shadow_applied = true;
                 }
             }
+            symmetric_prunable =
+                !options.auto_rotation && winner_used_trade_joint && !shadow_applied;
             if let Some((mut nomination, offices)) = peak_office {
                 reconcile_peak_nomination(
                     &mut run,
                     plan,
-                    &control_pool,
+                    control_pool,
                     &control_exclusions,
                     &offices,
                     &mut nomination,
@@ -595,7 +873,11 @@ fn run_shift_pipeline_with_producer_pruning(
             .map(|op| op.name.as_str())
             .collect::<Vec<_>>()
     );
-    Ok((run.assignment, run.resolved_deferred_registry_claim))
+    Ok((
+        run.assignment,
+        run.resolved_deferred_registry_claim,
+        symmetric_prunable,
+    ))
 }
 
 fn activate_deferred_monster_provider(
@@ -1348,15 +1630,14 @@ fn assign_meeting_rooms(
         .max()
         .unwrap_or(0);
     let elapsed_hours = options.shift_hours;
-    let layout = crate::layout::resolve::resolve_base(
+    let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
         options.mood,
         Some(operbox.durin_dorm_planning_count(instances)),
-    )?
-    .layout_snapshot();
+    )?;
 
     let roster = operbox.roster_for_facility(crate::layout::FacilityKind::MeetingRoom);
     for room in blueprint
@@ -1463,15 +1744,15 @@ fn assign_meeting_rooms(
                             },
                         ];
                         let candidate_hours = layout.evaluation_hours(elapsed_hours)?;
-                        let score = crate::meeting::evaluate_meeting(
-                            &crate::support_facility::SupportRoomInput {
+                        let score = crate::meeting::evaluate_meeting_view(
+                            &crate::support_facility::SupportRoomView {
                                 facility: crate::support_facility::SupportFacility::Meeting,
-                                operators: support_ops,
+                                operators: &support_ops,
                                 capacity: room.operator_capacity(),
                                 extra_recruit_slots,
                                 elapsed_hours: candidate_hours,
                                 external_speed_bonus_pct: 0.0,
-                                layout: layout.clone(),
+                                layout: &layout,
                             },
                             &registry,
                         )?
@@ -1554,15 +1835,15 @@ fn assign_meeting_rooms(
                     name, progress,
                 ));
                 let candidate_hours = layout.evaluation_hours(elapsed_hours)?;
-                let score = crate::meeting::evaluate_meeting(
-                    &crate::support_facility::SupportRoomInput {
+                let score = crate::meeting::evaluate_meeting_view(
+                    &crate::support_facility::SupportRoomView {
                         facility: crate::support_facility::SupportFacility::Meeting,
-                        operators: support_ops,
+                        operators: &support_ops,
                         capacity: room.operator_capacity(),
                         extra_recruit_slots,
                         elapsed_hours: candidate_hours,
                         external_speed_bonus_pct: 0.0,
-                        layout: layout.clone(),
+                        layout: &layout,
                     },
                     &registry,
                 )?
@@ -1594,6 +1875,7 @@ struct PeakPrefixCandidate<'a> {
     policy_sort_key: f64,
     stable_order: usize,
     optional_precision: bool,
+    used_trade_joint: bool,
 }
 
 struct PreparedPeakControlCandidate<'a> {
@@ -1622,7 +1904,7 @@ fn control_layout_for_upper_bound(
     run: &AssignmentRun<'_>,
     producer_layout: &crate::layout::LayoutContext,
 ) -> crate::layout::LayoutContext {
-    let operators = run
+    let operators: Vec<_> = run
         .assignment
         .control_operators()
         .into_iter()
@@ -1635,12 +1917,10 @@ fn control_layout_for_upper_bound(
             tags: run.instances.tags_for(&operator.name, operator.tier()),
         })
         .collect();
-    let result = crate::control::solve_control(
-        &crate::control::ControlRoomInput {
-            operators,
-            mood: run.options.mood,
-            layout: producer_layout.clone(),
-        },
+    let result = crate::control::solve_control_with_layout(
+        &operators,
+        run.options.mood,
+        producer_layout,
         run.table,
     );
     let mut layout = producer_layout.clone();
@@ -1686,21 +1966,22 @@ fn best_available_office_pct(
         let Some(progress) = run.operbox.progress_of(name) else {
             continue;
         };
-        let office_pct = crate::office::evaluate_office(
-            &crate::support_facility::SupportRoomInput {
+        let operators = [crate::support_facility::SupportOperator {
+            name: name.clone(),
+            elite: progress.elite,
+            rarity: progress.rarity,
+            level: progress.level,
+            mood: run.options.mood.max(0.0),
+        }];
+        let office_pct = crate::office::evaluate_office_view(
+            &crate::support_facility::SupportRoomView {
                 facility: crate::support_facility::SupportFacility::Office,
-                operators: vec![crate::support_facility::SupportOperator {
-                    name: name.clone(),
-                    elite: progress.elite,
-                    rarity: progress.rarity,
-                    level: progress.level,
-                    mood: run.options.mood.max(0.0),
-                }],
+                operators: &operators,
                 capacity: 1,
                 extra_recruit_slots,
                 elapsed_hours: run.options.shift_hours,
                 external_speed_bonus_pct: 0.0,
-                layout: producer_layout.clone(),
+                layout: producer_layout,
             },
             &registry,
         )?
@@ -1908,7 +2189,7 @@ fn finish_peak_prefix_candidate<'a>(
     mut nomination: Option<super::office_control::Nomination>,
 ) -> Result<Option<PeakPrefixCandidate<'a>>> {
     let original_control = run.assignment.control_operators();
-    finish_peak_trade_prefix(
+    let used_trade_joint = finish_peak_trade_prefix(
         &mut run,
         plan,
         control_pool,
@@ -1979,6 +2260,7 @@ fn finish_peak_prefix_candidate<'a>(
         policy_sort_key,
         stable_order,
         optional_precision,
+        used_trade_joint,
         run,
     }))
 }
@@ -1992,7 +2274,7 @@ fn finish_peak_trade_prefix(
     base_trade_pool: &TradePool,
     power_pool: &PowerPool,
     gold_lines: u32,
-) -> Result<()> {
+) -> Result<bool> {
     place_system_producers(
         run.blueprint,
         run.operbox,
@@ -2059,7 +2341,7 @@ fn finish_peak_trade_prefix(
     }
     cleanup_unused_sphinx_urrbian_dorm_anchor(run.blueprint, &mut run.assignment, &mut run.used);
     finalize_deferred_monster_claim(run, plan, control_pool, control_exclusions)?;
-    Ok(())
+    Ok(joint)
 }
 
 /// Production keeps first claim on the nominee. If it or the proposed control

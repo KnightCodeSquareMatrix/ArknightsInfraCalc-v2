@@ -12,9 +12,9 @@ use crate::manufacture::interpreter::{
     apply_manu_phases, apply_manu_phases_timed, ManuAtomKey, ManuBucketTrace, ManuContext,
     ManuObserver, ManuRampSample, NoManuObserver,
 };
-use crate::mood::{default_mood_model, operator_net_drain, DrainInputs};
+use crate::mood::{default_mood_model, operator_net_drain_refs, DrainInputsRef};
 use crate::skill_table::SkillTable;
-use crate::types::{Action, CompiledAtom, Condition, RecipeKind, Selector};
+use crate::types::{Action, CompiledAtom, Condition, Phase, RecipeKind, Selector};
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct ManuProdBreakdown {
@@ -87,21 +87,22 @@ pub(crate) fn solve_manufacture_with_shift_view(
 }
 
 /// 无暖机保持原心情分段与量化行为；其 atom 热路径关闭定时观察。
-fn solve_manufacture_without_ramp_with_shift(
+fn solve_manufacture_without_ramp_with_shift<const FULL: bool>(
     input: &ManuRoomView<'_>,
     table: &SkillTable,
     shift_hours: f64,
+    limit_depends_on_mood_gap: bool,
 ) -> Result<ManuResult> {
     if shift_hours <= 0.0 {
-        return solve_manufacture_at_gaps(input, table, &[]);
+        return solve_manufacture_at_gaps::<FULL>(input, table, &[]);
     }
 
     let model = default_mood_model()?;
     let start_gap = (model.mood_cap - input.mood).clamp(0.0, model.mood_cap);
-    let room_ops: Vec<_> = input
+    let room_ops: SmallVec<[(&str, u8); 5]> = input
         .operators
         .iter()
-        .map(|operator| (operator.name.to_owned(), operator.elite))
+        .map(|operator| (operator.name, operator.elite))
         .collect();
     let control_ops = &input.layout.control_operators;
     let full_control = control_ops.len().max(input.layout.control_workforce.len()) >= 5;
@@ -111,13 +112,13 @@ fn solve_manufacture_without_ramp_with_shift(
         RecipeKind::Originium => Some("originium"),
         RecipeKind::All => None,
     };
-    let drains: Vec<_> = input
+    let drains: SmallVec<[(&str, f64); 5]> = input
         .operators
         .iter()
         .map(|operator| {
-            let drain = operator_net_drain(
+            let drain = operator_net_drain_refs(
                 model,
-                &DrainInputs {
+                &DrainInputsRef {
                     name: operator.name,
                     elite: operator.elite,
                     facility: FacilityKind::Factory,
@@ -131,9 +132,9 @@ fn solve_manufacture_without_ramp_with_shift(
         })
         .collect();
 
-    let mut boundaries = vec![0.0, shift_hours];
-    for (operator, (_, drain)) in input.operators.iter().zip(&drains) {
-        if *drain <= 0.0 {
+    let mut boundaries: SmallVec<[f64; 8]> = SmallVec::from_slice(&[0.0, shift_hours]);
+    for (operator, &(_, drain)) in input.operators.iter().zip(&drains) {
+        if drain <= 0.0 {
             continue;
         }
         for threshold in operator_mood_gap_thresholds(operator, table, model.mood_cap) {
@@ -152,13 +153,14 @@ fn solve_manufacture_without_ramp_with_shift(
     let mut global = 0.0;
     let mut output = 0.0;
     let mut mood_drain = Vec::new();
+    let mut last_storage_limit = None;
     for window in boundaries.windows(2) {
         let duration = window[1] - window[0];
         if duration <= 0.0 {
             continue;
         }
         let elapsed = (window[0] + window[1]) / 2.0;
-        let gaps: Vec<_> = drains
+        let gaps: SmallVec<[(&str, f64); 5]> = drains
             .iter()
             .map(|(name, drain)| {
                 (
@@ -167,27 +169,51 @@ fn solve_manufacture_without_ramp_with_shift(
                 )
             })
             .collect();
-        let result = solve_manufacture_at_gaps(input, table, &gaps)?;
+        let result = solve_manufacture_at_gaps::<FULL>(input, table, &gaps)?;
         base += result.base_efficiency.as_f64() * duration;
-        occupancy += result.occupancy_efficiency.as_f64() * duration;
         skill += result.skill_efficiency.as_f64() * duration;
         global += result.global_efficiency.as_f64() * duration;
-        output += result.output_per_day * duration;
-        mood_drain = result.mood_drain;
+        last_storage_limit = Some(result.storage_limit);
+        if FULL {
+            occupancy += result.occupancy_efficiency.as_f64() * duration;
+            output += result.output_per_day * duration;
+            mood_drain = result.mood_drain;
+        }
     }
 
-    let end_gaps: Vec<_> = drains
-        .iter()
-        .map(|(name, drain)| {
-            (
-                *name,
-                (start_gap + drain * shift_hours).clamp(0.0, model.mood_cap),
-            )
-        })
-        .collect();
-    let end = solve_manufacture_at_gaps(input, table, &end_gaps)?;
+    let storage_limit = if !FULL && !limit_depends_on_mood_gap {
+        if let Some(limit) = last_storage_limit {
+            limit
+        } else {
+            let end_gaps: SmallVec<[(&str, f64); 5]> = drains
+                .iter()
+                .map(|(name, drain)| {
+                    (
+                        *name,
+                        (start_gap + drain * shift_hours).clamp(0.0, model.mood_cap),
+                    )
+                })
+                .collect();
+            solve_manufacture_at_gaps::<false>(input, table, &end_gaps)?.storage_limit
+        }
+    } else {
+        let end_gaps: SmallVec<[(&str, f64); 5]> = drains
+            .iter()
+            .map(|(name, drain)| {
+                (
+                    *name,
+                    (start_gap + drain * shift_hours).clamp(0.0, model.mood_cap),
+                )
+            })
+            .collect();
+        solve_manufacture_at_gaps::<FULL>(input, table, &end_gaps)?.storage_limit
+    };
     let base_efficiency = Efficiency::from_decimal(base / shift_hours);
-    let occupancy_efficiency = Efficiency::from_decimal(occupancy / shift_hours);
+    let occupancy_efficiency = if FULL {
+        Efficiency::from_decimal(occupancy / shift_hours)
+    } else {
+        Efficiency::ZERO
+    };
     let skill_efficiency = Efficiency::from_decimal(skill / shift_hours);
     let global_efficiency = Efficiency::from_decimal(global / shift_hours);
     Ok(ManuResult {
@@ -197,14 +223,18 @@ fn solve_manufacture_without_ramp_with_shift(
         skill_efficiency,
         global_efficiency,
         final_efficiency: base_efficiency + skill_efficiency + global_efficiency,
-        unit_output_per_day: unit_output_per_day(input.active_recipe),
-        output_per_day: output / shift_hours,
-        storage_limit: end.storage_limit,
+        unit_output_per_day: if FULL {
+            unit_output_per_day(input.active_recipe)
+        } else {
+            0.0
+        },
+        output_per_day: if FULL { output / shift_hours } else { 0.0 },
+        storage_limit,
         mood_drain,
     })
 }
 
-fn solve_manufacture_at_gaps(
+fn solve_manufacture_at_gaps<const FULL: bool>(
     input: &ManuRoomView<'_>,
     table: &SkillTable,
     mood_gaps: &[(&str, f64)],
@@ -223,9 +253,13 @@ fn solve_manufacture_at_gaps(
     let global_efficiency = Efficiency::from_percent_points(
         ctx.prod_total(recipe) - ctx.prod_base() - ctx.prod_skill(recipe),
     );
-    let unit_output_per_day = unit_output_per_day(recipe);
     let final_efficiency =
         Efficiency::ONE + occupancy_efficiency + skill_efficiency + global_efficiency;
+    let unit_output = if FULL {
+        unit_output_per_day(recipe)
+    } else {
+        0.0
+    };
     Ok(ManuResult {
         active_recipe: recipe,
         base_efficiency: Efficiency::ONE + occupancy_efficiency,
@@ -233,17 +267,24 @@ fn solve_manufacture_at_gaps(
         skill_efficiency,
         global_efficiency,
         final_efficiency,
-        unit_output_per_day,
-        output_per_day: unit_output_per_day * final_efficiency.as_f64(),
+        unit_output_per_day: unit_output,
+        output_per_day: if FULL {
+            unit_output * final_efficiency.as_f64()
+        } else {
+            0.0
+        },
         storage_limit: ctx.storage_limit(recipe),
-        mood_drain: ctx
-            .mood_drain_summary()
-            .into_iter()
-            .map(|(name, drain_delta_per_hour)| OperatorMoodDrain {
-                name,
-                drain_delta_per_hour,
-            })
-            .collect(),
+        mood_drain: if FULL {
+            ctx.mood_drain_summary()
+                .into_iter()
+                .map(|(name, drain_delta_per_hour)| OperatorMoodDrain {
+                    name,
+                    drain_delta_per_hour,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -442,10 +483,12 @@ fn solve_manufacture_time_view(
         }
         if let Some(hours) = shift_hours {
             if effects.mood_gap && hours > 0.0 {
-                return solve_manufacture_without_ramp_with_shift(input, table, hours);
+                return solve_manufacture_without_ramp_with_shift::<true>(
+                    input, table, hours, true,
+                );
             }
         }
-        solve_manufacture_at_gaps(input, table, &[])
+        solve_manufacture_at_gaps::<true>(input, table, &[])
     })
 }
 
@@ -474,10 +517,10 @@ fn warm_mood_timeline<'a>(
 ) -> Result<ManuMoodTimeline<'a>> {
     let model = default_mood_model()?;
     let start_gap = (model.mood_cap - input.mood).clamp(0.0, model.mood_cap);
-    let room_ops: Vec<_> = input
+    let room_ops: SmallVec<[(&str, u8); 5]> = input
         .operators
         .iter()
-        .map(|operator| (operator.name.to_owned(), operator.elite))
+        .map(|operator| (operator.name, operator.elite))
         .collect();
     let control_ops = &input.layout.control_operators;
     let full_control = control_ops.len().max(input.layout.control_workforce.len()) >= 5;
@@ -489,9 +532,9 @@ fn warm_mood_timeline<'a>(
     };
     let mut drains = Vec::new();
     for operator in &input.operators {
-        let drain = operator_net_drain(
+        let drain = operator_net_drain_refs(
             model,
-            &DrainInputs {
+            &DrainInputsRef {
                 name: operator.name,
                 elite: operator.elite,
                 facility: FacilityKind::Factory,
@@ -911,23 +954,78 @@ pub(crate) fn solve_manufacture_light_view(
         }
         if let Some(hours) = shift_hours {
             if effects.mood_gap && hours > 0.0 {
-                let result = solve_manufacture_without_ramp_with_shift(input, table, hours)?;
+                let limit_depends_on_mood_gap =
+                    room_limit_depends_on_mood_gap(input.operators.as_slice());
+                let result = solve_manufacture_without_ramp_with_shift::<false>(
+                    input,
+                    table,
+                    hours,
+                    limit_depends_on_mood_gap,
+                )?;
                 return Ok((result.final_efficiency, result.storage_limit));
             }
         }
-        let mut ctx = ManuContext::from_view(input);
-        apply_manu_phases(&mut ctx, table);
-        let recipe = input.active_recipe;
-        let occupancy = Efficiency::from_percent_points(ctx.prod_base());
-        let skill = Efficiency::from_percent_points(ctx.prod_skill(recipe));
-        let global = Efficiency::from_percent_points(
-            ctx.prod_total(recipe) - ctx.prod_base() - ctx.prod_skill(recipe),
-        );
-        Ok((
-            Efficiency::ONE + occupancy + skill + global,
-            ctx.storage_limit(recipe),
-        ))
+        solve_manufacture_light_fast(input, table)
     })
+}
+
+pub(crate) fn solve_manufacture_light_fast(
+    input: &ManuRoomView<'_>,
+    table: &SkillTable,
+) -> Result<(Efficiency, i32)> {
+    let mut ctx = ManuContext::from_view(input);
+    apply_manu_phases(&mut ctx, table);
+    let recipe = input.active_recipe;
+    let occupancy = Efficiency::from_percent_points(ctx.prod_base());
+    let skill = Efficiency::from_percent_points(ctx.prod_skill(recipe));
+    let global = Efficiency::from_percent_points(
+        ctx.prod_total(recipe) - ctx.prod_base() - ctx.prod_skill(recipe),
+    );
+    Ok((
+        Efficiency::ONE + occupancy + skill + global,
+        ctx.storage_limit(recipe),
+    ))
+}
+
+pub(crate) fn solve_manufacture_without_ramp_with_shift_light(
+    input: &ManuRoomView<'_>,
+    table: &SkillTable,
+    shift_hours: f64,
+    limit_depends_on_mood_gap: bool,
+) -> Result<(Efficiency, i32)> {
+    let result = solve_manufacture_without_ramp_with_shift::<false>(
+        input,
+        table,
+        shift_hours,
+        limit_depends_on_mood_gap,
+    )?;
+    Ok((result.final_efficiency, result.storage_limit))
+}
+
+fn room_limit_depends_on_mood_gap(
+    operators: &[crate::manufacture::input::ManuOperatorRef<'_>],
+) -> bool {
+    let mut has_limit_from_mood_gap = false;
+    let mut has_state_write_from_mood_gap = false;
+    let mut has_limit_from_state = false;
+    for operator in operators {
+        for compiled in operator.compiled_atoms.unwrap_or(&[]) {
+            let atom = &compiled.atom;
+            let reads_mood_gap = atom.selector == Some(Selector::OwnerMoodGap)
+                || matches!(&atom.condition, Some(Condition::OwnerMoodGapAbove { .. }));
+            if atom.phase == Phase::Limit {
+                if reads_mood_gap {
+                    has_limit_from_mood_gap = true;
+                }
+                if matches!(atom.action, Action::AddLimitFromState { .. }) {
+                    has_limit_from_state = true;
+                }
+            } else if atom.phase == Phase::StateWrite && reads_mood_gap {
+                has_state_write_from_mood_gap = true;
+            }
+        }
+    }
+    has_limit_from_mood_gap || (has_state_write_from_mood_gap && has_limit_from_state)
 }
 
 /// 按 `ManuLineScenario` 对同一三人组在各配方产线上求值并加权求和。

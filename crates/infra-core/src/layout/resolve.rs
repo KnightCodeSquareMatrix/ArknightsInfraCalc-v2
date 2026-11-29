@@ -427,9 +427,91 @@ pub(crate) fn resolve_layout_snapshot(
         false,
         false,
     )
-    .map(|core| core.layout);
+    .and_then(|core| {
+        validate_support_room_constraints(
+            blueprint,
+            assignment,
+            core.layout.work_hours,
+            instances.is_none() || table.is_none(),
+        )?;
+        Ok(core.layout)
+    });
     crate::profile::record_resolve(started.elapsed());
     result
+}
+
+fn validate_support_room_constraints(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    work_hours: Option<f64>,
+    validate_office: bool,
+) -> Result<()> {
+    use crate::support_facility::SupportFacility;
+
+    crate::support_facility::ensure_default_registry_loaded()?;
+    let elapsed_hours = work_hours.unwrap_or(24.0);
+    if validate_office {
+        for room in blueprint
+            .rooms
+            .iter()
+            .filter(|room| room.kind == FacilityKind::Office)
+        {
+            validate_support_room(
+                assignment.operators_in(&room.id),
+                room.operator_capacity(),
+                SupportFacility::Office,
+                elapsed_hours,
+            )?;
+        }
+    }
+    for room in blueprint
+        .rooms
+        .iter()
+        .filter(|room| room.kind == FacilityKind::MeetingRoom)
+    {
+        validate_support_room(
+            assignment.operators_in(&room.id),
+            room.operator_capacity(),
+            SupportFacility::Meeting,
+            elapsed_hours,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_support_room(
+    operators: &[AssignedOperator],
+    capacity: usize,
+    facility: crate::support_facility::SupportFacility,
+    elapsed_hours: f64,
+) -> Result<()> {
+    if operators.is_empty() {
+        return Ok(());
+    }
+    if operators.len() > capacity {
+        return Err(crate::error::Error::msg(format!(
+            "{facility:?} capacity is {}, got {} operators",
+            capacity,
+            operators.len()
+        )));
+    }
+    for (idx, operator) in operators.iter().enumerate() {
+        if operators[..idx]
+            .iter()
+            .any(|prev| prev.name == operator.name)
+        {
+            return Err(crate::error::Error::msg(format!(
+                "duplicate operator {} in support facility",
+                operator.name
+            )));
+        }
+    }
+    if !elapsed_hours.is_finite() || elapsed_hours <= 0.0 {
+        return Err(crate::error::Error::msg(
+            "elapsed_hours must be finite and greater than zero",
+        ));
+    }
+    Ok(())
 }
 
 /// The exact snapshot consumed by control settlement. A complete resolve is
@@ -462,7 +544,16 @@ fn support_office_hire_speed(
     layout: &LayoutContext,
     mood: f64,
 ) -> Result<f64> {
-    use crate::support_facility::{SupportFacility, SupportRegistry, SupportRoomInput};
+    use crate::support_facility::{SupportFacility, SupportRegistry, SupportRoomView};
+
+    let has_non_empty_office = blueprint
+        .rooms
+        .iter()
+        .filter(|room| room.kind == FacilityKind::Office)
+        .any(|room| !assignment.operators_in(&room.id).is_empty());
+    if !has_non_empty_office {
+        return Ok(0.0);
+    }
 
     let registry = SupportRegistry::load_default_shared()?;
     let extra_recruit_slots = blueprint
@@ -482,18 +573,15 @@ fn support_office_hire_speed(
         if operators.is_empty() {
             continue;
         }
-        let result = crate::office::evaluate_office(
-            &SupportRoomInput {
+        let result = crate::office::evaluate_office_view(
+            &SupportRoomView {
                 facility: SupportFacility::Office,
-                operators,
+                operators: &operators,
                 capacity: room.operator_capacity(),
                 extra_recruit_slots,
                 elapsed_hours: layout.work_hours.unwrap_or(24.0),
                 external_speed_bonus_pct: 0.0,
-                layout: {
-                    crate::profile::record_resolve_construction(0, 1, 0, 0, 1);
-                    layout.clone()
-                },
+                layout,
             },
             &registry,
         )?;
@@ -508,7 +596,7 @@ fn build_support_rooms(
     layout: &LayoutContext,
     mood: f64,
 ) -> Result<(Vec<ResolvedSupportRoom>, Vec<ResolvedSupportRoom>)> {
-    use crate::support_facility::{SupportFacility, SupportRegistry, SupportRoomInput};
+    use crate::support_facility::{SupportFacility, SupportRegistry, SupportRoomView};
 
     let registry = SupportRegistry::load_default_shared()?;
     let extra_recruit_slots = blueprint
@@ -534,18 +622,15 @@ fn build_support_rooms(
             });
             continue;
         }
-        let result = crate::office::evaluate_office(
-            &SupportRoomInput {
+        let result = crate::office::evaluate_office_view(
+            &SupportRoomView {
                 facility: SupportFacility::Office,
-                operators,
+                operators: &operators,
                 capacity: room.operator_capacity(),
                 extra_recruit_slots,
                 elapsed_hours: layout.work_hours.unwrap_or(24.0),
                 external_speed_bonus_pct: 0.0,
-                layout: {
-                    crate::profile::record_resolve_construction(0, 1, 0, 0, 1);
-                    layout.clone()
-                },
+                layout,
             },
             &registry,
         )?;
@@ -572,18 +657,15 @@ fn build_support_rooms(
             });
             continue;
         }
-        let result = crate::meeting::evaluate_meeting(
-            &SupportRoomInput {
+        let result = crate::meeting::evaluate_meeting_view(
+            &SupportRoomView {
                 facility: SupportFacility::Meeting,
-                operators,
+                operators: &operators,
                 capacity: room.operator_capacity(),
                 extra_recruit_slots,
                 elapsed_hours: layout.work_hours.unwrap_or(24.0),
                 external_speed_bonus_pct: meeting_inject,
-                layout: {
-                    crate::profile::record_resolve_construction(0, 1, 0, 0, 1);
-                    layout.clone()
-                },
+                layout,
             },
             &registry,
         )?;
@@ -615,7 +697,7 @@ fn support_operators(
 pub fn resolve_search_baseline_layout() -> Result<LayoutContext> {
     let blueprint = BaseBlueprint::template_243_use_this()?;
     let assignment = BaseAssignment::default();
-    Ok(resolve_base(&blueprint, &assignment, None, None, 24.0, None)?.layout)
+    resolve_layout_snapshot(&blueprint, &assignment, None, None, 24.0, None)
 }
 
 /// 怪猎联动搜索/评估基准：243c 物理布局 + 中枢怪猎双人 → 木天蓼 12。
@@ -641,15 +723,14 @@ pub fn resolve_snhunt_elite2_baseline_layout() -> Result<LayoutContext> {
     let assignment = snhunt_control_assignment(2);
     let instances = OperatorInstances::load(&crate::instances::default_instances_path()?)?;
     let table = SkillTable::load(&crate::skill_table::default_skill_table_path()?)?;
-    Ok(resolve_base(
+    resolve_layout_snapshot(
         &blueprint,
         &assignment,
         Some(&instances),
         Some(&table),
         24.0,
         None,
-    )?
-    .layout)
+    )
 }
 
 pub fn resolve_snhunt_baseline_layout() -> Result<LayoutContext> {
@@ -657,15 +738,14 @@ pub fn resolve_snhunt_baseline_layout() -> Result<LayoutContext> {
     let assignment = snhunt_default_assignment();
     let instances = OperatorInstances::load(&crate::instances::default_instances_path()?)?;
     let table = SkillTable::load(&crate::skill_table::default_skill_table_path()?)?;
-    Ok(resolve_base(
+    resolve_layout_snapshot(
         &blueprint,
         &assignment,
         Some(&instances),
         Some(&table),
         24.0,
         None,
-    )?
-    .layout)
+    )
 }
 
 pub fn resolve_automation_group_1_layout(
@@ -676,15 +756,14 @@ pub fn resolve_automation_group_1_layout(
     let mut assignment = BaseAssignment::default();
     assignment.set_power_operator("power_1", AssignedOperator::new("Lancet-2", 0));
     assignment.set_room("control", vec![AssignedOperator::new("森蚺", 2)]);
-    Ok(resolve_base(
+    resolve_layout_snapshot(
         &blueprint,
         &assignment,
         Some(instances),
         Some(table),
         24.0,
         None,
-    )?
-    .layout)
+    )
 }
 
 fn effective_elite_facility_count(
@@ -775,8 +854,10 @@ fn room_layout_for_manu(
 ) -> LayoutContext {
     crate::profile::record_resolve_construction(0, 1, 0, 0, 1);
     let mut room_layout = layout.clone();
-    if let Some(table) = table {
-        for op in operators {
+    for op in operators {
+        if let Some(atoms) = op.compiled_atoms.as_deref() {
+            deduct_room_global_atoms(&mut room_layout.global, std::iter::once(atoms), layout);
+        } else if let Some(table) = table {
             let atoms = compile_operator_atoms(&op.buff_ids, table);
             deduct_room_global_atoms(&mut room_layout.global, std::iter::once(&atoms), layout);
         }

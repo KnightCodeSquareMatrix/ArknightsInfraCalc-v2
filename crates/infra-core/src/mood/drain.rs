@@ -13,6 +13,8 @@
 //! `x` 下限为 0；`x ≤ 0` 表示在岗即回复（ETA 无限）。可用心情为
 //! `mood_cap - rest_threshold`。
 
+use smallvec::SmallVec;
+
 use crate::layout::FacilityKind;
 
 use super::MoodModel;
@@ -33,8 +35,19 @@ pub struct DrainInputs<'a> {
     pub recipe: Option<&'a str>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DrainInputsRef<'a> {
+    pub name: &'a str,
+    pub elite: u8,
+    pub facility: FacilityKind,
+    pub room_ops: &'a [(&'a str, u8)],
+    pub full_control: bool,
+    pub control_ops: &'a [(String, u8)],
+    pub recipe: Option<&'a str>,
+}
+
 /// 该房间是否有「消除自身心情消耗影响」的干员在场（槐琥·团队精神，制造站）。
-fn room_clears_self(model: &MoodModel, inputs: &DrainInputs<'_>, sui_member: bool) -> bool {
+fn room_clears_self(model: &MoodModel, inputs: &DrainInputsRef<'_>, sui_member: bool) -> bool {
     let Some(key) = super::facility_key(inputs.facility) else {
         return false;
     };
@@ -44,12 +57,12 @@ fn room_clears_self(model: &MoodModel, inputs: &DrainInputs<'_>, sui_member: boo
             && inputs
                 .room_ops
                 .iter()
-                .any(|(n, e)| n == &c.name && *e >= c.elite)
+                .any(|(n, e)| *n == c.name && *e >= c.elite)
     })
 }
 
 /// 自身技能对本人产生的消耗修正（受同房「消除自身消耗」抵消；recipe 门限校验）。
-fn self_skill_delta(model: &MoodModel, inputs: &DrainInputs<'_>, sui_member: bool) -> f64 {
+fn self_skill_delta(model: &MoodModel, inputs: &DrainInputsRef<'_>, sui_member: bool) -> f64 {
     if room_clears_self(model, inputs, sui_member) {
         return 0.0;
     }
@@ -68,10 +81,10 @@ fn self_skill_delta(model: &MoodModel, inputs: &DrainInputs<'_>, sui_member: boo
 }
 
 /// 同设施他人提供的 room / room_others 修正之和（黍/火哨/巫恋，可叠加）。
-fn room_skill_delta(model: &MoodModel, inputs: &DrainInputs<'_>) -> f64 {
+fn room_skill_delta(model: &MoodModel, inputs: &DrainInputsRef<'_>) -> f64 {
     let mut sum = 0.0;
-    for (peer_name, peer_elite) in inputs.room_ops {
-        let Some(skill) = model.operator_room_skill(peer_name, inputs.facility, *peer_elite) else {
+    for &(peer_name, peer_elite) in inputs.room_ops {
+        let Some(skill) = model.operator_room_skill(peer_name, inputs.facility, peer_elite) else {
             continue;
         };
         // room_others：只作用于「除提供者外」的人；提供者本人不吃自己的这份。
@@ -88,9 +101,35 @@ pub fn operator_net_drain(model: &MoodModel, inputs: &DrainInputs<'_>) -> f64 {
     operator_net_drain_with_sui(model, inputs, false)
 }
 
+pub(crate) fn operator_net_drain_refs(model: &MoodModel, inputs: &DrainInputsRef<'_>) -> f64 {
+    operator_net_drain_refs_with_sui(model, inputs, false)
+}
+
 pub(crate) fn operator_net_drain_with_sui(
     model: &MoodModel,
     inputs: &DrainInputs<'_>,
+    sui_member: bool,
+) -> f64 {
+    let room_ops: SmallVec<[(&str, u8); 5]> = inputs
+        .room_ops
+        .iter()
+        .map(|(name, elite)| (name.as_str(), *elite))
+        .collect();
+    let refs = DrainInputsRef {
+        name: inputs.name,
+        elite: inputs.elite,
+        facility: inputs.facility,
+        room_ops: &room_ops,
+        full_control: inputs.full_control,
+        control_ops: inputs.control_ops,
+        recipe: inputs.recipe,
+    };
+    operator_net_drain_refs_with_sui(model, &refs, sui_member)
+}
+
+fn operator_net_drain_refs_with_sui(
+    model: &MoodModel,
+    inputs: &DrainInputsRef<'_>,
     sui_member: bool,
 ) -> f64 {
     let mut x = model.base_drain_per_hour;
@@ -101,7 +140,11 @@ pub(crate) fn operator_net_drain_with_sui(
     x -= model.control_uniform_recovery_for_facility(inputs.facility, inputs.control_ops);
     x += self_skill_delta(model, inputs, sui_member);
     x += room_skill_delta(model, inputs);
-    x -= model.control_pair_recovery_for_operator(inputs.facility, inputs.name, inputs.room_ops);
+    x -= model.control_pair_recovery_for_operator_refs(
+        inputs.facility,
+        inputs.name,
+        inputs.room_ops,
+    );
     x.max(0.0)
 }
 

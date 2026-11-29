@@ -12,6 +12,7 @@ pub use interpreter::{
     solve_control, solve_control_with_trace, ControlCenterResult, ControlConditionStatus,
     ControlSettlementTrace, ControlStateValue, ControlTraceEvent, ControlTraceOutcome,
 };
+pub(crate) use interpreter::{solve_control_with_layout, solve_control_with_trace_and_layout};
 pub use ledger::{
     ControlEffectDomain, ControlEffectKey, ControlEffectLedger, ControlEffectRecord,
     ControlEffectStatus, ControlEffectUnit,
@@ -37,14 +38,7 @@ pub(crate) fn project_office_inputs(
         .iter()
         .flat_map(|op| op.buff_ids.iter().map(|id| (op.name.clone(), id.clone())))
         .collect();
-    let r = solve_control(
-        &ControlRoomInput {
-            operators: ops.to_vec(),
-            layout: base.clone(),
-            mood,
-        },
-        table,
-    );
+    let r = solve_control_with_layout(ops, mood, &base, table);
     base.global = r.global;
     base.global_inject = r.inject;
     base
@@ -57,12 +51,7 @@ pub fn apply_control_to_layout(
     table: &SkillTable,
     mood: f64,
 ) -> ControlCenterResult {
-    let input = ControlRoomInput {
-        operators: operators.to_vec(),
-        mood,
-        layout: layout.clone(),
-    };
-    let result = solve_control(&input, table);
+    let result = solve_control_with_layout(operators, mood, layout, table);
     layout.global = result.global.clone();
     layout.global_inject = result.inject.clone();
     layout.control_office_hire_spd_pct = result.office_hire_spd_pct;
@@ -76,12 +65,7 @@ pub fn apply_control_to_layout_with_trace(
     table: &SkillTable,
     mood: f64,
 ) -> (ControlCenterResult, ControlSettlementTrace) {
-    let input = ControlRoomInput {
-        operators: operators.to_vec(),
-        mood,
-        layout: layout.clone(),
-    };
-    let (result, trace) = solve_control_with_trace(&input, table);
+    let (result, trace) = solve_control_with_trace_and_layout(operators, mood, layout, table);
     layout.global = result.global.clone();
     layout.global_inject = result.inject.clone();
     layout.control_office_hire_spd_pct = result.office_hire_spd_pct;

@@ -63,6 +63,7 @@ impl TradeAllocationScore {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct TradeAllocationResult {
     pub state: usize,
     pub rooms: Vec<SmallVec<[usize; 3]>>,
@@ -227,6 +228,24 @@ pub(crate) fn search_trade_allocation(
 ) -> Result<TradeAllocationResult> {
     let mut stage = crate::profile::start_solver_stage("search", "trade_allocation");
     let mut perf = crate::profile::start_search_perf(crate::profile::SearchOperation::Trade);
+    let memo_key_started = Instant::now();
+    let memo_key = super::memo::trade_allocation_key(pool, table, request)
+        .ok()
+        .flatten();
+    let memo_key_elapsed = memo_key_started.elapsed();
+    let cached_result = memo_key
+        .as_deref()
+        .and_then(super::memo::trade_allocation_get);
+    perf.set_memo_lookup(
+        memo_key_elapsed,
+        memo_key.as_ref().map(|_| cached_result.is_some()),
+    );
+    if let Some(cached) = cached_result {
+        perf.finish(0, 0, 0, 1, false, Default::default());
+        let result = Ok(cached);
+        stage.record_result(&result);
+        return result;
+    }
     let prepare_started = Instant::now();
     let total_capacity: usize = request
         .rooms
@@ -460,6 +479,9 @@ pub(crate) fn search_trade_allocation(
     );
     let result =
         best.ok_or_else(|| Error::no_candidate("no joint trade allocation under Plan bindings"));
+    if let (Some(key), Ok(ref ok_result)) = (memo_key, &result) {
+        super::memo::trade_allocation_insert(key, ok_result);
+    }
     stage.record_result(&result);
     result
 }
