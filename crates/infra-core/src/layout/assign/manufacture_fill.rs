@@ -41,10 +41,37 @@ pub(super) fn assign_manufacture_lines(
     assignment: &mut BaseAssignment,
     used: &mut HashSet<String>,
 ) -> Result<()> {
+    assign_manufacture_lines_skipping(
+        blueprint,
+        operbox,
+        instances,
+        pool,
+        table,
+        options,
+        forbid_same_room,
+        None,
+        assignment,
+        used,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assign_manufacture_lines_skipping(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &crate::instances::OperatorInstances,
+    pool: &ManuPool,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+    forbid_same_room: &[(String, String)],
+    skip_room: Option<&RoomId>,
+    assignment: &mut BaseAssignment,
+    used: &mut HashSet<String>,
+) -> Result<()> {
     let mut rooms: Vec<_> = blueprint
         .rooms
         .iter()
-        .filter(|r| r.kind == FacilityKind::Factory)
+        .filter(|r| r.kind == FacilityKind::Factory && skip_room.is_none_or(|skip| &r.id != skip))
         .collect();
     rooms.sort_by_key(|r| match r.product.as_ref() {
         Some(RoomProduct::Factory { recipe }) => manu_recipe_fill_priority(*recipe),
@@ -476,6 +503,14 @@ pub(crate) fn assign_manu_room_with_anchors(
     used: &mut HashSet<String>,
     forbidden_filler_buff_ids: &[&str],
 ) -> Result<()> {
+    let restore_committed_used = |assignment: &BaseAssignment, used: &mut HashSet<String>| {
+        used.extend(
+            assignment
+                .operators_in(room_id)
+                .iter()
+                .map(|op| op.name.clone()),
+        );
+    };
     let capacity = station_operator_capacity(room_level);
     if anchors.is_empty() || anchors.len() > capacity {
         assignment.construction_warnings.push(format!(
@@ -483,6 +518,7 @@ pub(crate) fn assign_manu_room_with_anchors(
             room_id.0,
             anchors.len()
         ));
+        restore_committed_used(assignment, used);
         return Ok(());
     }
     let mut seen = HashSet::new();
@@ -492,6 +528,7 @@ pub(crate) fn assign_manu_room_with_anchors(
                 "manufacture {} duplicate anchor {}",
                 room_id.0, anchor.name
             ));
+            restore_committed_used(assignment, used);
             return Ok(());
         }
         if used.contains(&anchor.name) {
@@ -499,6 +536,7 @@ pub(crate) fn assign_manu_room_with_anchors(
                 "manufacture {} anchor {} already used",
                 room_id.0, anchor.name
             ));
+            restore_committed_used(assignment, used);
             return Ok(());
         }
     }
@@ -567,12 +605,7 @@ pub(crate) fn assign_manu_room_with_anchors(
                 "manufacture {} produced no anchored hit",
                 room_id.0
             ));
-            used.extend(
-                assignment
-                    .operators_in(room_id)
-                    .iter()
-                    .map(|op| op.name.clone()),
-            );
+            restore_committed_used(assignment, used);
             return Ok(());
         });
     };
@@ -596,6 +629,7 @@ pub(crate) fn assign_manu_room_with_anchors(
             options,
         )?
         else {
+            restore_committed_used(assignment, used);
             return Ok(());
         };
         pruned

@@ -348,18 +348,28 @@ fn apply_winner_shadow_and_nomination(
     let mut shadow_applied = false;
     if let Some((assignment, used)) = apply_shadow_trade_manufacture_pair(
         run,
+        plan,
         &winner_trade_pool,
         &pools.manu_pool,
         pools.gold_lines,
         &pools.forbid_same_room,
     )? {
-        if (!optional_precision
-            || !crate::response_dependency::karlan_precision_consumer_rooms(
-                run.blueprint,
-                &assignment,
-                run.instances,
-            )
-            .is_empty())
+        let preserves_plan_anchors = plan.anchors.iter().all(|anchor| {
+            anchor.room_id.as_ref().is_none_or(|room_id| {
+                assignment
+                    .operators_in(room_id)
+                    .iter()
+                    .any(|operator| operator.name == anchor.operator)
+            })
+        });
+        if preserves_plan_anchors
+            && (!optional_precision
+                || !crate::response_dependency::karlan_precision_consumer_rooms(
+                    run.blueprint,
+                    &assignment,
+                    run.instances,
+                )
+                .is_empty())
             && preserves_deferred_monster_consumption(run, &assignment)
         {
             run.assignment = assignment;

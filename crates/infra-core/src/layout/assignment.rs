@@ -267,6 +267,7 @@ impl BaseAssignment {
         operators: Vec<AssignedOperator>,
         efficiency: Option<RoomEfficiencySnapshot>,
     ) {
+        let efficiency = (!operators.is_empty()).then_some(efficiency).flatten();
         let room_id = room_id.into();
         if let Some(entry) = self.rooms.iter_mut().find(|r| r.room_id == room_id) {
             entry.operators = operators;

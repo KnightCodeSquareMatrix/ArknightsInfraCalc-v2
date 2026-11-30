@@ -64,31 +64,7 @@ pub(super) fn trade_room_has_operator(
         .any(|o| o.name == name)
 }
 
-pub(super) fn assign_trade_remainder(
-    blueprint: &BaseBlueprint,
-    pool: &TradePool,
-    table: &SkillTable,
-    instances: &OperatorInstances,
-    gold_lines: u32,
-    options: &AssignBaseOptions,
-    durin_dorm_planning: Option<u8>,
-    assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
-) -> Result<()> {
-    assign_trade_remainder_with_plan_anchors(
-        blueprint,
-        pool,
-        table,
-        instances,
-        gold_lines,
-        options,
-        durin_dorm_planning,
-        &[],
-        assignment,
-        used,
-    )
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(super) fn assign_trade_remainder_with_plan_anchors(
     blueprint: &BaseBlueprint,
     pool: &TradePool,
@@ -101,11 +77,41 @@ pub(super) fn assign_trade_remainder_with_plan_anchors(
     assignment: &mut BaseAssignment,
     used: &mut HashSet<String>,
 ) -> Result<()> {
+    assign_trade_remainder_with_plan_anchors_skipping(
+        blueprint,
+        pool,
+        table,
+        instances,
+        gold_lines,
+        options,
+        durin_dorm_planning,
+        plan_anchors,
+        None,
+        assignment,
+        used,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assign_trade_remainder_with_plan_anchors_skipping(
+    blueprint: &BaseBlueprint,
+    pool: &TradePool,
+    table: &SkillTable,
+    instances: &OperatorInstances,
+    gold_lines: u32,
+    options: &AssignBaseOptions,
+    durin_dorm_planning: Option<u8>,
+    plan_anchors: &[crate::layout::orchestrate::SystemAnchor],
+    skip_room: Option<&RoomId>,
+    assignment: &mut BaseAssignment,
+    used: &mut HashSet<String>,
+) -> Result<()> {
     let mut rooms: Vec<_> = blueprint
         .rooms
         .iter()
         .filter(|room| {
             room.kind == FacilityKind::TradePost
+                && skip_room.is_none_or(|skip| &room.id != skip)
                 && assignment.operators_in(&room.id).len() < room.operator_capacity()
         })
         .collect();

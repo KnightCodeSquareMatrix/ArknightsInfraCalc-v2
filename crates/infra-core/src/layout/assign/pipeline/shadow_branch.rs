@@ -2,22 +2,23 @@ use std::collections::HashSet;
 
 use crate::error::{Error, Result};
 use crate::layout::assignment::BaseAssignment;
-use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomProduct};
+use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId, RoomProduct};
+use crate::layout::orchestrate::AssignmentPlan;
 use crate::pool::TradePool;
 use crate::scoring::evaluate_trade_manufacture_weighted_efficiency;
 use crate::search::{ManuSearchHit, TradeSearchHit};
 
 use super::super::commit::{commit_manu_room, commit_trade_room, manu_hit_names, trade_hit_names};
 use super::super::manufacture_fill::{
-    assign_manufacture_lines, manu_options, manufacture_candidate_pool_for_demand,
+    assign_manufacture_lines_skipping, manu_options, manufacture_candidate_pool_for_demand,
     pick_capacity_manu_hit, pick_manu_hit, prune_auto_zero_marginal_manu_hit,
 };
 use super::super::producer_fill::cleanup_unused_sphinx_urrbian_dorm_anchor;
 use super::super::refresh_production_efficiency_snapshots;
 use super::super::run::AssignmentRun;
 use super::super::trade_fill::{
-    assign_trade_remainder, pick_trade_meta_then_plain, prune_auto_zero_marginal_trade_hit,
-    take_next_trade_room, trade_order_from_room,
+    assign_trade_remainder_with_plan_anchors_skipping, pick_trade_meta_then_plain,
+    prune_auto_zero_marginal_trade_hit, take_next_trade_room, trade_order_from_room,
 };
 
 /// 唯一需要贸易/制造跨设施归属比较的干员（能力影子候选适用域，用户裁决 2026-09-01）。
@@ -32,6 +33,7 @@ const SHADOW_TRADE_MANUFACTURE_OPERATOR: &str = "夜烟";
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_shadow_trade_manufacture_pair(
     run: &AssignmentRun<'_>,
+    plan: &AssignmentPlan,
     trade_pool: &TradePool,
     manu_pool: &crate::pool::ManuPool,
     gold_lines: u32,
@@ -61,6 +63,7 @@ pub(super) fn apply_shadow_trade_manufacture_pair(
     let mut used = run.used.clone();
     clear_production_rooms(
         run.blueprint,
+        plan,
         &mut assignment,
         &mut used,
         frozen_factory_room,
@@ -74,6 +77,7 @@ pub(super) fn apply_shadow_trade_manufacture_pair(
 
     let trade_first = shadow_trade_first_branch(
         run,
+        plan,
         trade_pool,
         manu_pool,
         gold_lines,
@@ -85,6 +89,7 @@ pub(super) fn apply_shadow_trade_manufacture_pair(
     );
     let manu_first = shadow_manufacture_first_branch(
         run,
+        plan,
         trade_pool,
         manu_pool,
         gold_lines,
@@ -244,33 +249,45 @@ fn probe_shadow_pair(
     )))
 }
 
-/// 从工作副本上清空全部贸易/制造房占用，并释放对应 `used` 条目。
-/// Peak winner 已由候选循环填满生产房，先清空才能回到“首个空房对”边界。
+/// 从工作副本上清空全部非锚点贸易/制造房占用，并释放对应 `used` 条目。
+/// Peak winner 已由候选循环填满生产房，先清空非锚点成员才能回到“首个空房对”边界，
+/// 同时保留 `preclaimed_factory_room` 与 `plan.anchors`（含菲亚续班等固定落位）。
 fn clear_production_rooms(
     blueprint: &BaseBlueprint,
+    plan: &AssignmentPlan,
     assignment: &mut BaseAssignment,
     used: &mut HashSet<String>,
-    frozen_factory_room: Option<&crate::layout::RoomId>,
+    frozen_factory_room: Option<&RoomId>,
 ) {
+    let is_removable = |room_id: &RoomId, operator: &crate::layout::AssignedOperator| {
+        if frozen_factory_room.is_some_and(|frozen| room_id == frozen) {
+            return false;
+        }
+        let Some(spec) = blueprint.room(room_id) else {
+            return false;
+        };
+        if !matches!(spec.kind, FacilityKind::TradePost | FacilityKind::Factory) {
+            return false;
+        }
+        !plan.anchors.iter().any(|anchor| {
+            anchor.operator == operator.name
+                && anchor.facility == spec.kind
+                && anchor.room_id.as_ref().is_none_or(|id| id == room_id)
+        })
+    };
     let filled: HashSet<String> = assignment
         .iter_rooms()
-        .filter(|room| {
-            frozen_factory_room.is_none_or(|frozen| room.room_id != *frozen)
-                && blueprint.room(&room.room_id).is_some_and(|spec| {
-                    matches!(spec.kind, FacilityKind::TradePost | FacilityKind::Factory)
-                })
+        .flat_map(|room| {
+            room.operators
+                .iter()
+                .filter(|operator| is_removable(&room.room_id, operator))
+                .map(|operator| operator.name.clone())
         })
-        .flat_map(|room| room.operators.iter().map(|operator| operator.name.clone()))
         .collect();
     if filled.is_empty() {
         return;
     }
-    assignment.remove_operators_where(|room_id, _| {
-        frozen_factory_room.is_none_or(|frozen| room_id != frozen)
-            && blueprint.room(room_id).is_some_and(|spec| {
-                matches!(spec.kind, FacilityKind::TradePost | FacilityKind::Factory)
-            })
-    });
+    assignment.remove_operators_where(is_removable);
     used.retain(|name| !filled.contains(name));
 }
 
@@ -278,6 +295,7 @@ fn clear_production_rooms(
 #[allow(clippy::too_many_arguments)]
 fn shadow_trade_first_branch(
     run: &AssignmentRun<'_>,
+    plan: &AssignmentPlan,
     trade_pool: &TradePool,
     manu_pool: &crate::pool::ManuPool,
     gold_lines: u32,
@@ -296,9 +314,24 @@ fn shadow_trade_first_branch(
         trade_pool,
         &mut used,
     )?;
-    fill_trade_remainder(run, trade_pool, gold_lines, &mut assignment, &mut used)?;
+    fill_trade_remainder(
+        run,
+        plan,
+        trade_pool,
+        gold_lines,
+        run.options.auto_rotation.then_some(&trade_room.id),
+        &mut assignment,
+        &mut used,
+    )?;
     cleanup_unused_sphinx_urrbian_dorm_anchor(run.blueprint, &mut assignment, &mut used);
-    fill_manufacture_remainder(run, manu_pool, forbid_same_room, &mut assignment, &mut used)?;
+    fill_manufacture_remainder(
+        run,
+        manu_pool,
+        forbid_same_room,
+        None,
+        &mut assignment,
+        &mut used,
+    )?;
     settle_shadow_branch(run, assignment, used)
 }
 
@@ -306,6 +339,7 @@ fn shadow_trade_first_branch(
 #[allow(clippy::too_many_arguments)]
 fn shadow_manufacture_first_branch(
     run: &AssignmentRun<'_>,
+    plan: &AssignmentPlan,
     trade_pool: &TradePool,
     manu_pool: &crate::pool::ManuPool,
     gold_lines: u32,
@@ -324,20 +358,38 @@ fn shadow_manufacture_first_branch(
         manu_pool,
         &mut used,
     )?;
-    fill_trade_remainder(run, trade_pool, gold_lines, &mut assignment, &mut used)?;
+    fill_trade_remainder(
+        run,
+        plan,
+        trade_pool,
+        gold_lines,
+        None,
+        &mut assignment,
+        &mut used,
+    )?;
     cleanup_unused_sphinx_urrbian_dorm_anchor(run.blueprint, &mut assignment, &mut used);
-    fill_manufacture_remainder(run, manu_pool, forbid_same_room, &mut assignment, &mut used)?;
+    fill_manufacture_remainder(
+        run,
+        manu_pool,
+        forbid_same_room,
+        run.options.auto_rotation.then_some(&manu_room.id),
+        &mut assignment,
+        &mut used,
+    )?;
     settle_shadow_branch(run, assignment, used)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_trade_remainder(
     run: &AssignmentRun<'_>,
+    plan: &AssignmentPlan,
     trade_pool: &TradePool,
     gold_lines: u32,
+    skip_room: Option<&RoomId>,
     assignment: &mut BaseAssignment,
     used: &mut HashSet<String>,
 ) -> Result<()> {
-    assign_trade_remainder(
+    assign_trade_remainder_with_plan_anchors_skipping(
         run.blueprint,
         trade_pool,
         run.table,
@@ -345,6 +397,8 @@ fn fill_trade_remainder(
         gold_lines,
         run.options,
         Some(run.durin_plan),
+        &plan.anchors,
+        skip_room,
         assignment,
         used,
     )
@@ -354,10 +408,11 @@ fn fill_manufacture_remainder(
     run: &AssignmentRun<'_>,
     manu_pool: &crate::pool::ManuPool,
     forbid_same_room: &[(String, String)],
+    skip_room: Option<&RoomId>,
     assignment: &mut BaseAssignment,
     used: &mut HashSet<String>,
 ) -> Result<()> {
-    assign_manufacture_lines(
+    assign_manufacture_lines_skipping(
         run.blueprint,
         run.operbox,
         run.instances,
@@ -365,6 +420,7 @@ fn fill_manufacture_remainder(
         run.table,
         run.options,
         forbid_same_room,
+        skip_room,
         assignment,
         used,
     )
