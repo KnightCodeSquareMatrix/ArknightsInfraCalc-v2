@@ -74,13 +74,13 @@
 
 | 命令 | 源码入口 | 职责说明 |
 |---|---|---|
-| `plan` | `crates/infra-cli/src/commands/plan.rs` | 调度主入口：经 `plan_compute.rs` 协同计算账号画像、timed/auto 轮换、MAA 导出与不变量校验 |
+| `plan` | `crates/infra-cli/src/commands/plan.rs` | 调度主入口：定时轮换经 `plan_compute.rs` 协同计算账号画像、轮换与 MAA 导出；自动轮换（`auto@H1/H2`）经 `plan.rs::auto_rotation_cmd` 直连 `schedule::auto_rotation` |
 | `advice` | `crates/infra-cli/src/commands/advice.rs` | 练卡建议（`--player` 玩家层或 `--rules`/`--answer`/`--explain` v2 规则层） |
 | `verify` | `crates/infra-cli/src/commands/verify.rs` | 运行内置 CSV 回归锚点（`--case <id>` / `--all`） |
 | `pool` | `crates/infra-cli/src/main.rs` | 导出贸易/制造候选池明细 |
 | `search` (`search trade`) | `crates/infra-cli/src/main.rs` | 单站贸易组合 Top-K 枚举与输出 |
 | `trade` (`trade yield`) | `crates/infra-cli/src/main.rs` | 贸易站单房组合单位产出与等效效率测算 |
-| `bench` | `crates/infra-cli/src/main.rs` | 单站搜索与排班性能基准测试 |
+| `bench` | `crates/infra-cli/src/main.rs` | 单站贸易/制造搜索性能基准测试 |
 | `debug` (`debug rerun`) | `crates/infra-cli/src/commands/debug.rs` | 安全重放线上/反馈 `debug-bundle.json`（只读 `bundle`/`fingerprint`/`projection`） |
 | `serve` | `crates/infra-cli/src/commands/serve.rs` | stdin/stdout NDJSON 常驻 Worker（`ping`, `plan`, `plan.compute` v1–v7） |
 | `layout test` | `crates/infra-cli/src/commands/layout.rs` | 单班布局分配、候选 Top-K 与 `--explain-systems` |

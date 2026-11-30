@@ -50,7 +50,10 @@ PROJECT_MAP_PROTECTED_FACTS = (
 STALE_PATTERNS = (
     ("stale_knowledge_repo", re.compile("arknights-" + "base-vault", re.IGNORECASE)),
     ("stale_knowledge_owner", re.compile("lej" + "ciy", re.IGNORECASE)),
-    ("stale_knowledge_sha", re.compile("977b6ab0" + "cc0430053194f269d7b3ee0242e7be48", re.IGNORECASE)),
+    (
+        "stale_knowledge_sha",
+        re.compile(r"(?<![0-9a-fA-F])977b" + r"6ab0(?:[0-9a-fA-F]{0,32})?(?![0-9a-fA-F])", re.IGNORECASE),
+    ),
     ("stale_legacy_systems", re.compile(r"base_" + r"systems\.json")),
 )
 
@@ -767,54 +770,128 @@ def check_agent_index(
     return errors
 
 
-# 显式豁免历史真实案情：记录重构前旧体系表上下文，不作为当前活跃规范。
-STALE_SCAN_EXEMPTIONS = {
-    "data/feedback_regression_seeds/purestream_weedy_windflit_gold_automation.json",
+# 按具体规则豁免历史真实案情：仅豁免旧体系表文件名上下文，不豁免任何旧知识库引用。
+STALE_SCAN_EXEMPTIONS: dict[str, set[str]] = {
+    "stale_legacy_systems": {
+        "data/feedback_regression_seeds/purestream_weedy_windflit_gold_automation.json",
+    },
 }
 
 
-def check_no_stale_knowledge_repo(repo: Path) -> list[str]:
-    """Fail if active repository files retain obsolete external vault or removed base_systems refs."""
-    errors: list[str] = []
-    candidates: list[Path] = []
-    for name in ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "README.md"):
-        p = repo / name
-        if p.is_file():
-            candidates.append(p)
-    for folder, glob_pat in (
-        ("docs", "*.md"),
-        ("docs/agent-index", "*"),
-        ("contracts", "*.md"),
-        ("feedback", "*.md"),
-        ("evidence", "*.md"),
-        ("crates", "*.rs"),
-        ("scripts", "*"),
-        ("data", "*"),
-        (".agents/skills", "*.md"),
-        ("release", "*.md"),
-    ):
-        base = repo / folder
-        if not base.is_dir():
-            continue
-        for p in base.rglob(glob_pat):
-            if not p.is_file():
-                continue
-            rel = p.relative_to(repo).as_posix()
-            if (rel.startswith("docs/ARCHIVE/") and rel != doc_layout.ARCHIVE_INDEX) or "__pycache__" in p.parts:
-                continue
-            if rel in STALE_SCAN_EXEMPTIONS:
-                continue
-            if p.suffix.lower() not in {".md", ".json", ".py", ".rs", ".sh", ".toml", ".yml"}:
-                continue
-            candidates.append(p)
+def _iter_active_repo_files(repo: Path) -> tuple[list[Path], list[str]]:
+    """Enumerate active repository files (single atomic `git ls-files`, or walk fallback for non-Git dirs)."""
+    skip_dirs = {".git", "__pycache__", "target", "out", "dist", "node_modules"}
 
-    for path in sorted(set(candidates)):
+    def _is_skipped_rel(rel: str) -> bool:
+        if rel == ".claude/worktrees" or rel.startswith(".claude/worktrees/"):
+            return True
+        if rel.startswith("docs/ARCHIVE/") and rel != doc_layout.ARCHIVE_INDEX:
+            return True
+        parts = Path(rel).parts
+        return any(part in skip_dirs for part in parts)
+
+    if (repo / ".git").exists():
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = proc.stderr.decode("utf-8", errors="replace").strip()
+            return [], [
+                f"cannot enumerate active repository files via git ls-files (exit={proc.returncode}): {detail}"
+            ]
+        rels = {
+            raw_rel.decode("utf-8", errors="surrogateescape")
+            for raw_rel in proc.stdout.split(b"\0")
+            if raw_rel
+        }
+        results: list[Path] = []
+        for rel in sorted(rels):
+            if _is_skipped_rel(rel):
+                continue
+            p = repo / rel
+            if p.is_file():
+                results.append(p)
+        return results, []
+
+    results = []
+    for root, dirs, files in os.walk(repo):
+        rel_root = Path(root).relative_to(repo).as_posix()
+        if rel_root == ".claude":
+            dirs[:] = sorted(d for d in dirs if d != "worktrees" and d not in skip_dirs)
+        else:
+            dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+        if rel_root == "docs/ARCHIVE":
+            for name in sorted(files):
+                if name == "README.md":
+                    results.append(Path(root) / name)
+            dirs[:] = []
+            continue
+        if rel_root.startswith("docs/ARCHIVE/"):
+            dirs[:] = []
+            continue
+        for name in sorted(files):
+            full_path = Path(root) / name
+            rel = full_path.relative_to(repo).as_posix()
+            if not _is_skipped_rel(rel):
+                results.append(full_path)
+    return sorted(results), []
+
+
+KNOWN_TEXT_EXTENSIONS = {
+    ".md", ".json", ".rs", ".py", ".sh", ".toml", ".yml", ".yaml",
+    ".txt", ".csv", ".html", ".css", ".js", ".ts", ".mjs", ".cjs",
+    ".ps1", ".cmd", ".bat", ".xml", ".svg", ".cfg", ".ini", ".lock",
+    ".dockerignore", ".gitignore", ".gitattributes", ".editorconfig",
+    ".env", ".example",
+}
+KNOWN_TEXT_FILENAMES = {"LICENSE", "Makefile", "Dockerfile", ".gitignore", ".gitattributes"}
+
+
+def _is_known_text_file(path: Path) -> bool:
+    name = path.name
+    return (
+        path.suffix.lower() in KNOWN_TEXT_EXTENSIONS
+        or name in KNOWN_TEXT_FILENAMES
+        or name.startswith(("Dockerfile.", ".env."))
+        or name.endswith((".dockerignore", ".env.example"))
+    )
+
+
+def check_no_stale_knowledge_repo(repo: Path) -> list[str]:
+    """Fail if active repository text files retain obsolete external vault or removed base_systems refs."""
+    files, errors = _iter_active_repo_files(repo)
+    for path in files:
         rel = path.relative_to(repo).as_posix()
         try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
+            raw = path.read_bytes()
+        except OSError as error:
+            errors.append(f"cannot read active file for stale-ref scan: {rel}: {error}")
+            continue
+        is_known_text = _is_known_text_file(path)
+        if b"\x00" in raw:
+            if is_known_text:
+                errors.append(f"active text file contains NUL bytes or non-UTF-8 encoding: {rel}")
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeError as error:
+            errors.append(f"cannot decode active text file as UTF-8: {rel}: {error}")
             continue
         for label, pattern in STALE_PATTERNS:
+            if rel in STALE_SCAN_EXEMPTIONS.get(label, set()):
+                continue
             if pattern.search(text):
                 errors.append(f"{label} found in active file: {rel}")
     return errors
@@ -996,13 +1073,22 @@ def check_rust_source_tests(source: str, label: str) -> list[str]:
 
 
 def _python_source_has_forbidden_tests(source: str) -> bool:
-    forbidden_mod = "unit" + "test"
+    forbidden_mods = ("unit" + "test", "py" + "test")
     forbidden_cls = "Test" + "Case"
+    test_fn_prefix = "test" + "_"
+
+    def _matches_forbidden_mod(name: str) -> bool:
+        return any(name == mod or name.startswith(mod + ".") for mod in forbidden_mods)
+
     try:
         tree = ast.parse(source)
     except SyntaxError:
+        mod_alt = "|".join(re.escape(mod) for mod in forbidden_mods)
         return bool(
-            re.search(rf"\b(?:import|from)\s+{forbidden_mod}\b|\b{forbidden_mod}\.{forbidden_cls}\b", source)
+            re.search(
+                rf"\b(?:import|from)\s+(?:{mod_alt})\b|\b(?:{mod_alt})\.{forbidden_cls}\b|\bdef\s+{test_fn_prefix}[A-Za-z0-9_]*\s*\(",
+                source,
+            )
         )
 
     importlib_mod_aliases: set[str] = {"importlib"}
@@ -1015,7 +1101,7 @@ def _python_source_has_forbidden_tests(source: str) -> bool:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == forbidden_mod or alias.name.startswith(forbidden_mod + "."):
+                if _matches_forbidden_mod(alias.name):
                     return True
                 if alias.name == "importlib":
                     importlib_mod_aliases.add(_alias_name(alias))
@@ -1023,7 +1109,7 @@ def _python_source_has_forbidden_tests(source: str) -> bool:
                     builtins_mod_aliases.add(_alias_name(alias))
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
-            if mod == forbidden_mod or mod.startswith(forbidden_mod + "."):
+            if _matches_forbidden_mod(mod):
                 return True
             if mod == "importlib":
                 for alias in node.names:
@@ -1034,9 +1120,11 @@ def _python_source_has_forbidden_tests(source: str) -> bool:
                     if alias.name == "__import__":
                         import_fn_aliases.add(alias.asname or alias.name)
         elif isinstance(node, ast.Attribute):
-            if node.attr == forbidden_cls and isinstance(node.value, ast.Name) and node.value.id == forbidden_mod:
+            if node.attr == forbidden_cls and isinstance(node.value, ast.Name) and node.value.id in forbidden_mods:
                 return True
         elif isinstance(node, ast.Name) and node.id == forbidden_cls:
+            return True
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(test_fn_prefix):
             return True
 
     def _target_names(target: ast.expr) -> list[str]:
@@ -1095,7 +1183,7 @@ def _python_source_has_forbidden_tests(source: str) -> bool:
         return (
             isinstance(arg, ast.Constant)
             and isinstance(arg.value, str)
-            and (arg.value == forbidden_mod or arg.value.startswith(forbidden_mod + "."))
+            and _matches_forbidden_mod(arg.value)
         )
 
     for node in ast.walk(tree):
@@ -1110,28 +1198,38 @@ def _python_source_has_forbidden_tests(source: str) -> bool:
 
 
 def check_no_source_tests(repo: Path) -> list[str]:
-    errors: list[str] = []
-    for path in sorted(repo.glob("crates/*/src/**/*.rs")):
-        errors.extend(check_rust_source_tests(path.read_text(encoding="utf-8"), str(path.relative_to(repo))))
-    for pattern in ("crates/*/tests/**/*", "scripts/tests/**/*", "scripts/codex/tests/**/*", "scripts/**/test_*.py"):
+    files, errors = _iter_active_repo_files(repo)
+    for pattern in ("crates/*/tests/**/*", "scripts/tests/**/*", "scripts/codex/tests/**/*"):
         for path in sorted(repo.glob(pattern)):
             if path.is_file() and "__pycache__" not in path.parts:
                 errors.append(f"source test files are not allowed: {path.relative_to(repo)}")
-    skip_dirs = {".git", ".claude", "__pycache__", "target", "out", "dist", "node_modules"}
-    py_files: list[Path] = []
-    for root, dirs, files in os.walk(repo):
-        dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
-        rel_root = Path(root).relative_to(repo).as_posix()
-        if rel_root == "docs/ARCHIVE" or rel_root.startswith("docs/ARCHIVE/"):
-            dirs[:] = []
-            continue
-        for name in sorted(files):
-            if name.endswith(".py"):
-                py_files.append(Path(root) / name)
-    for path in sorted(py_files):
+
+    for path in files:
         rel = path.relative_to(repo).as_posix()
-        if _python_source_has_forbidden_tests(path.read_text(encoding="utf-8")):
-            errors.append(f"Python source tests are not allowed: {rel}")
+        parts = path.relative_to(repo).parts
+        in_tests_dir = "tests" in parts[:-1]
+        suffix = path.suffix.lower()
+        name = path.name
+        # 根 tests/ 允许保留历史 JSON 证据，但禁止任何 Rust/Python 源码测试文件。
+        if in_tests_dir and suffix in {".py", ".rs"}:
+            errors.append(f"source test files are not allowed: {rel}")
+        if suffix == ".rs":
+            try:
+                source = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as error:
+                errors.append(f"cannot inspect Rust source for tests: {rel}: {error}")
+                continue
+            errors.extend(check_rust_source_tests(source, rel))
+        elif suffix == ".py":
+            if name.startswith("test" + "_") or name.endswith("_" + "test.py"):
+                errors.append(f"source test files are not allowed: {rel}")
+            try:
+                source = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as error:
+                errors.append(f"cannot inspect Python source for tests: {rel}: {error}")
+                continue
+            if _python_source_has_forbidden_tests(source):
+                errors.append(f"Python source tests are not allowed: {rel}")
     return errors
 
 

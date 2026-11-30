@@ -16,7 +16,8 @@ cargo build --release -p infra-cli
 rm -rf "$DIST"
 mkdir -p "$DIST"/{contracts,data,docs,fixtures,layout-gen,plans}
 
-cp target/release/infra-cli "$DIST/infra-cli"
+TARGET_DIR="${CARGO_TARGET_DIR:-"$ROOT/target"}"
+cp "$TARGET_DIR/release/infra-cli" "$DIST/infra-cli"
 cp contracts/plan-compute-v1.schema.json "$DIST/contracts/plan-compute-v1.schema.json"
 cp contracts/plan-compute-v1.md "$DIST/contracts/plan-compute-v1.md"
 cp contracts/plan-compute-v2.schema.json "$DIST/contracts/plan-compute-v2.schema.json"
