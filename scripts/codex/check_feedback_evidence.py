@@ -9,6 +9,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote
 
 import doc_layout
 
@@ -90,6 +91,10 @@ def check_tracking(repo: Path, *, verify_local: bool) -> list[str]:
         errors.append("feedback case IDs must be unique")
     if set(case_ids) != set(ledger):
         errors.append("feedback generated digest ledger must cover every case exactly once")
+    repo_root = repo.resolve()
+    docs_root = (repo_root / doc_layout.DOCS_ROOT).resolve()
+    archive_root = (repo_root / doc_layout.ARCHIVE_ROOT).resolve()
+    feedback_root = (repo_root / "feedback").resolve()
     for case in cases:
         if not CASE_ID_RE.fullmatch(case.case_id):
             errors.append(f"invalid feedback case ID: {case.case_id}")
@@ -103,15 +108,31 @@ def check_tracking(repo: Path, *, verify_local: bool) -> list[str]:
         if availability != "local-only":
             errors.append(f"feedback availability must be local-only: {case.case_id}")
         if case.status not in {"closed", "duplicate-covered"}:
-            targets = re.findall(r"docs/TODO/详情/[^\s`;|)]+\.md", case.closure)
-            if not targets:
-                errors.append(f"open feedback must link an active change detail: {case.case_id}")
-            for target in targets:
-                if not target.startswith(doc_layout.ACTIVE_DETAILS_ROOT + "/") or not (repo / target).is_file():
-                    errors.append(f"open feedback has invalid active detail: {case.case_id}: {target}")
+            raw_targets = re.findall(
+                r"(?<![A-Za-z0-9_/.:-])docs(?:/|%2[fF])"
+                r"(?:(?!\s+docs(?:/|%2[fF])|\.(?:md|MD)\b)"
+                r"[^\n\r<>`\"'|,;，。、；：！？【】「」『』])+"
+                r"\.(?:md|MD)(?![A-Za-z0-9_])",
+                case.closure,
+            )
+            if not raw_targets:
+                errors.append(f"open feedback must link an active documentation owner: {case.case_id}")
+            for raw_target in raw_targets:
+                target = unquote(raw_target)
+                resolved_target = (repo_root / target).resolve(strict=False)
+                if (
+                    not resolved_target.is_relative_to(docs_root)
+                    or resolved_target == docs_root
+                    or resolved_target == archive_root
+                    or resolved_target.is_relative_to(archive_root)
+                    or not resolved_target.is_file()
+                ):
+                    errors.append(f"open feedback has invalid active documentation target: {case.case_id}: {target}")
         if verify_local:
-            bundle = repo / "feedback" / source_match.group(1)
-            if not bundle.is_dir():
+            bundle = (feedback_root / source_match.group(1)).resolve(strict=False)
+            if not bundle.is_relative_to(feedback_root) or bundle == feedback_root:
+                errors.append(f"local feedback bundle escapes feedback/: {case.case_id}: {source_match.group(1)}")
+            elif not bundle.is_dir():
                 errors.append(f"local feedback bundle is unavailable: {case.case_id}: {bundle}")
             elif bundle_digest(bundle) != digest:
                 errors.append(f"local feedback bundle digest drift: {case.case_id}")

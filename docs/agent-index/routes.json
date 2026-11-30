@@ -1,5 +1,6 @@
 {
   "schema": 1,
+  "knowledge_commit": "99048696e8a8abc249c8fc3d858962383ddb5c77",
   "routes": [
     {
       "id": "CLI.PLAN",
@@ -14,18 +15,18 @@
         "crates/infra-cli/src/main.rs::run",
         "crates/infra-cli/src/commands/plan_compute.rs::compute_plan"
       ],
-      "chain_doc": "docs/调用链/plan请求.md",
+      "chain_doc": "docs/架构与核心调用链.md",
       "module_docs": [
-        "docs/接口/CLI与Worker.md",
-        "docs/模块/排班与轮换.md"
+        "docs/接口与导出契约.md",
+        "docs/排班与轮换实现.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#3-solver-文档的引用格式"
+        "docs/机制防错与知识库引用.md#1-唯一外部知识库契约"
       ],
       "verification": [
-        "infra-cli plan --operbox <path> --profile-out out/<task>-profile.json --maa-out out/<task>-maa.json"
+        "infra-cli plan --operbox <path> --profile-out /tmp/smoke-profile.json --maa-out /tmp/smoke-maa.json --assert-invariants"
       ],
-      "vault_refs": [
+      "knowledge_refs": [
         "docs/4-排班算法/可露希尔基建终端排班机制.md",
         "docs/5-换班操作/定时换班.md"
       ],
@@ -44,21 +45,21 @@
       "entrypoints": [
         "crates/infra-core/src/layout/assign.rs::assign_shift_with_plan",
         "crates/infra-core/src/layout/vacancy_fill.rs::fill_workplace_vacancies",
-        "crates/infra-core/src/layout/assign.rs::assign_shift_with_plan_skip",
-        "crates/infra-core/src/layout/orchestrate/select.rs::build_plan"
+        "crates/infra-core/src/layout/orchestrate/select.rs::build_plan",
+        "crates/infra-core/src/layout/orchestrate/rules/compile.rs::compile_rule_specs"
       ],
-      "chain_doc": "docs/调用链/跨设施状态刷新.md",
+      "chain_doc": "docs/架构与核心调用链.md",
       "module_docs": [
-        "docs/模块/候选搜索与Bake.md",
-        "docs/模块/中枢与跨设施状态.md"
+        "docs/机制防错与知识库引用.md",
+        "docs/产品裁决总纲.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#2-可引用范围"
+        "docs/机制防错与知识库引用.md#2-核心运行时映射与结算模型"
       ],
       "verification": [
         "infra-cli layout test --layout <path> --operbox <path>"
       ],
-      "vault_refs": [
+      "knowledge_refs": [
         "docs/1-基础设定/设施与进驻/基建总览.md",
         "docs/3-组合库/组合注册表.md"
       ],
@@ -78,19 +79,18 @@
         "crates/infra-core/src/trade/solver.rs::solve_trade_with_shift",
         "crates/infra-core/src/trade/interpreter.rs"
       ],
-      "chain_doc": "docs/调用链/技能到房间结算.md",
+      "chain_doc": "docs/架构与核心调用链.md",
       "module_docs": [
-        "docs/模块/贸易求解.md",
-        "docs/模块/输入与技能映射.md"
+        "docs/机制防错与知识库引用.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#2-可引用范围"
+        "docs/机制防错与知识库引用.md#3-高频机制防错清单"
       ],
       "verification": [
         "infra-cli verify --all",
         "infra-cli trade yield <fixture>"
       ],
-      "vault_refs": [
+      "knowledge_refs": [
         "docs/1-基础设定/设施与进驻/贸易站机制.md",
         "docs/2-干员技能/技能-贸易站.md",
         "docs/2-干员技能/释义/特别订单.md"
@@ -110,28 +110,28 @@
         "源石预占被后续阶段拆开"
       ],
       "entrypoints": [
-        "crates/infra-core/src/schedule/team_rotation.rs::schedule_timed_rotation_request"
+        "crates/infra-core/src/schedule/team_rotation.rs::schedule_timed_rotation_request",
+        "crates/infra-core/src/schedule/team_rotation/invariants.rs::assert_final_rotation_invariants_for_request"
       ],
-      "chain_doc": "docs/调用链/定时轮换.md",
+      "chain_doc": "docs/排班与轮换实现.md",
       "module_docs": [
-        "docs/模块/排班与轮换.md",
-        "docs/模块/导出与岗位状态.md",
-        "docs/排班/泡泡火神源石优先.md"
+        "docs/产品裁决总纲.md",
+        "docs/接口与导出契约.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#2-可引用范围"
+        "docs/机制防错与知识库引用.md#3-高频机制防错清单"
       ],
       "verification": [
         "cargo build --release -p infra-cli",
-        "target/release/infra-cli plan --operbox <path> --rotation <named|main-backup@H1/H2|abc@H1/H2/H3> --assert-invariants --maa-out out/<task>-maa.json",
-        "python3 scripts/assert_rotation_invariants.py --binary target/release/infra-cli --skip-build --group representative"
+        "$CARGO_TARGET_DIR/release/infra-cli plan --operbox <path> --rotation <named|main-backup@H1/H2|abc@H1/H2/H3> --assert-invariants --profile-out /tmp/smoke-profile.json --maa-out /tmp/smoke-maa.json",
+        "python3 scripts/assert_rotation_invariants.py --binary $CARGO_TARGET_DIR/release/infra-cli --skip-build --group all"
       ],
-      "vault_refs": [
+      "knowledge_refs": [
         "docs/5-换班操作/定时换班.md",
         "docs/1-基础设定/设施与进驻/心情与宿舍.md"
       ],
       "priority": 70,
-      "when": "profile、班次互斥、shift_bind、连续工作、dorm_rest，或普通二/三班泡泡/火神源石预占未成立/被拆开时选择；资格、选房、班次、保护和 gate 细节读 docs/排班/泡泡火神源石优先.md。"
+      "when": "profile、班次互斥、shift_bind、连续工作、菲亚、或普通二/三班泡泡火神源石预占问题时选择。"
     },
     {
       "id": "EXPORT.MAA",
@@ -144,18 +144,17 @@
       "entrypoints": [
         "crates/infra-core/src/export/maa.rs::build_from_team_rotation"
       ],
-      "chain_doc": "docs/调用链/MAA导出.md",
+      "chain_doc": "docs/接口与导出契约.md",
       "module_docs": [
-        "docs/模块/导出与岗位状态.md",
-        "docs/接口/输入输出与兼容.md"
+        "docs/排班与轮换实现.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#1-唯一边界"
+        "docs/机制防错与知识库引用.md#1-唯一外部知识库契约"
       ],
       "verification": [
-        "infra-cli plan --operbox <path> --maa-out out/<task>-maa.json"
+        "infra-cli plan --operbox <path> --profile-out /tmp/smoke-profile.json --maa-out /tmp/smoke-maa.json"
       ],
-      "vault_refs": [
+      "knowledge_refs": [
         "docs/5-换班操作/定时换班.md"
       ],
       "priority": 60,
@@ -171,20 +170,20 @@
         "某干员未进池"
       ],
       "entrypoints": [
-        "crates/infra-cli/src/commands/debug.rs::debug_cmd"
+        "crates/infra-cli/src/commands/debug.rs::debug_cmd",
+        "crates/infra-cli/src/commands/debug/bundle.rs"
       ],
-      "chain_doc": "docs/调用链/debug与验证.md",
+      "chain_doc": "docs/质量与验证规范.md",
       "module_docs": [
-        "docs/接口/错误与诊断.md",
-        "docs/模块/候选搜索与Bake.md"
+        "docs/接口与导出契约.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#5-不可混淆的四种内容"
+        "docs/机制防错与知识库引用.md#1-唯一外部知识库契约"
       ],
       "verification": [
-        "infra-cli debug rerun --bundle <debug-bundle.json>"
+        "infra-cli debug rerun --bundle <debug-bundle.json> --output-dir /tmp/rerun"
       ],
-      "vault_refs": [
+      "knowledge_refs": [
         "docs/1-基础设定/README.md"
       ],
       "priority": 55,
@@ -202,22 +201,21 @@
         "crates/infra-core/src/manufacture/interpreter.rs::apply_manu_phases",
         "crates/infra-core/src/manufacture/solver.rs::solve_manufacture_with_shift"
       ],
-      "chain_doc": "docs/调用链/技能到房间结算.md",
+      "chain_doc": "docs/架构与核心调用链.md",
       "module_docs": [
-        "docs/模块/制造求解.md",
-        "docs/模块/输入与技能映射.md"
+        "docs/机制防错与知识库引用.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#2-可引用范围"
-      ],
-      "vault_refs": [
-        "docs/1-基础设定/设施与进驻/制造站机制.md",
-        "docs/2-干员技能/技能-制造站.md",
-        "docs/1-基础设定/资源体系/产出常数表.md"
+        "docs/机制防错与知识库引用.md#3-高频机制防错清单"
       ],
       "verification": [
         "infra-cli layout eval --explain-json <args>",
-        "infra-cli plan --assert-invariants"
+        "infra-cli plan --operbox <path> --profile-out /tmp/smoke-profile.json --assert-invariants"
+      ],
+      "knowledge_refs": [
+        "docs/1-基础设定/设施与进驻/制造站机制.md",
+        "docs/2-干员技能/技能-制造站.md",
+        "docs/1-基础设定/资源体系/产出常数表.md"
       ],
       "priority": 90,
       "when": "只有固定制造站配方、产线、仓储或制造效率异常时选择。"
@@ -234,23 +232,21 @@
         "crates/infra-core/src/power/interpreter.rs::apply_power_phases",
         "crates/infra-core/src/power/solver.rs::solve_power"
       ],
-      "chain_doc": "docs/调用链/技能到房间结算.md",
+      "chain_doc": "docs/架构与核心调用链.md",
       "module_docs": [
-        "docs/模块/心情与辅助设施.md",
-        "docs/模块/导出与岗位状态.md",
-        "docs/机制/DRONES.md"
+        "docs/机制防错与知识库引用.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#2-可引用范围"
-      ],
-      "vault_refs": [
-        "docs/1-基础设定/设施与进驻/发电站机制.md",
-        "docs/2-干员技能/技能-发电站.md",
-        "docs/1-基础设定/设施与进驻/心情与宿舍.md"
+        "docs/机制防错与知识库引用.md#2-核心运行时映射与结算模型"
       ],
       "verification": [
         "infra-cli layout eval --explain-json <args>",
-        "infra-cli plan --assert-invariants"
+        "infra-cli plan --operbox <path> --profile-out /tmp/smoke-profile.json --assert-invariants"
+      ],
+      "knowledge_refs": [
+        "docs/1-基础设定/设施与进驻/发电站机制.md",
+        "docs/2-干员技能/技能-发电站.md",
+        "docs/1-基础设定/设施与进驻/心情与宿舍.md"
       ],
       "priority": 90,
       "when": "只有发电站效率、power counts 或 DroneAction 异常时选择。"
@@ -266,25 +262,24 @@
       "entrypoints": [
         "crates/infra-core/src/control/ledger.rs::ControlEffectLedger",
         "crates/infra-core/src/cross_facility/interpreter.rs::orchestrate_global_atoms",
-        "crates/infra-core/src/layout/resolve.rs::resolve_base"
+        "crates/infra-core/src/layout/resolve.rs::resolve_layout_snapshot"
       ],
-      "chain_doc": "docs/调用链/跨设施状态刷新.md",
+      "chain_doc": "docs/架构与核心调用链.md",
       "module_docs": [
-        "docs/模块/中枢与跨设施状态.md",
-        "docs/机制/CONTROL_CENTER_ASSIGNMENT.md",
-        "docs/INTERNAL/CROSS_FACILITY.md"
+        "docs/机制防错与知识库引用.md",
+        "docs/产品裁决总纲.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#2-可引用范围"
-      ],
-      "vault_refs": [
-        "docs/1-基础设定/设施与进驻/控制中枢机制.md",
-        "docs/3-组合库/组合注册表.md",
-        "docs/3-组合库/跨设施体系/自动化组.md"
+        "docs/机制防错与知识库引用.md#3-高频机制防错清单"
       ],
       "verification": [
         "infra-cli layout eval --explain-json <args>",
-        "infra-cli plan --assert-invariants"
+        "infra-cli plan --operbox <path> --profile-out /tmp/smoke-profile.json --assert-invariants"
+      ],
+      "knowledge_refs": [
+        "docs/1-基础设定/设施与进驻/控制中枢机制.md",
+        "docs/3-组合库/组合注册表.md",
+        "docs/3-组合库/跨设施体系/自动化组.md"
       ],
       "priority": 95,
       "when": "当症状包含中枢、producer、consumer、global manifest 或跨房间注入时选择。"
@@ -300,59 +295,57 @@
       "entrypoints": [
         "crates/infra-core/src/tier.rs::PromotionTier",
         "crates/infra-core/src/instances.rs::resolve_buff_ids",
-        "crates/infra-core/src/skill_table.rs::SkillTable::load"
+        "crates/infra-core/src/skill_table.rs::SkillTable"
       ],
-      "chain_doc": "docs/调用链/技能到房间结算.md",
+      "chain_doc": "docs/机制防错与知识库引用.md",
       "module_docs": [
-        "docs/模块/输入与技能映射.md",
-        "docs/机制/MODELLED_OPERATORS.md",
-        "docs/机制/EFFECT_ATOM_DESIGN.md"
+        "docs/练卡与体系清单.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#2-可引用范围"
-      ],
-      "vault_refs": [
-        "docs/2-干员技能/README.md",
-        "docs/2-干员技能/名册.md",
-        "docs/1-基础设定/设施与进驻/基建总览.md"
+        "docs/机制防错与知识库引用.md#2-核心运行时映射与结算模型"
       ],
       "verification": [
         "infra-cli layout eval --explain-json <args>",
         "python3 scripts/audit_mechanics_registry.py"
       ],
+      "knowledge_refs": [
+        "docs/2-干员技能/README.md",
+        "docs/2-干员技能/名册.md",
+        "docs/1-基础设定/设施与进驻/基建总览.md"
+      ],
       "priority": 100,
       "when": "当问题涉及 tier、instances、buff_id 或候选池缺失时优先选择。"
     },
     {
-      "id": "SEARCH.BAKE",
-      "title": "候选搜索与 Bake",
+      "id": "SEARCH.CANDIDATES",
+      "title": "候选池、搜索与缓存边界",
       "symptoms": [
         "候选没被考虑",
-        "Bake 命中结果旧",
+        "memo 缓存未命中",
         "top_k 被误认为全局最优"
       ],
       "entrypoints": [
         "crates/infra-core/src/pool/base.rs::filter_pool",
-        "crates/infra-core/src/search/trade.rs::search_trade_triples"
+        "crates/infra-core/src/search/trade.rs::search_trade_triples",
+        "crates/infra-core/src/search/memo.rs"
       ],
-      "chain_doc": "docs/调用链/候选搜索与Bake.md",
+      "chain_doc": "docs/架构与核心调用链.md",
       "module_docs": [
-        "docs/模块/候选搜索与Bake.md",
-        "docs/机制/SCORING_MODEL.md",
-        "docs/质量与维护/PERFORMANCE_ENGINEERING.md"
+        "docs/质量与验证规范.md",
+        "docs/机制防错与知识库引用.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#2-可引用范围"
+        "docs/机制防错与知识库引用.md#2-核心运行时映射与结算模型"
       ],
-      "vault_refs": [
+      "verification": [
+        "infra-cli plan --operbox <path> --profile-out /tmp/smoke-profile.json --assert-invariants"
+      ],
+      "knowledge_refs": [
         "docs/1-基础设定/设施与进驻/基建总览.md",
         "docs/3-组合库/组合注册表.md"
       ],
-      "verification": [
-        "infra-cli plan --assert-invariants"
-      ],
       "priority": 85,
-      "when": "候选未入池、排序/剪枝或 Bake catalog 异常时选择；若已选组合结算错误转到对应 SOLVER。"
+      "when": "候选未入池、排序/剪枝或 memo/cache 异常时选择；若已选组合结算错误转到对应 SOLVER。"
     },
     {
       "id": "MOOD.SUPPORT",
@@ -367,23 +360,22 @@
         "crates/infra-core/src/support_facility.rs::evaluate_support_room",
         "crates/infra-core/src/layout/resolve.rs::resolve_base"
       ],
-      "chain_doc": "docs/调用链/跨设施状态刷新.md",
+      "chain_doc": "docs/排班与轮换实现.md",
       "module_docs": [
-        "docs/模块/心情与辅助设施.md",
-        "docs/模块/排班与轮换.md",
-        "docs/机制/DRONES.md"
+        "docs/产品裁决总纲.md",
+        "docs/机制防错与知识库引用.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#2-可引用范围"
-      ],
-      "vault_refs": [
-        "docs/1-基础设定/设施与进驻/心情与宿舍.md",
-        "docs/1-基础设定/设施与进驻/办公室机制.md",
-        "docs/1-基础设定/设施与进驻/会客室机制.md"
+        "docs/机制防错与知识库引用.md#3-高频机制防错清单"
       ],
       "verification": [
         "infra-cli layout eval --explain-json <args>",
-        "infra-cli plan --assert-invariants <args>"
+        "infra-cli plan --operbox <path> --profile-out /tmp/smoke-profile.json --assert-invariants"
+      ],
+      "knowledge_refs": [
+        "docs/1-基础设定/设施与进驻/心情与宿舍.md",
+        "docs/1-基础设定/设施与进驻/办公室机制.md",
+        "docs/1-基础设定/设施与进驻/会客室机制.md"
       ],
       "priority": 80,
       "when": "ETA、宿舍、办公室、会客室或辅助设施状态异常时选择。"
@@ -398,23 +390,21 @@
       ],
       "entrypoints": [
         "crates/infra-cli/src/commands/verify.rs::verify_cmd",
-        "crates/infra-cli/src/commands/debug.rs::rerun_cmd"
+        "crates/infra-cli/src/commands/debug.rs::debug_cmd"
       ],
-      "chain_doc": "docs/调用链/debug与验证.md",
+      "chain_doc": "docs/质量与验证规范.md",
       "module_docs": [
-        "docs/接口/错误与诊断.md",
-        "docs/质量与维护/求解错误分析报告.md",
-        "docs/模块/候选搜索与Bake.md"
+        "docs/接口与导出契约.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#5-不可混淆的四种内容"
-      ],
-      "vault_refs": [
-        "docs/1-基础设定/README.md"
+        "docs/机制防错与知识库引用.md#1-唯一外部知识库契约"
       ],
       "verification": [
         "infra-cli verify --all",
-        "infra-cli debug rerun --bundle <debug-bundle.json>"
+        "infra-cli debug rerun --bundle <debug-bundle.json> --output-dir /tmp/rerun"
+      ],
+      "knowledge_refs": [
+        "docs/1-基础设定/README.md"
       ],
       "priority": 45,
       "when": "需要运行既有 regression case 或解释固定 assignment 时选择。"
@@ -428,25 +418,23 @@
         "建议与当前轮换脱节"
       ],
       "entrypoints": [
-        "crates/infra-cli/src/commands/serve.rs::build_plan_compute_training_advice",
+        "crates/infra-cli/src/commands/serve/handlers.rs::build_plan_compute_training_advice",
         "crates/infra-cli/src/commands/plan_compute.rs::compute_plan_for_plan_compute"
       ],
-      "chain_doc": "docs/调用链/plan请求.md",
+      "chain_doc": "docs/练卡与体系清单.md",
       "module_docs": [
-        "docs/产品与训练/README.md",
-        "docs/产品与训练/玩家输出口径.md",
-        "docs/接口/输入输出与兼容.md"
+        "docs/接口与导出契约.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#2-可引用范围"
-      ],
-      "vault_refs": [
-        "docs/2-干员技能/README.md",
-        "docs/3-组合库/组合总览.md"
+        "docs/机制防错与知识库引用.md#2-核心运行时映射与结算模型"
       ],
       "verification": [
-        "infra-cli plan --operbox <path> --maa-out out/<task>-maa.json",
+        "infra-cli advice --operbox <path> --player --pretty",
         "infra-cli serve"
+      ],
+      "knowledge_refs": [
+        "docs/2-干员技能/README.md",
+        "docs/3-组合库/组合总览.md"
       ],
       "priority": 50,
       "when": "只有 training_advice 输出或组合说明与当前 rotation 不一致时选择。"
@@ -460,24 +448,23 @@
         "证据包缺少首个失败阶段"
       ],
       "entrypoints": [
-        "crates/infra-cli/src/commands/debug.rs::rerun_cmd",
-        "crates/infra-core/src/schedule/team_rotation.rs::assert_final_rotation_invariants"
+        "crates/infra-cli/src/commands/debug.rs::debug_cmd",
+        "crates/infra-core/src/schedule/team_rotation/invariants.rs::assert_final_rotation_invariants"
       ],
-      "chain_doc": "docs/调用链/debug与验证.md",
+      "chain_doc": "docs/质量与验证规范.md",
       "module_docs": [
-        "docs/接口/错误与诊断.md",
-        "docs/质量与维护/求解错误分析报告.md",
+        "docs/接口与导出契约.md",
         "docs/文档生命周期.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#5-不可混淆的四种内容"
-      ],
-      "vault_refs": [
-        "docs/1-基础设定/README.md"
+        "docs/机制防错与知识库引用.md#1-唯一外部知识库契约"
       ],
       "verification": [
-        "infra-cli debug rerun --bundle <debug-bundle.json>",
+        "infra-cli debug rerun --bundle <debug-bundle.json> --output-dir /tmp/rerun",
         "python3 scripts/codex/check_repository_facts.py"
+      ],
+      "knowledge_refs": [
+        "docs/1-基础设定/README.md"
       ],
       "priority": 40,
       "when": "需要记录失败证据、按 solver 指纹检索或复现线上 bundle 时选择。"
@@ -495,24 +482,22 @@
         "crates/infra-core/src/schedule/auto_rotation.rs::schedule_auto_rotation",
         "crates/infra-cli/src/commands/plan.rs::auto_rotation_cmd"
       ],
-      "chain_doc": "docs/调用链/自动轮换.md",
+      "chain_doc": "docs/排班与轮换实现.md",
       "module_docs": [
-        "docs/模块/排班与轮换.md",
-        "docs/模块/候选搜索与Bake.md",
-        "docs/接口/CLI与Worker.md"
+        "docs/产品裁决总纲.md",
+        "docs/接口与导出契约.md"
       ],
       "mechanics": [
-        "docs/机制/知识库引用.md#2-可引用范围"
+        "docs/机制防错与知识库引用.md#3-高频机制防错清单"
       ],
       "verification": [
-        "infra-cli plan --operbox <path> --rotation auto@24/12 --rotation-out out/auto_rotation.json --assert-invariants"
+        "infra-cli plan --operbox <path> --rotation auto@24/12 --rotation-out /tmp/auto_rotation.json --assert-invariants"
       ],
-      "vault_refs": [
+      "knowledge_refs": [
         "docs/1-基础设定/设施与进驻/心情与宿舍.md"
       ],
       "priority": 85,
       "when": "每站主备计算、禁止跨站成员关系、共享宿舍挂件或缺员标注时选择。"
     }
-  ],
-  "vault_commit": "977b6ab0cc0430053194f269d7b3ee0242e7be48"
+  ]
 }

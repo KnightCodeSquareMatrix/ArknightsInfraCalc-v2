@@ -23,16 +23,17 @@
 |------|----------|
 | 单房结算 | 计算贸易、制造、发电和中枢结果；贸易输出纸面效率、单位产出倍率、最终效率与规则 ID |
 | 候选搜索 | 在合法池中枚举房间组合，并按各生产域的 `final_efficiency` 排序 |
-| 单班编制 | 把 Rule/兼容 System 编译为 `AssignmentPlan`，再 Execute → Fill → Resolve，用全局 `used` 保证一人一岗 |
+| 单班编制 | 把 `orchestration_rules.json` 编译为 `AssignmentPlan`，再 Execute → Fill → Resolve，用全局 `used` 保证一人一岗 |
 | 跨设施机制 | 汇总中枢注入、感知信息、人间烟火、木天蓼、虚拟发电等 producer，再让消费房读取 |
 | 体系编排 | 表达 required anchor、同房 bond、禁止同房、配方限制、降级与班次绑定 |
-| 定时轮换 | 默认生成 αβγ ABC `12h + 6h + 6h`；支持六个具名 profile、普通二/三班 topology 时长请求，以及菲亚/深海专用四班 |
+| 定时轮换 | `TimedRotationRequest`（`abc` / `main-backup` / `fiammetta-8844` / `abyssal-7575` 等）与是否用菲亚梅塔决定；`4gold` 在满足布局后内部自动尝试 |
+| 自动轮换 | `AutoRotationTiming`（`auto@H1/H2`）独立主备队列入口，与定时轮换并列受轮换方式和菲亚梅塔开关控制 |
 | 账号分析 | 对 operbox 生成练度画像，并与基准盒比较 |
 | 导出 | 输出人类可读排班、账号画像 JSON 和 MAA 排班 JSON；core `BaseAssignment` 本身支持 serde |
 
 贸易站是目前分层最完整的领域（L1 + L2 + L3）；制造、发电、中枢、全局资源和编排已经进入同一条全基建主路径，但各自的机制深度并不相同。当前事实地图见 [docs/PROJECT_MAP.md](docs/PROJECT_MAP.md)。
 
-当前数据包含 727 条机制登记、298 个技能定义和 487 个练度实例（282 个逻辑干员）；编排同时使用 6 条声明式 Rule、8 个兼容 registry System 和 4 个中枢制造注入器，另有 16 个贸易 shortcut。仅控制中枢、贸易站、制造站的设施全集就分别对应 `C(55,5)=3,478,761`、`C(77,3)=73,150`、`C(90,3)=117,480` 个原始满房组合。这些数字不是“覆盖率 100%”的营销口号，而是为什么项目必须同时建设机制分层、候选池、Bake 与严格回归的工程尺度。事实入口见 [项目地图](docs/PROJECT_MAP.md)、[性能工程](docs/质量与维护/PERFORMANCE_ENGINEERING.md) 和 [已建模干员](docs/机制/MODELLED_OPERATORS.md)。
+当前数据包含 727 条机制登记、339 个技能定义和 646 个练度实例（340 个逻辑干员）；编排单轨使用 18 条声明式 Rule（`data/orchestration_rules.json`）与 5 条动态 Producer 规则（`data/producer_rules.json`），另有 19 个贸易 shortcut。工程尺度的详情、性能落点与机制防错见 [项目地图](docs/PROJECT_MAP.md)、[架构与核心调用链](docs/架构与核心调用链.md) 和 [机制防错与知识库引用](docs/机制防错与知识库引用.md)。
 
 ## 架构一览
 
@@ -57,7 +58,7 @@ runtime data + operbox + BaseBlueprint
 
 这里有一条重要边界：shortcut 负责“这个实际组合怎样结算”，不能代替“谁必须进编”；`shift_bind` 负责已入选成员怎样同上同下，也不能代替 required anchor。正因为这些责任被分开，项目才能同时容纳硬体系和自然搜索。
 
-Agent 首先按症状读取 [docs/INDEX.md](docs/INDEX.md) 和生成的 [Agent 路由](docs/生成索引/Agent路由.md)；游戏机制通过 [知识库引用合同](docs/机制/知识库引用.md) 跳转到固定版本的相邻知识库。人类读者仍可从 [docs/指南/OVERVIEW.md](docs/指南/OVERVIEW.md) 和 [docs/指南/GLOSSARY.md](docs/指南/GLOSSARY.md) 开始。
+Agent 首先按症状读取 [docs/INDEX.md](docs/INDEX.md) 和生成的 [Agent 路由](docs/生成索引/Agent路由.md)；游戏机制通过 [机制防错与知识库引用](docs/机制防错与知识库引用.md) 跳转到固定版本的外部知识库 `Closure-RIIC/RIIC-knowledge`。产品与入口边界见 [产品裁决总纲](docs/产品裁决总纲.md)。
 
 ## 直接运行一套真实方案
 
@@ -85,14 +86,7 @@ cargo run -q -p infra-cli -- layout test \
 cargo run -q -p infra-cli -- verify --all
 ```
 
-生成并验证本机 Bake 候选表：
-
-```bash
-cargo run -q -p infra-cli -- bake all
-cargo run -q -p infra-cli -- bake validate
-```
-
-`plan`、`layout team-rotation`、`layout eval`、`trade yield` 等完整参数见 [docs/接入与前端/INFRA_CLI.md](docs/接入与前端/INFRA_CLI.md)。
+`plan`、`layout team-rotation`、`layout eval`、`trade yield` 等完整参数见 [接口与导出契约](docs/接口与导出契约.md)。
 
 ## 本机开发与验证
 
@@ -263,18 +257,17 @@ Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Princi
 
 - 贸易等适用领域使用工具人池和 role policy 缩小候选边界；普通排班制造仍搜索全部合法普通制造候选；
 - 单房组合求值可用 Rayon 并行，跨房则按稳定生命周期提交并重新 `resolve`；
-- Bake 可生成 schema v13 的 3/2/1 人单房候选索引；运行时只有在数据指纹、布局、练度和动态上下文都兼容时才读取；仓库内旧 catalog 失配时会安全回退；
-- Bake 不兼容、缺失或过期时回退到实时 solver。缓存失效只应影响速度，不能改变语义；
+- 缓存层采用 `RuleCatalog` `OnceLock` 静态缓存、`resolve_layout_snapshot` 轻量上下文、`search/memo.rs` 精确键缓存与 `PeakControlCacheKey`；主站生产链路已关闭运行时 Bake，缓存失效只影响速度不改变语义；
 - `Efficiency` 用千分整数保存和排序，避免浮点尾差改变候选次序。
 
-当前单班编制仍是领域约束下的分阶段、逐房搜索，不宣称全基建整数规划意义上的全局最优。动态贸易 producer 的统一联合搜索与完整候选列 Bake（A+）是**未来计划**，尚不是当前能力；设计边界见 [docs/TODO/详情/性能质量/DYNAMIC_PRODUCER_BAKED_SEARCH_PLAN.md](docs/TODO/详情/性能质量/DYNAMIC_PRODUCER_BAKED_SEARCH_PLAN.md)。
+当前单班编制仍是领域约束下的分阶段、逐房搜索，不宣称全基建整数规划意义上的全局最优。详见 [架构与核心调用链](docs/架构与核心调用链.md)。
 
 ## 为什么结果值得审计
 
 项目把“可信”做成了可检查的工程链路：
 
 1. 当前用户明确裁决优先；稳定业务语义由对应领域的唯一 canonical Markdown 拥有。
-2. 代码和生成 help 证明当前实现事实；JSON、CSV、fixture 和 Bake 只承载或核对实现。
+2. 代码和生成 help 证明当前实现事实；JSON、CSV 和 fixture 只承载或核对实现。
 3. `skill_table.id == buff_id`，干员与技能归属只在 `operator_instances.json` 维护。
 4. L1 解释器只认 `buff_id`，不会按干员中文名偷偷改公式。
 5. 生产域统一输出三位小数直接效率；机制等效效率只作解释，不会重复乘入产出。
@@ -299,7 +292,7 @@ Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Princi
 
 ### 真源顺序
 
-用户当前裁决 > 领域 canonical 文档 > 代码与生成的 help（证明实现事实）> JSON / CSV / fixture / Bake / 旧输出。
+用户当前裁决 > 领域 canonical 文档 > 代码与生成的 help（证明实现事实）> JSON / CSV / fixture / 旧输出。
 
 两份 canonical 冲突时**停止该处实现并交回用户裁决**——不允许从代码或 top hit 去猜。这条顺序决定了 agent 在意见不一致时该信谁，而不是信"看起来更顺"的那个。
 
@@ -314,7 +307,7 @@ Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Princi
 
 ### 保证等级：不许把启发式说成最优
 
-任何改动候选集合、剪枝、分解、目标、top-K、Bake 或 cache 的变更，必须声明它属于哪一类：
+任何改动候选集合、剪枝、分解、目标、top-K 或 cache 的变更，必须声明它属于哪一类：
 
 `hard_constraint` / `safe_reduction` / `heuristic` / `policy` / `approximation` / `unknown`
 
@@ -356,20 +349,19 @@ Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Princi
 
 | 你是谁 / 想做什么 | 入口 |
 |-------------------|------|
-| 第一次了解项目 | [docs/指南/OVERVIEW.md](docs/指南/OVERVIEW.md) → [docs/指南/GLOSSARY.md](docs/指南/GLOSSARY.md) |
-| Agent 按症状定位问题 | [Agent 路由](docs/生成索引/Agent路由.md) → `docs/调用链/` → 对应模块与机制 owner |
-| 已知问题属于哪个领域 | [docs/INDEX.md](docs/INDEX.md) → 七个领域入口 `README.md` → canonical |
-| 想沿一次真实请求看代码 | [docs/调用链/plan请求.md](docs/调用链/plan请求.md)、[docs/EXAMPLES/243_FULL_E2.md](docs/EXAMPLES/243_FULL_E2.md) |
-| 懂基建策略，不关心代码 | [docs/指南/GONGSUN_RUNTIME_OVERVIEW.md](docs/指南/GONGSUN_RUNTIME_OVERVIEW.md) |
-| 想运行 CLI 或接前端 | [docs/接口/CLI与Worker.md](docs/接口/CLI与Worker.md)、[docs/接口/输入输出与兼容.md](docs/接口/输入输出与兼容.md) |
-| 想判断结果或性能是否可信 | [docs/质量与维护/QUALITY_AND_AUDIT.md](docs/质量与维护/QUALITY_AND_AUDIT.md)、[docs/质量与维护/PERFORMANCE_ENGINEERING.md](docs/质量与维护/PERFORMANCE_ENGINEERING.md) |
-| 想理解机制映射 | [docs/机制/知识库引用.md](docs/机制/知识库引用.md) → [输入与技能映射](docs/模块/输入与技能映射.md) |
+| 第一次了解项目 | [docs/INDEX.md](docs/INDEX.md) → [产品裁决总纲](docs/产品裁决总纲.md) |
+| Agent 按症状定位问题 | [Agent 路由](docs/生成索引/Agent路由.md) → [架构与核心调用链](docs/架构与核心调用链.md) |
+| 已知问题属于哪个领域 | [docs/INDEX.md](docs/INDEX.md) → 十篇核心文档 → 对应 canonical |
+| 想沿一次真实请求看代码 | [架构与核心调用链](docs/架构与核心调用链.md)、[代码与文档地图](docs/生成索引/代码与文档地图.md) |
+| 懂基建策略，不关心代码 | [产品裁决总纲](docs/产品裁决总纲.md)、[练卡与体系清单](docs/练卡与体系清单.md) |
+| 想运行 CLI 或接前端 | [接口与导出契约](docs/接口与导出契约.md) |
+| 想判断结果或性能是否可信 | [质量与验证规范](docs/质量与验证规范.md) |
+| 想理解机制映射与高频防错 | [机制防错与知识库引用](docs/机制防错与知识库引用.md) |
 | 想理解 Agent 治理与协作协议 | [Agent 治理](#agent-治理) → [agent-harness-v0.schema.json](contracts/agent-harness-v0.schema.json) → [AGENTS.md](AGENTS.md) |
-| 想理解编排与轮换 | [排班与轮换](docs/模块/排班与轮换.md)、[定时轮换调用链](docs/调用链/定时轮换.md) |
-| 想修 bug / 审计体系 | [AGENTS.md](AGENTS.md)、[错误与诊断](docs/接口/错误与诊断.md)、[docs/质量与维护/QUALITY_AND_AUDIT.md](docs/质量与维护/QUALITY_AND_AUDIT.md) |
+| 想理解编排与轮换 | [排班与轮换实现](docs/排班与轮换实现.md) |
+| 想修 bug / 审计体系 | [AGENTS.md](AGENTS.md)、[质量与验证规范](docs/质量与验证规范.md) |
 | 想查文件和模块 | [docs/INDEX.md](docs/INDEX.md)、[docs/PROJECT_MAP.md](docs/PROJECT_MAP.md) |
-| 想查当前开放工作 | [TODO 总板](docs/TODO/README.md) |
-| 想追溯 ADR、完成记录或旧方案 | [决策与历史入口](docs/INDEX.md#4-当前工作与历史) |
+| 想追溯 ADR、完成记录或旧快照 | [归档入口](docs/ARCHIVE/README.md) |
 
 ## 明确的非目标
 
@@ -386,7 +378,7 @@ Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Princi
 crates/infra-core/   机制、搜索、编排、排班、导出
 crates/infra-cli/    参数、加载、输出、回归命令
 data/                运行时模型、体系、shortcut、夹具和锚点
-docs/                当前事实、领域语义、维护流程、TODO 与归档
+docs/                十篇精简核心文档、生成索引与历史归档
 scripts/             数据构建与审计脚本
 ```
 

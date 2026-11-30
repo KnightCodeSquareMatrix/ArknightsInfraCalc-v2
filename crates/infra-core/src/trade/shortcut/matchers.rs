@@ -65,7 +65,7 @@ pub(crate) fn is_closure_station_refs(ops: &[TradeOperatorRef<'_>], table: &Skil
     has_closure(ops, table) && !has_witch_e2(ops, table) && !room_has_docus_mechanic(ops, table)
 }
 
-/// **L3 组合短路**（见 `docs/机制/EFFECT_ATOM_DESIGN.md` §8.7）：工具人表最优解查表。
+/// **L3 组合短路**（机制边界见 `docs/机制防错与知识库引用.md`）：工具人表最优解查表。
 pub fn resolve_trade_shortcut(
     ops: &[TradeOperator],
     table: &SkillTable,
@@ -121,7 +121,7 @@ fn resolve_trade_shortcut_inner(
     if let Some(m) = match_blackkey_closure_shortcut_refs(ops, table) {
         return Some(m);
     }
-    // 推王龙门的 135% 贸易效率是戴菲恩中枢 producer 激活后的 vault 满配值，
+    // 推王龙门的 135% 贸易效率是戴菲恩中枢 producer 激活后的 RIIC-knowledge 满配值，
     // 只能通过 trade_segments 的 producer-gated 路径命中；无戴菲恩 fallback 需另建锚点。
     if let Some(m) = match_penguin_exusiai_lemuen_shortcut_refs(ops, table) {
         return Some(m);
@@ -174,7 +174,7 @@ pub(crate) fn match_blackkey_closure_shortcut_refs(
 
 /// 德狼「恩怨」+ 拉普兰德；第三人任意。
 ///
-/// 公孙 vault 明确德克萨斯精 2 不会失去「恩怨」，所以这里不再要求
+/// RIIC-knowledge 明确德克萨斯精 2 不会失去「恩怨」，所以这里不再要求
 /// `TEX_ENEMY_BUFF` 只存在于 E0，也不因 E2「默契」排除德狼路线。
 pub fn is_penguin_texlap_e0_station(ops: &[TradeOperator], table: &SkillTable) -> bool {
     let ops: SmallVec<[_; 5]> = ops.iter().map(TradeOperator::as_ref).collect();

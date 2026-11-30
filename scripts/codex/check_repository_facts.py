@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Check repository-wide stable documentation, lifecycle, and CLI facts."""
+"""Check repository-wide stable documentation, lifecycle, knowledge source, and CLI facts."""
 
 from __future__ import annotations
 
 import argparse
+import ast
 import html
+import json
+import os
 import re
+import subprocess
 import sys
 import unicodedata
 from pathlib import Path
@@ -17,118 +21,41 @@ import generate_agent_index
 from check_feedback_evidence import check_tracking
 
 
-PROJECT_MAP_RETRIEVAL_FACTS = (
-    "| 制造 full_pool / standalone 与填房 |",
-    "`layout/assign/manufacture_fill.rs::manu_options` 设置排班 `full_pool=true`",
-    "`search/manufacture.rs::search_manufacture_single_recipe` 只在 `false` 应用 standalone",
-    "| 动态 producer admission / 依赖 / 同班 |",
-    "`data/producer_rules.json` 声明 admission/target/relation → `response_dependency.rs` 加载并规范化依赖",
-    "| 办公室/会客室静态求值与出口 |",
-    "当前 `support_facility.rs` → `layout/resolve.rs` → `commands/layout.rs::layout_eval_cmd`",
-    "未实现的 `plan.compute` 扩展点是 `schedule/rotation_types.rs::TeamShiftResult` → `commands/serve.rs::RotationShiftSummary`",
+PINNED_KNOWLEDGE_COMMIT = "99048696e8a8abc249c8fc3d858962383ddb5c77"
+DEFAULT_KB_REPO_CANDIDATES = (
+    Path(r"C:\Users\KnightCode\WorkBuddy\2026-11-06-19-26-21\RIIC-knowledge"),
+    Path("/mnt/c/Users/KnightCode/WorkBuddy/2026-11-06-19-26-21/RIIC-knowledge"),
 )
 
 
 INDEX_RETRIEVAL_FACTS = (
     "[Agent 路由](生成索引/Agent路由.md)",
-    "[知识库引用合同](机制/知识库引用.md)",
-    "[生成代码与文档地图](生成索引/代码与文档地图.md)",
-    "[生成文档目录](生成索引/文档目录.md)",
+    "[代码与文档地图](生成索引/代码与文档地图.md)",
+    "[文档目录](生成索引/文档目录.md)",
+    "[机制防错与知识库引用](机制防错与知识库引用.md)",
+    "docs/agent-index/routes.json",
     "query_project_knowledge.py --query",
 )
 
 
 PROJECT_MAP_PROTECTED_FACTS = (
-    "`src/commands/plan.rs` | `plan` argv/文件适配",
-    "`src/commands/plan_compute.rs` | `plan` / `serve` 共用的单次 rotation + profile/MAA 编排",
-    "机器主入口为内联 `plan.compute`",
-    "`plan.compute` 内联协议和 legacy 路径适配",
-    "[FRONTEND_CLI.md](接入与前端/FRONTEND_CLI.md)",
-    "[FRONTEND_SERVE_GUIDE.md](接入与前端/FRONTEND_SERVE_GUIDE.md)",
-    "Next BFF 使用 `serve` / `plan.compute`；一次性调用使用 `plan` / `--maa-out`。",
-    "`expect_rule_id`",
-) + PROJECT_MAP_RETRIEVAL_FACTS
+    "`crates/infra-cli/src/commands/plan_compute.rs`",
+    "`data/orchestration_rules.json`",
+    "`data/producer_rules.json`",
+    "`scripts/assert_rotation_invariants.py`",
+    "docs/ARCHIVE/legacy-v2-docs/",
+)
 
 
-def _mask_rust_noncode(
-    text: str, *, keep_strings: bool = False
-) -> tuple[str, str | None]:
-    masked = list(text)
+STALE_PATTERNS = (
+    ("stale_knowledge_repo", re.compile("arknights-" + "base-vault", re.IGNORECASE)),
+    ("stale_knowledge_owner", re.compile("lej" + "ciy", re.IGNORECASE)),
+    ("stale_knowledge_sha", re.compile("977b6ab0" + "cc0430053194f269d7b3ee0242e7be48", re.IGNORECASE)),
+    ("stale_legacy_systems", re.compile(r"base_" + r"systems\.json")),
+)
 
-    def blank(start: int, end: int) -> None:
-        for index in range(start, end):
-            if text[index] != "\n":
-                masked[index] = " "
 
-    index = 0
-    while index < len(text):
-        if text.startswith("//", index):
-            end = text.find("\n", index + 2)
-            end = len(text) if end < 0 else end
-            blank(index, end)
-            index = end
-            continue
-        if text.startswith("/*", index):
-            depth = 1
-            end = index + 2
-            while end < len(text) and depth:
-                if text.startswith("/*", end):
-                    depth += 1
-                    end += 2
-                elif text.startswith("*/", end):
-                    depth -= 1
-                    end += 2
-                else:
-                    end += 1
-            if depth:
-                return "", "unterminated Rust block comment"
-            blank(index, end)
-            index = end
-            continue
-
-        raw = re.match(r'(?:br|r)(?P<hashes>#{0,16})"', text[index:])
-        if raw:
-            delimiter = '"' + raw.group("hashes")
-            content_start = index + raw.end()
-            end = text.find(delimiter, content_start)
-            if end < 0:
-                return "", "unterminated Rust raw string"
-            end += len(delimiter)
-            if not keep_strings:
-                blank(index, end)
-            index = end
-            continue
-
-        if text[index] == '"':
-            end = index + 1
-            escaped = False
-            while end < len(text):
-                character = text[end]
-                if character == '"' and not escaped:
-                    end += 1
-                    break
-                if character == "\\" and not escaped:
-                    escaped = True
-                else:
-                    escaped = False
-                end += 1
-            else:
-                return "", "unterminated Rust string"
-            if not keep_strings:
-                blank(index, end)
-            index = end
-            continue
-
-        character = re.match(r"'(?:\\.|[^'\\\n])'", text[index:])
-        if character:
-            end = index + character.end()
-            if not keep_strings:
-                blank(index, end)
-            index = end
-            continue
-        index += 1
-
-    return "".join(masked), None
+_mask_rust_noncode = generate_agent_index.mask_rust_noncode
 
 
 def _extract_rust_match_body(text: str, marker: str) -> tuple[str, str | None]:
@@ -284,7 +211,11 @@ def _markdown_anchors(text: str) -> set[str]:
 
 
 def _markdown_link_inputs(repo: Path, documents: list[str]) -> list[str]:
-    paths = set(documents)
+    paths = {
+        doc
+        for doc in documents
+        if not doc.startswith("docs/ARCHIVE/") or Path(doc).parent.as_posix() == doc_layout.ARCHIVE_ROOT
+    }
     for name in ("README.md", "AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md"):
         if (repo / name).is_file():
             paths.add(name)
@@ -296,6 +227,7 @@ def _markdown_link_inputs(repo: Path, documents: list[str]) -> list[str]:
 
 def check_markdown_links(repo: Path, documents: list[str]) -> list[str]:
     errors: list[str] = []
+    repo_root = repo.resolve()
     link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
     anchor_cache: dict[Path, set[str]] = {}
     for document in _markdown_link_inputs(repo, documents):
@@ -319,11 +251,14 @@ def check_markdown_links(repo: Path, documents: list[str]) -> list[str]:
             local = unquote(local_raw)
             if local:
                 if local.startswith("/"):
-                    target_path = (repo / local.lstrip("/")).resolve(strict=False)
+                    target_path = (repo_root / local.lstrip("/")).resolve(strict=False)
                 else:
                     target_path = (path.parent / local).resolve(strict=False)
             else:
                 target_path = path.resolve(strict=False)
+            if not target_path.is_relative_to(repo_root):
+                errors.append(f"Markdown link escapes repository in {document}: {raw_target}")
+                continue
             if not target_path.exists():
                 errors.append(f"broken Markdown link in {document}: {raw_target}")
                 continue
@@ -348,16 +283,19 @@ def check_cli_help_map(repo: Path) -> list[str]:
         if not path.is_file():
             return [f"cli-help-map input is missing: {path}"]
 
-    main_text = main_path.read_text(encoding="utf-8")
-    layout_text = layout_path.read_text(encoding="utf-8")
+    main_raw = main_path.read_text(encoding="utf-8")
+    layout_raw = layout_path.read_text(encoding="utf-8")
+    main_text, main_mask_err = _mask_rust_noncode(main_raw, keep_strings=True)
+    if main_mask_err:
+        return [f"cannot inspect main.rs: {main_mask_err}"]
+    layout_text, layout_mask_err = _mask_rust_noncode(layout_raw, keep_strings=True)
+    if layout_mask_err:
+        return [f"cannot inspect layout.rs: {layout_mask_err}"]
     map_text = map_path.read_text(encoding="utf-8")
-    match_start = main_text.find("match args[1].as_str()")
-    match_end = main_text.find("other =>", match_start)
-    if match_start < 0 or match_end < 0:
+    try:
+        source_commands = set(generate_agent_index.cli_commands_from_masked(main_text))
+    except ValueError:
         return ["cannot parse top-level CLI dispatch in main.rs"]
-    source_commands = set(
-        re.findall(r'^\s*"([a-z][a-z-]*)"\s*=>', main_text[match_start:match_end], re.MULTILINE)
-    )
 
     section_start = map_text.find("## `infra-cli` 命令")
     if section_start < 0:
@@ -388,25 +326,29 @@ def check_cli_help_map(repo: Path) -> list[str]:
             if words[0] == "layout" and len(words) > 1:
                 doc_layout_commands.add(words[1])
 
-    source_layout_commands = set(re.findall(r'Some\("([a-z][a-z-]*)"\)\s*=>', layout_text))
-    usage_commands = set(re.findall(r"infra-cli ([a-z][a-z-]*)", main_text))
-    usage_layout_commands = set(re.findall(r"infra-cli layout ([a-z][a-z-]*)", main_text))
+    source_layout_commands = set(re.findall(r'Some\("([a-z][a-z0-9-]*)"\)\s*=>', layout_text))
+    usage_commands = set(re.findall(r"infra-cli ([a-z][a-z0-9-]*)", main_text))
+    usage_layout_commands = set(re.findall(r"infra-cli layout ([a-z][a-z0-9-]*)", main_text))
     if source_commands != doc_commands:
         errors.append(
             f"top-level CLI map mismatch: source_only={sorted(source_commands - doc_commands)} "
             f"docs_only={sorted(doc_commands - source_commands)}"
         )
-    missing_usage = source_commands - usage_commands
-    if missing_usage:
-        errors.append(f"top-level usage is missing commands: {sorted(missing_usage)}")
+    if source_commands != usage_commands:
+        errors.append(
+            f"top-level usage/dispatch mismatch: source_only={sorted(source_commands - usage_commands)} "
+            f"usage_only={sorted(usage_commands - source_commands)}"
+        )
     if source_layout_commands != doc_layout_commands:
         errors.append(
             f"layout CLI map mismatch: source_only={sorted(source_layout_commands - doc_layout_commands)} "
             f"docs_only={sorted(doc_layout_commands - source_layout_commands)}"
         )
-    missing_layout_usage = source_layout_commands - usage_layout_commands
-    if missing_layout_usage:
-        errors.append(f"top-level usage is missing layout subcommands: {sorted(missing_layout_usage)}")
+    if source_layout_commands != usage_layout_commands:
+        errors.append(
+            f"layout usage/dispatch mismatch: source_only={sorted(source_layout_commands - usage_layout_commands)} "
+            f"usage_only={sorted(usage_layout_commands - source_layout_commands)}"
+        )
     return errors
 
 
@@ -427,7 +369,7 @@ def check_project_map_owner_contract(repo: Path) -> list[str]:
     if section_start < 0:
         return ["cannot find infra-core module section in PROJECT_MAP.md"]
     section_tail = map_text[section_start + 1 :]
-    next_heading = re.search(r"\n### ", section_tail)
+    next_heading = re.search(r"\n#{2,3} ", section_tail)
     section_end = section_start + 1 + next_heading.start() if next_heading else len(map_text)
     section = map_text[section_start:section_end]
     documented_modules = set(
@@ -440,15 +382,68 @@ def check_project_map_owner_contract(repo: Path) -> list[str]:
             f"docs_only={sorted(documented_modules - source_modules)}"
         )
 
+    repo_root = repo.resolve()
+
+    def check_table_source_paths(table_section: str, table_label: str) -> None:
+        for line in table_section.splitlines():
+            if not line.startswith("| `"):
+                continue
+            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            if len(cells) < 2:
+                continue
+            path_match = re.fullmatch(r"`([^`]+)`", cells[1])
+            if not path_match:
+                errors.append(
+                    f"PROJECT_MAP.md {table_label} row missing backticked source path: {line}"
+                )
+                continue
+            entry_path = path_match.group(1)
+            resolved_entry = (repo_root / entry_path).resolve(strict=False)
+            if not resolved_entry.is_relative_to(repo_root) or not resolved_entry.is_file():
+                errors.append(
+                    f"PROJECT_MAP.md {table_label} source entry does not exist: {entry_path}"
+                )
+                continue
+            if table_label == "infra-core":
+                mod_match = re.fullmatch(r"`([a-z_]+)`", cells[0])
+                if mod_match:
+                    mod_name = mod_match.group(1)
+                    expected_paths = {
+                        f"crates/infra-core/src/{mod_name}.rs",
+                        f"crates/infra-core/src/{mod_name}/mod.rs",
+                    }
+                    if entry_path not in expected_paths:
+                        errors.append(
+                            f"PROJECT_MAP.md {table_label} path mismatch for {mod_name}: {entry_path}"
+                        )
+            elif table_label == "infra-cli":
+                cmd_match = re.search(r"`([^`]+)`", cells[0])
+                if cmd_match:
+                    top_cmd = cmd_match.group(1).split()[0]
+                    cmd_file = f"crates/infra-cli/src/commands/{top_cmd}.rs"
+                    expected_path = (
+                        cmd_file
+                        if (repo_root / cmd_file).is_file()
+                        else "crates/infra-cli/src/main.rs"
+                    )
+                    if entry_path != expected_path:
+                        errors.append(
+                            f"PROJECT_MAP.md {table_label} path mismatch for {top_cmd}: "
+                            f"expected {expected_path}, got {entry_path}"
+                        )
+
+    check_table_source_paths(section, "infra-core")
+
     command_start = map_text.find("## `infra-cli` 命令")
     command_tail = map_text[command_start + 1 :] if command_start >= 0 else ""
-    command_heading = re.search(r"\n### ", command_tail)
+    command_heading = re.search(r"\n#{2,3} ", command_tail)
     command_end = (
         command_start + 1 + command_heading.start()
         if command_start >= 0 and command_heading
         else len(map_text)
     )
     command_section = map_text[command_start:command_end] if command_start >= 0 else ""
+    check_table_source_paths(command_section, "infra-cli")
 
     def documented_actions(command: str) -> set[str]:
         actions: set[str] = set()
@@ -480,7 +475,7 @@ def check_project_map_owner_contract(repo: Path) -> list[str]:
             )
 
     errors.extend(check_project_map_protected_facts(map_text))
-    for stale in ("expect_shortcut", "tests/fixtures/"):
+    for stale in ("commands/bake.rs", "expect_shortcut", "tests/fixtures/"):
         if stale in map_text:
             errors.append(f"PROJECT_MAP.md retains stale owner fact: {stale}")
     return errors
@@ -498,36 +493,18 @@ def check_navigation_contract(repo: Path) -> list[str]:
     errors: list[str] = []
     agents_path = repo / "AGENTS.md"
     index_path = repo / doc_layout.INDEX
-    glossary_path = repo / "docs/指南/GLOSSARY.md"
-    for path in (agents_path, index_path, glossary_path):
+    for path in (agents_path, index_path):
         if not path.is_file():
             return [f"navigation contract input is missing: {path}"]
 
     agents_text = agents_path.read_text(encoding="utf-8")
     index_text = index_path.read_text(encoding="utf-8")
-    glossary_text = glossary_path.read_text(encoding="utf-8")
     if "根 `AGENTS.md` 是任务分类、真源顺序和项目硬门禁的唯一入口" not in agents_text:
         errors.append("AGENTS.md does not declare the unique task-classification boundary")
     if "本文不维护第二份分类表" not in index_text:
         errors.append("INDEX.md does not defer task classification to AGENTS.md")
-    expected_sections = [
-        "## 1. 先确定检索路径",
-        "## 2. 按问题进入领域",
-        "## 3. 按代码或协议进入",
-        "## 4. 当前工作与历史",
-        "## 5. 文档维护与验证",
-    ]
-    actual_sections = re.findall(r"^## .+$", index_text, re.MULTILINE)
-    if actual_sections != expected_sections:
-        errors.append(
-            "INDEX.md top-level sections do not match the five-section reader IA: "
-            f"actual={actual_sections}"
-        )
     if "## 按任务意图进入" in index_text:
         errors.append("INDEX.md retains an intent-classification table")
-    for stale in ("debug -> arknights-maintenance", "quality-refactor -> arknights-quality"):
-        if stale in index_text:
-            errors.append(f"INDEX.md retains a parallel task-classification row: {stale}")
     project_skill_link = r"\(\.\./\.agents/skills/[^)]+/SKILL\.md(?:#[^)]*)?\)"
     project_skill_id = r"\b(?:arknights|gongsun)-[a-z][a-z-]+\b"
     if re.search(project_skill_link, index_text) or re.search(project_skill_id, index_text):
@@ -536,21 +513,14 @@ def check_navigation_contract(repo: Path) -> list[str]:
         if fact not in index_text:
             errors.append(f"INDEX.md is missing bounded owner retrieval route: {fact}")
 
-    for readme in doc_layout.DOMAIN_READERS.values():
-        link = f"({Path(readme).relative_to('docs').as_posix()})"
+    for core_doc in doc_layout.CORE_DOCS:
+        if core_doc == doc_layout.INDEX:
+            continue
+        link = f"({Path(core_doc).relative_to('docs').as_posix()})"
         if link not in index_text:
-            errors.append(f"INDEX.md does not route to domain hub: {readme}")
-
-    stale_glossary = (
-        "当前默认项目阶段",
-        "维护期 Markdown",
-        "target/codex-logs/",
-        "select → plan → execute → fill → resolve → rotation → export",
-        "当前唯一的三队轮换模型",
-    )
-    for phrase in stale_glossary:
-        if phrase in glossary_text:
-            errors.append(f"GLOSSARY.md retains stale current-reference wording: {phrase}")
+            errors.append(f"INDEX.md does not route to core doc: {core_doc}")
+    if "(ARCHIVE/README.md)" not in index_text:
+        errors.append("INDEX.md does not route to ARCHIVE/README.md")
 
     section_reference = re.compile(r"AGENTS\.md[^\n]*§")
     for root in (repo / "docs", repo / "data"):
@@ -561,12 +531,126 @@ def check_navigation_contract(repo: Path) -> list[str]:
             for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
                 if section_reference.search(line):
                     errors.append(f"fragile AGENTS section-number reference: {relative}:{line_no}")
-    if doc_layout.ROUTES not in index_text:
-        errors.append("INDEX.md does not name the machine-readable route registry")
     return errors
 
 
-def check_agent_index(repo: Path) -> list[str]:
+def _has_pinned_kb_commit(repo_path: Path) -> bool:
+    if not repo_path.is_dir():
+        return False
+    proc = subprocess.run(
+        ["git", "-C", str(repo_path), "rev-parse", "--verify", f"{PINNED_KNOWLEDGE_COMMIT}^{{commit}}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def resolve_knowledge_repo(kb_repo: Path | None = None) -> tuple[Path | None, str | None]:
+    if kb_repo is not None:
+        if _has_pinned_kb_commit(kb_repo):
+            return kb_repo, None
+        return None, f"RIIC-knowledge repository does not contain pinned commit {PINNED_KNOWLEDGE_COMMIT}: {kb_repo}"
+    env_dir = os.environ.get("RIIC_KNOWLEDGE_DIR", "").strip()
+    if env_dir:
+        candidate = Path(env_dir)
+        if _has_pinned_kb_commit(candidate):
+            return candidate, None
+        return None, f"RIIC_KNOWLEDGE_DIR does not contain pinned commit {PINNED_KNOWLEDGE_COMMIT}: {env_dir}"
+    for candidate in DEFAULT_KB_REPO_CANDIDATES:
+        if _has_pinned_kb_commit(candidate):
+            return candidate, None
+    return None, None
+
+
+def _check_pinned_knowledge_consistency(repo: Path, knowledge_commit: str) -> tuple[list[str], set[str]]:
+    errors: list[str] = []
+    kb_object_paths: set[str] = set()
+    if knowledge_commit != PINNED_KNOWLEDGE_COMMIT:
+        errors.append(
+            f"Agent route registry knowledge_commit must equal pinned commit {PINNED_KNOWLEDGE_COMMIT}: {knowledge_commit!r}"
+        )
+
+    mech_path = repo / "docs/机制防错与知识库引用.md"
+    if not mech_path.is_file():
+        errors.append("missing canonical mechanics bridge doc: docs/机制防错与知识库引用.md")
+    else:
+        mech_text = mech_path.read_text(encoding="utf-8")
+        pinned_decl = re.search(r"固定核验提交（40 位 SHA）[^\n]*`([0-9a-f]{40})`", mech_text)
+        if not pinned_decl:
+            errors.append("docs/机制防错与知识库引用.md missing pinned 40-char knowledge commit declaration")
+        elif pinned_decl.group(1) != PINNED_KNOWLEDGE_COMMIT:
+            errors.append(
+                f"docs/机制防错与知识库引用.md declared commit {pinned_decl.group(1)} != {PINNED_KNOWLEDGE_COMMIT}"
+            )
+        for ref_commit in re.findall(r"RIIC-knowledge@([0-9a-f]{7,40})", mech_text):
+            if not PINNED_KNOWLEDGE_COMMIT.startswith(ref_commit):
+                errors.append(
+                    f"docs/机制防错与知识库引用.md contains unpinned RIIC-knowledge commit ref: {ref_commit}"
+                )
+        for raw_ref in re.findall(r"RIIC-knowledge(?:@[0-9a-f]+[:/]|/)(docs/[^\s`），)。]+)", mech_text):
+            rel_path = raw_ref.split("#", 1)[0]
+            if "{" not in rel_path and "}" not in rel_path and ".." not in Path(rel_path).parts:
+                kb_object_paths.add(rel_path)
+
+    agents_path = repo / "AGENTS.md"
+    if not agents_path.is_file():
+        errors.append("missing root AGENTS.md")
+    else:
+        agents_text = agents_path.read_text(encoding="utf-8")
+        agents_commits = set(re.findall(r"固定核验提交\s*`([0-9a-f]{40})`", agents_text))
+        agents_commits.update(re.findall(r"RIIC-knowledge@([0-9a-f]{40})", agents_text))
+        if PINNED_KNOWLEDGE_COMMIT not in agents_commits:
+            errors.append(f"AGENTS.md missing pinned 40-char RIIC-knowledge commit {PINNED_KNOWLEDGE_COMMIT}")
+        for ref_commit in re.findall(r"RIIC-knowledge@([0-9a-f]{7,40})", agents_text):
+            if not PINNED_KNOWLEDGE_COMMIT.startswith(ref_commit):
+                errors.append(f"AGENTS.md contains unpinned RIIC-knowledge commit ref: {ref_commit}")
+
+    rec_path = repo / "data/training_recommendations.json"
+    if not rec_path.is_file():
+        errors.append("missing data/training_recommendations.json")
+    else:
+        try:
+            rec_data = json.loads(rec_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as error:
+            errors.append(f"invalid data/training_recommendations.json: {error}")
+        else:
+            for rule in rec_data.get("rules", []):
+                rule_id = rule.get("id", "?")
+                for ev in rule.get("evidence", []):
+                    ev_path = ev.get("path", "")
+                    if "RIIC-knowledge" not in ev_path:
+                        continue
+                    match = re.fullmatch(
+                        r"Closure-RIIC/RIIC-knowledge@([0-9a-f]{40}):(docs/[^#\s]+)(?:#.*)?",
+                        ev_path,
+                    )
+                    if not match:
+                        errors.append(
+                            f"training_recommendations rule {rule_id} has invalid RIIC-knowledge ref: {ev_path!r}"
+                        )
+                        continue
+                    ev_commit, rel_path = match.groups()
+                    if ev_commit != PINNED_KNOWLEDGE_COMMIT:
+                        errors.append(
+                            f"training_recommendations rule {rule_id} commit {ev_commit} != {PINNED_KNOWLEDGE_COMMIT}"
+                        )
+                    elif ".." in Path(rel_path).parts:
+                        errors.append(
+                            f"training_recommendations rule {rule_id} path escapes docs/: {rel_path!r}"
+                        )
+                    else:
+                        kb_object_paths.add(rel_path)
+
+    return errors, kb_object_paths
+
+
+def check_agent_index(
+    repo: Path,
+    *,
+    kb_repo: Path | None = None,
+    require_kb_repo: bool = False,
+) -> list[str]:
     """Check generated Agent navigation without rewriting it."""
     errors: list[str] = []
     registry_path = repo / doc_layout.ROUTES
@@ -578,9 +662,11 @@ def check_agent_index(repo: Path) -> list[str]:
         return [f"invalid Agent route registry: {error}"]
     if registry.get("schema") != 1:
         errors.append(f"unsupported Agent route registry schema: {registry.get('schema')!r}")
-    vault_commit = registry.get("vault_commit", "")
-    if not isinstance(vault_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", vault_commit):
-        errors.append("Agent route registry requires a 40-character lowercase vault_commit")
+    knowledge_commit = registry.get("knowledge_commit", "")
+    if not isinstance(knowledge_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", knowledge_commit):
+        errors.append("Agent route registry requires a 40-character lowercase knowledge_commit")
+    kb_errors, kb_object_paths = _check_pinned_knowledge_consistency(repo, str(knowledge_commit))
+    errors.extend(kb_errors)
     routes = registry.get("routes")
     if not isinstance(routes, list):
         return errors + ["Agent route registry routes must be a list"]
@@ -593,7 +679,7 @@ def check_agent_index(repo: Path) -> list[str]:
     seen_ids: set[str] = set()
     required_fields = {
         "id", "title", "symptoms", "entrypoints", "chain_doc",
-        "module_docs", "mechanics", "vault_refs", "verification", "priority", "when",
+        "module_docs", "mechanics", "knowledge_refs", "verification", "priority", "when",
     }
     for route in routes:
         route_id = route.get("id", "?")
@@ -608,7 +694,7 @@ def check_agent_index(repo: Path) -> list[str]:
             errors.append(f"Agent route {route_id} priority must be a non-negative integer")
         if not isinstance(route["when"], str) or not route["when"].strip():
             errors.append(f"Agent route {route_id} requires a non-empty when rule")
-        for field in ("symptoms", "entrypoints", "module_docs", "mechanics", "vault_refs", "verification"):
+        for field in ("symptoms", "entrypoints", "module_docs", "mechanics", "knowledge_refs", "verification"):
             if not isinstance(route[field], list) or not route[field]:
                 errors.append(f"Agent route {route_id} requires non-empty list: {field}")
         for field in ("chain_doc",):
@@ -621,36 +707,406 @@ def check_agent_index(repo: Path) -> list[str]:
                     errors.append(f"Agent route {route_id} points to missing {field}: {target}")
         for field in ("mechanics",):
             for target in route.get(field, []):
-                if not (repo / target.split("#", 1)[0]).is_file():
+                local, _, frag = target.partition("#")
+                target_file = repo / local
+                if not target_file.is_file():
                     errors.append(f"Agent route {route_id} points to missing {field}: {target}")
-        for target in route.get("vault_refs", []):
-            if not isinstance(target, str) or not target.startswith("docs/") or target == "docs/机制/知识库引用.md":
-                errors.append(f"Agent route {route_id} has invalid vault reference: {target!r}")
+                elif frag and target_file.suffix.lower() == ".md":
+                    anchors = _markdown_anchors(target_file.read_text(encoding="utf-8"))
+                    if unquote(frag) not in anchors:
+                        errors.append(f"Agent route {route_id} points to missing mechanics anchor: {target}")
+        for target in route.get("knowledge_refs", []):
+            if (
+                not isinstance(target, str)
+                or not target.startswith("docs/")
+                or not target.endswith(".md")
+                or "{" in target
+                or "}" in target
+                or ".." in Path(target).parts
+                or target == "docs/机制防错与知识库引用.md"
+            ):
+                errors.append(f"Agent route {route_id} has invalid knowledge reference: {target!r}")
+            else:
+                kb_object_paths.add(target)
         for entrypoint in route.get("entrypoints", []):
             source = entrypoint.split("::", 1)[0]
-            source_path = repo / source
-            if not source_path.is_file():
+            source_path = (repo / source).resolve(strict=False)
+            if not source_path.is_relative_to(repo.resolve()) or not source_path.is_file():
                 errors.append(f"Agent route {route_id} points to missing entrypoint file: {entrypoint}")
                 continue
             if "::" in entrypoint:
                 symbol = entrypoint.rsplit("::", 1)[1]
-                # This is an existence guard, not a semantic parser. It catches
-                # renamed entrypoints while leaving Rust overload/generic syntax
-                # to the compiler and human review.
-                if not re.search(rf"\b{re.escape(symbol)}\b", source_path.read_text(encoding="utf-8")):
+                raw_source = source_path.read_text(encoding="utf-8")
+                masked_source, mask_err = _mask_rust_noncode(raw_source)
+                if mask_err:
+                    errors.append(f"Agent route {route_id} cannot parse entrypoint file {entrypoint}: {mask_err}")
+                    continue
+                decl_re = rf"\b(?:fn|struct|enum|trait|type|const|static)\s+{re.escape(symbol)}\b"
+                if not re.search(decl_re, masked_source):
                     errors.append(f"Agent route {route_id} points to missing entrypoint symbol: {entrypoint}")
+
+    resolved_kb, kb_err = resolve_knowledge_repo(kb_repo)
+    if kb_err:
+        errors.append(kb_err)
+    elif resolved_kb is None:
+        if require_kb_repo:
+            errors.append(
+                f"RIIC-knowledge repository at pinned commit {PINNED_KNOWLEDGE_COMMIT} is required (--require-kb-repo) but unavailable"
+            )
+    else:
+        for rel_path in sorted(kb_object_paths):
+            proc = subprocess.run(
+                ["git", "-C", str(resolved_kb), "cat-file", "-e", f"{PINNED_KNOWLEDGE_COMMIT}:{rel_path}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if proc.returncode != 0:
+                errors.append(f"RIIC-knowledge object missing at {PINNED_KNOWLEDGE_COMMIT}: {rel_path}")
+
     return errors
+
+
+# 显式豁免历史真实案情：记录重构前旧体系表上下文，不作为当前活跃规范。
+STALE_SCAN_EXEMPTIONS = {
+    "data/feedback_regression_seeds/purestream_weedy_windflit_gold_automation.json",
+}
+
+
+def check_no_stale_knowledge_repo(repo: Path) -> list[str]:
+    """Fail if active repository files retain obsolete external vault or removed base_systems refs."""
+    errors: list[str] = []
+    candidates: list[Path] = []
+    for name in ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "README.md"):
+        p = repo / name
+        if p.is_file():
+            candidates.append(p)
+    for folder, glob_pat in (
+        ("docs", "*.md"),
+        ("docs/agent-index", "*"),
+        ("contracts", "*.md"),
+        ("feedback", "*.md"),
+        ("evidence", "*.md"),
+        ("crates", "*.rs"),
+        ("scripts", "*"),
+        ("data", "*"),
+        (".agents/skills", "*.md"),
+        ("release", "*.md"),
+    ):
+        base = repo / folder
+        if not base.is_dir():
+            continue
+        for p in base.rglob(glob_pat):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(repo).as_posix()
+            if (rel.startswith("docs/ARCHIVE/") and rel != doc_layout.ARCHIVE_INDEX) or "__pycache__" in p.parts:
+                continue
+            if rel in STALE_SCAN_EXEMPTIONS:
+                continue
+            if p.suffix.lower() not in {".md", ".json", ".py", ".rs", ".sh", ".toml", ".yml"}:
+                continue
+            candidates.append(p)
+
+    for path in sorted(set(candidates)):
+        rel = path.relative_to(repo).as_posix()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        for label, pattern in STALE_PATTERNS:
+            if pattern.search(text):
+                errors.append(f"{label} found in active file: {rel}")
+    return errors
+
+
+def _extract_balanced_group(
+    text: str, open_index: int, open_char: str, close_char: str
+) -> tuple[str, int] | None:
+    if open_index < 0 or open_index >= len(text) or text[open_index] != open_char:
+        return None
+    depth = 0
+    for index in range(open_index, len(text)):
+        character = text[index]
+        if character == open_char:
+            depth += 1
+        elif character == close_char:
+            depth -= 1
+            if depth == 0:
+                return text[open_index + 1 : index], index
+    return None
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    paren_depth = 0
+    bracket_depth = 0
+    brace_depth = 0
+    start = 0
+    for index, character in enumerate(text):
+        if character == "(":
+            paren_depth += 1
+        elif character == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif character == "[":
+            bracket_depth += 1
+        elif character == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+        elif character == "{":
+            brace_depth += 1
+        elif character == "}" and brace_depth > 0:
+            brace_depth -= 1
+        elif (
+            character == ","
+            and paren_depth == 0
+            and bracket_depth == 0
+            and brace_depth == 0
+        ):
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _parse_cfg_predicate(expr: str) -> tuple:
+    stripped = expr.strip()
+    call_match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(", stripped)
+    if call_match:
+        open_paren = call_match.end() - 1
+        group = _extract_balanced_group(stripped, open_paren, "(", ")")
+        if group is not None and group[1] == len(stripped) - 1:
+            op = call_match.group(1)
+            inner = group[0]
+            if op in {"all", "any"}:
+                items = [
+                    _parse_cfg_predicate(part)
+                    for part in _split_top_level_commas(inner)
+                    if part.strip()
+                ]
+                return (op, tuple(items))
+            if op == "not":
+                return ("not", _parse_cfg_predicate(inner))
+    atom = " ".join(stripped.split())
+    if atom in {"test", "bench"}:
+        return ("var", atom)
+    return ("other", atom)
+
+
+def _collect_cfg_vars(node: tuple, targets: set[str], others: set[str]) -> None:
+    kind = node[0]
+    if kind == "var":
+        targets.add(node[1])
+    elif kind == "other":
+        others.add(node[1])
+    elif kind == "not":
+        _collect_cfg_vars(node[1], targets, others)
+    elif kind in {"all", "any"}:
+        for child in node[1]:
+            _collect_cfg_vars(child, targets, others)
+
+
+def _eval_cfg_predicate(node: tuple, truth: dict[str, bool]) -> bool:
+    kind = node[0]
+    if kind in {"var", "other"}:
+        return truth.get(node[1], False)
+    if kind == "not":
+        return not _eval_cfg_predicate(node[1], truth)
+    if kind == "all":
+        return all(_eval_cfg_predicate(child, truth) for child in node[1])
+    if kind == "any":
+        return any(_eval_cfg_predicate(child, truth) for child in node[1])
+    return False
+
+
+def _has_positive_target(node: tuple, negated: bool = False) -> bool:
+    kind = node[0]
+    if kind == "var":
+        return not negated
+    if kind == "not":
+        return _has_positive_target(node[1], not negated)
+    if kind in {"all", "any"}:
+        return any(_has_positive_target(child, negated) for child in node[1])
+    return False
+
+
+def _cfg_predicate_enables_tests(expr: str) -> bool:
+    ast_node = _parse_cfg_predicate(expr)
+    targets: set[str] = set()
+    others: set[str] = set()
+    _collect_cfg_vars(ast_node, targets, others)
+    if not targets:
+        return False
+    other_list = sorted(others)
+    if len(other_list) > 12:
+        return _has_positive_target(ast_node)
+    for mask in range(1 << len(other_list)):
+        base_env = {name: bool((mask >> bit) & 1) for bit, name in enumerate(other_list)}
+        non_test_env = {**base_env, "test": False, "bench": False}
+        if _eval_cfg_predicate(ast_node, non_test_env):
+            continue
+        for target in targets:
+            enabled_env = {**non_test_env, target: True}
+            if _eval_cfg_predicate(ast_node, enabled_env):
+                return True
+    return False
+
+
+def _is_forbidden_rust_attr(attr: str) -> bool:
+    stripped = attr.strip()
+    if not stripped:
+        return False
+    head_match = re.match(
+        r"^([A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*(.*)$",
+        stripped,
+        re.DOTALL,
+    )
+    if not head_match:
+        return False
+    head = re.sub(r"\s+", "", head_match.group(1))
+    rest = head_match.group(2).strip()
+    if head in {"test", "bench"} or head.endswith("::test") or head.endswith("::bench"):
+        return rest == "" or rest.startswith("(") or rest.startswith("=")
+    if head == "cfg" and rest.startswith("("):
+        group = _extract_balanced_group(rest, 0, "(", ")")
+        if group is not None and not rest[group[1] + 1 :].strip():
+            return _cfg_predicate_enables_tests(group[0])
+    if head == "cfg_attr" and rest.startswith("("):
+        group = _extract_balanced_group(rest, 0, "(", ")")
+        if group is not None and not rest[group[1] + 1 :].strip():
+            parts = [part.strip() for part in _split_top_level_commas(group[0]) if part.strip()]
+            if not parts:
+                return False
+            if _cfg_predicate_enables_tests(parts[0]):
+                return True
+            return any(_is_forbidden_rust_attr(item) for item in parts[1:])
+    return False
 
 
 def check_rust_source_tests(source: str, label: str) -> list[str]:
     masked, error = _mask_rust_noncode(source)
     if error:
         return [f"cannot inspect source tests in {label}: {error}"]
-    attribute = re.search(
-        r"#\s*\[\s*(?:(?:test|bench)\s*\]|cfg\s*\(\s*test\s*\)\s*\])",
-        masked,
-    )
-    return [f"source tests are not allowed: {label}"] if attribute else []
+    for match in re.finditer(r"#\s*(?:!\s*)?\[", masked):
+        group = _extract_balanced_group(masked, match.end() - 1, "[", "]")
+        if group is None:
+            return [f"cannot inspect source tests in {label}: unterminated Rust attribute"]
+        if _is_forbidden_rust_attr(group[0]):
+            return [f"source tests are not allowed: {label}"]
+    return []
+
+
+def _python_source_has_forbidden_tests(source: str) -> bool:
+    forbidden_mod = "unit" + "test"
+    forbidden_cls = "Test" + "Case"
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return bool(
+            re.search(rf"\b(?:import|from)\s+{forbidden_mod}\b|\b{forbidden_mod}\.{forbidden_cls}\b", source)
+        )
+
+    importlib_mod_aliases: set[str] = {"importlib"}
+    builtins_mod_aliases: set[str] = {"builtins", "__builtins__"}
+    import_fn_aliases: set[str] = {"__import__", "import_module"}
+
+    def _alias_name(alias: ast.alias) -> str:
+        return alias.asname or alias.name.split(".", 1)[0]
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == forbidden_mod or alias.name.startswith(forbidden_mod + "."):
+                    return True
+                if alias.name == "importlib":
+                    importlib_mod_aliases.add(_alias_name(alias))
+                elif alias.name == "builtins":
+                    builtins_mod_aliases.add(_alias_name(alias))
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == forbidden_mod or mod.startswith(forbidden_mod + "."):
+                return True
+            if mod == "importlib":
+                for alias in node.names:
+                    if alias.name == "import_module":
+                        import_fn_aliases.add(alias.asname or alias.name)
+            elif mod == "builtins":
+                for alias in node.names:
+                    if alias.name == "__import__":
+                        import_fn_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Attribute):
+            if node.attr == forbidden_cls and isinstance(node.value, ast.Name) and node.value.id == forbidden_mod:
+                return True
+        elif isinstance(node, ast.Name) and node.id == forbidden_cls:
+            return True
+
+    def _target_names(target: ast.expr) -> list[str]:
+        if isinstance(target, ast.Name):
+            return [target.id]
+        return []
+
+    def _classify_expr(expr: ast.expr | None) -> str | None:
+        if isinstance(expr, ast.Name):
+            if expr.id in import_fn_aliases:
+                return "import_fn"
+            if expr.id in importlib_mod_aliases:
+                return "importlib_mod"
+            if expr.id in builtins_mod_aliases:
+                return "builtins_mod"
+        elif isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            if expr.value.id in importlib_mod_aliases and expr.attr == "import_module":
+                return "import_fn"
+            if expr.value.id in builtins_mod_aliases and expr.attr == "__import__":
+                return "import_fn"
+        return None
+
+    assignments: list[tuple[list[str], ast.expr]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets = [name for t in node.targets for name in _target_names(t)]
+            if targets:
+                assignments.append((targets, node.value))
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = _target_names(node.target)
+            if targets:
+                assignments.append((targets, node.value))
+
+    changed = True
+    while changed:
+        changed = False
+        for targets, value in assignments:
+            kind = _classify_expr(value)
+            if kind == "import_fn":
+                for name in targets:
+                    if name not in import_fn_aliases:
+                        import_fn_aliases.add(name)
+                        changed = True
+            elif kind == "importlib_mod":
+                for name in targets:
+                    if name not in importlib_mod_aliases:
+                        importlib_mod_aliases.add(name)
+                        changed = True
+            elif kind == "builtins_mod":
+                for name in targets:
+                    if name not in builtins_mod_aliases:
+                        builtins_mod_aliases.add(name)
+                        changed = True
+
+    def _is_forbidden_mod_arg(arg: ast.expr | None) -> bool:
+        return (
+            isinstance(arg, ast.Constant)
+            and isinstance(arg.value, str)
+            and (arg.value == forbidden_mod or arg.value.startswith(forbidden_mod + "."))
+        )
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _classify_expr(node.func) == "import_fn":
+            first_arg = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg == "name"),
+                None,
+            )
+            if _is_forbidden_mod_arg(first_arg):
+                return True
+    return False
 
 
 def check_no_source_tests(repo: Path) -> list[str]:
@@ -661,12 +1117,28 @@ def check_no_source_tests(repo: Path) -> list[str]:
         for path in sorted(repo.glob(pattern)):
             if path.is_file() and "__pycache__" not in path.parts:
                 errors.append(f"source test files are not allowed: {path.relative_to(repo)}")
+    skip_dirs = {".git", ".claude", "__pycache__", "target", "out", "dist", "node_modules"}
+    py_files: list[Path] = []
+    for root, dirs, files in os.walk(repo):
+        dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+        rel_root = Path(root).relative_to(repo).as_posix()
+        if rel_root == "docs/ARCHIVE" or rel_root.startswith("docs/ARCHIVE/"):
+            dirs[:] = []
+            continue
+        for name in sorted(files):
+            if name.endswith(".py"):
+                py_files.append(Path(root) / name)
+    for path in sorted(py_files):
+        rel = path.relative_to(repo).as_posix()
+        if _python_source_has_forbidden_tests(path.read_text(encoding="utf-8")):
+            errors.append(f"Python source tests are not allowed: {rel}")
     return errors
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+    parser.add_argument("--require-kb-repo", action="store_true")
     args = parser.parse_args()
     repo = args.repo_root.resolve()
 
@@ -678,17 +1150,20 @@ def main() -> int:
     errors.extend(check_cli_help_map(repo))
     errors.extend(check_project_map_owner_contract(repo))
     errors.extend(check_navigation_contract(repo))
-    errors.extend(check_agent_index(repo))
+    errors.extend(check_agent_index(repo, require_kb_repo=args.require_kb_repo))
+    errors.extend(check_no_stale_knowledge_repo(repo))
     errors.extend(check_no_source_tests(repo))
     if errors:
         for error in sorted(set(errors)):
             print(f"error: {error}", file=sys.stderr)
         return 1
+    resolved_kb, _ = resolve_knowledge_repo()
+    kb_objects_status = "verified" if resolved_kb is not None else "ci-offline"
     print(
         "PASS repository_facts "
         f"documents={len(documents)} domains={sum(len(document.domains) for document in documents)} "
         "lifecycle=ok links=ok feedback=ok cli_help_map=ok "
-        "project_map_owner=ok navigation=ok source_tests=absent"
+        f"project_map_owner=ok navigation=ok stale_refs=absent source_tests=absent kb_objects={kb_objects_status}"
     )
     return 0
 

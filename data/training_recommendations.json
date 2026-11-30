@@ -94,13 +94,13 @@
       ],
       "evidence": [
         {
-          "path": "data/base_systems.json"
+          "path": "data/orchestration_rules.json"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
         },
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/巫恋裁缝核.md"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/单站组合/龙舌兰组.md"
         }
       ],
       "review": {
@@ -140,7 +140,8 @@
           "path": "data/MECHANICS_REGISTRY.csv"
         },
         {
-          "path": "docs/架构/BASE_ASSIGNMENT.md"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "2. 高效率组合"
         }
       ],
       "review": {
@@ -179,12 +180,12 @@
           "heading": "特别订单"
         },
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/可露希尔特别订单.md",
-          "heading": "何时值得开"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/单站组合/可露希尔特别订单.md",
+          "heading": "启用条件"
         },
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/可露希尔特别订单.md",
-          "heading": "搭配建议"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/单站组合/可露希尔特别订单.md",
+          "heading": "建议用法"
         }
       ],
       "review": {
@@ -229,16 +230,16 @@
       ],
       "evidence": [
         {
-          "path": "data/base_systems.json"
+          "path": "data/orchestration_rules.json"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
         },
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/体系总览.md"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/组合总览.md"
         },
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/4-散件工具人/散件干员速查.md"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/高效率散件.md"
         }
       ],
       "review": {
@@ -289,11 +290,11 @@
           "heading": "物流专家 / 相伴"
         },
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/企鹅物流.md",
-          "heading": "路线 B：能蕾（能天使精 2 + 蕾缪安精 2）"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/单站组合/能天使组.md",
+          "heading": "一句话结论"
         },
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/企鹅物流.md",
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/单站组合/能天使组.md",
           "heading": "数值锚点"
         }
       ],
@@ -345,12 +346,12 @@
           "heading": "恩怨 / 醉翁之意·β"
         },
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/企鹅物流.md",
-          "heading": "路线 A：德狼（德克萨斯 + 拉普兰德）"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/单站组合/企鹅物流.md",
+          "heading": "一句话结论"
         },
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/企鹅物流.md",
-          "heading": "德克萨斯的技能说明"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/单站组合/企鹅物流.md",
+          "heading": "成员与档位"
         }
       ],
       "review": {
@@ -415,13 +416,13 @@
       ],
       "evidence": [
         {
-          "path": "data/base_systems.json"
+          "path": "data/orchestration_rules.json"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
         },
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/企鹅物流.md"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/单站组合/企鹅物流.md"
         }
       ],
       "review": {
@@ -464,13 +465,13 @@
       ],
       "evidence": [
         {
-          "path": "data/base_systems.json"
+          "path": "data/orchestration_rules.json"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
         },
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/怪猎中枢.md"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/跨设施体系/怪猎中枢.md"
         }
       ],
       "review": {
@@ -539,14 +540,14 @@
       ],
       "evidence": [
         {
-          "path": "data/base_systems.json"
+          "path": "data/orchestration_rules.json"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
         },
         {
-          "path": "docs/机制/FIREWORKS.md",
-          "heading": "已确认分支"
+          "path": "docs/架构与核心调用链.md",
+          "heading": "2. 编排层单轨模型"
         }
       ],
       "review": {
@@ -634,14 +635,14 @@
       ],
       "evidence": [
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/自动化组.md"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/跨设施体系/自动化组.md"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
         },
         {
-          "path": "docs/公孙长乐的体系分析文档/AUTOMATION_GROUP_CHAIN.md",
-          "heading": "3. 成套组成"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "2. 高效率组合"
         }
       ],
       "review": {
@@ -722,14 +723,14 @@
       ],
       "evidence": [
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/红松林经验.md"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/跨设施体系/红松林骑士组.md"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
         },
         {
-          "path": "docs/公孙长乐的体系分析文档/RED_PINE_FOREST_CHAIN.md",
-          "heading": "3. 成套组成与可选收益"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "2. 高效率组合"
         }
       ],
       "review": {
@@ -827,14 +828,14 @@
       ],
       "evidence": [
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/迷迭香感知链.md"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/跨设施体系/感知信息组.md"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
         },
         {
-          "path": "docs/公孙长乐的体系分析文档/ROSEMARY_PERCEPTION_CHAIN.md",
-          "heading": "4. 成套组成"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "2. 高效率组合"
         }
       ],
       "review": {
@@ -914,7 +915,7 @@
       ],
       "evidence": [
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/灵孑银崖喀兰.md"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/跨设施体系/喀兰贸易组.md"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
@@ -969,7 +970,7 @@
       ],
       "evidence": [
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/推王龙门.md"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/跨设施体系/格拉斯哥帮组.md"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
@@ -1005,7 +1006,7 @@
       ],
       "evidence": [
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/深海链.md"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/跨设施体系/深海猎人组.md"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
@@ -1087,14 +1088,14 @@
       ],
       "evidence": [
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/2-体系/莱茵科技.md"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/跨设施体系/莱茵生命阵营.md"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
         },
         {
-          "path": "docs/公孙长乐的体系分析文档/RHINE_LAB_CHAIN.md",
-          "heading": "4. 莱茵科技制造组合"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "2. 高效率组合"
         }
       ],
       "review": {
@@ -1126,7 +1127,8 @@
       ],
       "evidence": [
         {
-          "path": "docs/ARCHIVE/superseded/练卡推荐规则_v2机器诊断合同.md"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "3. 贸易散件"
         },
         {
           "path": "data/standalone_roster.json"
@@ -1180,7 +1182,8 @@
       ],
       "evidence": [
         {
-          "path": "docs/ARCHIVE/superseded/练卡推荐规则_v2机器诊断合同.md"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "4. 赤金散件"
         },
         {
           "path": "data/standalone_roster.json"
@@ -1235,7 +1238,8 @@
       ],
       "evidence": [
         {
-          "path": "docs/ARCHIVE/superseded/练卡推荐规则_v2机器诊断合同.md"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "6. 经验散件"
         },
         {
           "path": "data/standalone_roster.json"
@@ -1339,7 +1343,8 @@
       ],
       "evidence": [
         {
-          "path": "docs/ARCHIVE/superseded/练卡推荐规则_v2机器诊断合同.md"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "3. 贸易散件"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
@@ -1389,7 +1394,8 @@
       ],
       "evidence": [
         {
-          "path": "docs/ARCHIVE/superseded/练卡推荐规则_v2机器诊断合同.md"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "3. 贸易散件"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
@@ -1398,7 +1404,7 @@
           "path": "data/standalone_roster.json"
         },
         {
-          "path": "/mnt/c/Users/KnightCode/projects/arknights-base-vault/docs/4-散件工具人/散件干员速查.md"
+          "path": "Closure-RIIC/RIIC-knowledge@99048696e8a8abc249c8fc3d858962383ddb5c77:docs/3-组合库/高效率散件.md"
         }
       ],
       "review": {
@@ -1450,7 +1456,8 @@
       ],
       "evidence": [
         {
-          "path": "docs/ARCHIVE/superseded/练卡推荐规则_v2机器诊断合同.md"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "4. 赤金散件"
         },
         {
           "path": "data/standalone_roster.json"
@@ -1524,7 +1531,8 @@
       ],
       "evidence": [
         {
-          "path": "docs/ARCHIVE/superseded/练卡推荐规则_v2机器诊断合同.md"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "6. 经验散件"
         },
         {
           "path": "data/standalone_roster.json"
@@ -1568,7 +1576,8 @@
       ],
       "evidence": [
         {
-          "path": "docs/ARCHIVE/superseded/练卡推荐规则_v2机器诊断合同.md"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "6. 经验散件"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
@@ -1636,7 +1645,12 @@
       ],
       "evidence": [
         {
-          "path": "docs/ARCHIVE/superseded/练卡推荐规则_v2机器诊断合同.md"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "3. 贸易散件"
+        },
+        {
+          "path": "docs/练卡与体系清单.md",
+          "heading": "5. 通用制造散件"
         },
         {
           "path": "data/standalone_roster.json"
@@ -1680,7 +1694,8 @@
       ],
       "evidence": [
         {
-          "path": "docs/ARCHIVE/superseded/练卡推荐规则_v2机器诊断合同.md"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "3. 贸易散件"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
@@ -1758,7 +1773,8 @@
       ],
       "evidence": [
         {
-          "path": "docs/ARCHIVE/superseded/练卡推荐规则_v2机器诊断合同.md"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "6. 经验散件"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"
@@ -1836,7 +1852,8 @@
       ],
       "evidence": [
         {
-          "path": "docs/ARCHIVE/superseded/练卡推荐规则_v2机器诊断合同.md"
+          "path": "docs/练卡与体系清单.md",
+          "heading": "5. 通用制造散件"
         },
         {
           "path": "data/MECHANICS_REGISTRY.csv"

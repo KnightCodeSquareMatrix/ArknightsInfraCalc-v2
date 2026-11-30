@@ -3,9 +3,57 @@
   "description": "仅导航与已证来源关系，不裁决领域语义；别名是检索提示。",
   "cards": [
     {
+      "id": "ENTRY.BOUNDARY",
+      "path": "docs/产品裁决总纲.md",
+      "heading": "1. 外部排班入口边界与 `4gold` 定位",
+      "aliases": [
+        "4gold",
+        "四赤金",
+        "额外入口",
+        "排班入口",
+        "轮换方式",
+        "是否用菲亚梅塔",
+        "pozyomka_durin"
+      ],
+      "owners": [
+        "docs/产品裁决总纲.md",
+        "docs/架构与核心调用链.md"
+      ],
+      "code": [
+        "crates/infra-core/src/schedule/rotation_types.rs::RotationRequest",
+        "crates/infra-core/src/layout/assign.rs::assign_shift_with_plan"
+      ],
+      "modes": []
+    },
+    {
+      "id": "PITFALL.TRAPS",
+      "path": "docs/机制防错与知识库引用.md",
+      "heading": "3. 高频机制防错清单",
+      "aliases": [
+        "仓容54",
+        "行铃",
+        "巫恋精2",
+        "怪猎30级",
+        "灵知",
+        "至简机器人",
+        "琴柳办公室",
+        "夜烟影子",
+        "叙拉古",
+        "迷迭香黑键"
+      ],
+      "owners": [
+        "docs/机制防错与知识库引用.md"
+      ],
+      "code": [
+        "crates/infra-core/src/layout/assign/pipeline/shadow_branch.rs::apply_shadow_trade_manufacture_pair",
+        "crates/infra-core/src/instances.rs::resolve_buff_ids"
+      ],
+      "modes": []
+    },
+    {
       "id": "MOOD.POST",
-      "path": "docs/指南/检查与删减导航.md",
-      "heading": "后续工作心情筛选与重试",
+      "path": "docs/产品裁决总纲.md",
+      "heading": "4. 心情筛选、跨班与辅助设施裁决",
       "aliases": [
         "三班心情复筛和重试",
         "心情筛选",
@@ -14,8 +62,8 @@
         "ABC重试"
       ],
       "owners": [
-        "docs/排班/定时换班.md",
-        "docs/排班/自动轮换.md"
+        "docs/产品裁决总纲.md",
+        "docs/排班与轮换实现.md"
       ],
       "code": [
         "crates/infra-core/src/pool/control.rs",
@@ -25,57 +73,42 @@
     },
     {
       "id": "ACTION.READY",
-      "path": "docs/指南/检查与删减导航.md",
-      "heading": "菲亚本人 ready 与目标预算",
+      "path": "docs/产品裁决总纲.md",
+      "heading": "3. 菲亚梅塔与泡泡火神裁决",
       "aliases": [
         "菲亚ready",
         "菲亚心情检查",
-        "动作目标预算"
+        "动作目标预算",
+        "泡泡火神源石"
       ],
       "owners": [
-        "docs/排班/菲亚梅塔使用规则.md"
+        "docs/产品裁决总纲.md",
+        "docs/排班与轮换实现.md"
       ],
       "code": [
-        "crates/infra-core/src/schedule/fiammetta_events.rs"
+        "crates/infra-core/src/schedule/fiammetta_events.rs",
+        "crates/infra-core/src/schedule/team_rotation/originium_pair.rs"
       ],
       "modes": []
     },
     {
       "id": "AUTO.ROSTER",
-      "path": "docs/指南/检查与删减导航.md",
-      "heading": "自动中枢 deferred producer 名单",
+      "path": "docs/排班与轮换实现.md",
+      "heading": "3. 自动轮换（`auto_rotation`）实现",
       "aliases": [
         "灵知",
-        "灵芝",
         "戴菲恩",
-        "黛菲恩",
         "八幡海铃",
-        "自动中枢禁止角色"
-      ],
-      "owners": [
-        "docs/排班/自动轮换.md"
-      ],
-      "code": [
-        "crates/infra-core/src/pool/control.rs::auto_rotation_control_roster"
-      ],
-      "modes": [
-        "auto"
-      ]
-    },
-    {
-      "id": "AUTO.PROOF",
-      "path": "docs/指南/检查与删减导航.md",
-      "heading": "自动全站证明与任意混搭",
-      "aliases": [
+        "自动中枢禁止角色",
         "自动跨站组合",
-        "任意混搭",
-        "4096",
         "自动轮换正确性"
       ],
       "owners": [
-        "docs/排班/自动轮换.md"
+        "docs/产品裁决总纲.md",
+        "docs/排班与轮换实现.md"
       ],
       "code": [
+        "crates/infra-core/src/pool/control.rs::auto_rotation_control_roster",
         "crates/infra-core/src/layout/orchestrate/rules.rs"
       ],
       "modes": [
@@ -84,20 +117,18 @@
     },
     {
       "id": "OUTPUT.QUALITY",
-      "path": "docs/指南/检查与删减导航.md",
-      "heading": "正常质量输出与显式终态验收",
+      "path": "docs/质量与验证规范.md",
+      "heading": "1. 保证等级声明义务",
       "aliases": [
         "报错拒绝输出",
-        "质量early-return",
         "终态检查",
-        "终检",
         "structural_violations",
-        "peak替补错误",
-        "中枢错误拒绝输出"
+        "全局最优",
+        "保证等级"
       ],
       "owners": [
-        "docs/排班/定时换班.md",
-        "docs/质量与维护/QUALITY_AND_AUDIT.md"
+        "docs/质量与验证规范.md",
+        "docs/排班与轮换实现.md"
       ],
       "code": [
         "crates/infra-core/src/schedule/auto_rotation.rs::fixed_main_backup_error",
@@ -107,125 +138,63 @@
     },
     {
       "id": "GLOBAL.CONDITION",
-      "path": "docs/指南/检查与删减导航.md",
-      "heading": "Global 条件与逐房扣回的范围",
+      "path": "docs/机制防错与知识库引用.md",
+      "heading": "2. 核心运行时映射与结算模型",
       "aliases": [
         "带条件Global atom",
-        "Global条件简化",
         "condition_met",
         "逐房扣回",
         "跨设施原子",
-        "触发条件"
+        "空atom",
+        "buff_id不在skill_table"
       ],
       "owners": [
-        "docs/模块/中枢与跨设施状态.md"
+        "docs/机制防错与知识库引用.md",
+        "docs/架构与核心调用链.md"
       ],
       "code": [
         "crates/infra-core/src/cross_facility/interpreter.rs::condition_met",
-        "crates/infra-core/src/layout/resolve.rs"
-      ],
-      "modes": []
-    },
-    {
-      "id": "RECYCLE.STATIC",
-      "path": "docs/指南/检查与删减导航.md",
-      "heading": "回收站静态技能支持",
-      "aliases": [
-        "回收站动态技能",
-        "回收站条件",
-        "recycle_skill_efficiency"
-      ],
-      "owners": [
-        "docs/模块/心情与辅助设施.md"
-      ],
-      "code": [
+        "crates/infra-core/src/skill_table.rs::validate_operator_refs",
         "crates/infra-core/src/recycle.rs::recycle_skill_efficiency"
       ],
       "modes": []
     },
     {
-      "id": "CACHE.BAKE",
-      "path": "docs/指南/检查与删减导航.md",
-      "heading": "Bake、精确 memo 与旧响应缓存",
+      "id": "CACHE.MEMO",
+      "path": "docs/架构与核心调用链.md",
+      "heading": "5. 搜索、评分与 M1 性能优化落点",
       "aliases": [
-        "baking",
-        "Bake为什么仍慢",
-        "有Bake为何仍慢",
         "缓存",
         "耗时",
-        "自动轮换速度",
-        "烘焙",
-        "烘焙表",
-        "实时计算"
+        "memo",
+        "OnceLock",
+        "resolve_layout_snapshot",
+        "flat_combinations"
       ],
       "owners": [
-        "docs/质量与维护/PERFORMANCE_ENGINEERING.md",
-        "docs/模块/候选搜索与Bake.md"
+        "docs/架构与核心调用链.md",
+        "docs/质量与验证规范.md"
       ],
       "code": [
-        "crates/infra-core/src/search/manufacture.rs",
-        "crates/infra-core/src/search/trade.rs",
-        "crates/infra-core/src/search/memo.rs"
-      ],
-      "modes": []
-    },
-    {
-      "id": "SEARCH.FLAT",
-      "path": "docs/指南/检查与删减导航.md",
-      "heading": "flat 效率与枚举保证",
-      "aliases": [
-        "flat_combinations",
-        "flat效率后置",
-        "静态效率",
-        "全局最优",
-        "top-K",
-        "静态散件",
-        "放最后",
-        "后置"
-      ],
-      "owners": [
-        "docs/质量与维护/PERFORMANCE_ENGINEERING.md",
-        "docs/模块/候选搜索与Bake.md"
-      ],
-      "code": [
-        "crates/infra-core/src/search/enumerate.rs::flat_combinations"
-      ],
-      "modes": []
-    },
-    {
-      "id": "MANU.ROBOT",
-      "path": "docs/指南/检查与删减导航.md",
-      "heading": "工程机器人与槐琥技能面",
-      "aliases": [
-        "槐琥",
-        "至简",
-        "工程机器人",
-        "技能面"
-      ],
-      "owners": [
-        "docs/机制/MANUFACTURE_STATUS.md"
-      ],
-      "code": [
-        "crates/infra-core/src/manufacture/interpreter.rs"
+        "crates/infra-core/src/search/memo.rs",
+        "crates/infra-core/src/search/enumerate.rs::flat_combinations",
+        "crates/infra-core/src/layout/resolve.rs::resolve_layout_snapshot"
       ],
       "modes": []
     },
     {
       "id": "MODE.REPORT",
-      "path": "docs/指南/检查与删减导航.md",
-      "heading": "泛型二三班与报告工具",
+      "path": "docs/产品裁决总纲.md",
+      "heading": "2. 轮换方式与班次拓扑裁决",
       "aliases": [
-        "generic二三班是否实现",
+        "generic二三班",
         "泛型排班",
-        "自动报告工具",
-        "AutoReport",
-        "main分支排班",
-        "自定义时间",
-        "三队轮流"
+        "自动轮换正式入口",
+        "自定义时间"
       ],
       "owners": [
-        "docs/排班/排班模式.md",
-        "docs/调用链/自动轮换.md"
+        "docs/产品裁决总纲.md",
+        "docs/接口与导出契约.md"
       ],
       "code": [
         "crates/infra-core/src/schedule/mod.rs",
@@ -234,43 +203,17 @@
       "modes": []
     },
     {
-      "id": "DATA.DELEGATE",
-      "path": "docs/指南/检查与删减导航.md",
-      "heading": "缺 buff 与空 atom",
-      "aliases": [
-        "缺SkillTable buff",
-        "buff_id不在skill_table",
-        "buff不在skill_table",
-        "空atom",
-        "技能缺失",
-        "validate_operator_refs",
-        "实例",
-        "漏算",
-        "表里没有",
-        "buff但表"
-      ],
-      "owners": [
-        "docs/模块/输入与技能映射.md",
-        "docs/模块/心情与辅助设施.md"
-      ],
-      "code": [
-        "crates/infra-core/src/skill_table.rs::validate_operator_refs",
-        "scripts/codex/query_runtime_data.py"
-      ],
-      "modes": []
-    },
-    {
       "id": "VERIFY.POLICY",
-      "path": "docs/指南/检查与删减导航.md",
-      "heading": "源码测试与验证替代",
+      "path": "docs/质量与验证规范.md",
+      "heading": "2. 无源码测试禁令",
       "aliases": [
         "不要测试",
         "源码测试删除",
         "如何验证",
-        "失败检查"
+        "assert-invariants"
       ],
       "owners": [
-        "docs/质量与维护/QUALITY_AND_AUDIT.md"
+        "docs/质量与验证规范.md"
       ],
       "code": [
         "scripts/assert_rotation_invariants.py"
@@ -279,46 +222,20 @@
     },
     {
       "id": "KNOWLEDGE.AUTHORITY",
-      "path": "docs/指南/Agent知识库.md",
-      "heading": "当前实现与保证",
+      "path": "docs/文档生命周期.md",
+      "heading": "1. 四层真源顺序",
       "aliases": [
         "canonical冲突",
-        "两页不同规则",
-        "按日期决定",
-        "历史计划当前",
-        "proposal日期更新",
-        "dirty文档裁决权",
-        "未提交文档裁决权",
-        "技能触发与Plan准入边界",
-        "Plan准入不是游戏机制",
-        "旧规则",
-        "真源冲突"
+        "真源冲突",
+        "RIIC-knowledge",
+        "legacy-v2-docs"
       ],
       "owners": [
         "docs/文档生命周期.md",
-        "docs/机制/知识库引用.md"
+        "docs/机制防错与知识库引用.md"
       ],
       "code": [
         "scripts/codex/query_project_knowledge.py"
-      ],
-      "modes": []
-    },
-    {
-      "id": "KNOWLEDGE.CACHE",
-      "path": "docs/指南/Agent知识库.md",
-      "heading": "更新与验证",
-      "aliases": [
-        "知识索引缓存",
-        "知识库缓存",
-        "索引失效",
-        "RAG缓存",
-        "索引更新"
-      ],
-      "owners": [
-        "docs/文档生命周期.md"
-      ],
-      "code": [
-        "scripts/codex/query_project_knowledge.py::source_index"
       ],
       "modes": []
     }

@@ -91,7 +91,7 @@ infra-cli plan         ──→  --profile-out 账号画像 JSON + --maa-out MA
 
 - `data/operator_instances.json`
 - `data/skill_table.json`
-- （间接）`data/base_systems.json` 等布局体系锚点
+- （间接）`data/orchestration_rules.json` 等布局体系锚点
 
 ---
 

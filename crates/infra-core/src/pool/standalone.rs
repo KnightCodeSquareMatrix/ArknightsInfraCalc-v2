@@ -365,8 +365,8 @@ pub fn filter_standalone_exact_with<T: HasName + HasProgress + Clone>(
 
 /// Return standalone whitelist names for a facility/signature filter.
 ///
-/// Bake uses this to build single-room tool catalogs from the same source as
-/// runtime greedy fill, instead of accidentally caching meta/system operators.
+/// Single-room search and runtime greedy fill share this source to avoid
+/// accidentally treating meta/system operators as standalone tools.
 pub fn standalone_names_for(
     facility: FacilityKind,
     filter: StandaloneFilter,

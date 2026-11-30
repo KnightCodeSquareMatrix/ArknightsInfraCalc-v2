@@ -2,7 +2,7 @@
 //!
 //! 同房机制互斥（但书/可露希尔/巫恋侧/佩佩）按 buff 判定，仍在
 //! `shortcut::trade_station_exclusive_violation`；这里只放按名字和站级口径的规则，
-//! 搜索、Bake 查表、布局回填、轮换资格都从这里取，不再各写一份。
+//! 搜索、布局回填、轮换资格都从这里取，不再各写一份。
 
 use crate::layout::{RoomBlueprint, RoomProduct};
 use crate::trade::input::TradeOrderKind;

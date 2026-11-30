@@ -40,3 +40,6 @@ jobs:
 
       - name: Check documentation lifecycle
         run: python3 scripts/codex/docs_inventory.py --check
+
+      - name: Check project knowledge navigation
+        run: python3 scripts/codex/query_project_knowledge.py --check --no-cache

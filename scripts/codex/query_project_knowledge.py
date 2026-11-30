@@ -19,7 +19,7 @@ import doc_layout
 from docs_inventory import InventoryError, parse_document, split_values
 
 REPO = Path(__file__).resolve().parents[2]
-SCHEMA = 1
+SCHEMA = 2
 HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 DECL = re.compile(
     r"^(\s*)(?:(?:pub(?:\([^)]*\))?|unsafe|async|const(?=\s+fn)|extern\s+\"[^\"]*\")\s+)*"
@@ -64,14 +64,18 @@ def chunk_id(path: str, trail: str) -> str:
 
 
 def markdown_chunks(path: str, text: str) -> list[dict]:
+    archived = doc_layout.under(path, doc_layout.ARCHIVE_ROOT) and path != doc_layout.ARCHIVE_INDEX
     document = parse_document(REPO, REPO / path, text)
+    doc_role = "historical" if archived else document.role
+    doc_status = "historical" if archived else document.status
+
     lines = text.splitlines(keepends=True)
     headings: list[dict] = []
     stack: list[dict] = []
     counts: Counter = Counter()
     fenced = False
     fence = ""
-    pending_history = False
+    pending_history = archived
     for index, line in enumerate(lines):
         stripped = line.lstrip()
         if stripped.startswith(("```", "~~~")):
@@ -95,25 +99,24 @@ def markdown_chunks(path: str, text: str) -> list[dict]:
         trail = "/".join([h["heading"] for h in stack] + [title])
         counts[trail] += 1
         suffix = f"~{counts[trail]}" if counts[trail] > 1 else ""
-        historical = pending_history or any(h["historical"] for h in stack)
-        current_role = document.role in {"canonical", "current-reference"}
+        historical = archived or pending_history or any(h["historical"] for h in stack)
+        current_role = doc_role in {"canonical", "current-reference"}
         node = {
             "id": chunk_id(path, trail + suffix), "path": path, "kind": "doc",
             "heading": title, "trail": trail, "level": level, "start": index,
             "parent_id": stack[-1]["id"] if stack else None,
             "parent_start": stack[-1]["start"] if stack else index,
             "parent_end": len(lines), "historical": historical,
-            "role": document.role, "status": document.status,
+            "role": doc_role, "status": doc_status,
             "section_status": "historical" if historical else (
-                "current" if current_role else document.status),
+                "current" if current_role else doc_status),
             "metadata": document.metadata,
         }
         headings.append(node)
         stack.append(node)
-        pending_history = False
+        pending_history = archived
     for index, node in enumerate(headings):
         node["end"] = headings[index + 1]["start"] if index + 1 < len(headings) else len(lines)
-        # Search direct sections only: a current parent must not index historical children.
         node["text"] = "".join(lines[node["start"]:node["end"]])
         node["terms"] = dict(terms(node["heading"] + "\n" + node["text"]))
         node.pop("level")
@@ -150,12 +153,12 @@ def code_chunks(path: str, text: str) -> list[dict]:
 def navigation() -> tuple[dict, list[Path]]:
     nav_path = safe_path(doc_layout.KNOWLEDGE)
     routes_path = safe_path(doc_layout.ROUTES)
-    nav = json.loads(nav_path.read_text())
-    routes = json.loads(routes_path.read_text())
+    nav = json.loads(nav_path.read_text(encoding="utf-8"))
+    routes = json.loads(routes_path.read_text(encoding="utf-8"))
     if nav.get("schema") != 1 or not isinstance(nav.get("cards"), list):
         raise QueryError("invalid knowledge navigation schema")
     nav["routes"] = routes["routes"]
-    nav["vault_commit"] = routes["vault_commit"]
+    nav["knowledge_commit"] = routes["knowledge_commit"]
     return nav, [nav_path, routes_path]
 
 
@@ -171,7 +174,7 @@ def source_index(use_cache: bool) -> tuple[list[dict], dict, list[Path], dict]:
     )
     if use_cache and cache_path.is_file():
         try:
-            candidate = json.loads(cache_path.read_text())
+            candidate = json.loads(cache_path.read_text(encoding="utf-8"))
             if candidate.get("schema") == SCHEMA and candidate.get("parser_sha256") == parser_hash:
                 old = candidate.get("files", {})
         except (OSError, ValueError):
@@ -194,7 +197,6 @@ def source_index(use_cache: bool) -> tuple[list[dict], dict, list[Path], dict]:
         chunks.extend(entries)
     if use_cache and (reused != len(files) or old.keys() != files.keys()):
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        # One writer per project. Queries may race: replacement never exposes partial JSON.
         import tempfile
         with tempfile.NamedTemporaryFile(mode="w", dir=cache_path.parent, encoding="utf-8", delete=False) as handle:
             json.dump({"schema": SCHEMA, "parser_sha256": parser_hash, "files": files}, handle, ensure_ascii=False)
@@ -262,14 +264,16 @@ def check_navigation(nav: dict, nodes: list[dict]) -> list[str]:
         ids.add(card["id"])
         matches = [n for n in nodes if n["path"] == card["path"] and n["heading"] == card["heading"]]
         if len(matches) != 1 or not current(matches[0]):
-            errors.append(f"card heading must resolve once to current section: {card['id']}")
+            errors.append(f"card heading must resolve once to current section: {card['id']} ({card['path']}#{card['heading']})")
         for owner in card["owners"]:
             document = parse_document(REPO, safe_path(owner))
-            if document.role not in {"canonical", "current-reference"}:
+            archived_owner = doc_layout.under(owner, doc_layout.ARCHIVE_ROOT) and owner != doc_layout.ARCHIVE_INDEX
+            effective_role = "historical" if archived_owner else document.role
+            if effective_role not in {"canonical", "current-reference"}:
                 errors.append(f"owner not current: {owner}")
         for ref in card["code"]:
             path, _, symbol = ref.partition("::")
-            text = safe_path(path).read_text()
+            text = safe_path(path).read_text(encoding="utf-8")
             if symbol and not re.search(r"\b" + re.escape(symbol) + r"\b", text):
                 errors.append(f"navigation symbol absent: {ref}")
     return errors
@@ -281,8 +285,8 @@ def main() -> int:
     select.add_argument("--query")
     select.add_argument("--id")
     select.add_argument("--check", action="store_true")
-    select.add_argument("--vault-path")
-    parser.add_argument("--vault-root", type=Path)
+    select.add_argument("--knowledge-path", "--vault-path", dest="knowledge_path")
+    parser.add_argument("--knowledge-root", "--vault-root", dest="knowledge_root", type=Path)
     parser.add_argument("--kind", choices=["all", "doc", "code"], default="all")
     parser.add_argument("--mode", choices=["auto", "timed"])
     parser.add_argument("--history", action="store_true")
@@ -305,21 +309,21 @@ def main() -> int:
         inputs.extend([Path(__file__), REPO / "scripts/codex/_query_output.py",
                        REPO / "scripts/codex/docs_inventory.py",
                        REPO / "target/codex-runs/knowledge-index.json"])
-        if args.vault_path:
-            allowed = {p for r in nav["routes"] for p in r.get("vault_refs", [])}
-            if args.vault_root is None or args.vault_path not in allowed:
-                raise QueryError("vault requires explicit root and a registered vault_refs path")
-            raw = subprocess.check_output(["git", "-C", str(args.vault_root), "show",
-                                           f"{nav['vault_commit']}:{args.vault_path}"])
+        if args.knowledge_path:
+            allowed = {p for r in nav["routes"] for p in r.get("knowledge_refs", [])}
+            if args.knowledge_root is None or args.knowledge_path not in allowed:
+                raise QueryError("knowledge lookup requires explicit --knowledge-root and a registered knowledge_refs path")
+            raw = subprocess.check_output(["git", "-C", str(args.knowledge_root), "show",
+                                           f"{nav['knowledge_commit']}:{args.knowledge_path}"])
             content = raw.decode()
             status = re.search(r"^status:\s*(.+)$", content, re.M)
-            payload = {"schema": "project-knowledge/v1", "status": "ok", "vault": {
-                "root": str(args.vault_root.resolve()), "path_at_commit": args.vault_path,
-                "commit": nav["vault_commit"], "sha256": digest(raw),
+            payload = {"schema": "project-knowledge/v1", "status": "ok", "knowledge": {
+                "root": str(args.knowledge_root.resolve()), "path_at_commit": args.knowledge_path,
+                "commit": nav["knowledge_commit"], "sha256": digest(raw),
                 "declared_status": status[1] if status else "unmarked", "text": content,
                 "authority": "original status retained; not automatically canonical",
             }}
-            emit(payload, args, input_paths=inputs + [args.vault_root / args.vault_path])
+            emit(payload, args, input_paths=inputs + [args.knowledge_root / args.knowledge_path])
             return 0
         nodes, files, paths, stats = source_index(not args.no_cache)
         inputs.extend(paths)
@@ -350,7 +354,6 @@ def main() -> int:
             for card in nav["cards"]:
                 if args.mode and card["modes"] and args.mode not in card["modes"]:
                     continue
-                # Short generic words must not override more specific source context.
                 generic = {"缓存", "耗时", "实例", "后置", "漏算", "旧规则", "技能面"}
                 matches = []
                 for alias in card["aliases"]:
@@ -391,7 +394,6 @@ def main() -> int:
                 parents.append({"id": parent["id"], "parts": parts,
                                 "historical_parts_omitted": sum(not current(n) for n in descendants) if not args.history else 0})
             payload["parents"] = parents
-        # Resolve current owner references into a relevant current excerpt, not a new summary.
         owner_paths = set()
         for _, node in selected:
             cards = [c for c in nav["cards"] if c["path"] == node["path"] and c["heading"] == node["heading"]]

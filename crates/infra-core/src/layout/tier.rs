@@ -1,7 +1,7 @@
 //! 干员三层分类：跨站体系 / 同站组合 / 效率工具人。
 //!
-//! 分配优先级：跨站 > 同站 > 工具人。`select_registry_systems` 按此顺序
-//! 分两轮贪心认领（工具人不经 registry，由 `try_filter_standalone` 过滤）。
+//! 分配优先级：跨站 > 同站 > 工具人。`orchestrate/select.rs` 按 `orchestration_rules.json`
+//! 优先级三段编译并认领（工具人不经规则编排，由 `try_filter_standalone` 过滤）。
 
 use serde::{Deserialize, Serialize};
 

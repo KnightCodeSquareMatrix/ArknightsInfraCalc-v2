@@ -4,7 +4,7 @@
 > 生命周期状态：generated
 > 当前真源：docs/agent-index/README.md
 > 生成器：scripts/codex/generate_agent_index.py
-> 摘要：由稳定 route 注册表生成的症状、入口、调用链、模块、机制和验证导航
+> 摘要：由稳定 route 注册表生成的症状、入口、调用链、核心文档、机制和验证导航
 
 <!-- GENERATED: do not edit -->
 ## `CLI.PLAN`：完整 plan 请求
@@ -17,15 +17,15 @@
 
 **入口**：`crates/infra-cli/src/main.rs::run`；`crates/infra-cli/src/commands/plan_compute.rs::compute_plan`
 
-**完整调用链**：[docs/调用链/plan请求.md](../调用链/plan请求.md)
+**完整调用链**：[docs/架构与核心调用链.md](../架构与核心调用链.md)
 
-**模块 owner**：[docs/接口/CLI与Worker.md](../接口/CLI与Worker.md)；[docs/模块/排班与轮换.md](../模块/排班与轮换.md)
+**相关文档**：[docs/接口与导出契约.md](../接口与导出契约.md)；[docs/排班与轮换实现.md](../排班与轮换实现.md)
 
-**机制引用**：[docs/机制/知识库引用.md#3-solver-文档的引用格式](../机制/知识库引用.md#3-solver-文档的引用格式)
+**机制引用**：[docs/机制防错与知识库引用.md#1-唯一外部知识库契约](../机制防错与知识库引用.md#1-唯一外部知识库契约)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/4-排班算法/可露希尔基建终端排班机制.md`；`docs/5-换班操作/定时换班.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/4-排班算法/可露希尔基建终端排班机制.md`；`docs/5-换班操作/定时换班.md`
 
-**验证**：`infra-cli plan --operbox <path> --profile-out out/<task>-profile.json --maa-out out/<task>-maa.json`
+**验证**：`infra-cli plan --operbox <path> --profile-out /tmp/smoke-profile.json --maa-out /tmp/smoke-maa.json --assert-invariants`
 
 ## `LAYOUT.SHIFT`：单班布局与设施填充
 
@@ -35,15 +35,15 @@
 
 **判别**：单班 assignment、used/capacity、体系准入或干员冲突异常时选择。
 
-**入口**：`crates/infra-core/src/layout/assign.rs::assign_shift_with_plan`；`crates/infra-core/src/layout/vacancy_fill.rs::fill_workplace_vacancies`；`crates/infra-core/src/layout/assign.rs::assign_shift_with_plan_skip`；`crates/infra-core/src/layout/orchestrate/select.rs::build_plan`
+**入口**：`crates/infra-core/src/layout/assign.rs::assign_shift_with_plan`；`crates/infra-core/src/layout/vacancy_fill.rs::fill_workplace_vacancies`；`crates/infra-core/src/layout/orchestrate/select.rs::build_plan`；`crates/infra-core/src/layout/orchestrate/rules/compile.rs::compile_rule_specs`
 
-**完整调用链**：[docs/调用链/跨设施状态刷新.md](../调用链/跨设施状态刷新.md)
+**完整调用链**：[docs/架构与核心调用链.md](../架构与核心调用链.md)
 
-**模块 owner**：[docs/模块/候选搜索与Bake.md](../模块/候选搜索与Bake.md)；[docs/模块/中枢与跨设施状态.md](../模块/中枢与跨设施状态.md)
+**相关文档**：[docs/机制防错与知识库引用.md](../机制防错与知识库引用.md)；[docs/产品裁决总纲.md](../产品裁决总纲.md)
 
-**机制引用**：[docs/机制/知识库引用.md#2-可引用范围](../机制/知识库引用.md#2-可引用范围)
+**机制引用**：[docs/机制防错与知识库引用.md#2-核心运行时映射与结算模型](../机制防错与知识库引用.md#2-核心运行时映射与结算模型)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/1-基础设定/设施与进驻/基建总览.md`；`docs/3-组合库/组合注册表.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/1-基础设定/设施与进驻/基建总览.md`；`docs/3-组合库/组合注册表.md`
 
 **验证**：`infra-cli layout test --layout <path> --operbox <path>`
 
@@ -57,13 +57,13 @@
 
 **入口**：`crates/infra-core/src/trade/solver.rs::solve_trade_with_shift`；`crates/infra-core/src/trade/interpreter.rs`
 
-**完整调用链**：[docs/调用链/技能到房间结算.md](../调用链/技能到房间结算.md)
+**完整调用链**：[docs/架构与核心调用链.md](../架构与核心调用链.md)
 
-**模块 owner**：[docs/模块/贸易求解.md](../模块/贸易求解.md)；[docs/模块/输入与技能映射.md](../模块/输入与技能映射.md)
+**相关文档**：[docs/机制防错与知识库引用.md](../机制防错与知识库引用.md)
 
-**机制引用**：[docs/机制/知识库引用.md#2-可引用范围](../机制/知识库引用.md#2-可引用范围)
+**机制引用**：[docs/机制防错与知识库引用.md#3-高频机制防错清单](../机制防错与知识库引用.md#3-高频机制防错清单)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/1-基础设定/设施与进驻/贸易站机制.md`；`docs/2-干员技能/技能-贸易站.md`；`docs/2-干员技能/释义/特别订单.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/1-基础设定/设施与进驻/贸易站机制.md`；`docs/2-干员技能/技能-贸易站.md`；`docs/2-干员技能/释义/特别订单.md`
 
 **验证**：`infra-cli verify --all`；`infra-cli trade yield <fixture>`
 
@@ -73,19 +73,19 @@
 
 **症状**：班次互斥错误、同上同下错误、profile 不识别、休息状态错误、泡泡火神未进入首个源石房、源石预占被后续阶段拆开
 
-**判别**：profile、班次互斥、shift_bind、连续工作、dorm_rest，或普通二/三班泡泡/火神源石预占未成立/被拆开时选择；资格、选房、班次、保护和 gate 细节读 docs/排班/泡泡火神源石优先.md。
+**判别**：profile、班次互斥、shift_bind、连续工作、菲亚、或普通二/三班泡泡火神源石预占问题时选择。
 
-**入口**：`crates/infra-core/src/schedule/team_rotation.rs::schedule_timed_rotation_request`
+**入口**：`crates/infra-core/src/schedule/team_rotation.rs::schedule_timed_rotation_request`；`crates/infra-core/src/schedule/team_rotation/invariants.rs::assert_final_rotation_invariants_for_request`
 
-**完整调用链**：[docs/调用链/定时轮换.md](../调用链/定时轮换.md)
+**完整调用链**：[docs/排班与轮换实现.md](../排班与轮换实现.md)
 
-**模块 owner**：[docs/模块/排班与轮换.md](../模块/排班与轮换.md)；[docs/模块/导出与岗位状态.md](../模块/导出与岗位状态.md)；[docs/排班/泡泡火神源石优先.md](../排班/泡泡火神源石优先.md)
+**相关文档**：[docs/产品裁决总纲.md](../产品裁决总纲.md)；[docs/接口与导出契约.md](../接口与导出契约.md)
 
-**机制引用**：[docs/机制/知识库引用.md#2-可引用范围](../机制/知识库引用.md#2-可引用范围)
+**机制引用**：[docs/机制防错与知识库引用.md#3-高频机制防错清单](../机制防错与知识库引用.md#3-高频机制防错清单)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/5-换班操作/定时换班.md`；`docs/1-基础设定/设施与进驻/心情与宿舍.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/5-换班操作/定时换班.md`；`docs/1-基础设定/设施与进驻/心情与宿舍.md`
 
-**验证**：`cargo build --release -p infra-cli`；`target/release/infra-cli plan --operbox <path> --rotation <named|main-backup@H1/H2|abc@H1/H2/H3> --assert-invariants --maa-out out/<task>-maa.json`；`python3 scripts/assert_rotation_invariants.py --binary target/release/infra-cli --skip-build --group representative`
+**验证**：`cargo build --release -p infra-cli`；`$CARGO_TARGET_DIR/release/infra-cli plan --operbox <path> --rotation <named|main-backup@H1/H2|abc@H1/H2/H3> --assert-invariants --profile-out /tmp/smoke-profile.json --maa-out /tmp/smoke-maa.json`；`python3 scripts/assert_rotation_invariants.py --binary $CARGO_TARGET_DIR/release/infra-cli --skip-build --group all`
 
 ## `EXPORT.MAA`：MAA 导出
 
@@ -97,15 +97,15 @@
 
 **入口**：`crates/infra-core/src/export/maa.rs::build_from_team_rotation`
 
-**完整调用链**：[docs/调用链/MAA导出.md](../调用链/MAA导出.md)
+**完整调用链**：[docs/接口与导出契约.md](../接口与导出契约.md)
 
-**模块 owner**：[docs/模块/导出与岗位状态.md](../模块/导出与岗位状态.md)；[docs/接口/输入输出与兼容.md](../接口/输入输出与兼容.md)
+**相关文档**：[docs/排班与轮换实现.md](../排班与轮换实现.md)
 
-**机制引用**：[docs/机制/知识库引用.md#1-唯一边界](../机制/知识库引用.md#1-唯一边界)
+**机制引用**：[docs/机制防错与知识库引用.md#1-唯一外部知识库契约](../机制防错与知识库引用.md#1-唯一外部知识库契约)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/5-换班操作/定时换班.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/5-换班操作/定时换班.md`
 
-**验证**：`infra-cli plan --operbox <path> --maa-out out/<task>-maa.json`
+**验证**：`infra-cli plan --operbox <path> --profile-out /tmp/smoke-profile.json --maa-out /tmp/smoke-maa.json`
 
 ## `DIAGNOSTICS.DEBUG`：debug bundle 重放
 
@@ -115,17 +115,17 @@
 
 **判别**：需要 debug bundle 重放、explain-json 或错误阶段定位时选择。
 
-**入口**：`crates/infra-cli/src/commands/debug.rs::debug_cmd`
+**入口**：`crates/infra-cli/src/commands/debug.rs::debug_cmd`；`crates/infra-cli/src/commands/debug/bundle.rs`
 
-**完整调用链**：[docs/调用链/debug与验证.md](../调用链/debug与验证.md)
+**完整调用链**：[docs/质量与验证规范.md](../质量与验证规范.md)
 
-**模块 owner**：[docs/接口/错误与诊断.md](../接口/错误与诊断.md)；[docs/模块/候选搜索与Bake.md](../模块/候选搜索与Bake.md)
+**相关文档**：[docs/接口与导出契约.md](../接口与导出契约.md)
 
-**机制引用**：[docs/机制/知识库引用.md#5-不可混淆的四种内容](../机制/知识库引用.md#5-不可混淆的四种内容)
+**机制引用**：[docs/机制防错与知识库引用.md#1-唯一外部知识库契约](../机制防错与知识库引用.md#1-唯一外部知识库契约)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/1-基础设定/README.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/1-基础设定/README.md`
 
-**验证**：`infra-cli debug rerun --bundle <debug-bundle.json>`
+**验证**：`infra-cli debug rerun --bundle <debug-bundle.json> --output-dir /tmp/rerun`
 
 ## `SOLVER.MANUFACTURE_ROOM`：制造站单房结算
 
@@ -137,15 +137,15 @@
 
 **入口**：`crates/infra-core/src/manufacture/interpreter.rs::apply_manu_phases`；`crates/infra-core/src/manufacture/solver.rs::solve_manufacture_with_shift`
 
-**完整调用链**：[docs/调用链/技能到房间结算.md](../调用链/技能到房间结算.md)
+**完整调用链**：[docs/架构与核心调用链.md](../架构与核心调用链.md)
 
-**模块 owner**：[docs/模块/制造求解.md](../模块/制造求解.md)；[docs/模块/输入与技能映射.md](../模块/输入与技能映射.md)
+**相关文档**：[docs/机制防错与知识库引用.md](../机制防错与知识库引用.md)
 
-**机制引用**：[docs/机制/知识库引用.md#2-可引用范围](../机制/知识库引用.md#2-可引用范围)
+**机制引用**：[docs/机制防错与知识库引用.md#3-高频机制防错清单](../机制防错与知识库引用.md#3-高频机制防错清单)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/1-基础设定/设施与进驻/制造站机制.md`；`docs/2-干员技能/技能-制造站.md`；`docs/1-基础设定/资源体系/产出常数表.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/1-基础设定/设施与进驻/制造站机制.md`；`docs/2-干员技能/技能-制造站.md`；`docs/1-基础设定/资源体系/产出常数表.md`
 
-**验证**：`infra-cli layout eval --explain-json <args>`；`infra-cli plan --assert-invariants`
+**验证**：`infra-cli layout eval --explain-json <args>`；`infra-cli plan --operbox <path> --profile-out /tmp/smoke-profile.json --assert-invariants`
 
 ## `SOLVER.POWER_ROOM`：发电与无人机结算
 
@@ -157,15 +157,15 @@
 
 **入口**：`crates/infra-core/src/power/interpreter.rs::apply_power_phases`；`crates/infra-core/src/power/solver.rs::solve_power`
 
-**完整调用链**：[docs/调用链/技能到房间结算.md](../调用链/技能到房间结算.md)
+**完整调用链**：[docs/架构与核心调用链.md](../架构与核心调用链.md)
 
-**模块 owner**：[docs/模块/心情与辅助设施.md](../模块/心情与辅助设施.md)；[docs/模块/导出与岗位状态.md](../模块/导出与岗位状态.md)；[docs/机制/DRONES.md](../机制/DRONES.md)
+**相关文档**：[docs/机制防错与知识库引用.md](../机制防错与知识库引用.md)
 
-**机制引用**：[docs/机制/知识库引用.md#2-可引用范围](../机制/知识库引用.md#2-可引用范围)
+**机制引用**：[docs/机制防错与知识库引用.md#2-核心运行时映射与结算模型](../机制防错与知识库引用.md#2-核心运行时映射与结算模型)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/1-基础设定/设施与进驻/发电站机制.md`；`docs/2-干员技能/技能-发电站.md`；`docs/1-基础设定/设施与进驻/心情与宿舍.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/1-基础设定/设施与进驻/发电站机制.md`；`docs/2-干员技能/技能-发电站.md`；`docs/1-基础设定/设施与进驻/心情与宿舍.md`
 
-**验证**：`infra-cli layout eval --explain-json <args>`；`infra-cli plan --assert-invariants`
+**验证**：`infra-cli layout eval --explain-json <args>`；`infra-cli plan --operbox <path> --profile-out /tmp/smoke-profile.json --assert-invariants`
 
 ## `CONTROL.CROSS_FACILITY`：中枢与跨设施状态
 
@@ -175,17 +175,17 @@
 
 **判别**：当症状包含中枢、producer、consumer、global manifest 或跨房间注入时选择。
 
-**入口**：`crates/infra-core/src/control/ledger.rs::ControlEffectLedger`；`crates/infra-core/src/cross_facility/interpreter.rs::orchestrate_global_atoms`；`crates/infra-core/src/layout/resolve.rs::resolve_base`
+**入口**：`crates/infra-core/src/control/ledger.rs::ControlEffectLedger`；`crates/infra-core/src/cross_facility/interpreter.rs::orchestrate_global_atoms`；`crates/infra-core/src/layout/resolve.rs::resolve_layout_snapshot`
 
-**完整调用链**：[docs/调用链/跨设施状态刷新.md](../调用链/跨设施状态刷新.md)
+**完整调用链**：[docs/架构与核心调用链.md](../架构与核心调用链.md)
 
-**模块 owner**：[docs/模块/中枢与跨设施状态.md](../模块/中枢与跨设施状态.md)；[docs/机制/CONTROL_CENTER_ASSIGNMENT.md](../机制/CONTROL_CENTER_ASSIGNMENT.md)；[docs/INTERNAL/CROSS_FACILITY.md](../INTERNAL/CROSS_FACILITY.md)
+**相关文档**：[docs/机制防错与知识库引用.md](../机制防错与知识库引用.md)；[docs/产品裁决总纲.md](../产品裁决总纲.md)
 
-**机制引用**：[docs/机制/知识库引用.md#2-可引用范围](../机制/知识库引用.md#2-可引用范围)
+**机制引用**：[docs/机制防错与知识库引用.md#3-高频机制防错清单](../机制防错与知识库引用.md#3-高频机制防错清单)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/1-基础设定/设施与进驻/控制中枢机制.md`；`docs/3-组合库/组合注册表.md`；`docs/3-组合库/跨设施体系/自动化组.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/1-基础设定/设施与进驻/控制中枢机制.md`；`docs/3-组合库/组合注册表.md`；`docs/3-组合库/跨设施体系/自动化组.md`
 
-**验证**：`infra-cli layout eval --explain-json <args>`；`infra-cli plan --assert-invariants`
+**验证**：`infra-cli layout eval --explain-json <args>`；`infra-cli plan --operbox <path> --profile-out /tmp/smoke-profile.json --assert-invariants`
 
 ## `INPUT.SKILL_MAPPING`：输入、精英化与技能映射
 
@@ -195,37 +195,37 @@
 
 **判别**：当问题涉及 tier、instances、buff_id 或候选池缺失时优先选择。
 
-**入口**：`crates/infra-core/src/tier.rs::PromotionTier`；`crates/infra-core/src/instances.rs::resolve_buff_ids`；`crates/infra-core/src/skill_table.rs::SkillTable::load`
+**入口**：`crates/infra-core/src/tier.rs::PromotionTier`；`crates/infra-core/src/instances.rs::resolve_buff_ids`；`crates/infra-core/src/skill_table.rs::SkillTable`
 
-**完整调用链**：[docs/调用链/技能到房间结算.md](../调用链/技能到房间结算.md)
+**完整调用链**：[docs/机制防错与知识库引用.md](../机制防错与知识库引用.md)
 
-**模块 owner**：[docs/模块/输入与技能映射.md](../模块/输入与技能映射.md)；[docs/机制/MODELLED_OPERATORS.md](../机制/MODELLED_OPERATORS.md)；[docs/机制/EFFECT_ATOM_DESIGN.md](../机制/EFFECT_ATOM_DESIGN.md)
+**相关文档**：[docs/练卡与体系清单.md](../练卡与体系清单.md)
 
-**机制引用**：[docs/机制/知识库引用.md#2-可引用范围](../机制/知识库引用.md#2-可引用范围)
+**机制引用**：[docs/机制防错与知识库引用.md#2-核心运行时映射与结算模型](../机制防错与知识库引用.md#2-核心运行时映射与结算模型)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/2-干员技能/README.md`；`docs/2-干员技能/名册.md`；`docs/1-基础设定/设施与进驻/基建总览.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/2-干员技能/README.md`；`docs/2-干员技能/名册.md`；`docs/1-基础设定/设施与进驻/基建总览.md`
 
 **验证**：`infra-cli layout eval --explain-json <args>`；`python3 scripts/audit_mechanics_registry.py`
 
-## `SEARCH.BAKE`：候选搜索与 Bake
+## `SEARCH.CANDIDATES`：候选池、搜索与缓存边界
 
 **优先级**：`85`
 
-**症状**：候选没被考虑、Bake 命中结果旧、top_k 被误认为全局最优
+**症状**：候选没被考虑、memo 缓存未命中、top_k 被误认为全局最优
 
-**判别**：候选未入池、排序/剪枝或 Bake catalog 异常时选择；若已选组合结算错误转到对应 SOLVER。
+**判别**：候选未入池、排序/剪枝或 memo/cache 异常时选择；若已选组合结算错误转到对应 SOLVER。
 
-**入口**：`crates/infra-core/src/pool/base.rs::filter_pool`；`crates/infra-core/src/search/trade.rs::search_trade_triples`
+**入口**：`crates/infra-core/src/pool/base.rs::filter_pool`；`crates/infra-core/src/search/trade.rs::search_trade_triples`；`crates/infra-core/src/search/memo.rs`
 
-**完整调用链**：[docs/调用链/候选搜索与Bake.md](../调用链/候选搜索与Bake.md)
+**完整调用链**：[docs/架构与核心调用链.md](../架构与核心调用链.md)
 
-**模块 owner**：[docs/模块/候选搜索与Bake.md](../模块/候选搜索与Bake.md)；[docs/机制/SCORING_MODEL.md](../机制/SCORING_MODEL.md)；[docs/质量与维护/PERFORMANCE_ENGINEERING.md](../质量与维护/PERFORMANCE_ENGINEERING.md)
+**相关文档**：[docs/质量与验证规范.md](../质量与验证规范.md)；[docs/机制防错与知识库引用.md](../机制防错与知识库引用.md)
 
-**机制引用**：[docs/机制/知识库引用.md#2-可引用范围](../机制/知识库引用.md#2-可引用范围)
+**机制引用**：[docs/机制防错与知识库引用.md#2-核心运行时映射与结算模型](../机制防错与知识库引用.md#2-核心运行时映射与结算模型)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/1-基础设定/设施与进驻/基建总览.md`；`docs/3-组合库/组合注册表.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/1-基础设定/设施与进驻/基建总览.md`；`docs/3-组合库/组合注册表.md`
 
-**验证**：`infra-cli plan --assert-invariants`
+**验证**：`infra-cli plan --operbox <path> --profile-out /tmp/smoke-profile.json --assert-invariants`
 
 ## `MOOD.SUPPORT`：心情与辅助设施
 
@@ -237,15 +237,15 @@
 
 **入口**：`crates/infra-core/src/mood/eta.rs::shift_eta_with_instances`；`crates/infra-core/src/support_facility.rs::evaluate_support_room`；`crates/infra-core/src/layout/resolve.rs::resolve_base`
 
-**完整调用链**：[docs/调用链/跨设施状态刷新.md](../调用链/跨设施状态刷新.md)
+**完整调用链**：[docs/排班与轮换实现.md](../排班与轮换实现.md)
 
-**模块 owner**：[docs/模块/心情与辅助设施.md](../模块/心情与辅助设施.md)；[docs/模块/排班与轮换.md](../模块/排班与轮换.md)；[docs/机制/DRONES.md](../机制/DRONES.md)
+**相关文档**：[docs/产品裁决总纲.md](../产品裁决总纲.md)；[docs/机制防错与知识库引用.md](../机制防错与知识库引用.md)
 
-**机制引用**：[docs/机制/知识库引用.md#2-可引用范围](../机制/知识库引用.md#2-可引用范围)
+**机制引用**：[docs/机制防错与知识库引用.md#3-高频机制防错清单](../机制防错与知识库引用.md#3-高频机制防错清单)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/1-基础设定/设施与进驻/心情与宿舍.md`；`docs/1-基础设定/设施与进驻/办公室机制.md`；`docs/1-基础设定/设施与进驻/会客室机制.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/1-基础设定/设施与进驻/心情与宿舍.md`；`docs/1-基础设定/设施与进驻/办公室机制.md`；`docs/1-基础设定/设施与进驻/会客室机制.md`
 
-**验证**：`infra-cli layout eval --explain-json <args>`；`infra-cli plan --assert-invariants <args>`
+**验证**：`infra-cli layout eval --explain-json <args>`；`infra-cli plan --operbox <path> --profile-out /tmp/smoke-profile.json --assert-invariants`
 
 ## `VERIFY.REGRESSION`：回归验证与失败证据
 
@@ -255,17 +255,17 @@
 
 **判别**：需要运行既有 regression case 或解释固定 assignment 时选择。
 
-**入口**：`crates/infra-cli/src/commands/verify.rs::verify_cmd`；`crates/infra-cli/src/commands/debug.rs::rerun_cmd`
+**入口**：`crates/infra-cli/src/commands/verify.rs::verify_cmd`；`crates/infra-cli/src/commands/debug.rs::debug_cmd`
 
-**完整调用链**：[docs/调用链/debug与验证.md](../调用链/debug与验证.md)
+**完整调用链**：[docs/质量与验证规范.md](../质量与验证规范.md)
 
-**模块 owner**：[docs/接口/错误与诊断.md](../接口/错误与诊断.md)；[docs/质量与维护/求解错误分析报告.md](../质量与维护/求解错误分析报告.md)；[docs/模块/候选搜索与Bake.md](../模块/候选搜索与Bake.md)
+**相关文档**：[docs/接口与导出契约.md](../接口与导出契约.md)
 
-**机制引用**：[docs/机制/知识库引用.md#5-不可混淆的四种内容](../机制/知识库引用.md#5-不可混淆的四种内容)
+**机制引用**：[docs/机制防错与知识库引用.md#1-唯一外部知识库契约](../机制防错与知识库引用.md#1-唯一外部知识库契约)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/1-基础设定/README.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/1-基础设定/README.md`
 
-**验证**：`infra-cli verify --all`；`infra-cli debug rerun --bundle <debug-bundle.json>`
+**验证**：`infra-cli verify --all`；`infra-cli debug rerun --bundle <debug-bundle.json> --output-dir /tmp/rerun`
 
 ## `ADVICE.TRAINING`：排班附带的练卡建议
 
@@ -275,17 +275,17 @@
 
 **判别**：只有 training_advice 输出或组合说明与当前 rotation 不一致时选择。
 
-**入口**：`crates/infra-cli/src/commands/serve.rs::build_plan_compute_training_advice`；`crates/infra-cli/src/commands/plan_compute.rs::compute_plan_for_plan_compute`
+**入口**：`crates/infra-cli/src/commands/serve/handlers.rs::build_plan_compute_training_advice`；`crates/infra-cli/src/commands/plan_compute.rs::compute_plan_for_plan_compute`
 
-**完整调用链**：[docs/调用链/plan请求.md](../调用链/plan请求.md)
+**完整调用链**：[docs/练卡与体系清单.md](../练卡与体系清单.md)
 
-**模块 owner**：[docs/产品与训练/README.md](../产品与训练/README.md)；[docs/产品与训练/玩家输出口径.md](../产品与训练/玩家输出口径.md)；[docs/接口/输入输出与兼容.md](../接口/输入输出与兼容.md)
+**相关文档**：[docs/接口与导出契约.md](../接口与导出契约.md)
 
-**机制引用**：[docs/机制/知识库引用.md#2-可引用范围](../机制/知识库引用.md#2-可引用范围)
+**机制引用**：[docs/机制防错与知识库引用.md#2-核心运行时映射与结算模型](../机制防错与知识库引用.md#2-核心运行时映射与结算模型)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/2-干员技能/README.md`；`docs/3-组合库/组合总览.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/2-干员技能/README.md`；`docs/3-组合库/组合总览.md`
 
-**验证**：`infra-cli plan --operbox <path> --maa-out out/<task>-maa.json`；`infra-cli serve`
+**验证**：`infra-cli advice --operbox <path> --player --pretty`；`infra-cli serve`
 
 ## `WORKFLOW.FAILURE_EVIDENCE`：失败台账与反馈复现
 
@@ -295,17 +295,17 @@
 
 **判别**：需要记录失败证据、按 solver 指纹检索或复现线上 bundle 时选择。
 
-**入口**：`crates/infra-cli/src/commands/debug.rs::rerun_cmd`；`crates/infra-core/src/schedule/team_rotation.rs::assert_final_rotation_invariants`
+**入口**：`crates/infra-cli/src/commands/debug.rs::debug_cmd`；`crates/infra-core/src/schedule/team_rotation/invariants.rs::assert_final_rotation_invariants`
 
-**完整调用链**：[docs/调用链/debug与验证.md](../调用链/debug与验证.md)
+**完整调用链**：[docs/质量与验证规范.md](../质量与验证规范.md)
 
-**模块 owner**：[docs/接口/错误与诊断.md](../接口/错误与诊断.md)；[docs/质量与维护/求解错误分析报告.md](../质量与维护/求解错误分析报告.md)；[docs/文档生命周期.md](../文档生命周期.md)
+**相关文档**：[docs/接口与导出契约.md](../接口与导出契约.md)；[docs/文档生命周期.md](../文档生命周期.md)
 
-**机制引用**：[docs/机制/知识库引用.md#5-不可混淆的四种内容](../机制/知识库引用.md#5-不可混淆的四种内容)
+**机制引用**：[docs/机制防错与知识库引用.md#1-唯一外部知识库契约](../机制防错与知识库引用.md#1-唯一外部知识库契约)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/1-基础设定/README.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/1-基础设定/README.md`
 
-**验证**：`infra-cli debug rerun --bundle <debug-bundle.json>`；`python3 scripts/codex/check_repository_facts.py`
+**验证**：`infra-cli debug rerun --bundle <debug-bundle.json> --output-dir /tmp/rerun`；`python3 scripts/codex/check_repository_facts.py`
 
 ## `SCHEDULE.AUTO_ROTATION`：自动轮换逐站主备计算
 
@@ -317,12 +317,12 @@
 
 **入口**：`crates/infra-core/src/schedule/auto_rotation.rs::schedule_auto_rotation`；`crates/infra-cli/src/commands/plan.rs::auto_rotation_cmd`
 
-**完整调用链**：[docs/调用链/自动轮换.md](../调用链/自动轮换.md)
+**完整调用链**：[docs/排班与轮换实现.md](../排班与轮换实现.md)
 
-**模块 owner**：[docs/模块/排班与轮换.md](../模块/排班与轮换.md)；[docs/模块/候选搜索与Bake.md](../模块/候选搜索与Bake.md)；[docs/接口/CLI与Worker.md](../接口/CLI与Worker.md)
+**相关文档**：[docs/产品裁决总纲.md](../产品裁决总纲.md)；[docs/接口与导出契约.md](../接口与导出契约.md)
 
-**机制引用**：[docs/机制/知识库引用.md#2-可引用范围](../机制/知识库引用.md#2-可引用范围)
+**机制引用**：[docs/机制防错与知识库引用.md#3-高频机制防错清单](../机制防错与知识库引用.md#3-高频机制防错清单)
 
-**知识库原文（vault @ 977b6ab0cc0430053194f269d7b3ee0242e7be48）**：`docs/1-基础设定/设施与进驻/心情与宿舍.md`
+**知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/1-基础设定/设施与进驻/心情与宿舍.md`
 
-**验证**：`infra-cli plan --operbox <path> --rotation auto@24/12 --rotation-out out/auto_rotation.json --assert-invariants`
+**验证**：`infra-cli plan --operbox <path> --rotation auto@24/12 --rotation-out /tmp/auto_rotation.json --assert-invariants`

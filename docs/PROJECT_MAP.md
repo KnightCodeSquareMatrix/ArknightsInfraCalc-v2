@@ -1,232 +1,122 @@
-# 项目地图（Agent / 开发者入门）
+# PROJECT_MAP
 
 > 文档角色：current-reference
 > 生命周期状态：current
-> 当前真源：docs/文档生命周期.md；docs/架构/ORCHESTRATION_LAYER.md；docs/架构/BASE_ASSIGNMENT.md；docs/接入与前端/INFRA_CLI.md；docs/排班/排班模式.md
-> 摘要：提供当前代码、数据和命令 owner 地图
+> 当前真源：docs/架构与核心调用链.md；docs/接口与导出契约.md
+> 摘要：Workspace 代码、CLI 命令、运行时数据、脚本与常见症状首个 Owner 的精确索引
 
-> 本文是当前代码、数据和命令地图，不是每个 Agent 任务的无条件首读。先由 [AGENTS.md](../AGENTS.md) 选择 Skill；只有 owner、入口或调用链不明时才定向读取本文。领域语义见对应 canonical Markdown，文档位置未知时查 [INDEX.md](INDEX.md)。
+## Workspace 概览
 
-## 使用方式
-
-- 查业务规则：从 [INDEX.md](INDEX.md) 进入唯一 canonical，不从本文推导公式或 admission。
-- 查代码 owner、命令入口或调用链：按本文对应表格定位，不要求通读。
-- 查实现状态：以当前代码和生成 help 为准；本文只维护稳定 owner，不复制完整 wire schema、fixture 真值表或 top hit。
-- 查历史方案：进入[历史归档](ARCHIVE/README.md)；开放工作只看[开放工作总板](TODO/README.md)。
-- 查本轮质量反馈与bug修复进度：[近期质量反馈修复记录](TODO/详情/性能质量/近期质量反馈修复记录-20261107.md)；本文不维护逐项状态和验证历史。
-- 按症状定位完整影响链：先查 [生成 Agent 路由](生成索引/Agent路由.md)，再进入 `docs/调用链/` 和对应 `docs/模块/`；本文只保留稳定 owner，不复制调用链正文。
-
-## Workspace Owner
-
-| 路径 | 单一职责 | 深读入口 |
+| 路径 | 职责 | 说明 |
 |---|---|---|
-| `crates/infra-core/` | 机制解释、候选、搜索、编排、排班与导出数据结构 | 本文 core/layout 表和各领域 canonical |
-| `crates/infra-cli/` | argv/wire adapter、文件加载、调用编排和忠实输出；不写机制或重新选型 | [INFRA_CLI.md](接入与前端/INFRA_CLI.md) |
-| `data/` | 运行时表、规则载体、fixture 和参考快照；不裁决业务语义 | 本文 data 表 |
-| `scripts/` | 数据构建、导入、审计、发布和证据工具 | 本文工具表；证据协议见 [scripts/codex/README.md](../scripts/codex/README.md) |
-| `release/` | 发布包配置、生成器和发布夹具 | [release/README.md](../release/README.md) |
-| `docs/` | canonical、current reference、ADR、active change 与 archive | [文档生命周期](文档生命周期.md) |
-
-## 关键生产链
-
-```text
-layout / operbox / runtime data
-  -> schedule_timed_rotation_request (timed path)
-       -> assign_shift* (reference and shift construction)
-  -> assign_shift* (single-shift path)
-       -> build_plan
-       -> run_shift_pipeline
-            -> execute_plan
-            -> build facility pools
-            -> control / producer / power / trade / manufacture fill and search
-            -> resolve snapshots and final BaseAssignment
-  -> TeamRotationReport / profile / MAA / CLI or Worker output
-```
-
-- Layout 的概念主路径是 `build_plan -> execute_plan -> fill -> resolve`；`layout/assign/pipeline.rs` 是阶段顺序与 resolve 时机的实现 owner。
-- L1 interpreter 只认 `buff_id`；L2 处理领域机制；L3 shortcut 只结算实际组合，不负责体系选型或进编。
-- `schedule_timed_rotation_request` 接受六个具名 profile，并支持普通二/三班 topology 按序指定时长；菲亚 `8/8/4/4`、深海 `7/5/7/5` 仍为具名四班路径。独立龙巫二班已从产品支持中删除，旧 CLI/Worker 请求明确失败；`schedule_team_rotation` 是默认 ABC 薄包装。模式边界见 [排班与轮换](模块/排班与轮换.md)，当前实现见 [定时轮换](调用链/定时轮换.md)。
-- CLI 和 export 只消费 core 结果；`plan`、`plan.compute` 与 legacy Worker `plan` 共享 `commands/plan_compute.rs` 的一次 rotation 结果。
+| `crates/infra-core/` | 机制解释、搜索、编排、排班、导出、练卡建议 | 31 个 `pub mod`；M2 已移除 `candidate.rs`、`bake*`、`layout/system.rs` |
+| `crates/infra-cli/` | CLI 分发、Worker `serve`、格式化输出、验证回归 | 11 个顶层命令，`crates/infra-cli/src/` 下 25 个 `.rs` 源码文件（含 `crates/infra-cli/build.rs` 共 26 个 `.rs`） |
+| `data/` | 技能、干员实例、声明式编排规则、shortcut、夹具 | 不裁决业务语义；`orchestration_rules.json`（18 条）是唯一体系编排真源 |
+| `contracts/` | `plan.compute` v1–v7 JSON Schema 与说明、`training_advice.narrative` v1 | 协议字段以机器 schema 为准 |
+| `scripts/` | 批量不变量验证、发布部署、反馈同步、`scripts/codex/` 门禁 | 禁止源码测试文件 |
+| `docs/` | 10 篇精简核心文档 + `agent-index/` + `生成索引/` + `ARCHIVE/` | 历史全量快照冻结在 `docs/ARCHIVE/legacy-v2-docs/` |
 
 ## `infra-core` 模块索引
 
-本表以 `crates/infra-core/src/lib.rs` 的 `pub mod` 集合为边界。职责是 owner 定位，不替代模块 rustdoc 或领域 canonical。
+以下表格覆盖 `crates/infra-core/src/lib.rs` 全部 31 个 `pub mod`（由 `check_repository_facts.py` 强制核对）：
 
-| 模块 | 职责 |
-|---|---|
-| `box_profile` | 账号练度画像、差距和建议动作投影 |
-| `cross_facility` | 收集并执行 `scope=Global` atom，形成跨设施资源快照 |
-| `eff_ramp` | 时间爬升效率计算 |
-| `efficiency` | 生产域唯一 `Efficiency` 千分整数类型 |
-| `error` | crate 统一 `Error` / `Result` |
-| `global_resource` | 具名全局资源、转化和中枢注入 manifest |
-| `instances` | `operator_instances.json` 加载、tier/stepwise buff 归属解析 |
-| `mood` | 心情净消耗、恢复和工作时长 ETA 内核 |
-| `operbox` | 玩家练度盒 JSON/xlsx 输入与默认 fixture 路径 |
-| `pool` | 各设施候选池和 standalone/full-pool 边界 |
-| `profile` | 供性能画像使用的轻量热路径计数器 |
-| `response_dependency` | 动态 producer 规则与响应依赖 |
-| `recycle` | 回收站设施容量、技能效率与房间结算参数；选人由 schedule 普通房间 admission 负责 |
-| `roster` | 维护用设施 roster CSV 输入 |
-| `schedule` | timed profiles、ABC、shift bind、班次结算和报告 |
-| `scoring` | 具名非生产 policy 与分量，不冒充生产效率 |
-| `search` | 贸易、制造、中枢、发电和 role/joint 候选搜索 |
-| `skill_table` | `skill_table.json` 加载、数据路径与嵌入 fallback |
-| `support_facility` | 办公室/会客室静态求值的共享类型与 registry |
-| `tier` | `PromotionTier` 技能解锁档 |
-| `training_advice` | 练卡：玩家 knowledge/player 层生成基础名单、组合完成度与 ≤10 建议；v2 机器诊断继续兼容 |
-| `types` | EffectAtom 的 phase、selector、condition、action 等共享类型 |
-| `notes` | 结构化 Note 类型和可选诊断附注；不参与机制求解 |
-| `control` | 中枢求值、效果账本与全局注入写回 |
-| `export` | MAA 排班 JSON 投影；不重新计算机制 |
-| `layout` | 蓝图、编制、Plan、填房、resolve 和 workforce |
-| `manufacture` | 制造 L1、单房求解和配方结果 |
-| `meeting` | 会客室显式编制静态求值 |
-| `office` | 办公室显式编制静态求值 |
-| `power` | 发电站求值和布局写回 |
-| `trade` | 贸易 L1/L2/L3、单房求解和单位产出 |
+| 模块 | 源码入口 | 核心职责与 M2 子模块结构 |
+|---|---|---|
+| `box_profile` | `crates/infra-core/src/box_profile/mod.rs` | 账号练度画像与基准盒对比（`probe.rs` / `build.rs`） |
+| `control` | `crates/infra-core/src/control/mod.rs` | 控制中枢机制解释与 `ControlEffectLedger` 效果账本 |
+| `cross_facility` | `crates/infra-core/src/cross_facility/mod.rs` | 跨设施全局资源汇总、producer/consumer 与条件求值 |
+| `eff_ramp` | `crates/infra-core/src/eff_ramp.rs` | 随时间暖机效率曲线积分与均值结算 |
+| `efficiency` | `crates/infra-core/src/efficiency.rs` | `Efficiency` 千分整数与时间加权平均 |
+| `error` | `crates/infra-core/src/error.rs` | 统一 `Error` / `Result` 定义 |
+| `export` | `crates/infra-core/src/export/mod.rs` | MAA 排班 JSON（`maa.rs`）只读投影导出 |
+| `global_resource` | `crates/infra-core/src/global_resource/mod.rs` | 全局资源注册表 `REGISTRY`、转化边与注入族常量 |
+| `instances` | `crates/infra-core/src/instances.rs` | `OperatorInstances` 加载、干员技能绑定与回收站真实精英检查 |
+| `layout` | `crates/infra-core/src/layout/mod.rs` | 布局上下文、`resolve_layout_snapshot`/`resolve_base`、`orchestrate/`（含 `rules.rs` + 7 子模块）、`assign/pipeline.rs`（+ 6 子模块） |
+| `manufacture` | `crates/infra-core/src/manufacture/mod.rs` | 制造站 L1/L2 结算、基础仓容/暖机与轻量无分配求解 |
+| `meeting` | `crates/infra-core/src/meeting/mod.rs` | 会客室线索速度静态求值与选位 |
+| `mood` | `crates/infra-core/src/mood/mod.rs` | 心情模型、宿舍恢复率、ETA 试算与净耗计算 |
+| `notes` | `crates/infra-core/src/notes.rs` | 解释说明与提示文本载体 |
+| `office` | `crates/infra-core/src/office/mod.rs` | 办公室（人力）静态求值与候选排序 |
+| `operbox` | `crates/infra-core/src/operbox/mod.rs` | `OperBox` JSON/CSV/一图流 xlsx 解析与练度合法性校验 |
+| `pool` | `crates/infra-core/src/pool/mod.rs` | 各设施合法候选池构建与过滤（`trade`/`manufacture`/`power`/`control`/`standalone`） |
+| `power` | `crates/infra-core/src/power/mod.rs` | 发电站 L1/L2 效率、暖机与无人机充能结算 |
+| `profile` | `crates/infra-core/src/profile.rs` | 门面（19 行）+ `profile/` 3 子模块（`counters`, `json`, `trace`）：热点计数器与性能埋点 |
+| `recycle` | `crates/infra-core/src/recycle.rs` | 回收站静态技能效率计算与双人选型支持 |
+| `response_dependency` | `crates/infra-core/src/response_dependency.rs` | 门面（13 行）+ `response_dependency/` 2 子模块（`runtime`, `types`）：加载与解析 `producer_rules.json` |
+| `roster` | `crates/infra-core/src/roster.rs` | 干员花名册与基础练度结构 |
+| `schedule` | `crates/infra-core/src/schedule/mod.rs` | `team_rotation.rs`（+ 19 子模块）、`auto_rotation.rs`（+ 1 子模块 `invariants`）、`rotation_types.rs`、`fiammetta_events.rs`、`cycle_mood.rs` |
+| `scoring` | `crates/infra-core/src/scoring/mod.rs` | 跨域具名目标策略 `ScoringPolicyId` 与评价指标 |
+| `search` | `crates/infra-core/src/search/mod.rs` | 各域组合搜索、`search/control.rs`（+ 3 子模块）、`search/memo.rs` 与 `trade_allocation.rs` |
+| `skill_table` | `crates/infra-core/src/skill_table.rs` | `SkillTable` 与 `EffectAtom` 注册表加载及数据路径解析 |
+| `support_facility` | `crates/infra-core/src/support_facility.rs` | 辅助设施（办公室/会客室）公共评价接口 |
+| `tier` | `crates/infra-core/src/tier.rs` | `PromotionTier`（`tier_0`/`tier_up` 两档模型）与 `OperatorTier` |
+| `training_advice` | `crates/infra-core/src/training_advice/mod.rs` | 玩家级练卡建议（`player`/`knowledge`/`rag`）与旧 v2 规则引擎（`rules`/`evaluate`） |
+| `trade` | `crates/infra-core/src/trade/mod.rs` | 贸易站 L1/L2 结算、`trade/shortcut.rs`（+ 3 子模块）与单位产出倍率 |
+| `types` | `crates/infra-core/src/types.rs` | 设施枚举、配方/订单枚举及核心公共类型 |
 
-### `layout/` Owner
+### M2 拆分的 11 门面 + 54 子模块分布
 
-| 路径 | 职责 |
-|---|---|
-| `layout/assign.rs` | `assign_base_greedy` / `assign_shift*` facade；构造 skip set、调用 `build_plan` 并进入 pipeline |
-| `layout/assign/pipeline.rs` | 单班阶段顺序、`execute_plan`、建池、动态 producer 比较、逐设施 fill 和 resolve 时机 |
-| `layout/assign/run.rs` | `AssignmentRun` 可变状态、resolve snapshot 与阶段计时 |
-| `layout/assign/commit.rs` | assignment 提交和 `used` 同步 |
-| `layout/assign/{control_fill,producer_fill,power_fill,trade_fill,manufacture_fill,team_fill}.rs` | 各设施或队伍的实际填房 owner |
-| `layout/orchestrate/rules.rs` | 声明式 Rule gate/role/relation 编译器 |
-| `layout/orchestrate/select.rs` | 声明式高优先 Rule、峰值组合与 late 挂件 Rule 汇合并生成 Plan |
-| `layout/orchestrate/plan.rs` | 已解析 `AssignmentPlan`、anchor、bind、dependency 和 reserve |
-| `layout/orchestrate/execute.rs` | 执行已解析 placement；不按 system/rule id 重判 |
-| `layout/resolve.rs` | 蓝图 + assignment -> workforce、全局资源、注入和 resolved rooms |
-
-### `trade/` Owner
-
-| 路径 | 层级 / 职责 |
-|---|---|
-| `trade/input.rs` | `TradeOperator` / `TradeRoomInput` 输入类型 |
-| `trade/interpreter.rs` | L1：按 Phase 解释通用 EffectAtom |
-| `trade/gold_flow.rs` | L2：虚拟赤金线链 |
-| `trade/order_mechanic.rs` | L2：订单分布和机制等效效率 |
-| `trade/shortcut.rs` | L3：按实际组合命中表化规则 |
-| `trade/segment.rs` | producer/consumer 链段与 core role fallback 数据 |
-| `trade/efficiency.rs` | 贸易直接效率分量组装 |
-| `trade/solver.rs` | 串联 L1/L2/L3，输出 `TradeResult` |
-| `trade/unit_output.rs` | 社区单位产出、无人机和日产量换算 |
+- `schedule/team_rotation.rs` + `team_rotation/`（19）：`abc`, `abc_candidates`, `abc_shifts`, `abc_teams`, `abyssal`, `abyssal_profile`, `control_teams`, `fiammetta_24`, `fiammetta_core`, `finalize`, `halves`, `invariants`, `invariants_profile`, `invariants_rules`, `invariants_trade_pair`, `originium_pair`, `profiles`, `support_fill`, `support_mood`
+- `layout/assign/pipeline.rs` + `pipeline/`（6）：`cache`, `meeting_fill`, `monster_deferred`, `peak_control`, `peak_prefix`, `shadow_branch`
+- `layout/orchestrate/rules.rs` + `rules/`（7）：`catalog`, `compile`, `domain_fill`, `explain`, `gates`, `placement`, `schema`
+- `response_dependency.rs` + `response_dependency/`（2）：`runtime`, `types`
+- `search/control.rs` + `control/`（3）：`classify`, `policy`, `sequential`
+- `profile.rs` + `profile/`（3）：`counters`, `json`, `trace`
+- `trade/shortcut.rs` + `shortcut/`（3）：`cache`, `exclusivity`, `matchers`
+- `schedule/auto_rotation.rs` + `auto_rotation/`（1）：`invariants`
+- `infra-cli/src/output.rs` + `output/`（3）：`bench`, `rotation`, `search`
+- `infra-cli/src/commands/debug.rs` + `debug/`（4）：`bundle`, `fingerprint`, `projection`, `types`
+- `infra-cli/src/commands/serve.rs` + `serve/`（3）：`handlers`, `protocol`, `schema`
 
 ## `infra-cli` 命令
 
-该首表由 `scripts/codex/check_repository_facts.py` 与顶层 dispatch、`layout` 子命令集合对账。详细参数和输出契约见 [INFRA_CLI.md](接入与前端/INFRA_CLI.md) 与前端文档。
+以下表格覆盖 `crates/infra-cli/src/main.rs` 全部 11 个顶层命令、`layout.rs` 4 个子命令与 `profile.rs` 2 个子命令（由 `check_cli_help_map` 与 `check_project_map_owner_contract` 强制核对）：
 
-| 命令 | 用途 |
-|---|---|
-| `plan` | 用户完整模拟入口：账号画像 + timed rotation + 可选 MAA/JSON；不含练卡建议 |
-| `advice --operbox <path>` | legacy v2 机器诊断练卡、确定性答卷或 explain/RAG 输入；玩家练卡建议必须从 `serve plan.compute.training_advice` 消费 |
-| `verify --case <id>` / `verify --all` | 执行贸易回归和单位产出锚点 |
-| `pool [--trade] [--manufacture]` | 打印设施候选池统计与跳过原因 |
-| `search trade [--top N]` | 贸易候选搜索 |
-| `trade yield <fixture>` | 单站单位产出探测 |
-| `bench --operbox <path>` | 固定布局的贸易/制造搜索基准 |
-| `debug rerun --bundle <path>` | 重放反馈 debug bundle，并可按房间、干员或班次缩小输出 |
-| `serve` | 启动前端 JSON line 常驻 worker；机器主入口为内联 `plan.compute` |
-| `layout test` | 自定义蓝图的单班搜索或指定 assignment 探测 |
-| `layout team-rotation` | timed rotation 与 MAA 导出，不附带账号画像 |
-| `layout analyze` | 练度 box profile 分析 |
-| `layout eval` | 静态评估指定编制 |
-| `profile layout-full` / `profile analyze-compare` | 性能画像与对比报告 |
+| 命令 | 源码入口 | 职责说明 |
+|---|---|---|
+| `plan` | `crates/infra-cli/src/commands/plan.rs` | 调度主入口：经 `plan_compute.rs` 协同计算账号画像、timed/auto 轮换、MAA 导出与不变量校验 |
+| `advice` | `crates/infra-cli/src/commands/advice.rs` | 练卡建议（`--player` 玩家层或 `--rules`/`--answer`/`--explain` v2 规则层） |
+| `verify` | `crates/infra-cli/src/commands/verify.rs` | 运行内置 CSV 回归锚点（`--case <id>` / `--all`） |
+| `pool` | `crates/infra-cli/src/main.rs` | 导出贸易/制造候选池明细 |
+| `search` (`search trade`) | `crates/infra-cli/src/main.rs` | 单站贸易组合 Top-K 枚举与输出 |
+| `trade` (`trade yield`) | `crates/infra-cli/src/main.rs` | 贸易站单房组合单位产出与等效效率测算 |
+| `bench` | `crates/infra-cli/src/main.rs` | 单站搜索与排班性能基准测试 |
+| `debug` (`debug rerun`) | `crates/infra-cli/src/commands/debug.rs` | 安全重放线上/反馈 `debug-bundle.json`（只读 `bundle`/`fingerprint`/`projection`） |
+| `serve` | `crates/infra-cli/src/commands/serve.rs` | stdin/stdout NDJSON 常驻 Worker（`ping`, `plan`, `plan.compute` v1–v7） |
+| `layout test` | `crates/infra-cli/src/commands/layout.rs` | 单班布局分配、候选 Top-K 与 `--explain-systems` |
+| `layout analyze` | `crates/infra-cli/src/commands/layout.rs` | 单布局账号画像对比 |
+| `layout eval` | `crates/infra-cli/src/commands/layout.rs` | 对给定 `--assignment` 执行 `resolve_base` 并输出文本或 `--explain-json` |
+| `layout team-rotation` | `crates/infra-cli/src/commands/layout.rs` | 仅定时轮换与 MAA 导出（不含账号画像） |
+| `profile layout-full` | `crates/infra-cli/src/commands/profile.rs` | 243 全程热点阶段耗时与计数器分析 |
+| `profile analyze-compare` | `crates/infra-cli/src/commands/profile.rs` | 画像分析与基准对比耗时分析 |
 
-### `infra-cli` 源码 Owner
+### 关键 `infra-cli` 编排文件
+
+- `crates/infra-cli/src/commands/plan_compute.rs`：`plan` 与 `serve` 共用的单次 `compute_plan` 编排入口。
+- `crates/infra-cli/src/commands/prefix_shadow.rs`：prefix shadow 调试与输出。
+- `crates/infra-cli/src/output.rs` + `output/{bench,rotation,search}.rs`：统一文本、CSV、JSON 输出格式化。
+- `crates/infra-cli/src/verify/{mod,cases,fixtures}.rs`：机制回归夹具与执行。
+
+## 运行时数据与脚本
 
 | 路径 | 职责 |
 |---|---|
-| `src/main.rs` | 进程入口和顶层子命令路由；部分 legacy pool/search/trade/bench 编排仍在此 |
-| `src/commands/plan.rs` | `plan` argv/文件适配、Plan 结果写出和人类输出 |
-| `src/commands/plan_compute.rs` | `plan` / `serve` 共用的单次 rotation + profile/MAA 编排 |
-| `src/commands/serve.rs` | `plan.compute` 内联协议和 legacy 路径适配 |
-| `src/commands/layout.rs` | `layout test` / `team-rotation` / `analyze` / `eval` adapter |
-| `src/commands/advice.rs` | v2 练卡规则和 operbox adapter |
-| `src/commands/debug.rs` | debug bundle 校验、重放和诊断输出 adapter |
-| `src/commands/profile.rs` | layout 与 analysis 性能画像 |
-| `src/commands/verify.rs` | `expect_rule_id` 回归断言和 fixture 选择 |
-| `src/verify/{cases,fixtures}.rs` | CSV case 加载与硬编码最小房间 fixture |
-| `src/output.rs` | CSV/text/JSON 格式化；不求解或重排候选 |
+| `data/skill_table.json` | 声明式 `EffectAtom` 注册表（`id == buff_id`） |
+| `data/operator_instances.json` | 逻辑干员与设施 `buff_ids`、两档技能模型载体 |
+| `data/orchestration_rules.json` | 18 条声明式跨设施/单站体系编排规则（唯一编排真源） |
+| `data/producer_rules.json` | 5 条动态 producer 依赖规则 |
+| `data/trade_shortcuts.json` / `data/trade_segments.json` | L3 贸易 shortcut 与订单分段锚点 |
+| `data/training_advice_knowledge.json` / `data/training_recommendations.json` | 玩家级练卡知识库与 v2 规则库 |
+| `data/REGRESSION_CASES.csv` / `data/UNIT_OUTPUT_ANCHORS.csv` | 机制回归与单位产出锚点 |
+| `scripts/assert_rotation_invariants.py` | 批量 Box 终态不变量验证与 `--compare-to` 严格等价差分 |
+| `scripts/codex/*.py` | 文档生命周期、索引生成、仓库事实、知识检索与无源码测试门禁 |
 
-仓库标准 243 fixture 位于 `data/fixtures/243/{layout.json,operbox_full_e2.json,schedule_export.json}`。用户说“跑一遍模拟”时默认使用 `plan`；只需排班时使用 `layout team-rotation`，具体命令见 [Debug 指南](质量与维护/MAINTENANCE_MODE.md#22-复现入口)。
+## 常见症状首个代码 Owner
 
-前端与发布路径：[FRONTEND_CLI.md](接入与前端/FRONTEND_CLI.md)、[FRONTEND_SERVE_GUIDE.md](接入与前端/FRONTEND_SERVE_GUIDE.md)、[release/README.md](../release/README.md)。Next BFF 使用 `serve` / `plan.compute`；一次性调用使用 `plan` / `--maa-out`。
-
-## `data/` Owner
-
-下列文件只承载运行时实现、fixture 或核对材料。业务变更必须先统一对应 canonical。
-
-| 路径 | 运行时角色 |
-|---|---|
-| `skill_table.json` | `buff_id -> SkillDef / EffectAtom[]`；空 atoms 表示委托领域引擎 |
-| `operator_instances.json` | 干员、练度档、设施和 buff 的归属映射 |
-| `orchestration_rules.json` | 当前声明式 Rule/alternative/role/relation catalog |
-| `producer_rules.json` | 动态 producer 响应依赖声明 |
-| `trade_segments.json` / `trade_shortcuts.json` | L2/L3 链段、core role 和实际组合结算表 |
-| `standalone_roster.json` | 具名 standalone 搜索边界；不替代普通制造 full pool |
-| `mood_model.json` | 心情消耗与恢复参数 |
-| `support_skill_registry.json` | 办公室/会客室静态技能 registry |
-| `training_recommendations.json` | **旧** v2 机器诊断规则载体，不是玩家真源、不是 solver 候选池；玩家层使用独立的 `training_advice_knowledge.json` |
-| `REGRESSION_CASES.csv` / `UNIT_OUTPUT_ANCHORS.csv` | `verify` 回归和单位产出锚点 |
-| `fixtures/` / `layout/` / `schedule_243/` | 真实入口 fixture、蓝图模板和排班样例 |
-| `tags/` | Selector/规则使用的阵营与结构 tag |
-| `baked/` | 本地 Bake catalog；信任本地表，运行时不校验指纹或完整性；更新后显式重建 |
-| `feedback_regression_seeds/` | 从反馈提炼的回归种子，不拥有领域语义 |
-| `prts_*` / `MECHANICS_REGISTRY.csv` | 外部原文快照和历史归档核对材料 |
-
-## `scripts/` Owner
-
-| 类别 | 入口 |
-|---|---|
-| 技能/规则数据构建 | `build_*_skill_table.py`、`generate_support_skill_registry.py`、`merge_*.py` |
-| operbox/roster 导入 | `xlsx_to_operbox.py`、`inspect_xlsx_operators.py`、`build_roster_from_operbox.py` |
-| 数据审计 | `audit_*.py`、`check_trade_roster.py`、`verify_regression.py` |
-| fixture/参考材料 | `build_243_schedule_fixture.py`、`fetch_schedule_layout.py`、`save_prts_*` |
-| 练卡推荐 | `render_training_recommendations.py`、`migrate_training_recommendations_v2.py` |
-| Bake/性能 | `bake_and_verify.sh`、`analyze_manu_recipes.py`、`stats_facility_operators.py` |
-| Evidence/lifecycle | `scripts/codex/`；统一入口为 `run_evidence.sh` |
-| 发布与反馈 | `build_release_linux.sh`、`sync_feedback.py` |
-
-本文不维护 scripts 全量文件表；新增工具应放入最接近的类别，并由脚本自身 help、README 或调用方证明具体参数。
-
-## 验证入口
-
-| 层级 | 主要入口 |
-|---|---|
-| 生产构建 | `cargo build --release -p infra-cli`；不新增、保留或运行源码测试 |
-| 终态不变量 / 批量 Box | `plan --assert-invariants`；`scripts/assert_rotation_invariants.py --binary target/release/infra-cli --group all` |
-| CLI 回归 | `infra-cli verify` + `data/REGRESSION_CASES.csv` + `data/UNIT_OUTPUT_ANCHORS.csv` |
-| 真实 layout/plan | `data/fixtures/243/` + `plan` / `layout test` / `layout team-rotation` |
-| 文档 lifecycle/link/命令地图 | `docs_inventory.py --check`、`check_repository_facts.py` |
-| 可复现交付证据 | `scripts/codex/run_evidence.sh` -> `target/codex-runs/<task>/` |
-
-## 常见 Owner 查询
-
-本表给出从任务语义到首个实现 owner 的有界路径，不枚举全部调用方。到达具名文件后再做符号搜索；如果仍需跨目录通读，说明这里缺少 owner 路由。
-
-| 已选定的任务范围 | 先看 | 实现 owner |
+| 症状 | 首个检查位置 | 详情文档 |
 |---|---|---|
-| EffectAtom/L1 机制 | [EFFECT_ATOM_DESIGN.md](机制/EFFECT_ATOM_DESIGN.md) | `types.rs`、对应 interpreter、skill/instance 数据 |
-| 贸易 L2/L3 | [INTERNAL/TRADE_INTERPRETER.md](INTERNAL/TRADE_INTERPRETER.md)、[INTERNAL/SHORTCUT_MATCHING.md](INTERNAL/SHORTCUT_MATCHING.md) | `trade/{gold_flow,order_mechanic,shortcut,segment}.rs` |
-| 制造 full_pool / standalone 与填房 | [MANUFACTURE_STATUS.md](机制/MANUFACTURE_STATUS.md)、[PERFORMANCE_ENGINEERING.md](质量与维护/PERFORMANCE_ENGINEERING.md) | `layout/assign/manufacture_fill.rs::manu_options` 设置排班 `full_pool=true`；`search/manufacture.rs::search_manufacture_single_recipe` 只在 `false` 应用 standalone；体系 required 路径见 `layout/orchestrate/rules.rs` |
-| 中枢求值 / 普通补位 | [CONTROL_CENTER_ASSIGNMENT.md](机制/CONTROL_CENTER_ASSIGNMENT.md) | `control/`、`search/control.rs` |
-| 动态 producer admission / 依赖 / 同班 | [CONTROL_CENTER_ASSIGNMENT.md](机制/CONTROL_CENTER_ASSIGNMENT.md)、[SCHEDULE_ROTATION.md](排班/SCHEDULE_ROTATION.md) | `data/producer_rules.json` 声明 admission/target/relation → `response_dependency.rs` 加载并规范化依赖 → `layout/assign/pipeline.rs` / `layout/orchestrate/plan.rs` 产出事实 → `schedule/shift_bind.rs` 消费 |
-| 办公室/会客室静态求值与出口 | [EFFECT_ATOM_DESIGN.md](机制/EFFECT_ATOM_DESIGN.md)、[FRONTEND_CLI.md](接入与前端/FRONTEND_CLI.md) | 当前 `support_facility.rs` → `layout/resolve.rs` → `commands/layout.rs::layout_eval_cmd`；未实现的 `plan.compute` 扩展点是 `schedule/rotation_types.rs::TeamShiftResult` → `commands/serve.rs::RotationShiftSummary` |
-| 单班 Plan/填房 | [ORCHESTRATION_LAYER.md](架构/ORCHESTRATION_LAYER.md)、[BASE_ASSIGNMENT.md](架构/BASE_ASSIGNMENT.md) | `layout/orchestrate/`、`layout/assign/` |
-| timed rotation/MAA | [排班模式](排班/排班模式.md)、[SCHEDULE_ROTATION.md](排班/SCHEDULE_ROTATION.md)、[排班职责地图](模块/排班职责地图.md) | `schedule/team_rotation.rs` 调度；`rotation_types.rs` 公共报告；`rotation_scoring.rs` 菲亚后的普通班次重算；`shift_bind.rs`、`cycle_mood.rs`、`dorm_finalizer.rs` 分别负责绑定、周期心情、宿舍；`export/maa.rs` 只投影 |
-| argv/Worker Plan 汇合 | [INFRA_CLI.md](接入与前端/INFRA_CLI.md) | `commands/{plan,plan_compute,serve}.rs` |
-| 练卡推荐 | [练卡推荐相关](产品与训练/README.md) | `training_advice/`、`commands/advice.rs`；旧 `training_recommendations.json` 仅 diagnose |
-| 性能/独立搜索 | [PERFORMANCE_ENGINEERING.md](质量与维护/PERFORMANCE_ENGINEERING.md) | `pool/standalone.rs`、`commands/profile.rs` |
-| 文档角色/关闭任务 | [文档生命周期](文档生命周期.md) | `docs_inventory.py` 与 generated INDEX/TODO regions |
-
-## 渐进式读取边界
-
-1. 根 [AGENTS.md](../AGENTS.md) 负责任务分类和硬门禁。
-2. [INDEX.md](INDEX.md) 负责领域文档和 canonical 导航。
-3. 本文只在 owner、入口或调用链未知时定向读取，不再复制上述两份文档的路由表。
-
-大文件优先用 `docs/INTERNAL/` 地图或符号搜索定位；不必通读 interpreter、output、PRTS HTML、xlsx、Bake 二进制或历史 registry。
+| 外部入口、时长拓扑或 `4gold` 归属误解 | `schedule/rotation_types.rs`、`layout/assign.rs` | [产品裁决总纲](产品裁决总纲.md) |
+| 干员未进池、精英档位或技能未触发 | `instances.rs`、`skill_table.rs`、`pool/` | [机制防错与知识库引用](机制防错与知识库引用.md) |
+| 体系未激活、中枢冲突或三段编排异常 | `layout/orchestrate/select.rs`、`rules/compile.rs`、`search/control/` | [架构与核心调用链](架构与核心调用链.md) |
+| 班次互斥、菲亚动作、泡泡火神或终态不变量报错 | `schedule/team_rotation.rs`、`team_rotation/invariants.rs`、`schedule/auto_rotation.rs` | [排班与轮换实现](排班与轮换实现.md) |
+| CLI 参数、Worker schema、`serve` 报错或 MAA 不一致 | `crates/infra-cli/src/commands/serve/`、`export/maa.rs` | [接口与导出契约](接口与导出契约.md) |

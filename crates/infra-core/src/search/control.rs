@@ -90,7 +90,7 @@ pub struct ControlSearchOptions {
     pub layout: LayoutContext,
     /// 本班编制是否已有调查团在贸易/制造上岗；无 consumer 时木天蓼不计正分。
     pub matatabi_consumer_active: bool,
-    /// 组合必须包含这些干员（如 `base_systems` 已钉死的中枢位）。
+    /// 组合必须包含这些干员（如 `orchestration_rules` / Plan 已钉死的中枢位）。
     pub must_include: HashSet<String>,
     /// 候选组最低命中数；约束合法组合，不改变实际效率排序。
     pub candidate_requirements: Vec<(HashSet<String>, u8)>,

@@ -19,7 +19,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
-DEFAULT_OUTPUT = ROOT / "docs" / "INTERNAL" / "MECHANICS_REGISTRY_AUDIT.md"
+DEFAULT_OUTPUT = ROOT / "target" / "generated" / "mechanics_registry_audit.md"
 DEFAULT_JSON_OUTPUT = ROOT / "target" / "generated" / "mechanics_registry_audit_full.json"
 
 FACILITY_MAP = {
@@ -145,20 +145,21 @@ def load_instance_pairs() -> set[tuple[str, str]]:
 
 
 def load_system_operators() -> dict[str, set[str]]:
-    systems = json.loads((DATA / "base_systems.json").read_text(encoding="utf-8"))
+    rules = json.loads((DATA / "orchestration_rules.json").read_text(encoding="utf-8"))
     out: dict[str, set[str]] = {}
-    for system in systems.get("systems", []):
+    for rule in rules.get("rules", []):
         ops: set[str] = set()
-        for slot in system.get("slots", []):
-            for op in slot.get("operators", []):
-                if isinstance(op, dict) and op.get("name"):
-                    ops.add(op["name"])
-            for op in slot.get("pick_one", []):
-                if isinstance(op, str):
-                    ops.add(op)
-                elif isinstance(op, dict) and op.get("name"):
-                    ops.add(op["name"])
-        out[system["id"]] = ops
+        for alt in rule.get("alternatives", []):
+            for role in alt.get("roles", []):
+                for cand in role.get("candidates", []):
+                    if isinstance(cand, dict) and cand.get("name"):
+                        ops.add(cand["name"])
+            for pack in alt.get("conditional_packs", []):
+                for role in pack.get("roles", []):
+                    for cand in role.get("candidates", []):
+                        if isinstance(cand, dict) and cand.get("name"):
+                            ops.add(cand["name"])
+        out[rule["id"]] = ops
     return out
 
 
@@ -524,7 +525,7 @@ def analyze_rows(rows: list[RegistryRow]) -> dict[str, Any]:
         },
         "sources": {
             "system_terms": sorted(system_terms),
-            "system_terms_source": "data/base_systems.json + feedback/*/*/issue.json",
+            "system_terms_source": "data/orchestration_rules.json + feedback/*/*/issue.json",
             "feedback_terms": {key: sorted(value) for key, value in feedback_terms.items()},
         },
         "rows": row_json,
@@ -686,7 +687,7 @@ def build_report(analysis: dict[str, Any]) -> str:
         )
     )
     append("")
-    append("## Existing base_systems Overlap")
+    append("## Existing orchestration_rules Overlap")
     append("")
     lines.extend(
         table(
@@ -782,8 +783,14 @@ def main() -> None:
         json.dumps(json_ready(analysis), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    print(f"wrote {output.relative_to(ROOT)}")
-    print(f"wrote {json_output.relative_to(ROOT)}")
+    def display_path(path: Path) -> str:
+        try:
+            return str(path.relative_to(ROOT))
+        except ValueError:
+            return str(path)
+
+    print(f"wrote {display_path(output)}")
+    print(f"wrote {display_path(json_output)}")
 
 
 if __name__ == "__main__":

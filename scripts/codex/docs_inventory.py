@@ -14,7 +14,7 @@ from typing import Iterable
 import doc_layout
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 META_KEYS = {
     "文档角色",
     "生命周期状态",
@@ -25,9 +25,6 @@ META_KEYS = {
     "替代项",
     "历史原因",
     "快照日期",
-    # Agent-facing ownership and evidence metadata. These fields are deliberately
-    # plain text so the Markdown remains readable; the checker validates their
-    # repository paths and required presence for structured current pages.
     "代码范围",
     "代码锚点",
     "关联链路",
@@ -57,10 +54,6 @@ ROLE_STATES = {
 }
 GENERATED_SECTIONS = {
     "canonical": ("<!-- BEGIN GENERATED CANONICAL -->", "<!-- END GENERATED CANONICAL -->"),
-    "decisions": ("<!-- BEGIN GENERATED DECISIONS -->", "<!-- END GENERATED DECISIONS -->"),
-    "workstreams": ("<!-- BEGIN GENERATED WORKSTREAMS -->", "<!-- END GENERATED WORKSTREAMS -->"),
-    "tracker": ("<!-- BEGIN GENERATED DETAILS -->", "<!-- END GENERATED DETAILS -->"),
-    "domain": ("<!-- BEGIN GENERATED DOMAIN DOCUMENTS -->", "<!-- END GENERATED DOMAIN DOCUMENTS -->"),
     "catalog": ("<!-- BEGIN GENERATED DOCUMENT CATALOG -->", "<!-- END GENERATED DOCUMENT CATALOG -->"),
 }
 META_RE = re.compile(r"^>\s*([^：:]+)[：:]\s*(.*?)\s*$")
@@ -93,9 +86,6 @@ class Document:
 
     @property
     def owners(self) -> list[str]:
-        # ``当前真源`` used to be a mixed prose field.  Keep code hints and
-        # knowledge-base prose readable, but only treat repository Markdown
-        # references (or the explicit canonical ``self`` marker) as ownership.
         return [
             value
             for value in split_values(self.metadata.get("当前真源", ""))
@@ -144,11 +134,41 @@ def split_structured_values(value: str) -> list[str]:
 
 def _validate_repo_refs(repo: Path, document: Document) -> list[str]:
     errors: list[str] = []
-    structured = ("docs/模块/", "docs/调用链/", "docs/接口/")
-    if document.role == "current-reference" and document.path.startswith(structured):
-        for key in ("代码范围", "代码锚点", "关联链路", "核验基线"):
-            if not document.metadata.get(key):
-                errors.append(f"structured current page requires {key}: {document.path}")
+    repo_root = repo.resolve()
+    if document.role == "archive":
+        archive_snapshot_dirs = (
+            "docs/ARCHIVE/audits/",
+            "docs/ARCHIVE/done/",
+            "docs/ARCHIVE/plans/",
+            "docs/ARCHIVE/superseded/",
+            "docs/ARCHIVE/legacy-v2-docs/",
+        )
+        if not document.path.startswith(archive_snapshot_dirs):
+            for value in split_values(document.metadata.get("替代项", "")):
+                if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value):
+                    continue
+                looks_like_repo_path = (
+                    value.startswith(("docs/", "crates/", "scripts/", "data/", "contracts/", ".agents/"))
+                    or value in {"AGENTS.md", "CLAUDE.md", "README.md", "CONTRIBUTING.md"}
+                    or "/" in value
+                    or value.endswith(".md")
+                )
+                if not looks_like_repo_path:
+                    continue
+                if not _is_repo_path(value):
+                    errors.append(f"archive replacement path must be repository-relative: {document.path}: {value}")
+                    continue
+                resolved = (repo_root / value).resolve(strict=False)
+                if not resolved.is_relative_to(repo_root) or not resolved.exists():
+                    errors.append(f"archive replacement target does not exist: {document.path}: {value}")
+        return errors
+    if (
+        document.path in doc_layout.CORE_DOCS
+        and document.path not in doc_layout.CORE_HUB_DOCS
+        and document.role in {"canonical", "current-reference"}
+    ):
+        if not (document.metadata.get("代码范围") or document.metadata.get("代码锚点")):
+            errors.append(f"core technical document requires 代码范围 or 代码锚点: {document.path}")
 
     def code_candidates(value: str) -> list[Path]:
         candidates = [repo / value]
@@ -158,23 +178,24 @@ def _validate_repo_refs(repo: Path, document: Document) -> list[str]:
             )
         return candidates
 
-    def brace_candidates(value: str) -> list[Path]:
-        """Expand one simple ``{a,b}`` path glob used in metadata."""
+    def expand_braces(value: str) -> list[str]:
         if "{" not in value or "}" not in value:
-            return code_candidates(value)
+            return [value]
         prefix, tail = value.split("{", 1)
         options, suffix = tail.split("}", 1)
-        candidates: list[Path] = []
+        expanded: list[str] = []
         for option in options.split(","):
-            candidates.extend(code_candidates(f"{prefix}{option}{suffix}"))
-        return candidates
+            for rest in expand_braces(suffix):
+                expanded.append(f"{prefix}{option}{rest}")
+        return expanded
 
-    def code_exists(value: str) -> bool:
-        if "{" in value and "}" in value:
-            return any(candidate.exists() for candidate in brace_candidates(value))
+    def single_code_exists(value: str) -> bool:
         if any(char in value for char in "*?["):
             return any(any(candidate.parent.glob(candidate.name)) for candidate in code_candidates(value))
         return any(candidate.exists() for candidate in code_candidates(value))
+
+    def code_exists(value: str) -> bool:
+        return all(single_code_exists(expanded) for expanded in expand_braces(value))
 
     for value in split_structured_values(document.metadata.get("代码范围", "")):
         if value.startswith("/") or ".." in Path(value).parts:
@@ -186,9 +207,6 @@ def _validate_repo_refs(repo: Path, document: Document) -> list[str]:
             errors.append(f"code scope path does not exist: {document.path}: {value}")
 
     for value in split_values(document.metadata.get("代码锚点", "")):
-        # Legacy pages use short symbols or an arrow chain. New pages should use
-        # full repository-relative `path::symbol` anchors; validate every path
-        # that is present while allowing old shorthand to be migrated gradually.
         anchors = re.split(r"\s*(?:→|->)\s*", value)
         for anchor in anchors:
             if "/" not in anchor or "::" not in anchor:
@@ -218,10 +236,15 @@ def _repo_relative(repo: Path, path: Path) -> str:
 
 def governed_markdown_paths(repo: Path) -> list[Path]:
     paths: set[Path] = set()
+    legacy_prefix = doc_layout.LEGACY_ARCHIVE_ROOT + "/"
     for root_name in ("docs", "plans"):
         root = repo / root_name
         if root.is_dir():
-            paths.update(root.rglob("*.md"))
+            for path in root.rglob("*.md"):
+                rel = _repo_relative(repo, path)
+                if rel == doc_layout.LEGACY_ARCHIVE_ROOT or rel.startswith(legacy_prefix):
+                    continue
+                paths.add(path)
     feedback = repo / "feedback"
     if feedback.is_dir():
         paths.update(path for path in feedback.glob("*.md") if path.is_file())
@@ -241,7 +264,6 @@ def parse_document(repo: Path, path: Path, text: str | None = None) -> Document:
     index = 1
     while index < len(lines) and not lines[index].strip():
         index += 1
-    start = index
     metadata: dict[str, str] = {}
     while index < len(lines) and lines[index].startswith(">"):
         match = META_RE.match(lines[index])
@@ -283,37 +305,30 @@ def _path_role_errors(document: Document) -> list[str]:
     role = document.role
     if path.startswith("plans/"):
         errors.append(f"root plans must not contain Markdown: {path}")
-    if path.startswith("docs/TODO/"):
-        current_paths = {doc_layout.ACTIVE_INDEX, *doc_layout.ACTIVE_TRACKERS}
-        expected = "current-reference" if path in current_paths else "active-change"
-        if role != expected:
-            errors.append(f"TODO path must use {expected} role: {path}")
-    elif path.startswith("docs/ADR/") and role != "decision":
-        errors.append(f"ADR document must be decision: {path}")
-    elif path.startswith("docs/ARCHIVE/"):
-        expected = "current-reference" if path == "docs/ARCHIVE/README.md" else "archive"
+    if path.startswith("docs/ARCHIVE/"):
+        expected = "current-reference" if path == doc_layout.ARCHIVE_INDEX else "archive"
         if role != expected:
             errors.append(f"archive path must use {expected} role: {path}")
     elif path.startswith("feedback/") and role not in {"evidence", "current-reference"}:
         errors.append(f"tracked feedback Markdown must be evidence/current-reference: {path}")
-    elif path.startswith("docs/") and role in {"active-change", "archive"}:
-        errors.append(f"current docs path cannot use {role} role: {path}")
-    if role == "active-change" and not doc_layout.under(path, doc_layout.ACTIVE_DETAILS_ROOT):
-        errors.append(
-            f"active-change role is only allowed under {doc_layout.ACTIVE_DETAILS_ROOT}: {path}"
-        )
-    if role == "decision" and not path.startswith("docs/ADR/"):
-        errors.append(f"decision role is only allowed under docs/ADR: {path}")
+    elif path.startswith(doc_layout.GENERATED_ROOT + "/"):
+        if role != "generated-reference":
+            errors.append(f"generated index path must use generated-reference role: {path}")
+    elif path == doc_layout.AGENT_INDEX_README:
+        if role != "current-reference":
+            errors.append(f"agent-index README must use current-reference role: {path}")
+    elif path.startswith("docs/"):
+        if path not in doc_layout.CORE_DOCS:
+            errors.append(f"unexpected active docs path outside core whitelist: {path}")
+        if role not in {"canonical", "current-reference"}:
+            errors.append(f"core docs path must use canonical or current-reference role: {path}")
+
     if role == "archive" and not path.startswith("docs/ARCHIVE/"):
         errors.append(f"archive role is only allowed under docs/ARCHIVE: {path}")
     if role == "evidence" and not path.startswith("feedback/"):
         errors.append(f"evidence role requires a named evidence root: {path}")
     if role in {"canonical", "generated-reference"} and not path.startswith("docs/"):
         errors.append(f"{role} role is only allowed in docs current paths: {path}")
-    if path.startswith("docs/") and path.count("/") == 1 and path not in doc_layout.ROOT_REFERENCE_FILES:
-        errors.append(f"docs root may only contain the three reference hubs: {path}")
-    if path.startswith(doc_layout.GENERATED_ROOT + "/") and role != "generated-reference":
-        errors.append(f"generated index path must use generated-reference role: {path}")
     return errors
 
 
@@ -327,7 +342,6 @@ def validate_document(document: Document) -> list[str]:
         errors.append(f"invalid lifecycle status {status!r} for {role}: {document.path}")
     if role != "canonical" and "self" in document.owners:
         errors.append(f"only canonical documents may use self as current owner: {document.path}")
-    structured = document.path.startswith(doc_layout.STRUCTURED_ROOTS)
     if role not in {"archive"} and not document.metadata.get("摘要"):
         errors.append(f"document summary is required: {document.path}")
     errors.extend(_path_role_errors(document))
@@ -337,9 +351,7 @@ def validate_document(document: Document) -> list[str]:
             errors.append(f"canonical document requires at least one domain key: {document.path}")
         if document.owners != ["self"]:
             errors.append(f"canonical current owner must be self: {document.path}")
-    elif role in {"active-change", "decision", "generated-reference", "evidence"} or (
-        role == "current-reference" and structured
-    ) or document.path in doc_layout.DOMAIN_READERS.values():
+    elif role in {"active-change", "decision", "generated-reference", "evidence"}:
         if not document.owners:
             errors.append(f"{role} document requires current owner links: {document.path}")
     elif role == "archive" and not (
@@ -355,75 +367,11 @@ def validate_document(document: Document) -> list[str]:
     for owner in document.owners:
         if owner != "self" and (not _is_repo_path(owner) or any(char in owner for char in "*?[")):
             errors.append(f"current owner must be a concrete repository path: {document.path}: {owner}")
-    if role == "active-change":
-        group = _active_group(document.path)
-        tracker = document.metadata.get("所属工作流", "")
-        if group is None:
-            errors.append(f"active change must be directly under a known detail group: {document.path}")
-        elif tracker != doc_layout.ACTIVE_DETAIL_GROUPS.get(group):
-            expected = doc_layout.ACTIVE_DETAIL_GROUPS.get(group, "?")
-            errors.append(
-                f"active change must declare its group tracker as 所属工作流: {document.path}: "
-                f"expected {expected}, got {tracker or '<missing>'}"
-            )
-    return errors
-
-
-def _active_group(path: str) -> str | None:
-    root = doc_layout.ACTIVE_DETAILS_ROOT + "/"
-    if not path.startswith(root):
-        return None
-    parts = path[len(root):].split("/")
-    if len(parts) != 2 or parts[0] not in doc_layout.ACTIVE_DETAIL_GROUPS:
-        return None
-    return parts[0]
-
-
-def _active_layout_errors(repo: Path) -> list[str]:
-    """Keep the active-work area to trackers, groups, and group attachments."""
-    active_root = repo / doc_layout.ACTIVE_ROOT
-    details_root = repo / doc_layout.ACTIVE_DETAILS_ROOT
-    if not active_root.is_dir():
-        return [f"active work root is missing: {doc_layout.ACTIVE_ROOT}"]
-
-    errors: list[str] = []
-    allowed_top_files = {
-        Path(doc_layout.ACTIVE_INDEX).name,
-        *(Path(tracker).name for tracker in doc_layout.ACTIVE_TRACKERS),
-    }
-    details_name = Path(doc_layout.ACTIVE_DETAILS_ROOT).name
-    for child in sorted(active_root.iterdir(), key=lambda item: item.name):
-        if child.name == details_name and child.is_dir():
-            continue
-        if not child.is_file() or child.name not in allowed_top_files:
-            errors.append(
-                f"{doc_layout.ACTIVE_ROOT} may only contain README, trackers, and {details_name}/: "
-                f"{_repo_relative(repo, child)}"
-            )
-
-    if not details_root.is_dir():
-        errors.append(f"active details root is missing: {doc_layout.ACTIVE_DETAILS_ROOT}")
-        return errors
-
-    allowed_groups = set(doc_layout.ACTIVE_DETAIL_GROUPS)
-    for child in sorted(details_root.iterdir(), key=lambda item: item.name):
-        if not child.is_dir() or child.name not in allowed_groups:
-            errors.append(
-                f"{doc_layout.ACTIVE_DETAILS_ROOT} may only contain known workstream groups: "
-                f"{_repo_relative(repo, child)}"
-            )
-            continue
-        for nested in sorted(child.iterdir(), key=lambda item: item.name):
-            if not nested.is_file():
-                errors.append(
-                    "active detail groups may contain files and attachments, not nested directories: "
-                    f"{_repo_relative(repo, nested)}"
-                )
     return errors
 
 
 def validate_inventory(repo: Path, documents: list[Document]) -> list[str]:
-    errors: list[str] = _active_layout_errors(repo)
+    errors: list[str] = []
     by_path = {document.path: document for document in documents}
     for document in documents:
         errors.extend(validate_document(document))
@@ -440,11 +388,11 @@ def validate_inventory(repo: Path, documents: list[Document]) -> list[str]:
         if len(owners) != 1:
             errors.append(f"domain key must have exactly one canonical owner: {domain}: {owners}")
     for document in documents:
+        if document.role == "archive":
+            continue
         for owner in document.owners:
             if owner == "self":
                 continue
-            # A few older pages used this field for a code hint. Keep those
-            # hints readable while current pages migrate to explicit 代码锚点.
             if not owner.endswith(".md"):
                 continue
             target = by_path.get(owner)
@@ -453,12 +401,9 @@ def validate_inventory(repo: Path, documents: list[Document]) -> list[str]:
             elif target.role not in {"canonical", "current-reference"}:
                 errors.append(f"current owner is not current truth: {document.path}: {owner}")
     required_current = {
-        doc_layout.INDEX,
-        doc_layout.PROJECT_MAP,
-        doc_layout.LIFECYCLE,
-        doc_layout.ACTIVE_INDEX,
-        *doc_layout.ACTIVE_TRACKERS,
-        *doc_layout.DOMAIN_READERS.values(),
+        *doc_layout.CORE_DOCS,
+        doc_layout.ARCHIVE_INDEX,
+        doc_layout.AGENT_INDEX_README,
     }
     for path in sorted(required_current):
         document = by_path.get(path)
@@ -495,85 +440,13 @@ def _relative_markdown_link(source: str, target: str) -> str:
     )
 
 
-def _active_documents(documents: Iterable[Document], group: str) -> list[Document]:
-    prefix = f"{doc_layout.ACTIVE_DETAILS_ROOT}/{group}/"
-    return sorted(
-        (document for document in documents if document.role == "active-change" and document.path.startswith(prefix)),
-        key=lambda document: document.path,
-    )
-
-
-def render_workstream_table(documents: Iterable[Document]) -> str:
-    documents = list(documents)
-    lines = ["| 工作流 | 活动项 | 状态分布 | 入口 |", "|---|---:|---|---|"]
-    for group, tracker in doc_layout.ACTIVE_DETAIL_GROUPS.items():
-        items = _active_documents(documents, group)
-        counts: dict[str, int] = {}
-        for item in items:
-            counts[item.status] = counts.get(item.status, 0) + 1
-        statuses = "、".join(f"`{status}` {counts[status]}" for status in sorted(counts)) or "无"
-        link = _relative_markdown_link(doc_layout.ACTIVE_INDEX, tracker)
-        lines.append(f"| {group} | {len(items)} | {statuses} | [{Path(tracker).stem}]({link}) |")
-    return "\n".join(lines)
-
-
-def render_tracker_table(documents: Iterable[Document], tracker: str) -> str:
-    group = next(
-        (name for name, path in doc_layout.ACTIVE_DETAIL_GROUPS.items() if path == tracker),
-        None,
-    )
-    if group is None:
-        raise InventoryError(f"unknown workstream tracker: {tracker}")
-    lines = ["| 事项 | 状态 | 当前边界 / 下一动作 | 详情 |", "|---|---|---|---|"]
-    for document in _active_documents(documents, group):
-        link = _relative_markdown_link(tracker, document.path)
-        summary = _cell(document.metadata.get("摘要", "-"))
-        lines.append(f"| {_cell(document.title)} | `{document.status}` | {summary} | [详情]({link}) |")
-    if len(lines) == 2:
-        lines.append("| 当前无开放事项 | - | - | - |")
-    return "\n".join(lines)
-
-
-def render_domain_table(documents: Iterable[Document], readme: str) -> str:
-    domain_root = posixpath.dirname(readme)
-    rows = sorted(
-        (
-            document
-            for document in documents
-            if document.path.startswith(domain_root + "/") and document.path != readme
-        ),
-        key=lambda document: document.path,
-    )
-    lines = ["| 文档 | 角色 | 状态 | 摘要 |", "|---|---|---|---|"]
-    for document in rows:
-        link = _relative_markdown_link(readme, document.path)
-        summary = _cell(document.metadata.get("摘要", "-"))
-        lines.append(
-            f"| [{_cell(document.title)}]({link}) | `{document.role}` | `{document.status}` | {summary} |"
-        )
-    if len(lines) == 2:
-        lines.append("| 当前无文档 | - | - | - |")
-    return "\n".join(lines)
-
-
-def render_decision_table(documents: Iterable[Document]) -> str:
-    rows = [document for document in documents if document.role == "decision"]
-    lines = ["| 决策 | 状态 | 摘要 |", "|---|---|---|"]
-    for document in sorted(rows, key=lambda item: item.path):
-        link = Path(document.path).relative_to("docs").as_posix().replace(" ", "%20")
-        lines.append(
-            f"| [{document.title}]({link}) | `{document.status}` | {document.metadata['摘要']} |"
-        )
-    return "\n".join(lines)
-
-
 def render_document_catalog(documents: Iterable[Document], catalog: str) -> str:
     grouped: dict[str, list[Document]] = {}
     for document in documents:
         parts = Path(document.path).parts
         if parts and parts[0] in {"docs", "feedback"}:
             if len(parts) == 2:
-                group = "docs 根入口" if parts[0] == "docs" else "feedback"
+                group = "docs 核心文档" if parts[0] == "docs" else "feedback"
             else:
                 group = f"{parts[0]}/{parts[1]}"
         else:
@@ -592,36 +465,6 @@ def render_document_catalog(documents: Iterable[Document], catalog: str) -> str:
     return "\n".join(lines).rstrip()
 
 
-def _validate_workstream_links(documents: list[Document]) -> list[str]:
-    errors: list[str] = []
-    by_path = {document.path: document for document in documents}
-    link_re = re.compile(r"\[[^]]*\]\(([^)]+)\)")
-    for group, tracker in doc_layout.ACTIVE_DETAIL_GROUPS.items():
-        tracker_doc = by_path.get(tracker)
-        if tracker_doc is None:
-            continue
-        begin, end = GENERATED_SECTIONS["tracker"]
-        if begin not in tracker_doc.text or end not in tracker_doc.text:
-            errors.append(f"workstream tracker lacks generated detail markers: {tracker}")
-            continue
-        body = tracker_doc.text.split(begin, 1)[1].split(end, 1)[0]
-        linked: list[str] = []
-        for target in link_re.findall(body):
-            local = target.split("#", 1)[0]
-            if not local or "://" in local:
-                continue
-            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(tracker), local))
-            linked.append(resolved)
-        expected = [document.path for document in _active_documents(documents, group)]
-        if sorted(linked) != sorted(expected):
-            errors.append(
-                f"workstream tracker must link each {group} detail exactly once: {tracker}: "
-                f"missing={sorted(set(expected) - set(linked))} extra={sorted(set(linked) - set(expected))} "
-                f"duplicates={sorted(item for item in set(linked) if linked.count(item) > 1)}"
-            )
-    return errors
-
-
 def replace_generated_section(text: str, section: str, body: str) -> str:
     begin, end = GENERATED_SECTIONS[section]
     replacement = f"{begin}\n{body}\n{end}"
@@ -632,21 +475,10 @@ def replace_generated_section(text: str, section: str, body: str) -> str:
 
 
 def _generated_targets(repo: Path, documents: list[Document]) -> list[tuple[str, Path, str]]:
-    targets = [
+    return [
         ("canonical", repo / doc_layout.INDEX, render_canonical_table(documents)),
-        ("decisions", repo / doc_layout.INDEX, render_decision_table(documents)),
-        ("workstreams", repo / doc_layout.ACTIVE_INDEX, render_workstream_table(documents)),
         ("catalog", repo / doc_layout.DOCUMENT_CATALOG, render_document_catalog(documents, doc_layout.DOCUMENT_CATALOG)),
     ]
-    targets.extend(
-        ("tracker", repo / tracker, render_tracker_table(documents, tracker))
-        for tracker in doc_layout.ACTIVE_TRACKERS
-    )
-    targets.extend(
-        ("domain", repo / readme, render_domain_table(documents, readme))
-        for readme in doc_layout.DOMAIN_READERS.values()
-    )
-    return targets
 
 
 def check_generated_sections(repo: Path, documents: list[Document]) -> list[str]:
@@ -690,18 +522,10 @@ def main() -> int:
     if args.write_indexes and not errors:
         write_generated_sections(repo, documents)
         if args.check:
-            # Generated trackers contain the links checked below. Reload after
-            # the write so a combined write-and-check uses the rendered text,
-            # rather than the stale inventory captured before generation.
             documents, reload_errors = load_inventory(repo)
             errors.extend(reload_errors)
             errors.extend(validate_inventory(repo, documents))
     if args.check:
-        # Detail discovery precedes tracker rendering.  Validate the one-to-one
-        # tracker links after an optional write so adding a detail does not
-        # create a bootstrap cycle: no write because the table is stale, while
-        # the table cannot be refreshed without the write.
-        errors.extend(_validate_workstream_links(documents))
         errors.extend(check_generated_sections(repo, documents))
     if errors:
         for error in sorted(set(errors)):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build and push infra-cli to the remote Quality runner.
 
-Implements docs/质量与维护/QUALITY_CHECK_CLI_UPDATE.md (embeddedData hot-path, no bake):
+Implements docs/接口与导出契约.md & docs/质量与验证规范.md (embeddedData hot-path, no bake):
 
     python3 scripts/update_solver_quality.py
 

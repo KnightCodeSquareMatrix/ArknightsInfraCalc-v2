@@ -513,8 +513,7 @@ fn trade_search_pool_for_order(
 impl TradeSearchOptions {
     /// 单个组合的 live 命中构造（含候选投影与同房禁配预筛）。
     ///
-    /// 实时搜索、Bake 行生成与 Bake 行级对账共用同一入口，保证三者对同一组合
-    /// 产出的 `TradeSearchHit` 逐字段一致。
+    /// 实时搜索与布局评估共用同一入口，保证产出的 `TradeSearchHit` 逐字段一致。
     pub(crate) fn solve_trade_combo(
         &self,
         pool: &TradePool,

@@ -183,7 +183,7 @@ pub(super) struct AbyssalCandidate {
 }
 
 /// 构造 S2 深海短班候选：至少三名深海猎手视作等价生产锚，按房间人数计数枚举。
-/// 歌蕾蒂娅只能承受约 7h 短班；深海链不进入普通 base_systems registry。
+/// 歌蕾蒂娅只能承受约 7h 短班；深海链不进入普通 `orchestration_rules` 声明式编排。
 pub(super) struct AbyssalBuildCtx<'a> {
     pub(super) operbox: &'a OperBox,
     pub(super) instances: &'a OperatorInstances,
