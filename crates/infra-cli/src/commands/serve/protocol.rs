@@ -86,28 +86,28 @@ pub(super) struct PlanResult {
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct PlanComputeResult {
-    pub(super) schema_version: u32,
+pub(in crate::commands) struct PlanComputeResult<R = RotationSummary> {
+    pub(in crate::commands) schema_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) profile: Option<BoxProfile>,
-    pub(super) rotation: Option<RotationSummary>,
+    pub(in crate::commands) profile: Option<BoxProfile>,
+    pub(in crate::commands) rotation: Option<R>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) maa: Option<MaaSchedule>,
+    pub(in crate::commands) maa: Option<MaaSchedule>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) training_advice: Option<PlayerTrainingAdviceReport>,
+    pub(in crate::commands) training_advice: Option<PlayerTrainingAdviceReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) error: Option<PlanComputeResultError>,
+    pub(in crate::commands) error: Option<PlanComputeResultError>,
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct PlanComputeResultError {
+pub(in crate::commands) struct PlanComputeResultError {
     pub(super) code: &'static str,
     pub(super) stage: &'static str,
     pub(super) message: String,
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct RotationSummary {
+pub(in crate::commands) struct RotationSummary {
     pub(super) profile: TimedRotationProfile,
     pub(super) daily: DailyTotals,
     pub(super) shifts: Vec<RotationShiftSummary>,

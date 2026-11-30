@@ -15,8 +15,10 @@ use jsonschema::JSONSchema;
 use serde::Serialize;
 
 #[allow(unused_imports)]
-use handlers::build_plan_compute_training_advice;
+pub(super) use handlers::build_training_advice_from_room_lines;
 use handlers::{handle_plan, handle_plan_compute};
+#[allow(unused_imports)]
+pub(super) use protocol::PlanComputeResult;
 #[allow(unused_imports)]
 use protocol::RotationShiftSummary;
 use protocol::{
@@ -28,7 +30,7 @@ use schema::{
     compile_plan_compute_schema, plan_contract_sha256, solver_executable_sha256,
     PLAN_COMPUTE_SCHEMA_V1_JSON, PLAN_COMPUTE_SCHEMA_V2_JSON, PLAN_COMPUTE_SCHEMA_V3_JSON,
     PLAN_COMPUTE_SCHEMA_V4_JSON, PLAN_COMPUTE_SCHEMA_V5_JSON, PLAN_COMPUTE_SCHEMA_V6_JSON,
-    PLAN_COMPUTE_SCHEMA_V7_JSON,
+    PLAN_COMPUTE_SCHEMA_V7_JSON, PLAN_COMPUTE_SCHEMA_V8_JSON,
 };
 
 const COMPAT_PLAN_SCHEMA_VERSION: u32 = 1;
@@ -58,6 +60,7 @@ pub fn serve_cmd(args: &[String]) -> Result<(), Error> {
         plan_schema_v5: compile_plan_compute_schema(PLAN_COMPUTE_SCHEMA_V5_JSON)?,
         plan_schema_v6: compile_plan_compute_schema(PLAN_COMPUTE_SCHEMA_V6_JSON)?,
         plan_schema_v7: compile_plan_compute_schema(PLAN_COMPUTE_SCHEMA_V7_JSON)?,
+        plan_schema_v8: compile_plan_compute_schema(PLAN_COMPUTE_SCHEMA_V8_JSON)?,
         plan_contract_sha256_v1: plan_contract_sha256(PLAN_COMPUTE_SCHEMA_V1_JSON),
         plan_contract_sha256_v2: plan_contract_sha256(PLAN_COMPUTE_SCHEMA_V2_JSON),
         plan_contract_sha256_v3: plan_contract_sha256(PLAN_COMPUTE_SCHEMA_V3_JSON),
@@ -65,6 +68,7 @@ pub fn serve_cmd(args: &[String]) -> Result<(), Error> {
         plan_contract_sha256_v5: plan_contract_sha256(PLAN_COMPUTE_SCHEMA_V5_JSON),
         plan_contract_sha256_v6: plan_contract_sha256(PLAN_COMPUTE_SCHEMA_V6_JSON),
         plan_contract_sha256_v7: plan_contract_sha256(PLAN_COMPUTE_SCHEMA_V7_JSON),
+        plan_contract_sha256_v8: plan_contract_sha256(PLAN_COMPUTE_SCHEMA_V8_JSON),
         solver_executable_sha256: solver_executable_sha256().unwrap_or_else(|err| {
             eprintln!("infra-cli serve: could not fingerprint executable: {err}");
             String::new()
@@ -105,7 +109,7 @@ pub fn serve_cmd(args: &[String]) -> Result<(), Error> {
 
 fn print_serve_usage() {
     eprintln!(
-        "  plan.compute v7: options.rotation accepts a legacy profile or topology + shift_hours"
+        "  plan.compute v8: options.rotation accepts a legacy profile, topology + shift_hours, or auto"
     );
     eprintln!("  plan: support_combinations_enable boolean, default false");
     eprintln!("Usage:");
@@ -207,6 +211,7 @@ pub(super) struct ServeState {
     pub(super) plan_schema_v5: JSONSchema,
     pub(super) plan_schema_v6: JSONSchema,
     pub(super) plan_schema_v7: JSONSchema,
+    pub(super) plan_schema_v8: JSONSchema,
     plan_contract_sha256_v1: String,
     plan_contract_sha256_v2: String,
     plan_contract_sha256_v3: String,
@@ -214,6 +219,7 @@ pub(super) struct ServeState {
     plan_contract_sha256_v5: String,
     plan_contract_sha256_v6: String,
     plan_contract_sha256_v7: String,
+    plan_contract_sha256_v8: String,
     solver_executable_sha256: String,
     solver: SolverBuildInfo,
 }
@@ -285,9 +291,10 @@ fn handle_request(state: &ServeState, line: &str) -> ServeResponse<serde_json::V
                 "pong": true,
                 "protocol_version": PROTOCOL_VERSION,
                 "plan_schema_version": COMPAT_PLAN_SCHEMA_VERSION,
-                "supported_plan_schema_versions": [1, 2, 3, 4, 5, 6, 7],
+                "supported_plan_schema_versions": [1, 2, 3, 4, 5, 6, 7, 8],
                 "auto_rotation": {
                     "entry": "plan --rotation auto@H1/H2",
+                    "plan_compute_schema_version": 8,
                     "fiammetta_policy": "static_priority",
                     "continuous_targets": true,
                     "exchange_cycle": true,
@@ -301,6 +308,7 @@ fn handle_request(state: &ServeState, line: &str) -> ServeResponse<serde_json::V
                     "5": state.plan_contract_sha256_v5,
                     "6": state.plan_contract_sha256_v6,
                     "7": state.plan_contract_sha256_v7,
+                    "8": state.plan_contract_sha256_v8,
                 },
                 "solver_executable_sha256": state.solver_executable_sha256,
                 "solver_git_commit": state.solver.git_commit,

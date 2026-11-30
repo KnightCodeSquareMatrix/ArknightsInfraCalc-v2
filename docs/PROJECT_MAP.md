@@ -10,9 +10,9 @@
 | 路径 | 职责 | 说明 |
 |---|---|---|
 | `crates/infra-core/` | 机制解释、搜索、编排、排班、导出、练卡建议 | 31 个 `pub mod`；M2 已移除 `candidate.rs`、`bake*`、`layout/system.rs` |
-| `crates/infra-cli/` | CLI 分发、Worker `serve`、格式化输出、验证回归 | 11 个顶层命令，`crates/infra-cli/src/` 下 25 个 `.rs` 源码文件（含 `crates/infra-cli/build.rs` 共 26 个 `.rs`） |
+| `crates/infra-cli/` | CLI 分发、Worker `serve`、格式化输出、验证回归 | 11 个顶层命令，`crates/infra-cli/src/` 下 26 个 `.rs` 源码文件（含 `crates/infra-cli/build.rs` 共 27 个 `.rs`） |
 | `data/` | 技能、干员实例、声明式编排规则、shortcut、夹具 | 不裁决业务语义；`orchestration_rules.json`（14 条）是唯一体系编排真源 |
-| `contracts/` | `plan.compute` v1–v7 JSON Schema 与说明、`training_advice.narrative` v1 | 协议字段以机器 schema 为准 |
+| `contracts/` | `plan.compute` v1–v8 JSON Schema 与说明、`training_advice.narrative` v1 | 协议字段以机器 schema 为准 |
 | `scripts/` | 批量不变量验证、发布部署、反馈同步、`scripts/codex/` 门禁 | 禁止源码测试文件 |
 | `docs/` | 10 篇精简核心文档 + `agent-index/` + `生成索引/` + `ARCHIVE/` | 历史全量快照冻结在 `docs/ARCHIVE/legacy-v2-docs/` |
 
@@ -82,7 +82,7 @@
 | `trade` (`trade yield`) | `crates/infra-cli/src/main.rs` | 贸易站单房组合单位产出与等效效率测算 |
 | `bench` | `crates/infra-cli/src/main.rs` | 单站贸易/制造搜索性能基准测试 |
 | `debug` (`debug rerun`) | `crates/infra-cli/src/commands/debug.rs` | 安全重放线上/反馈 `debug-bundle.json`（只读 `bundle`/`fingerprint`/`projection`） |
-| `serve` | `crates/infra-cli/src/commands/serve.rs` | stdin/stdout NDJSON 常驻 Worker（`ping`, `plan`, `plan.compute` v1–v7） |
+| `serve` | `crates/infra-cli/src/commands/serve.rs` | stdin/stdout NDJSON 常驻 Worker（`ping`, `plan`, `plan.compute` v1–v8） |
 | `layout test` | `crates/infra-cli/src/commands/layout.rs` | 单班布局分配、候选 Top-K 与 `--explain-systems` |
 | `layout analyze` | `crates/infra-cli/src/commands/layout.rs` | 单布局账号画像对比 |
 | `layout eval` | `crates/infra-cli/src/commands/layout.rs` | 对给定 `--assignment` 执行 `resolve_base` 并输出文本或 `--explain-json` |
@@ -93,6 +93,7 @@
 ### 关键 `infra-cli` 编排文件
 
 - `crates/infra-cli/src/commands/plan_compute.rs`：`plan` 与 `serve` 共用的单次 `compute_plan` 编排入口。
+- `crates/infra-cli/src/commands/auto_protocol.rs`：`plan.compute` v8 自动轮换的只读公共协议转换层。
 - `crates/infra-cli/src/commands/prefix_shadow.rs`：prefix shadow 调试与输出。
 - `crates/infra-cli/src/output.rs` + `output/{bench,rotation,search}.rs`：统一文本、CSV、JSON 输出格式化。
 - `crates/infra-cli/src/verify/{mod,cases,fixtures}.rs`：机制回归夹具与执行。

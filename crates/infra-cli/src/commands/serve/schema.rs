@@ -4,7 +4,7 @@ use infra_core::Error;
 use jsonschema::{Draft, JSONSchema};
 use sha2::{Digest, Sha256};
 
-pub(super) const PLAN_SCHEMA_VERSION: u32 = 7;
+pub(super) const PLAN_SCHEMA_VERSION: u32 = 8;
 
 pub(super) const PLAN_COMPUTE_SCHEMA_V1_JSON: &str =
     include_str!("../../../../../contracts/plan-compute-v1.schema.json");
@@ -20,6 +20,8 @@ pub(super) const PLAN_COMPUTE_SCHEMA_V6_JSON: &str =
     include_str!("../../../../../contracts/plan-compute-v6.schema.json");
 pub(super) const PLAN_COMPUTE_SCHEMA_V7_JSON: &str =
     include_str!("../../../../../contracts/plan-compute-v7.schema.json");
+pub(super) const PLAN_COMPUTE_SCHEMA_V8_JSON: &str =
+    include_str!("../../../../../contracts/plan-compute-v8.schema.json");
 
 pub(super) fn compile_plan_compute_schema(schema_json: &str) -> Result<JSONSchema, Error> {
     let schema: serde_json::Value = serde_json::from_str(schema_json)
@@ -78,6 +80,7 @@ pub(crate) fn validate_recorded_plan_compute_params(
         5 => PLAN_COMPUTE_SCHEMA_V5_JSON,
         6 => PLAN_COMPUTE_SCHEMA_V6_JSON,
         7 => PLAN_COMPUTE_SCHEMA_V7_JSON,
+        8 => PLAN_COMPUTE_SCHEMA_V8_JSON,
         other => {
             return Err(Error::msg(format!(
                 "unsupported plan schema version {other}; expected 1 through {PLAN_SCHEMA_VERSION}"

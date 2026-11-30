@@ -4,9 +4,7 @@ use std::time::Instant;
 use crate::efficiency::Efficiency;
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
-use crate::layout::{
-    AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomId, RoomProduct,
-};
+use crate::layout::{AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomId};
 use crate::mood::{default_mood_model, shift_eta_with_instances};
 use crate::notes::annotate_assignment;
 use crate::operbox::OperBox;
@@ -17,9 +15,8 @@ use super::super::dorm_finalizer;
 use super::super::fiammetta_events;
 use super::super::rotation_scoring::clear_production_efficiencies;
 use super::super::rotation_types::{
-    validate_rotation_duration_hours, DailyProduction, DailyTotals, RoomEfficiencyLine,
-    ShiftEfficiencies, ShiftTransition, TeamAssignment, TeamRotationReport, TeamShiftResult,
-    TimedRotationProfile,
+    validate_rotation_duration_hours, DailyTotals, RoomEfficiencyLine, ShiftEfficiencies,
+    ShiftTransition, TeamAssignment, TeamRotationReport, TeamShiftResult, TimedRotationProfile,
 };
 use super::super::shift_bind::shift_binds_from_plan;
 use super::*;
@@ -172,54 +169,6 @@ pub(super) fn rotation_cycle_rest_warnings(
             )
         })
         .collect()
-}
-
-pub(super) fn average_cycle_production(
-    blueprint: &BaseBlueprint,
-    shifts: &[TeamShiftResult],
-) -> DailyProduction {
-    let total_hours: f64 = shifts.iter().map(|shift| shift.duration_hours).sum();
-    if total_hours <= 0.0 {
-        return DailyProduction::default();
-    }
-    let mut output = DailyProduction::default();
-    for shift in shifts {
-        for line in &shift.efficiencies.room_lines {
-            let Some(room) = blueprint.room(&RoomId::new(line.room_id.clone())) else {
-                continue;
-            };
-            let weight = shift.duration_hours / total_hours;
-            match room.product {
-                Some(RoomProduct::Trade {
-                    order: crate::trade::input::TradeOrderKind::Gold,
-                }) => {
-                    output.lmd += line.trade_output_per_day * weight;
-                }
-                Some(RoomProduct::Trade {
-                    order: crate::trade::input::TradeOrderKind::Originium,
-                }) => {
-                    output.orundum += line.trade_output_per_day * weight;
-                }
-                Some(RoomProduct::Factory {
-                    recipe: crate::types::RecipeKind::Gold,
-                }) => {
-                    output.pure_gold += line.manufacture_output_per_day * weight;
-                }
-                Some(RoomProduct::Factory {
-                    recipe: crate::types::RecipeKind::BattleRecord,
-                }) => {
-                    output.battle_records += line.manufacture_output_per_day * weight;
-                }
-                Some(RoomProduct::Factory {
-                    recipe: crate::types::RecipeKind::Originium,
-                }) => {
-                    output.originium_shards += line.manufacture_output_per_day * weight;
-                }
-                _ => {}
-            }
-        }
-    }
-    output
 }
 
 /// Private construction state; only settlement publishes a public report.
@@ -448,7 +397,14 @@ pub(super) fn finalize_timed_rotation(
             .map(|shift| shift.weighted_manufacture)
             .sum(),
         power: report.shifts.iter().map(|shift| shift.weighted_power).sum(),
-        production: average_cycle_production(blueprint, &report.shifts),
+        production: super::super::average_assignment_production(
+            blueprint,
+            &report
+                .shifts
+                .iter()
+                .map(|shift| (shift.duration_hours, &shift.efficiencies))
+                .collect::<Vec<_>>(),
+        ),
     };
     let mut construction_warnings: Vec<_> = report
         .warnings

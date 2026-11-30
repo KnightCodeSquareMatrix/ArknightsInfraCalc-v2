@@ -43,6 +43,7 @@ pub(super) fn handle_plan_compute(
         5 => &state.plan_schema_v5,
         6 => &state.plan_schema_v6,
         7 => &state.plan_schema_v7,
+        8 => &state.plan_schema_v8,
         other => {
             return Err(Error::msg(format!(
                 "unsupported plan schema version {other}; expected 1 through {PLAN_SCHEMA_VERSION}"
@@ -55,7 +56,8 @@ pub(super) fn handle_plan_compute(
             .and_then(|options| options.get("rotation")),
     )?;
     validate_plan_compute_params(schema, &params, schema_version)?;
-    let params: PlanComputeParams = serde_json::from_value(params)?;
+    let params: PlanComputeParams<super::super::auto_protocol::PlanRotationRequest> =
+        serde_json::from_value(params)?;
     if params.options.top == 0 || params.options.top > MAX_TOP_K {
         return Err(Error::msg(format!("top must be between 1 and {MAX_TOP_K}")));
     }
@@ -74,6 +76,24 @@ pub(super) fn handle_plan_compute(
     let operbox_label = validated_label(params.labels.operbox, "inline-operbox", "operbox label")?;
     let operbox = inline_operbox(params.operbox)?;
 
+    let rotation_request = match params.options.rotation.to_core() {
+        infra_core::schedule::RotationRequest::Timed(request) => request,
+        infra_core::schedule::RotationRequest::Auto(timing) => {
+            return super::super::auto_protocol::compute_auto_result(
+                PlanResources {
+                    instances: &state.instances,
+                    table: &state.table,
+                },
+                &params.layout,
+                &operbox,
+                (&layout_label, &operbox_label),
+                &params.options,
+                timing,
+                &state.training_advice_knowledge,
+            );
+        }
+    };
+
     let attempt = compute_plan_for_plan_compute(
         PlanResources {
             instances: &state.instances,
@@ -86,7 +106,7 @@ pub(super) fn handle_plan_compute(
             operbox_label: &operbox_label,
             baseline_operbox: None,
             top_k: params.options.top,
-            rotation_request: params.options.rotation,
+            rotation_request,
             system_preferences: &params.options.system_preferences,
             maa_title: params.options.maa_title.as_deref(),
             fiammetta_candidates_out: None,
@@ -163,25 +183,35 @@ pub(super) fn build_plan_compute_training_advice(
     knowledge: &TrainingAdviceKnowledge,
     rotation: Option<&TeamRotationReport>,
 ) -> PlayerTrainingAdviceReport {
+    build_training_advice_from_room_lines(
+        operbox,
+        blueprint,
+        knowledge,
+        rotation
+            .into_iter()
+            .flat_map(|rotation| rotation.shifts.iter())
+            .flat_map(|shift| shift.efficiencies.room_lines.iter()),
+    )
+}
+
+pub(in crate::commands) fn build_training_advice_from_room_lines<'a>(
+    operbox: &OperBox,
+    blueprint: &BaseBlueprint,
+    knowledge: &TrainingAdviceKnowledge,
+    lines: impl Iterator<Item = &'a RoomEfficiencyLine>,
+) -> PlayerTrainingAdviceReport {
+    let lines: Vec<_> = lines.collect();
     let mut context = PlayerAdviceContext::from_blueprint(blueprint);
-    if let Some(rotation) = rotation {
-        context.trade_average_efficiency_percent = average_station_skill_efficiency_percent(
-            rotation
-                .shifts
-                .iter()
-                .flat_map(|shift| shift.efficiencies.room_lines.iter()),
-            |line| line.trade_efficiency,
-            |line| line.trade_skill_efficiency,
-        );
-        context.manufacturing_average_efficiency_percent = average_station_skill_efficiency_percent(
-            rotation
-                .shifts
-                .iter()
-                .flat_map(|shift| shift.efficiencies.room_lines.iter()),
-            |line| line.manufacture_efficiency,
-            |line| line.manufacture_skill_efficiency,
-        );
-    }
+    context.trade_average_efficiency_percent = average_station_skill_efficiency_percent(
+        lines.iter().copied(),
+        |line| line.trade_efficiency,
+        |line| line.trade_skill_efficiency,
+    );
+    context.manufacturing_average_efficiency_percent = average_station_skill_efficiency_percent(
+        lines.iter().copied(),
+        |line| line.manufacture_efficiency,
+        |line| line.manufacture_skill_efficiency,
+    );
     build_player_training_advice(operbox, knowledge, &context)
 }
 

@@ -1,4 +1,5 @@
 mod advice;
+mod auto_protocol;
 mod debug;
 mod layout;
 mod plan;
