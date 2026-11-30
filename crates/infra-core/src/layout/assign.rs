@@ -504,6 +504,9 @@ pub(crate) fn refresh_standalone_efficiency(
         Some(operbox.durin_dorm_planning_count(instances)),
     )?;
     if options.auto_rotation {
+        for room in blueprint.rooms_of(FacilityKind::PowerPlant) {
+            assignment.clear_room_efficiency(&room.id);
+        }
         let resolved = crate::layout::resolve_base(
             blueprint,
             assignment,
@@ -513,6 +516,10 @@ pub(crate) fn refresh_standalone_efficiency(
             None,
         )?;
         for room in resolved.power_rooms {
+            if assignment.operators_in(&room.id).is_empty() {
+                assignment.clear_room_efficiency(&room.id);
+                continue;
+            }
             let hours = room.layout.evaluation_hours(options.shift_hours)?;
             let solved = crate::power::solve_power(
                 &crate::power::PowerRoomInput {
@@ -546,6 +553,13 @@ fn refresh_production_efficiency_snapshots(
     options: &AssignBaseOptions,
     durin_dorm_planning: Option<u8>,
 ) -> Result<()> {
+    for room in &blueprint.rooms {
+        if matches!(room.kind, FacilityKind::TradePost | FacilityKind::Factory)
+            && assignment.operators_in(&room.id).is_empty()
+        {
+            assignment.clear_room_efficiency(&room.id);
+        }
+    }
     let resolved = crate::layout::resolve_base(
         blueprint,
         assignment,

@@ -51,6 +51,11 @@ pub(super) fn commit_manu_room(
         .iter()
         .map(|op| op.name.clone())
         .collect();
+    let efficiency = if manu_hit_names(hit).is_empty() {
+        None
+    } else {
+        Some(manu_efficiency_snapshot(hit))
+    };
     commit_operators_to_room(
         assignment,
         room_id,
@@ -63,7 +68,7 @@ pub(super) fn commit_manu_room(
         used,
         &anchors,
         "manufacture",
-        Some(manu_efficiency_snapshot(hit)),
+        efficiency,
     )
 }
 

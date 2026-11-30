@@ -552,9 +552,6 @@ fn fill_mood_and_ordinary(
                 ctx.observe_control,
                 "control_step stage=mood_and_ordinary_fill prefix={prefix:?} result=no_candidate"
             );
-            if ctx.options.layout.auto_rotation {
-                break;
-            }
             return false;
         };
         observe_control_log!(

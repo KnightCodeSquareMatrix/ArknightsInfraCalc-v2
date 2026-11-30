@@ -551,7 +551,8 @@ pub(super) fn refresh_resolved_trade_efficiencies(
     options: &AssignBaseOptions,
 ) -> Result<()> {
     for room in rooms {
-        if room.operators.is_empty() {
+        if room.operators.is_empty() || assignment.operators_in(&room.id).is_empty() {
+            assignment.clear_room_efficiency(&room.id);
             continue;
         }
         let input = crate::trade::TradeRoomInput {

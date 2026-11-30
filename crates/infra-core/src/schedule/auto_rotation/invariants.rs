@@ -268,6 +268,7 @@ pub fn assert_auto_rotation_invariants(
             ..Default::default()
         };
         let mut recalculated = assignment.clone();
+        recalculated.clear_all_room_efficiencies();
         crate::layout::assign::refresh_standalone_efficiency(
             blueprint,
             operbox,
@@ -307,7 +308,19 @@ pub fn assert_auto_rotation_invariants(
             {
                 return Err(Error::msg("assert-invariants auto_room_owner failed"));
             }
-            if state.efficiency.as_ref() != recalculated.efficiency_in(&room.id) {
+            if state.operators.is_empty()
+                && (state.efficiency.is_some()
+                    || assignment.efficiency_in(&room.id).is_some()
+                    || (room.kind == FacilityKind::PowerPlant
+                        && state.power_charge_efficiency != Some(crate::Efficiency::ZERO)))
+            {
+                return Err(Error::msg(
+                    "assert-invariants auto_empty_room_efficiency failed",
+                ));
+            }
+            if state.efficiency.as_ref() != recalculated.efficiency_in(&room.id)
+                || assignment.efficiency_in(&room.id) != recalculated.efficiency_in(&room.id)
+            {
                 return Err(Error::msg(
                     "assert-invariants auto_efficiency_snapshot failed",
                 ));

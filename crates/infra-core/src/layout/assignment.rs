@@ -337,6 +337,13 @@ impl BaseAssignment {
         }
     }
 
+    /// 清掉全部房间缓存的效率快照，成员不变。
+    pub fn clear_all_room_efficiencies(&mut self) {
+        for room in &mut self.rooms {
+            room.efficiency = None;
+        }
+    }
+
     /// 清空全部房间的备注；备注只用于展示，不参与任何排班判断。
     pub fn clear_room_notes(&mut self) {
         for room in &mut self.rooms {
@@ -352,7 +359,8 @@ impl BaseAssignment {
     }
 
     /// 把满足条件的干员从所有房间移出，返回被移出的人数。
-    /// 房间条目即使变空也保留，与此前各调用点 `retain` 的行为一致。
+    /// 房间条目即使变空也保留，与此前各调用点 `retain` 的行为一致；
+    /// 成员发生变化的房间同步清掉陈旧的效率快照。
     pub fn remove_operators_where(
         &mut self,
         mut remove: impl FnMut(&RoomId, &AssignedOperator) -> bool,
@@ -362,7 +370,10 @@ impl BaseAssignment {
             let before = room.operators.len();
             let room_id = &room.room_id;
             room.operators.retain(|operator| !remove(room_id, operator));
-            removed += before - room.operators.len();
+            if room.operators.len() != before {
+                room.efficiency = None;
+                removed += before - room.operators.len();
+            }
         }
         removed
     }

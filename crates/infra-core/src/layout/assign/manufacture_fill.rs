@@ -161,7 +161,7 @@ pub(super) fn assign_manufacture_lines(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prune_auto_zero_marginal_manu_hit(
+pub(super) fn prune_auto_zero_marginal_manu_hit(
     hit: ManuSearchHit,
     required_names: &HashSet<String>,
     room_level: u8,
@@ -279,7 +279,8 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
     options: &AssignBaseOptions,
 ) -> Result<()> {
     for room in rooms {
-        if assignment.operators_in(&room.id).is_empty() {
+        if room.operators.is_empty() || assignment.operators_in(&room.id).is_empty() {
+            assignment.clear_room_efficiency(&room.id);
             continue;
         }
         let input = ManuRoomInput {

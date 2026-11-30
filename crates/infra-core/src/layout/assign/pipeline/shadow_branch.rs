@@ -10,13 +10,14 @@ use crate::search::{ManuSearchHit, TradeSearchHit};
 use super::super::commit::{commit_manu_room, commit_trade_room, manu_hit_names, trade_hit_names};
 use super::super::manufacture_fill::{
     assign_manufacture_lines, manu_options, manufacture_candidate_pool_for_demand,
-    pick_capacity_manu_hit, pick_manu_hit,
+    pick_capacity_manu_hit, pick_manu_hit, prune_auto_zero_marginal_manu_hit,
 };
 use super::super::producer_fill::cleanup_unused_sphinx_urrbian_dorm_anchor;
 use super::super::refresh_production_efficiency_snapshots;
 use super::super::run::AssignmentRun;
 use super::super::trade_fill::{
-    assign_trade_remainder, pick_trade_meta_then_plain, take_next_trade_room, trade_order_from_room,
+    assign_trade_remainder, pick_trade_meta_then_plain, prune_auto_zero_marginal_trade_hit,
+    take_next_trade_room, trade_order_from_room,
 };
 
 /// 唯一需要贸易/制造跨设施归属比较的干员（能力影子候选适用域，用户裁决 2026-09-01）。
@@ -154,35 +155,80 @@ fn probe_shadow_pair(
         run.resolve_snapshot(true)?
     };
     let mut probe_used = used.clone();
-    let trade_hit = pick_trade_meta_then_plain(
+    let trade_order = trade_order_from_room(trade_room)?;
+    let trade_hit = match pick_trade_meta_then_plain(
         trade_pool,
         run.table,
         &layout,
         gold_lines,
         run.options,
-        trade_order_from_room(trade_room)?,
+        trade_order,
         trade_room.level,
         &mut probe_used,
         &[],
         false,
-    )?;
+    ) {
+        Ok(hit) => hit,
+        Err(Error::NoCandidate(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let trade_hit = if run.options.auto_rotation {
+        let empty_required = HashSet::new();
+        let Some(pruned) = prune_auto_zero_marginal_trade_hit(
+            trade_hit,
+            &empty_required,
+            trade_room.level,
+            trade_order,
+            gold_lines,
+            &layout,
+            trade_pool,
+            run.table,
+            run.options,
+        )?
+        else {
+            return Ok(None);
+        };
+        pruned
+    } else {
+        trade_hit
+    };
     let trade_takes_night_smoke = trade_hit_names(&trade_hit)
         .iter()
         .any(|name| name == SHADOW_TRADE_MANUFACTURE_OPERATOR);
     if !trade_takes_night_smoke {
         return Ok(None);
     }
+    let manu_recipe = room_recipe(manu_room)?;
     let manu_hit = match pick_shadow_manufacture(
         run,
         manu_pool,
         &layout,
-        room_recipe(manu_room)?,
+        manu_recipe,
         manu_room.level,
         used,
     ) {
         Ok(hit) => hit,
         Err(Error::NoCandidate(_)) => return Ok(None),
         Err(error) => return Err(error),
+    };
+    let manu_hit = if run.options.auto_rotation {
+        let empty_required = HashSet::new();
+        let Some(pruned) = prune_auto_zero_marginal_manu_hit(
+            manu_hit,
+            &empty_required,
+            manu_room.level,
+            manu_recipe,
+            &layout,
+            manu_pool,
+            run.table,
+            run.options,
+        )?
+        else {
+            return Ok(None);
+        };
+        pruned
+    } else {
+        manu_hit
     };
     let manu_takes_night_smoke = manu_hit_names(&manu_hit)
         .iter()
@@ -396,7 +442,11 @@ fn pick_shadow_manufacture(
 ) -> Result<ManuSearchHit> {
     let options = manu_options(layout, run.options, recipe, room_level);
     let top_k = options.top_k;
-    let candidate_pool = manufacture_candidate_pool_for_demand(pool, used);
+    let candidate_pool = if run.options.auto_rotation {
+        crate::pool::filter_manufacture_pool(pool, used)
+    } else {
+        manufacture_candidate_pool_for_demand(pool, used)
+    };
     pick_manu_hit(&candidate_pool, run.table, options.clone(), used, top_k)
         .or_else(|_| pick_manu_hit(pool, run.table, options, used, top_k))
         .or_else(|_| {
