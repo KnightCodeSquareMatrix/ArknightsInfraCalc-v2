@@ -52,17 +52,20 @@ pub struct AutoControlEffects {
 impl AutoControlEffects {
     pub(super) fn from_layout(layout: &crate::layout::LayoutContext) -> Self {
         use crate::types::RecipeKind;
+        let normalize = |v: f64| if v == 0.0 { 0.0 } else { v };
         Self {
-            trade_bonus_pct: layout.global_inject.trade_eff_pct(),
-            manufacture_gold_bonus_pct: layout.global_inject.manu_eff_for(RecipeKind::Gold),
-            manufacture_battle_record_bonus_pct: layout
-                .global_inject
-                .manu_eff_for(RecipeKind::BattleRecord),
-            manufacture_originium_bonus_pct: layout
-                .global_inject
-                .manu_eff_for(RecipeKind::Originium),
-            office_speed_bonus_pct: layout.control_office_hire_spd_pct,
-            meeting_speed_bonus_pct: layout.control_meeting_speed_pct,
+            trade_bonus_pct: normalize(layout.global_inject.trade_eff_pct()),
+            manufacture_gold_bonus_pct: normalize(
+                layout.global_inject.manu_eff_for(RecipeKind::Gold),
+            ),
+            manufacture_battle_record_bonus_pct: normalize(
+                layout.global_inject.manu_eff_for(RecipeKind::BattleRecord),
+            ),
+            manufacture_originium_bonus_pct: normalize(
+                layout.global_inject.manu_eff_for(RecipeKind::Originium),
+            ),
+            office_speed_bonus_pct: normalize(layout.control_office_hire_spd_pct),
+            meeting_speed_bonus_pct: normalize(layout.control_meeting_speed_pct),
         }
     }
 }

@@ -177,6 +177,7 @@ pub(super) fn partition_abc_control_and_auxiliary_teams(
         peak_plan.excluded_operators.iter().cloned().collect();
     let auxiliary_operbox = operbox.with_auxiliary_shift_admission();
     let mut office_ranked_pool = office_candidates(
+        blueprint,
         &auxiliary_operbox,
         instances,
         table,

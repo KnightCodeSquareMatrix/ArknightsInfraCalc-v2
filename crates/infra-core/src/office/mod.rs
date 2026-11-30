@@ -69,26 +69,45 @@ pub(crate) fn eligible_candidates(
 }
 
 pub(crate) fn rank_candidates(
+    blueprint: &BaseBlueprint,
     operbox: &crate::operbox::OperBox,
     layout: &LayoutContext,
     mood: f64,
     shift_hours: f64,
     excluded: &std::collections::HashSet<String>,
 ) -> Vec<AssignedOperator> {
-    rank_candidates_inner(operbox, layout, mood, shift_hours, excluded, false)
+    rank_candidates_inner(
+        blueprint,
+        operbox,
+        layout,
+        mood,
+        shift_hours,
+        excluded,
+        false,
+    )
 }
 
 pub(crate) fn rank_positive_candidates(
+    blueprint: &BaseBlueprint,
     operbox: &crate::operbox::OperBox,
     layout: &LayoutContext,
     mood: f64,
     shift_hours: f64,
     excluded: &std::collections::HashSet<String>,
 ) -> Vec<AssignedOperator> {
-    rank_candidates_inner(operbox, layout, mood, shift_hours, excluded, true)
+    rank_candidates_inner(
+        blueprint,
+        operbox,
+        layout,
+        mood,
+        shift_hours,
+        excluded,
+        true,
+    )
 }
 
 fn rank_candidates_inner(
+    blueprint: &BaseBlueprint,
     operbox: &crate::operbox::OperBox,
     layout: &LayoutContext,
     mood: f64,
@@ -96,6 +115,13 @@ fn rank_candidates_inner(
     excluded: &std::collections::HashSet<String>,
     require_positive_score: bool,
 ) -> Vec<AssignedOperator> {
+    let extra_recruit_slots = blueprint
+        .rooms
+        .iter()
+        .filter(|room| room.kind == FacilityKind::Office)
+        .map(|room| room.level.saturating_sub(1))
+        .max()
+        .unwrap_or(0);
     let mut registry = None;
     let mut candidates: Vec<_> = eligible_candidates(operbox, excluded)
         .into_iter()
@@ -117,7 +143,7 @@ fn rank_candidates_inner(
                     facility: SupportFacility::Office,
                     operators: &operators,
                     capacity: 1,
-                    extra_recruit_slots: 0,
+                    extra_recruit_slots,
                     elapsed_hours: hours,
                     external_speed_bonus_pct: 0.0,
                     layout,

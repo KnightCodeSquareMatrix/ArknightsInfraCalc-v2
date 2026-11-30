@@ -443,6 +443,19 @@ fn auto_room_baseline_and_gain(
                 mood: f64::from(op.work_mood.unwrap_or(mood.max(0.0) as u8)),
             };
             let base_ops: Vec<_> = members.iter().map(to_support).collect();
+            let pad_sentinel = |ops: &mut Vec<crate::support_facility::SupportOperator>| {
+                // 与 meeting_fill 统一按双人同房语义评估：补足哨兵席位，避免
+                // `SpeedIfSolo` 独居技能在空房首席误判为正增量并在次席被破坏。
+                while ops.len() < room.operator_capacity() {
+                    ops.push(crate::support_facility::SupportOperator {
+                        name: "\0meeting-partner-sentinel".to_string(),
+                        elite: 0,
+                        rarity: 0,
+                        level: 1,
+                        mood: mood.max(0.0),
+                    });
+                }
+            };
             let mut dummy_ops = base_ops.clone();
             dummy_ops.push(crate::support_facility::SupportOperator {
                 name: "\0vacancy-dummy".to_string(),
@@ -451,8 +464,10 @@ fn auto_room_baseline_and_gain(
                 level: candidate.level,
                 mood: mood.max(0.0),
             });
+            pad_sentinel(&mut dummy_ops);
             let mut cand_ops = base_ops;
             cand_ops.push(to_support(candidate));
+            pad_sentinel(&mut cand_ops);
             let eval_meeting = |ops: &[crate::support_facility::SupportOperator]| {
                 crate::meeting::evaluate_meeting_view(
                     &crate::support_facility::SupportRoomView {

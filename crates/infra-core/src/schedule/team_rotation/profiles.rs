@@ -425,6 +425,7 @@ pub(super) fn fill_owner_office_seats(
         }
     }
     let candidates = office_candidates(
+        blueprint,
         operbox,
         instances,
         table,

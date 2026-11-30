@@ -414,6 +414,7 @@ pub(crate) fn complete_standalone_assignment(
     );
     let office_candidates = if options.auto_rotation {
         crate::office::rank_positive_candidates(
+            blueprint,
             &office_operbox,
             &layout,
             options.mood,
@@ -422,6 +423,7 @@ pub(crate) fn complete_standalone_assignment(
         )
     } else {
         crate::office::rank_candidates(
+            blueprint,
             &office_operbox,
             &layout,
             options.mood,

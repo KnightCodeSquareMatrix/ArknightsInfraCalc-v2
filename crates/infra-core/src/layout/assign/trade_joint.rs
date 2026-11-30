@@ -17,7 +17,9 @@ use crate::types::{Action, AtomScope, Condition, Selector};
 use crate::{OperatorInstances, SkillTable};
 
 use super::commit::commit_trade_room;
-use super::trade_fill::{trade_order_from_room, trade_room_options};
+use super::trade_fill::{
+    prune_auto_zero_marginal_trade_hit, trade_order_from_room, trade_room_options,
+};
 use super::AssignBaseOptions;
 
 #[allow(clippy::too_many_arguments)]
@@ -318,16 +320,29 @@ pub(super) fn assign_trade_joint(
                 None,
             )
             .ok_or_else(|| Error::msg("selected trade allocation could not be materialized"))?;
-        if options.auto_rotation
-            && required_by_room[room_index].is_empty()
-            && hit.mechanic_equivalent_efficiency <= crate::Efficiency::ZERO
-            && hit
-                .breakdown
-                .as_ref()
-                .is_some_and(|b| b.skill_efficiency <= crate::Efficiency::ZERO)
-        {
-            continue;
-        }
+        let hit = if options.auto_rotation {
+            let room_required: HashSet<String> = required_by_room[room_index]
+                .iter()
+                .map(|&idx| pool.entries[idx].name.clone())
+                .collect();
+            let Some(pruned) = prune_auto_zero_marginal_trade_hit(
+                hit,
+                &room_required,
+                room.level,
+                request.rooms[room_index].order,
+                blueprint.gold_manu_line_count(),
+                request.states[winner.state].layout.as_ref(),
+                &pool,
+                table,
+                options,
+            )?
+            else {
+                continue;
+            };
+            pruned
+        } else {
+            hit
+        };
         commit_trade_room(assignment, &room.id, &hit, &pool, used)?;
     }
     stage.finish();

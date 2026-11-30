@@ -135,23 +135,121 @@ pub(super) fn assign_manufacture_lines(
             }
             Err(error) => return Err(error),
         };
-        if options.auto_rotation && existing.is_empty() && !hit.names.is_empty() {
-            let baseline = crate::Efficiency::ONE
-                + crate::Efficiency::from_percent_points(
-                    hit.names.len() as f64 + current_layout.global_inject.manu_eff_for(recipe),
-                );
-            let base_storage = match room.level {
-                1 => 24,
-                2 => 36,
-                _ => 54,
-            };
-            if hit.final_efficiency <= baseline && hit.breakdown.storage_limit <= base_storage {
+        let hit = if options.auto_rotation {
+            let required_names: HashSet<String> =
+                existing.iter().map(|op| op.name.clone()).collect();
+            let Some(pruned) = prune_auto_zero_marginal_manu_hit(
+                hit,
+                &required_names,
+                room.level,
+                recipe,
+                &current_layout,
+                pool,
+                table,
+                options,
+            )?
+            else {
                 continue;
-            }
-        }
+            };
+            pruned
+        } else {
+            hit
+        };
         commit_manu_room(assignment, &room.id, &hit, pool, used)?;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prune_auto_zero_marginal_manu_hit(
+    hit: ManuSearchHit,
+    required_names: &HashSet<String>,
+    room_level: u8,
+    recipe: RecipeKind,
+    layout: &LayoutContext,
+    pool: &ManuPool,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+) -> Result<Option<ManuSearchHit>> {
+    let mut names = manu_hit_names(&hit).to_vec();
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let hours = layout.evaluation_hours(options.shift_hours)?;
+    let shared_layout = Arc::new(layout.clone());
+    let to_manu_op = |name: &str| {
+        pool.entry(name)
+            .map(|entry| entry.to_manu_operator())
+            .unwrap_or_else(|| crate::manufacture::ManuOperator {
+                name: name.to_string(),
+                elite: 0,
+                buff_ids: Vec::new(),
+                tags: Vec::new(),
+                compiled_atoms: Some(Arc::from([])),
+            })
+    };
+    let eval_ops = |ops: Vec<crate::manufacture::ManuOperator>| -> Result<(f64, i32)> {
+        let solved = crate::manufacture::solve_manufacture_with_shift(
+            &ManuRoomInput {
+                level: room_level,
+                operators: ops,
+                active_recipe: recipe,
+                mood: options.mood,
+                layout: Arc::clone(&shared_layout),
+            },
+            table,
+            hours,
+        )?;
+        Ok((solved.final_efficiency.as_f64(), solved.storage_limit))
+    };
+    let mut pruned_any = false;
+    loop {
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let current_ops: Vec<_> = names.iter().map(|name| to_manu_op(name)).collect();
+        let (cur_eff, cur_limit) = eval_ops(current_ops.clone())?;
+        let mut remove_idx = None;
+        for (idx, name) in names.iter().enumerate() {
+            if required_names.contains(name) {
+                continue;
+            }
+            let mut dummy_ops = current_ops.clone();
+            dummy_ops[idx] = crate::manufacture::ManuOperator {
+                name: "\0manu-marginal-dummy".to_string(),
+                elite: 0,
+                buff_ids: Vec::new(),
+                tags: Vec::new(),
+                compiled_atoms: Some(Arc::from([])),
+            };
+            let (dummy_eff, dummy_limit) = eval_ops(dummy_ops)?;
+            if cur_eff <= dummy_eff + 1e-9 && cur_limit <= dummy_limit {
+                remove_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = remove_idx {
+            names.remove(idx);
+            pruned_any = true;
+        } else {
+            break;
+        }
+    }
+    if !pruned_any {
+        return Ok(Some(hit));
+    }
+    let entries: Option<Vec<&ManuPoolEntry>> = names.iter().map(|name| pool.entry(name)).collect();
+    let Some(entries) = entries else {
+        return Ok(None);
+    };
+    Ok(score_manu_entries(
+        &entries,
+        table,
+        &shared_layout,
+        options,
+        recipe,
+        room_level,
+    ))
 }
 
 pub(super) fn refresh_manufacture_efficiency_snapshots(
@@ -477,12 +575,32 @@ pub(crate) fn assign_manu_room_with_anchors(
             return Ok(());
         });
     };
+    let required_names: HashSet<String> =
+        anchors.iter().map(|anchor| anchor.name.clone()).collect();
     let mut commit_pool = pool.clone();
     for anchor in anchors {
         if commit_pool.entry(&anchor.name).is_none() {
             commit_pool.entries.push(anchor);
         }
     }
+    let hit = if options.auto_rotation {
+        let Some(pruned) = prune_auto_zero_marginal_manu_hit(
+            hit,
+            &required_names,
+            room_level,
+            recipe,
+            layout,
+            &commit_pool,
+            table,
+            options,
+        )?
+        else {
+            return Ok(());
+        };
+        pruned
+    } else {
+        hit
+    };
     commit_manu_room(assignment, room_id, &hit, &commit_pool, used)
 }
 

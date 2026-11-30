@@ -282,6 +282,7 @@ pub(super) fn pin_active_dependency_required(
 /// `hire_spd_cost[210]` 等动态条件按注册表求值。该排序只负责当前班的候选优先级，
 /// 当前班已占用成员由调用方在填充前裁剪，不保存跨班办公室状态。
 pub(super) fn office_candidates(
+    blueprint: &BaseBlueprint,
     operbox: &OperBox,
     _instances: &OperatorInstances,
     _table: &SkillTable,
@@ -290,7 +291,7 @@ pub(super) fn office_candidates(
     shift_hours: f64,
     excluded: &HashSet<String>,
 ) -> Vec<AssignedOperator> {
-    crate::office::rank_candidates(operbox, layout, _mood, shift_hours, excluded)
+    crate::office::rank_candidates(blueprint, operbox, layout, _mood, shift_hours, excluded)
 }
 
 pub(super) fn office_remainder_pool(

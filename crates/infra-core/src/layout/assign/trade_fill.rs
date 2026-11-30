@@ -176,20 +176,134 @@ pub(super) fn assign_trade_remainder_with_plan_anchors(
                 return Err(Error::msg(format!("trade {}: {error}", room.id.0)));
             }
         };
-        if options.auto_rotation
-            && anchors.is_empty()
-            && !hit.names.is_empty()
-            && hit.mechanic_equivalent_efficiency <= crate::Efficiency::ZERO
-            && hit
-                .breakdown
-                .as_ref()
-                .is_some_and(|b| b.skill_efficiency <= crate::Efficiency::ZERO)
-        {
-            continue;
-        }
+        let hit = if options.auto_rotation {
+            let required_names: HashSet<String> = anchors.iter().cloned().collect();
+            let Some(pruned) = prune_auto_zero_marginal_trade_hit(
+                hit,
+                &required_names,
+                room.level,
+                order,
+                gold_lines,
+                &current_layout,
+                pool,
+                table,
+                options,
+            )?
+            else {
+                continue;
+            };
+            pruned
+        } else {
+            hit
+        };
         commit_trade_room(assignment, &room.id, &hit, pool, used)?;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prune_auto_zero_marginal_trade_hit(
+    hit: TradeSearchHit,
+    required_names: &HashSet<String>,
+    room_level: u8,
+    order: TradeOrderKind,
+    gold_lines: u32,
+    layout: &LayoutContext,
+    pool: &TradePool,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+) -> Result<Option<TradeSearchHit>> {
+    let mut names = trade_hit_names(&hit).to_vec();
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let hours = layout.evaluation_hours(options.shift_hours)?;
+    let shared_layout = Arc::new(layout.clone());
+    let to_trade_op = |name: &str| {
+        pool.entry(name)
+            .map(|entry| entry.to_trade_operator())
+            .unwrap_or_else(|| crate::trade::input::TradeOperator {
+                name: name.to_string(),
+                elite: 0,
+                buff_ids: Vec::new(),
+                tags: Vec::new(),
+                compiled_atoms: Arc::from([]),
+            })
+    };
+    let eval_ops = |ops: Vec<crate::trade::input::TradeOperator>| -> Result<(f64, f64, i32)> {
+        let solved = crate::trade::solve_trade_with_shift(
+            &crate::trade::TradeRoomInput {
+                level: room_level,
+                operators: ops,
+                order_count: None,
+                mood: options.mood,
+                gold_production_lines: Some(gold_lines),
+                durin_virtual_lines: None,
+                human_fireworks: None,
+                layout: Arc::clone(&shared_layout),
+                active_order_kind: order,
+            },
+            table,
+            hours,
+        )?;
+        Ok((
+            solved.efficiency.final_efficiency.as_f64(),
+            solved.efficiency.total_efficiency.as_f64(),
+            solved.final_order_limit,
+        ))
+    };
+    let mut pruned_any = false;
+    loop {
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let current_ops: Vec<_> = names.iter().map(|name| to_trade_op(name)).collect();
+        let (cur_final, cur_total, cur_limit) = eval_ops(current_ops.clone())?;
+        let mut remove_idx = None;
+        for (idx, name) in names.iter().enumerate() {
+            if required_names.contains(name) {
+                continue;
+            }
+            let mut dummy_ops = current_ops.clone();
+            dummy_ops[idx] = crate::trade::input::TradeOperator {
+                name: "\0trade-marginal-dummy".to_string(),
+                elite: 0,
+                buff_ids: Vec::new(),
+                tags: Vec::new(),
+                compiled_atoms: Arc::from([]),
+            };
+            let (dummy_final, dummy_total, dummy_limit) = eval_ops(dummy_ops)?;
+            if cur_final <= dummy_final + 1e-9
+                && cur_total <= dummy_total + 1e-9
+                && cur_limit <= dummy_limit
+            {
+                remove_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = remove_idx {
+            names.remove(idx);
+            pruned_any = true;
+        } else {
+            break;
+        }
+    }
+    if !pruned_any {
+        return Ok(Some(hit));
+    }
+    let combo: Option<Vec<usize>> = names
+        .iter()
+        .map(|name| pool.entries.iter().position(|entry| entry.name == *name))
+        .collect();
+    let Some(combo) = combo else {
+        return Ok(None);
+    };
+    let room_options = trade_room_options(layout, gold_lines, options, order, room_level);
+    let Some((rebuilt, _)) = room_options.solve_trade_combo(pool, table, order, &combo, None, None)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(rebuilt))
 }
 
 #[allow(clippy::too_many_arguments)]
