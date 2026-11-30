@@ -86,8 +86,6 @@ pub(in crate::layout::orchestrate) struct RuleSpec {
     pub id: String,
     pub priority: i32,
     #[serde(default)]
-    pub auto_only: bool,
-    #[serde(default)]
     pub peak_only: bool,
     #[serde(default)]
     pub deferred: bool,

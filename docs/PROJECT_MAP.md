@@ -11,7 +11,7 @@
 |---|---|---|
 | `crates/infra-core/` | 机制解释、搜索、编排、排班、导出、练卡建议 | 31 个 `pub mod`；M2 已移除 `candidate.rs`、`bake*`、`layout/system.rs` |
 | `crates/infra-cli/` | CLI 分发、Worker `serve`、格式化输出、验证回归 | 11 个顶层命令，`crates/infra-cli/src/` 下 25 个 `.rs` 源码文件（含 `crates/infra-cli/build.rs` 共 26 个 `.rs`） |
-| `data/` | 技能、干员实例、声明式编排规则、shortcut、夹具 | 不裁决业务语义；`orchestration_rules.json`（18 条）是唯一体系编排真源 |
+| `data/` | 技能、干员实例、声明式编排规则、shortcut、夹具 | 不裁决业务语义；`orchestration_rules.json`（14 条）是唯一体系编排真源 |
 | `contracts/` | `plan.compute` v1–v7 JSON Schema 与说明、`training_advice.narrative` v1 | 协议字段以机器 schema 为准 |
 | `scripts/` | 批量不变量验证、发布部署、反馈同步、`scripts/codex/` 门禁 | 禁止源码测试文件 |
 | `docs/` | 10 篇精简核心文档 + `agent-index/` + `生成索引/` + `ARCHIVE/` | 历史全量快照冻结在 `docs/ARCHIVE/legacy-v2-docs/` |
@@ -103,7 +103,7 @@
 |---|---|
 | `data/skill_table.json` | 声明式 `EffectAtom` 注册表（`id == buff_id`） |
 | `data/operator_instances.json` | 逻辑干员与设施 `buff_ids`、两档技能模型载体 |
-| `data/orchestration_rules.json` | 18 条声明式跨设施/单站体系编排规则（唯一编排真源） |
+| `data/orchestration_rules.json` | 14 条声明式跨设施/单站体系编排规则（唯一编排真源） |
 | `data/producer_rules.json` | 5 条动态 producer 依赖规则 |
 | `data/trade_shortcuts.json` / `data/trade_segments.json` | L3 贸易 shortcut 与订单分段锚点 |
 | `data/training_advice_knowledge.json` / `data/training_recommendations.json` | 玩家级练卡知识库与 v2 规则库 |

@@ -381,18 +381,6 @@ pub(crate) fn complete_standalone_assignment(
 ) -> Result<()> {
     let admitted = operbox.with_roster_eta(blueprint, instances, options.shift_hours)?;
     let operbox = &admitted;
-    let control_operbox;
-    let forbidden_control_names = if options.auto_rotation {
-        control_operbox = crate::pool::auto_rotation_control_roster(operbox, instances, table)?;
-        operbox
-            .owned
-            .keys()
-            .filter(|name| !control_operbox.owns(name))
-            .cloned()
-            .collect::<HashSet<_>>()
-    } else {
-        HashSet::new()
-    };
     let mut excluded: HashSet<_> = result.plan.excluded_operators.iter().cloned().collect();
     excluded.extend(
         result
@@ -424,13 +412,23 @@ pub(crate) fn complete_standalone_assignment(
             .cloned()
             .collect(),
     );
-    let office_candidates = crate::office::rank_candidates(
-        &office_operbox,
-        &layout,
-        options.mood,
-        options.shift_hours,
-        &excluded,
-    );
+    let office_candidates = if options.auto_rotation {
+        crate::office::rank_positive_candidates(
+            &office_operbox,
+            &layout,
+            options.mood,
+            options.shift_hours,
+            &excluded,
+        )
+    } else {
+        crate::office::rank_candidates(
+            &office_operbox,
+            &layout,
+            options.mood,
+            options.shift_hours,
+            &excluded,
+        )
+    };
     crate::office::fill_vacancies(
         &mut result.assignment,
         blueprint,
@@ -461,13 +459,9 @@ pub(crate) fn complete_standalone_assignment(
         &candidates,
         instances,
         table,
+        Some(&result.plan),
         |trial, room, candidate| {
             if !operbox.admits_facility(&candidate.name, room.kind) {
-                return false;
-            }
-            if room.kind == FacilityKind::ControlCenter
-                && forbidden_control_names.contains(&candidate.name)
-            {
                 return false;
             }
             crate::layout::plan_admits_workplace_candidate(

@@ -93,27 +93,29 @@ pub(super) fn assign_meeting_rooms(
                     })
                     .map(|(name, progress)| (name.to_string(), *progress))
                     .collect::<Vec<_>>();
-                let mut fillers = candidate_names
-                    .iter()
-                    .filter(|(name, _)| {
-                        !pair_candidates
-                            .iter()
-                            .any(|(skill_name, _)| skill_name == *name)
-                    })
-                    .collect::<Vec<_>>();
-                fillers.sort_by(|(name_a, progress_a), (name_b, progress_b)| {
-                    progress_b
-                        .elite
-                        .cmp(&progress_a.elite)
-                        .then_with(|| progress_b.rarity.cmp(&progress_a.rarity))
-                        .then_with(|| name_a.cmp(name_b))
-                });
-                pair_candidates.extend(
-                    fillers
-                        .into_iter()
-                        .take(2)
-                        .map(|(name, progress)| (name.to_string(), *progress)),
-                );
+                if !options.auto_rotation {
+                    let mut fillers = candidate_names
+                        .iter()
+                        .filter(|(name, _)| {
+                            !pair_candidates
+                                .iter()
+                                .any(|(skill_name, _)| skill_name == *name)
+                        })
+                        .collect::<Vec<_>>();
+                    fillers.sort_by(|(name_a, progress_a), (name_b, progress_b)| {
+                        progress_b
+                            .elite
+                            .cmp(&progress_a.elite)
+                            .then_with(|| progress_b.rarity.cmp(&progress_a.rarity))
+                            .then_with(|| name_a.cmp(name_b))
+                    });
+                    pair_candidates.extend(
+                        fillers
+                            .into_iter()
+                            .take(2)
+                            .map(|(name, progress)| (name.to_string(), *progress)),
+                    );
+                }
                 if winter_available && !used.contains("铃兰") {
                     if let Some(progress) = roster.progress("铃兰") {
                         pair_candidates.push(("铃兰".to_string(), progress));
@@ -151,7 +153,7 @@ pub(super) fn assign_meeting_rooms(
                             },
                         ];
                         let candidate_hours = layout.evaluation_hours(elapsed_hours)?;
-                        let score = crate::meeting::evaluate_meeting_view(
+                        let eval = crate::meeting::evaluate_meeting_view(
                             &crate::support_facility::SupportRoomView {
                                 facility: crate::support_facility::SupportFacility::Meeting,
                                 operators: &support_ops,
@@ -162,8 +164,35 @@ pub(super) fn assign_meeting_rooms(
                                 layout: &layout,
                             },
                             &registry,
-                        )?
-                        .skill_speed_bonus_pct;
+                        )?;
+                        let score = eval.skill_speed_bonus_pct;
+                        if options.auto_rotation {
+                            let eval_with_dummy = |replace_idx: usize| -> Result<f64> {
+                                let mut dummy_ops = support_ops.clone();
+                                dummy_ops[replace_idx].name =
+                                    format!("\0meeting-dummy-{replace_idx}");
+                                Ok(crate::meeting::evaluate_meeting_view(
+                                    &crate::support_facility::SupportRoomView {
+                                        facility: crate::support_facility::SupportFacility::Meeting,
+                                        operators: &dummy_ops,
+                                        capacity: room.operator_capacity(),
+                                        extra_recruit_slots,
+                                        elapsed_hours: candidate_hours,
+                                        external_speed_bonus_pct: 0.0,
+                                        layout: &layout,
+                                    },
+                                    &registry,
+                                )?
+                                .skill_speed_bonus_pct)
+                            };
+                            // 组合中两人都必须相对同稀有度同精英化白板带来严格正边际技能收益
+                            // （自然保留忍冬+铃兰这类搭档触发组合，同时过滤无会客技能白板）。
+                            if score <= eval_with_dummy(0)? + 1e-9
+                                || score <= eval_with_dummy(1)? + 1e-9
+                            {
+                                continue;
+                            }
+                        }
                         let ordered = if left_name <= right_name {
                             (left_name, right_name, left_progress, right_progress)
                         } else {
@@ -185,18 +214,22 @@ pub(super) fn assign_meeting_rooms(
                         }
                     }
                 }
-                if let Some((_, left_name, right_name, left_progress, right_progress)) = best_pair {
-                    used.insert(left_name.clone());
-                    used.insert(right_name.clone());
-                    operators.push(crate::layout::AssignedOperator::from_progress(
-                        &left_name,
-                        left_progress,
-                    ));
-                    operators.push(crate::layout::AssignedOperator::from_progress(
-                        &right_name,
-                        right_progress,
-                    ));
-                    continue;
+                if let Some((pair_score, left_name, right_name, left_progress, right_progress)) =
+                    best_pair
+                {
+                    if !options.auto_rotation || pair_score > 0.0 {
+                        used.insert(left_name.clone());
+                        used.insert(right_name.clone());
+                        operators.push(crate::layout::AssignedOperator::from_progress(
+                            &left_name,
+                            left_progress,
+                        ));
+                        operators.push(crate::layout::AssignedOperator::from_progress(
+                            &right_name,
+                            right_progress,
+                        ));
+                        continue;
+                    }
                 }
             }
 
@@ -242,7 +275,7 @@ pub(super) fn assign_meeting_rooms(
                     name, progress,
                 ));
                 let candidate_hours = layout.evaluation_hours(elapsed_hours)?;
-                let score = crate::meeting::evaluate_meeting_view(
+                let eval = crate::meeting::evaluate_meeting_view(
                     &crate::support_facility::SupportRoomView {
                         facility: crate::support_facility::SupportFacility::Meeting,
                         operators: &support_ops,
@@ -253,17 +286,40 @@ pub(super) fn assign_meeting_rooms(
                         layout: &layout,
                     },
                     &registry,
-                )?
-                .skill_speed_bonus_pct;
+                )?;
+                let score = eval.skill_speed_bonus_pct;
+                if options.auto_rotation {
+                    let mut dummy_ops = support_ops.clone();
+                    dummy_ops[operators.len()].name = "\0meeting-dummy".to_string();
+                    let dummy_score = crate::meeting::evaluate_meeting_view(
+                        &crate::support_facility::SupportRoomView {
+                            facility: crate::support_facility::SupportFacility::Meeting,
+                            operators: &dummy_ops,
+                            capacity: room.operator_capacity(),
+                            extra_recruit_slots,
+                            elapsed_hours: candidate_hours,
+                            external_speed_bonus_pct: 0.0,
+                            layout: &layout,
+                        },
+                        &registry,
+                    )?
+                    .skill_speed_bonus_pct;
+                    if score <= dummy_score + 1e-9 {
+                        continue;
+                    }
+                }
                 if best.as_ref().is_none_or(|(best_score, best_name, _)| {
                     score > *best_score || (score == *best_score && *name < *best_name)
                 }) {
                     best = Some((score, name.clone(), progress));
                 }
             }
-            let Some((_, name, progress)) = best else {
+            let Some((best_score, name, progress)) = best else {
                 break;
             };
+            if options.auto_rotation && best_score <= 0.0 {
+                break;
+            }
             used.insert(name.clone());
             operators.push(crate::layout::AssignedOperator::from_progress(
                 &name, progress,

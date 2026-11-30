@@ -695,6 +695,9 @@ fn trade_combo_layout<'a>(
     base: &'a SharedLayout,
     operators: &[TradeOperatorRef<'a>],
 ) -> TradeLayoutProjection<'a> {
+    if base.auto_rotation {
+        return TradeLayoutProjection::new(base);
+    }
     let changes_dynamic_tag_count = base.global_inject.trade_tagged().iter().any(|rule| {
         operators
             .iter()

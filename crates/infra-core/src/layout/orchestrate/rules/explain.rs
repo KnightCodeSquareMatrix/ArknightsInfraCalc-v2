@@ -81,17 +81,6 @@ pub(crate) fn explain_orchestration_rules(
             ));
             continue;
         }
-        if rule.auto_only && !seed.auto_rotation {
-            entries.push(make_entry(
-                SystemExplainStatus::Skipped,
-                Some(SystemExplainReason::new(
-                    "auto_rotation_only",
-                    "rule is restricted to auto_rotation",
-                )),
-                Vec::new(),
-            ));
-            continue;
-        }
         if rule.peak_only && seed.auto_rotation {
             entries.push(make_entry(
                 SystemExplainStatus::Skipped,

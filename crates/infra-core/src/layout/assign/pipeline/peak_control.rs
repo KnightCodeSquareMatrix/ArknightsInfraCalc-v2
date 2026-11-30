@@ -226,68 +226,6 @@ fn control_layout_for_upper_bound(
     layout
 }
 
-pub(super) fn best_available_office_pct(
-    run: &AssignmentRun<'_>,
-    producer_layout: &crate::layout::LayoutContext,
-) -> Result<Option<f64>> {
-    if producer_layout.office_room_count == 0 {
-        return Ok(None);
-    }
-
-    let office_occupants: HashSet<_> = run
-        .assignment
-        .iter_rooms()
-        .filter(|room| {
-            run.blueprint
-                .rooms
-                .iter()
-                .any(|bp| bp.id == room.room_id && bp.kind == FacilityKind::Office)
-        })
-        .flat_map(|room| room.operators.iter().map(|operator| operator.name.clone()))
-        .collect();
-    let registry = crate::support_facility::SupportRegistry::load_default_shared()?;
-    let extra_recruit_slots = run
-        .blueprint
-        .rooms
-        .iter()
-        .filter(|room| room.kind == FacilityKind::Office)
-        .map(|room| room.level.saturating_sub(1))
-        .max()
-        .unwrap_or(0);
-    let mut best_office_pct: Option<f64> = None;
-    let office_roster = run.operbox.roster_for_facility(FacilityKind::Office);
-    for name in office_roster.names() {
-        if run.used.contains(name) && !office_occupants.contains(name) {
-            continue;
-        }
-        let Some(progress) = run.operbox.progress_of(name) else {
-            continue;
-        };
-        let operators = [crate::support_facility::SupportOperator {
-            name: name.clone(),
-            elite: progress.elite,
-            rarity: progress.rarity,
-            level: progress.level,
-            mood: run.options.mood.max(0.0),
-        }];
-        let office_pct = crate::office::evaluate_office_view(
-            &crate::support_facility::SupportRoomView {
-                facility: crate::support_facility::SupportFacility::Office,
-                operators: &operators,
-                capacity: 1,
-                extra_recruit_slots,
-                elapsed_hours: run.options.shift_hours,
-                external_speed_bonus_pct: 0.0,
-                layout: producer_layout,
-            },
-            &registry,
-        )?
-        .skill_speed_bonus_pct;
-        best_office_pct = Some(best_office_pct.map_or(office_pct, |best| best.max(office_pct)));
-    }
-    Ok(best_office_pct)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn prepare_peak_control_candidate<'a>(
     run: &AssignmentRun<'a>,

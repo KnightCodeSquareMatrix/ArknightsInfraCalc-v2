@@ -75,6 +75,27 @@ pub(crate) fn rank_candidates(
     shift_hours: f64,
     excluded: &std::collections::HashSet<String>,
 ) -> Vec<AssignedOperator> {
+    rank_candidates_inner(operbox, layout, mood, shift_hours, excluded, false)
+}
+
+pub(crate) fn rank_positive_candidates(
+    operbox: &crate::operbox::OperBox,
+    layout: &LayoutContext,
+    mood: f64,
+    shift_hours: f64,
+    excluded: &std::collections::HashSet<String>,
+) -> Vec<AssignedOperator> {
+    rank_candidates_inner(operbox, layout, mood, shift_hours, excluded, true)
+}
+
+fn rank_candidates_inner(
+    operbox: &crate::operbox::OperBox,
+    layout: &LayoutContext,
+    mood: f64,
+    shift_hours: f64,
+    excluded: &std::collections::HashSet<String>,
+    require_positive_score: bool,
+) -> Vec<AssignedOperator> {
     let mut registry = None;
     let mut candidates: Vec<_> = eligible_candidates(operbox, excluded)
         .into_iter()
@@ -105,6 +126,9 @@ pub(crate) fn rank_candidates(
             )
             .map(|result| result.skill_speed_bonus_pct)
             .unwrap_or(0.0);
+            if require_positive_score && score <= 0.0 {
+                return None;
+            }
             Some((score, op))
         })
         .collect();

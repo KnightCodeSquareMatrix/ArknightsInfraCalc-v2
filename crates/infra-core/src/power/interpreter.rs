@@ -127,7 +127,11 @@ fn condition_met(cond: &Option<Condition>, ctx: &PowerContext<'_>, owner: &str) 
 
 fn apply_atom(ctx: &mut PowerContext<'_>, atom: &EffectAtom, owner: &str) {
     match atom.phase {
-        Phase::StateWrite => apply_state_write(ctx, atom),
+        Phase::StateWrite => {
+            if !ctx.layout.auto_rotation {
+                apply_state_write(ctx, atom);
+            }
+        }
         Phase::Constant | Phase::EffVar => apply_charge_action(ctx, atom, owner),
         Phase::Mood => apply_mood_action(ctx, &atom.action, owner),
         _ => {}

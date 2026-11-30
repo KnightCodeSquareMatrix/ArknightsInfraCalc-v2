@@ -51,7 +51,11 @@ pub(super) fn assign_manufacture_lines(
         _ => 99,
     });
 
-    let candidate_pool = manufacture_candidate_pool_for_demand(pool, used);
+    let candidate_pool = if options.auto_rotation {
+        filter_manufacture_pool(pool, used)
+    } else {
+        manufacture_candidate_pool_for_demand(pool, used)
+    };
 
     for room in rooms {
         if assignment.operators_in(&room.id).len() >= room.operator_capacity() {
@@ -131,6 +135,20 @@ pub(super) fn assign_manufacture_lines(
             }
             Err(error) => return Err(error),
         };
+        if options.auto_rotation && existing.is_empty() && !hit.names.is_empty() {
+            let baseline = crate::Efficiency::ONE
+                + crate::Efficiency::from_percent_points(
+                    hit.names.len() as f64 + current_layout.global_inject.manu_eff_for(recipe),
+                );
+            let base_storage = match room.level {
+                1 => 24,
+                2 => 36,
+                _ => 54,
+            };
+            if hit.final_efficiency <= baseline && hit.breakdown.storage_limit <= base_storage {
+                continue;
+            }
+        }
         commit_manu_room(assignment, &room.id, &hit, pool, used)?;
     }
     Ok(())
@@ -565,13 +583,12 @@ pub(super) fn pick_capacity_manu_hit(
     room_level: u8,
 ) -> Result<ManuSearchHit> {
     let capacity = station_operator_capacity(room_level);
-    let general_pool = filter_general_manufacture_search_pool(pool);
     if options.auto_rotation {
-        let mut ready_pool = general_pool;
+        let mut ready_pool = pool.clone();
         ready_pool
             .entries
             .retain(|entry| !used.contains(&entry.name));
-        // 缺员兜底也枚举最终名单；单人前缀撑不满，不能推出补齐后撑不满。
+        // 缺员兜底也枚举最终名单（包含自动化等完整合法池）；单人前缀撑不满，不能推出补齐后撑不满。
         for count in (1..=capacity.min(ready_pool.entries.len())).rev() {
             let mut opts = manu_options(layout, options, recipe, room_level);
             opts.operator_capacity = count;
@@ -590,6 +607,7 @@ pub(super) fn pick_capacity_manu_hit(
             "no admitted partial manufacture candidate",
         ));
     }
+    let general_pool = filter_general_manufacture_search_pool(pool);
     let entries: Vec<_> = general_pool
         .entries
         .iter()

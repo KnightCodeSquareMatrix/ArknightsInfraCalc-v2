@@ -176,9 +176,11 @@ fn solve_control_inner(
         inject: GlobalInjectManifest::default(),
         effect_ledger: ControlEffectLedger::default(),
     };
-    for operator in &ctx.operators {
-        for buff_id in &operator.buff_ids {
-            ctx.inject.record_active_source_buff(buff_id);
+    if !layout.auto_rotation {
+        for operator in &ctx.operators {
+            for buff_id in &operator.buff_ids {
+                ctx.inject.record_active_source_buff(buff_id);
+            }
         }
     }
 
@@ -378,6 +380,27 @@ fn scaled_inject_value(ctx: &ControlContext<'_>, atom: &EffectAtom, base: f64) -
     }
 }
 
+fn auto_rotation_allows_control_global_inject(atom: &EffectAtom) -> bool {
+    if atom.selector.is_some() {
+        return false;
+    }
+    let action_allowed = matches!(
+        atom.action,
+        Action::GlobalInjectTradeEff { .. }
+            | Action::GlobalInjectManuEff { .. }
+            | Action::GlobalInjectOfficeHireSpeed { .. }
+            | Action::GlobalInjectMeetingSpeed { .. }
+    );
+    if !action_allowed {
+        return false;
+    }
+    matches!(
+        atom.condition,
+        None | Some(Condition::ExternalMomentumGteField {})
+            | Some(Condition::FieldMomentumGtExternal {})
+    )
+}
+
 fn apply_atom(
     ctx: &mut ControlContext<'_>,
     atom: &EffectAtom,
@@ -387,9 +410,19 @@ fn apply_atom(
     trace_enabled: bool,
 ) -> Option<ControlTraceOutcome> {
     match atom.phase {
-        Phase::StateWrite => apply_state_write(ctx, atom, trace_enabled),
+        Phase::StateWrite => {
+            if ctx.layout.auto_rotation {
+                trace_enabled.then_some(ControlTraceOutcome::Ignored)
+            } else {
+                apply_state_write(ctx, atom, trace_enabled)
+            }
+        }
         Phase::GlobalInject => {
-            apply_global_inject(ctx, atom, atom_id, owner, source_buff_id, trace_enabled)
+            if ctx.layout.auto_rotation && !auto_rotation_allows_control_global_inject(atom) {
+                trace_enabled.then_some(ControlTraceOutcome::Ignored)
+            } else {
+                apply_global_inject(ctx, atom, atom_id, owner, source_buff_id, trace_enabled)
+            }
         }
         Phase::Mood => {
             apply_mood_action(ctx, &atom.action, owner);
@@ -501,7 +534,9 @@ fn apply_global_inject(
     source_buff_id: &str,
     trace_enabled: bool,
 ) -> Option<ControlTraceOutcome> {
-    ctx.inject.record_active_source_buff(source_buff_id);
+    if !ctx.layout.auto_rotation {
+        ctx.inject.record_active_source_buff(source_buff_id);
+    }
     let family = atom.tag.as_deref().unwrap_or(match &atom.action {
         Action::GlobalInjectTradeEff { .. } => INJECT_FAMILY_TRADE_GLOBAL_FLAT,
         Action::GlobalInjectManuEff { .. } => INJECT_FAMILY_MANU_GLOBAL_ALL,

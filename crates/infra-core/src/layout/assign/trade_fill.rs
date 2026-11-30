@@ -176,6 +176,17 @@ pub(super) fn assign_trade_remainder_with_plan_anchors(
                 return Err(Error::msg(format!("trade {}: {error}", room.id.0)));
             }
         };
+        if options.auto_rotation
+            && anchors.is_empty()
+            && !hit.names.is_empty()
+            && hit.mechanic_equivalent_efficiency <= crate::Efficiency::ZERO
+            && hit
+                .breakdown
+                .as_ref()
+                .is_some_and(|b| b.skill_efficiency <= crate::Efficiency::ZERO)
+        {
+            continue;
+        }
         commit_trade_room(assignment, &room.id, &hit, pool, used)?;
     }
     Ok(())

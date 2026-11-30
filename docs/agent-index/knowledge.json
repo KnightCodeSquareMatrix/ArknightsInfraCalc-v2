@@ -108,7 +108,9 @@
         "docs/排班与轮换实现.md"
       ],
       "code": [
-        "crates/infra-core/src/pool/control.rs::auto_rotation_control_roster",
+        "crates/infra-core/src/control/interpreter.rs::auto_rotation_allows_control_global_inject",
+        "crates/infra-core/src/layout/resolve.rs::resolve_base_core",
+        "crates/infra-core/src/layout/vacancy_fill.rs::fill_workplace_vacancies",
         "crates/infra-core/src/layout/orchestrate/rules.rs"
       ],
       "modes": [
@@ -131,7 +133,7 @@
         "docs/排班与轮换实现.md"
       ],
       "code": [
-        "crates/infra-core/src/schedule/auto_rotation.rs::fixed_main_backup_error",
+        "crates/infra-core/src/schedule/auto_rotation/invariants.rs::assert_auto_rotation_invariants",
         "crates/infra-core/src/layout/assignment.rs::structural_violations"
       ],
       "modes": []

@@ -3,7 +3,6 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::error::{Error, Result};
-use crate::layout::blueprint::FacilityKind;
 
 use super::schema::RuleCatalog;
 
@@ -130,45 +129,9 @@ pub(in crate::layout::orchestrate) fn configure_support_admission(
     }
 }
 
-/// Product capability restriction happens before role placement. Tier alone is
-/// insufficient: it also labels legal single-station and building-count rules.
+/// 自动轮换禁用所有跨设施体系与预占编排规则，全部设施按真实效率竞争自然上岗。
 pub(in crate::layout::orchestrate) fn restrict_auto_rotation_catalog(catalog: &mut RuleCatalog) {
     for rule in &mut catalog.rules {
-        if rule.peak_only {
-            rule.alternatives.clear();
-            continue;
-        }
-        rule.alternatives
-            .retain(|alternative| match rule.id.as_str() {
-                "trade_core" => true,
-                _ if rule.auto_only => true,
-                "automation_group" => !alternative
-                    .roles
-                    .iter()
-                    .any(|role| role.facility == FacilityKind::ControlCenter),
-                "rhine_receivers" => {
-                    alternative
-                        .roles
-                        .iter()
-                        .filter(|role| !role.proactive_support)
-                        .count()
-                        == 1
-                }
-                _ => alternative
-                    .roles
-                    .iter()
-                    .all(|role| role.facility == FacilityKind::ControlCenter),
-            });
-        if rule.id == "rhine_receivers" {
-            for alternative in &mut rule.alternatives {
-                for role in &mut alternative.roles {
-                    if role.proactive_support {
-                        role.min_count = 1;
-                        role.max_count = 1;
-                        role.facilities.clear();
-                    }
-                }
-            }
-        }
+        rule.alternatives.clear();
     }
 }

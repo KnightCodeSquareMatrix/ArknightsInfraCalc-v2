@@ -37,7 +37,7 @@ use monster_deferred::{
     activate_deferred_monster_provider, preserves_deferred_monster_consumption,
     producer_pruning_enabled,
 };
-use peak_control::{best_available_office_pct, fill_peak_control, prepare_peak_control_groups};
+use peak_control::{fill_peak_control, prepare_peak_control_groups};
 pub(super) use peak_prefix::forbid_same_room_pairs;
 use peak_prefix::{
     fill_peak_manufacture, finish_peak_trade_prefix, reconcile_peak_nomination,
@@ -130,11 +130,8 @@ fn run_shift_pipeline_with_producer_pruning(
             shared_pools.insert(built)
         }
     };
-    let control_exclusions: HashSet<String> = if options.auto_rotation {
-        plan.control_exclusions.iter().cloned().collect()
-    } else {
-        super::office_control::control_exclusions(blueprint, &run.assignment, plan)
-    };
+    let control_exclusions =
+        super::office_control::control_exclusions(blueprint, &run.assignment, plan);
     timer.mark("pool_build");
 
     let symmetric_prunable = match mode {
@@ -258,7 +255,6 @@ fn run_peak_mode_stage<'a>(
         // entering the single production fill shared with the ordinary prefix path.
         if run.assignment.control_operators().len() < 5 {
             let producer_layout = run.resolve_snapshot(false)?;
-            let saileach_best_office_pct = best_available_office_pct(run, &producer_layout)?;
             // Ordinary fill already keeps vacancies and diagnostics on no hit.
             // Only dynamic presence masks can reject a trial.
             fill_peak_control(
@@ -268,7 +264,7 @@ fn run_peak_mode_stage<'a>(
                 &producer_layout,
                 control_exclusions,
                 None,
-                saileach_best_office_pct,
+                None,
                 0,
             )?;
         }

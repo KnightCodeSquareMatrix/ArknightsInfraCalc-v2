@@ -77,6 +77,7 @@ fn modeled_candidates(
     instances: &OperatorInstances,
     table: &SkillTable,
     registry: &SupportRegistry,
+    auto_rotation: bool,
 ) -> Result<HashSet<String>> {
     Ok(match kind {
         FacilityKind::ControlCenter => build_control_pool(roster, instances, table)?
@@ -89,13 +90,15 @@ fn modeled_candidates(
             .into_iter()
             .map(|entry| entry.name)
             .collect(),
-        FacilityKind::Factory => filter_general_manufacture_search_pool(&build_manufacture_pool(
-            roster, instances, table,
-        )?)
-        .entries
-        .into_iter()
-        .map(|entry| entry.name)
-        .collect(),
+        FacilityKind::Factory => {
+            let pool = build_manufacture_pool(roster, instances, table)?;
+            let pool = if auto_rotation {
+                pool
+            } else {
+                filter_general_manufacture_search_pool(&pool)
+            };
+            pool.entries.into_iter().map(|entry| entry.name).collect()
+        }
         FacilityKind::PowerPlant => build_power_pool(roster, instances, table)?
             .entries
             .into_iter()
@@ -198,9 +201,20 @@ pub(crate) fn ordinary_room_compatible(
         let Ok(model) = crate::mood::default_mood_model() else {
             return false;
         };
+        let mut control_layout = crate::layout::LayoutContext::default();
+        control_layout.auto_rotation = assignment.auto_rotation;
+        control_layout.trade_station_count = blueprint.count_facility(FacilityKind::TradePost);
+        control_layout.power_station_count = blueprint.count_facility(FacilityKind::PowerPlant);
+        control_layout.manufacture_station_count = blueprint.count_facility(FacilityKind::Factory);
+        control_layout.office_room_count = blueprint.count_facility(FacilityKind::Office);
+        control_layout.meeting_room_count = blueprint.count_facility(FacilityKind::MeetingRoom);
         return !model.control_global_recovery_has_conflict(&control)
             && !crate::control::solve_control(
-                &crate::control::ControlRoomInput::with_operators(operators),
+                &crate::control::ControlRoomInput {
+                    operators,
+                    mood: model.mood_cap,
+                    layout: control_layout,
+                },
                 table,
             )
             .effect_ledger
@@ -232,12 +246,310 @@ pub(crate) fn ordinary_room_compatible(
     true
 }
 
+fn auto_room_baseline_and_gain(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    room: &RoomBlueprint,
+    candidate: &AssignedOperator,
+    layout: &crate::layout::LayoutContext,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    registry: &SupportRegistry,
+    mood: f64,
+    shift_hours: f64,
+) -> Result<Option<(f64, f64)>> {
+    use crate::layout::blueprint::RoomProduct;
+    use std::sync::Arc;
+
+    let members = assignment.operators_in(&room.id);
+    match room.kind {
+        FacilityKind::TradePost => {
+            let Some(RoomProduct::Trade { order }) = room.product else {
+                return Ok(None);
+            };
+            let gold_lines = blueprint.gold_manu_line_count();
+            let to_trade_op = |op: &AssignedOperator| {
+                let buff_ids = instances.resolve_trade_buff_ids(&op.name, op.tier());
+                let compiled_atoms = crate::pool::compile_operator_atoms(&buff_ids, table);
+                crate::trade::input::TradeOperator {
+                    name: op.name.clone(),
+                    elite: op.elite,
+                    buff_ids,
+                    tags: instances.tags_for(&op.name, op.tier()),
+                    compiled_atoms,
+                }
+            };
+            let base_ops: Vec<_> = members.iter().map(to_trade_op).collect();
+            let mut dummy_ops = base_ops.clone();
+            dummy_ops.push(crate::trade::input::TradeOperator {
+                name: "\0vacancy-dummy".to_string(),
+                elite: 0,
+                buff_ids: Vec::new(),
+                tags: Vec::new(),
+                compiled_atoms: Arc::from([]),
+            });
+            let mut cand_ops = base_ops;
+            cand_ops.push(to_trade_op(candidate));
+            let eval_trade = |ops| {
+                crate::trade::solve_trade_with_shift(
+                    &crate::trade::TradeRoomInput {
+                        level: room.level,
+                        operators: ops,
+                        order_count: None,
+                        mood,
+                        gold_production_lines: Some(gold_lines),
+                        durin_virtual_lines: None,
+                        human_fireworks: None,
+                        layout: Arc::new(layout.clone()),
+                        active_order_kind: order,
+                    },
+                    table,
+                    shift_hours,
+                )
+                .map(|res| {
+                    (
+                        res.efficiency.final_efficiency.as_f64(),
+                        res.efficiency.total_efficiency.as_f64(),
+                    )
+                })
+            };
+            let (dummy_final, dummy_total) = eval_trade(dummy_ops)?;
+            let (cand_final, cand_total) = eval_trade(cand_ops)?;
+            let delta_final = cand_final - dummy_final;
+            let delta_total = cand_total - dummy_total;
+            if delta_final > 1e-9 || (delta_final >= -1e-9 && delta_total > 1e-9) {
+                Ok(Some((delta_final, delta_total)))
+            } else {
+                Ok(None)
+            }
+        }
+        FacilityKind::Factory => {
+            let Some(RoomProduct::Factory { recipe }) = room.product else {
+                return Ok(None);
+            };
+            let to_manu_op = |op: &AssignedOperator| {
+                let buff_ids = instances.resolve_manufacture_buff_ids(&op.name, op.tier());
+                crate::manufacture::ManuOperator {
+                    name: op.name.clone(),
+                    elite: op.elite,
+                    compiled_atoms: Some(table.compile_manufacture_atoms(&buff_ids)),
+                    buff_ids,
+                    tags: instances.tags_for(&op.name, op.tier()),
+                }
+            };
+            let base_ops: Vec<_> = members.iter().map(to_manu_op).collect();
+            let mut dummy_ops = base_ops.clone();
+            dummy_ops.push(crate::manufacture::ManuOperator {
+                name: "\0vacancy-dummy".to_string(),
+                elite: 0,
+                buff_ids: Vec::new(),
+                tags: Vec::new(),
+                compiled_atoms: Some(Arc::from([])),
+            });
+            let mut cand_ops = base_ops;
+            cand_ops.push(to_manu_op(candidate));
+            let eval_manu = |ops| {
+                crate::manufacture::solve_manufacture_with_shift(
+                    &crate::manufacture::ManuRoomInput {
+                        level: room.level,
+                        operators: ops,
+                        active_recipe: recipe,
+                        mood,
+                        layout: Arc::new(layout.clone()),
+                    },
+                    table,
+                    shift_hours,
+                )
+                .map(|res| (res.final_efficiency.as_f64(), res.storage_limit as f64))
+            };
+            let (dummy_eff, dummy_limit) = eval_manu(dummy_ops)?;
+            let (cand_eff, cand_limit) = eval_manu(cand_ops)?;
+            let delta_eff = cand_eff - dummy_eff;
+            let delta_limit = cand_limit - dummy_limit;
+            if delta_eff > 1e-9 || (delta_eff >= -1e-9 && delta_limit > 0.0) {
+                Ok(Some((delta_eff, delta_limit)))
+            } else {
+                Ok(None)
+            }
+        }
+        FacilityKind::PowerPlant => {
+            let buff_ids = instances.resolve_power_buff_ids(&candidate.name, candidate.tier());
+            let mut op =
+                crate::power::PowerOperator::new(candidate.name.clone(), candidate.elite, buff_ids);
+            op.tags = instances.tags_for(&candidate.name, candidate.tier());
+            let solved = crate::power::solve_power(
+                &crate::power::PowerRoomInput {
+                    operator: op,
+                    mood,
+                    shift_hours,
+                    layout: layout.clone(),
+                },
+                table,
+            )?;
+            let eff = solved.final_efficiency.as_f64();
+            if eff > 1e-9 {
+                Ok(Some((eff, 0.0)))
+            } else {
+                Ok(None)
+            }
+        }
+        FacilityKind::Office => {
+            let extra_recruit_slots = blueprint
+                .rooms
+                .iter()
+                .filter(|r| r.kind == FacilityKind::Office)
+                .map(|r| r.level.saturating_sub(1))
+                .max()
+                .unwrap_or(0);
+            let operators = [crate::support_facility::SupportOperator {
+                name: candidate.name.clone(),
+                elite: candidate.elite,
+                rarity: candidate.rarity,
+                level: candidate.level,
+                mood: mood.max(0.0),
+            }];
+            let score = crate::office::evaluate_office_view(
+                &crate::support_facility::SupportRoomView {
+                    facility: SupportFacility::Office,
+                    operators: &operators,
+                    capacity: room.operator_capacity(),
+                    extra_recruit_slots,
+                    elapsed_hours: shift_hours,
+                    external_speed_bonus_pct: 0.0,
+                    layout,
+                },
+                registry,
+            )?
+            .skill_speed_bonus_pct;
+            if score > 1e-9 {
+                Ok(Some((score, 0.0)))
+            } else {
+                Ok(None)
+            }
+        }
+        FacilityKind::MeetingRoom => {
+            let extra_recruit_slots = blueprint
+                .rooms
+                .iter()
+                .filter(|r| r.kind == FacilityKind::Office)
+                .map(|r| r.level.saturating_sub(1))
+                .max()
+                .unwrap_or(0);
+            let to_support = |op: &AssignedOperator| crate::support_facility::SupportOperator {
+                name: op.name.clone(),
+                elite: op.elite,
+                rarity: op.rarity,
+                level: op.level,
+                mood: f64::from(op.work_mood.unwrap_or(mood.max(0.0) as u8)),
+            };
+            let base_ops: Vec<_> = members.iter().map(to_support).collect();
+            let mut dummy_ops = base_ops.clone();
+            dummy_ops.push(crate::support_facility::SupportOperator {
+                name: "\0vacancy-dummy".to_string(),
+                elite: candidate.elite,
+                rarity: candidate.rarity,
+                level: candidate.level,
+                mood: mood.max(0.0),
+            });
+            let mut cand_ops = base_ops;
+            cand_ops.push(to_support(candidate));
+            let eval_meeting = |ops: &[crate::support_facility::SupportOperator]| {
+                crate::meeting::evaluate_meeting_view(
+                    &crate::support_facility::SupportRoomView {
+                        facility: SupportFacility::Meeting,
+                        operators: ops,
+                        capacity: room.operator_capacity(),
+                        extra_recruit_slots,
+                        elapsed_hours: shift_hours,
+                        external_speed_bonus_pct: 0.0,
+                        layout,
+                    },
+                    registry,
+                )
+                .map(|r| r.skill_speed_bonus_pct)
+            };
+            let delta = eval_meeting(&cand_ops)? - eval_meeting(&dummy_ops)?;
+            if delta > 1e-9 {
+                Ok(Some((delta, 0.0)))
+            } else {
+                Ok(None)
+            }
+        }
+        FacilityKind::Recycle => {
+            let score = crate::recycle::recycle_skill_efficiency(instances, table, candidate)?;
+            if score > crate::Efficiency::ZERO {
+                Ok(Some((score.as_f64(), 0.0)))
+            } else {
+                Ok(None)
+            }
+        }
+        FacilityKind::ControlCenter => {
+            let model = crate::mood::default_mood_model()?;
+            let to_ctrl = |op: &AssignedOperator| crate::control::ControlOperator {
+                name: op.name.clone(),
+                elite: op.elite,
+                buff_ids: instances.resolve_control_buff_ids(&op.name, op.tier()),
+                tags: instances.tags_for(&op.name, op.tier()),
+            };
+            let before_ops: Vec<_> = members.iter().map(to_ctrl).collect();
+            let mut after_ops = before_ops.clone();
+            after_ops.push(to_ctrl(candidate));
+            let before =
+                crate::control::solve_control_with_layout(&before_ops, mood, layout, table);
+            let after = crate::control::solve_control_with_layout(&after_ops, mood, layout, table);
+            let flat_score = |res: &crate::control::ControlCenterResult| {
+                let mut total = res.inject.trade_eff_pct()
+                    + res.inject.manu_eff_for(crate::types::RecipeKind::Gold)
+                    + res
+                        .inject
+                        .manu_eff_for(crate::types::RecipeKind::BattleRecord)
+                    + res.inject.manu_eff_for(crate::types::RecipeKind::Originium);
+                if layout.office_room_count > 0 {
+                    total += res.office_hire_spd_pct;
+                }
+                if layout.meeting_room_count > 0 {
+                    total += res.meeting_speed_pct;
+                }
+                total
+            };
+            let eff_delta = flat_score(&after) - flat_score(&before);
+            let before_pairs: Vec<_> = members
+                .iter()
+                .map(|op| (op.name.clone(), op.elite))
+                .collect();
+            let mut after_pairs = before_pairs.clone();
+            after_pairs.push((candidate.name.clone(), candidate.elite));
+            let mood_total = |pairs: &[(String, u8)]| {
+                [
+                    FacilityKind::ControlCenter,
+                    FacilityKind::Factory,
+                    FacilityKind::TradePost,
+                    FacilityKind::PowerPlant,
+                    FacilityKind::Office,
+                    FacilityKind::MeetingRoom,
+                ]
+                .into_iter()
+                .map(|fac| model.control_uniform_recovery_for_facility(fac, pairs))
+                .sum::<f64>()
+            };
+            let mood_delta = mood_total(&after_pairs) - mood_total(&before_pairs);
+            if eff_delta > 1e-9 || mood_delta > 1e-9 {
+                Ok(Some((eff_delta.max(0.0), mood_delta.max(0.0))))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(crate) fn fill_workplace_vacancies(
     blueprint: &BaseBlueprint,
     assignment: &mut BaseAssignment,
     candidates: &[AssignedOperator],
     instances: &OperatorInstances,
     table: &SkillTable,
+    plan: Option<&super::AssignmentPlan>,
     mut admits: impl FnMut(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> bool,
 ) -> Result<Vec<(RoomId, AssignedOperator)>> {
     let registry = SupportRegistry::load_default_shared()?;
@@ -254,13 +566,142 @@ pub(crate) fn fill_workplace_vacancies(
     );
     let mut used = assignment.occupied_operator_names();
     let mut placed = Vec::new();
+    if assignment.auto_rotation {
+        let mood = crate::mood::default_mood_model()?.mood_cap;
+        let shift_hours = assignment.work_hours.unwrap_or(24.0);
+        // 自动轮换：先填普通生产/功能设施，再补中枢余席，每席均按真实效率增量降序竞争上岗。
+        let mut rooms: Vec<_> = blueprint
+            .rooms
+            .iter()
+            .filter(|room| ordinary_workplace(room.kind))
+            .collect();
+        rooms.sort_by_key(|room| room.kind == FacilityKind::ControlCenter);
+        for room in rooms {
+            if assignment.operators_in(&room.id).len() >= room.operator_capacity() {
+                continue;
+            }
+            let modeled =
+                modeled_candidates(room.kind, &roster, instances, table, &registry, true)?;
+            while assignment.operators_in(&room.id).len() < room.operator_capacity() {
+                let layout = crate::layout::resolve_layout_snapshot(
+                    blueprint,
+                    assignment,
+                    Some(instances),
+                    Some(table),
+                    mood,
+                    None,
+                )?;
+                let mut best: Option<(f64, f64, &AssignedOperator, BaseAssignment)> = None;
+                for candidate in candidates {
+                    if used.contains(&candidate.name)
+                        || instances.get(&candidate.name, candidate.tier()).is_none()
+                        || candidate_is_skillless(room.kind, candidate, instances, &registry)
+                        || !modeled.contains(&candidate.name)
+                        || (room.kind == FacilityKind::ControlCenter
+                            && (crate::response_dependency::control_buff_is_automatically_excluded(
+                                table,
+                                instances
+                                    .resolve_control_buff_ids(&candidate.name, candidate.tier())
+                                    .iter()
+                                    .map(String::as_str),
+                            )?
+                                || assignment
+                                    .control_rotation_admission
+                                    .as_ref()
+                                    .is_some_and(|admission| !admission.allows(&candidate.name))))
+                    {
+                        continue;
+                    }
+                    let mut trial = assignment.clone();
+                    let mut operators = trial.operators_in(&room.id).to_vec();
+                    operators.push(candidate.clone());
+                    trial.set_room(room.id.clone(), operators);
+                    if !ordinary_room_compatible(blueprint, &trial, room, instances, table)
+                        || !admits(&trial, room, candidate)
+                    {
+                        continue;
+                    }
+                    let Some((primary, secondary)) = auto_room_baseline_and_gain(
+                        blueprint,
+                        assignment,
+                        room,
+                        candidate,
+                        &layout,
+                        instances,
+                        table,
+                        &registry,
+                        mood,
+                        shift_hours,
+                    )?
+                    else {
+                        continue;
+                    };
+                    let replace = best.as_ref().is_none_or(|(bp, bs, bc, _)| {
+                        primary.total_cmp(bp).is_gt()
+                            || (primary.total_cmp(bp).is_eq() && secondary.total_cmp(bs).is_gt())
+                            || (primary.total_cmp(bp).is_eq()
+                                && secondary.total_cmp(bs).is_eq()
+                                && candidate.name < bc.name)
+                    });
+                    if replace {
+                        best = Some((primary, secondary, candidate, trial));
+                    }
+                }
+                let Some((_, _, winner, trial)) = best else {
+                    break;
+                };
+                *assignment = trial;
+                used.insert(winner.name.clone());
+                placed.push((room.id.clone(), winner.clone()));
+            }
+        }
+        // 所有有效技能干员竞争完毕仍有空位时，随机 Fallback 兜底并记录 FALLBACK_WARNING。
+        let random_order = std::collections::hash_map::RandomState::new();
+        let mut remaining: Vec<_> = candidates
+            .iter()
+            .filter(|operator| !used.contains(&operator.name))
+            .collect();
+        remaining.sort_by_key(|operator| {
+            std::hash::BuildHasher::hash_one(&random_order, &operator.name)
+        });
+        for room in &blueprint.rooms {
+            if !ordinary_workplace(room.kind) {
+                continue;
+            }
+            while assignment.operators_in(&room.id).len() < room.operator_capacity() {
+                let Some(chosen_idx) = remaining.iter().rposition(|candidate| {
+                    let mut trial = assignment.clone();
+                    let mut ops = trial.operators_in(&room.id).to_vec();
+                    ops.push((*candidate).clone());
+                    trial.set_room(room.id.clone(), ops);
+                    ordinary_room_compatible(blueprint, &trial, room, instances, table)
+                        && plan.is_none_or(|plan| {
+                            plan_admits_workplace_candidate(
+                                blueprint, plan, &trial, room, candidate,
+                            )
+                        })
+                }) else {
+                    break;
+                };
+                let candidate = remaining.remove(chosen_idx);
+                let mut operators = assignment.operators_in(&room.id).to_vec();
+                used.insert(candidate.name.clone());
+                operators.push(candidate.clone());
+                assignment.set_room(room.id.clone(), operators);
+                assignment.fallback_operators.push(candidate.name.clone());
+                placed.push((room.id.clone(), candidate.clone()));
+            }
+        }
+        return Ok(placed);
+    }
+
     for room in &blueprint.rooms {
         if !ordinary_workplace(room.kind)
             || assignment.operators_in(&room.id).len() >= room.operator_capacity()
         {
             continue;
         }
-        let modeled = modeled_candidates(room.kind, &roster, instances, table, &registry)?;
+        let modeled = modeled_candidates(room.kind, &roster, instances, table, &registry, false)?;
         // 回收技能优先于普通补位；其他设施保留原“无技能先补空位”的 policy。
         let mut ranked = candidates.iter().collect::<Vec<_>>();
         let skillless_order: &[bool] = if room.kind == FacilityKind::Recycle {
@@ -274,13 +715,7 @@ pub(crate) fn fill_workplace_vacancies(
             scored
                 .sort_by(|(left, a), (right, b)| b.cmp(a).then_with(|| left.name.cmp(&right.name)));
             ranked = scored.into_iter().map(|(candidate, _)| candidate).collect();
-            if assignment.auto_rotation {
-                &[false]
-            } else {
-                &[false, true]
-            }
-        } else if assignment.auto_rotation {
-            &[false]
+            &[false, true]
         } else {
             &[true, false]
         };
@@ -320,34 +755,6 @@ pub(crate) fn fill_workplace_vacancies(
                 *assignment = trial;
                 used.insert(candidate.name.clone());
                 placed.push((room.id.clone(), (*candidate).clone()));
-            }
-        }
-    }
-    if assignment.auto_rotation {
-        let random_order = std::collections::hash_map::RandomState::new();
-        let mut remaining: Vec<_> = candidates
-            .iter()
-            .filter(|operator| !used.contains(&operator.name))
-            .collect();
-        remaining.sort_by_key(|operator| {
-            std::hash::BuildHasher::hash_one(&random_order, &operator.name)
-        });
-        for room in &blueprint.rooms {
-            if !ordinary_workplace(room.kind) {
-                continue;
-            }
-            let mut operators = assignment.operators_in(&room.id).to_vec();
-            while operators.len() < room.operator_capacity() {
-                let Some(candidate) = remaining.pop() else {
-                    break;
-                };
-                used.insert(candidate.name.clone());
-                operators.push(candidate.clone());
-                assignment.fallback_operators.push(candidate.name.clone());
-                placed.push((room.id.clone(), candidate.clone()));
-            }
-            if operators.len() != assignment.operators_in(&room.id).len() {
-                assignment.set_room(room.id.clone(), operators);
             }
         }
     }

@@ -144,7 +144,12 @@ pub fn search_manufacture_triples(
     options: &ManuSearchOptions,
 ) -> Result<ManuSearchReport> {
     let _memo_scope = super::ensure_search_memo_scope();
-    let mut general_pool = filter_general_manufacture_search_pool(pool);
+    let mut general_pool = if options.layout.auto_rotation {
+        // 自动轮换不硬编码姓名过滤：温蒂/冬时凭物理发电站数同房竞争，迷迭香失去跨站感知后效率为 0 自然落选。
+        pool.clone()
+    } else {
+        filter_general_manufacture_search_pool(pool)
+    };
     if let Some(anchor) = options.must_include_name.as_deref() {
         if general_pool.entry(anchor).is_none() {
             if let Some(entry) = pool.entry(anchor) {

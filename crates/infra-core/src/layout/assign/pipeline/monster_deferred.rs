@@ -46,7 +46,6 @@ pub(super) fn activate_deferred_monster_provider(
         &claim.anchors,
         &mut trial,
         &mut trial_used,
-        run.options.auto_rotation,
         true,
     ) {
         Ok(()) => {
@@ -196,7 +195,6 @@ fn try_commit_deferred_control_claim(
             &non_control_anchors,
             &mut trial.assignment,
             &mut trial.used,
-            run.options.auto_rotation,
             true,
         ) {
             Ok(()) => {}

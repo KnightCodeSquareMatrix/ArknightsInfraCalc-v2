@@ -158,59 +158,6 @@ fn place_role_recursive(
             next,
         );
     }
-    // A constant dorm role can be inherited by the second state. It remains a
-    // real Plan anchor and participates in ordinary dependency compilation.
-    if state.assignment.auto_rotation
-        && role.proactive_support
-        && role.facility == FacilityKind::Dormitory
-    {
-        let inherited = ctx
-            .blueprint
-            .rooms
-            .iter()
-            .filter(|room| room.kind == FacilityKind::Dormitory)
-            .find_map(|room| {
-                state
-                    .assignment
-                    .operators_in(&room.id)
-                    .iter()
-                    .find(|operator| {
-                        role.candidates.iter().any(|candidate| {
-                            candidate.name == operator.name
-                                && operator.elite >= candidate.elite
-                                && candidate.min_level.is_none_or(|min| operator.level >= min)
-                        })
-                    })
-                    .map(|operator| (room.id.clone(), operator.clone()))
-            });
-        if let Some((room_id, operator)) = inherited {
-            let mut next = state.clone();
-            next.selected_roles.record(&role.id, &operator.name);
-            next.anchors.push(SystemAnchor {
-                system_id: rule_id.into(),
-                operator: operator.name.clone(),
-                proactive_support: true,
-                optional_trade_role: None,
-                elite: operator.elite,
-                facility: FacilityKind::Dormitory,
-                room_id: Some(room_id),
-                recipe: None,
-                trade_order: None,
-                work_mood: None,
-                rest_facility: role.rest_facility,
-                fill_policy: AnchorFillPolicy::Plain,
-            });
-            return place_role_recursive(
-                rule_id,
-                roles,
-                role_index + 1,
-                ctx,
-                existing_constraints,
-                new_constraints,
-                next,
-            );
-        }
-    }
     for placement in
         enumerate_role_placements(role, ctx, &state, existing_constraints, new_constraints)
     {

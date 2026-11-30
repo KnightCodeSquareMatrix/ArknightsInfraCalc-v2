@@ -539,6 +539,7 @@ pub(super) fn rotation_vacancy_commit(
         &candidates,
         instances,
         table,
+        Some(plan),
         |trial, room, candidate| {
             if !crate::layout::plan_admits_workplace_candidate(
                 blueprint, plan, trial, room, candidate,

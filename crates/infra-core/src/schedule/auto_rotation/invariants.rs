@@ -1,8 +1,7 @@
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{
-    AssignBaseOptions, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
-    RoomProduct,
+    AssignBaseOptions, BaseAssignment, BaseBlueprint, FacilityKind, RoomId, RoomProduct,
 };
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
@@ -125,11 +124,23 @@ pub fn assert_auto_rotation_invariants(
         period,
         &report.fiammetta.exchanges,
     )?;
-    validate_explicit_supports(
-        blueprint,
-        [&report.main_assignment, &report.backup_assignment],
-        [&report.assignment_plans[0], &report.assignment_plans[1]],
-    )?;
+    for assignment in [&report.main_assignment, &report.backup_assignment] {
+        for room in blueprint
+            .rooms
+            .iter()
+            .filter(|room| room.kind == FacilityKind::Dormitory)
+        {
+            if assignment
+                .operators_in(&room.id)
+                .iter()
+                .any(|op| op.name != super::super::fiammetta_events::FIAMMETTA_NAME)
+            {
+                return Err(Error::msg(
+                    "assert-invariants auto_no_dorm_support_operators failed",
+                ));
+            }
+        }
+    }
     let expected_rooms = blueprint
         .rooms
         .iter()
@@ -273,6 +284,7 @@ pub fn assert_auto_rotation_invariants(
             model.mood_cap,
             None,
         )?;
+        assert_auto_cross_station_disabled(&resolved)?;
         for room_rotation in &report.rooms {
             let state = if index == 0 {
                 &room_rotation.main
@@ -361,12 +373,7 @@ pub fn assert_auto_rotation_invariants(
                         )
                     })
                     .collect::<Vec<_>>();
-                if !state
-                    .operators
-                    .iter()
-                    .any(|operator| assignment.fallback_operators.contains(&operator.name))
-                    && !crate::search::manufacture_peers_compatible(&operators, table)
-                {
+                if !crate::search::manufacture_peers_compatible(&operators, table) {
                     return Err(Error::msg(
                         "assert-invariants auto_manufacture_peer_group failed",
                     ));
@@ -519,36 +526,44 @@ pub(super) fn auto_work_duration_issues(
     Ok(issues)
 }
 
-/// 独立从两个最终 Plan 和实际岗位重建显式挂件归属。
-pub(super) fn validate_explicit_supports(
-    blueprint: &BaseBlueprint,
-    assignments: [&BaseAssignment; 2],
-    plans: [&AssignmentPlan; 2],
-) -> Result<()> {
-    let mut claims = std::collections::BTreeMap::new();
-    for (assignment, plan) in assignments.into_iter().zip(plans) {
-        claims = crate::layout::claim_support_rooms(
-            assignment,
-            &plan.anchors,
-            &plan.active_dependencies,
-            &claims,
-        )
-        .ok_or_else(|| Error::msg("assert-invariants auto_explicit_support_ownership failed"))?;
-        for support in claims.keys() {
-            if !blueprint
-                .rooms
-                .iter()
-                .filter(|room| room.kind == FacilityKind::Dormitory)
-                .any(|room| {
-                    assignment
-                        .operators_in(&room.id)
-                        .iter()
-                        .any(|op| op.name == *support)
-                })
-            {
-                return Err(Error::msg("assert-invariants auto_constant_support failed"));
-            }
-        }
+/// 核对自动轮换的终态结算环境：全部跨站资源、动态标签注入与跨站人员统计均清零，
+/// 仅允许中枢无条件 flat 效率注入生效。
+fn assert_auto_cross_station_disabled(resolved: &crate::layout::ResolvedBase) -> Result<()> {
+    let layout = &resolved.layout;
+    if !layout.auto_rotation
+        || layout.global != crate::global_resource::GlobalResourcePool::default()
+        || !layout.global_inject.trade_tagged().is_empty()
+        || !layout.global_inject.manu_tagged().is_empty()
+        || !layout.global_inject.manu_count_scaled().is_empty()
+        || layout.global_inject.karlan_precision().is_some()
+        || layout.global_inject.active_source_buffs().next().is_some()
+        || layout.elite_facility_count != 0
+        || layout.sui_facility_count != 0
+        || layout.dorm_occupant_count != 0
+        || layout.rhine_life_in_base != 0
+        || layout.durin_in_base != 0
+        || layout.platform_count_in_power != 0
+        || !layout.trade_gold_line_sources.is_empty()
+        || !layout.control_workforce.is_empty()
+        || !layout.control_buffs.is_empty()
+        || !layout.base_workforce.is_empty()
+        || !layout.base_tagged_members.is_empty()
+        || !layout.power_workforce.is_empty()
+        || !layout.trade_workforce.is_empty()
+        || !layout.manu_workforce.is_empty()
+        || !layout.training_assist.is_empty()
+        || !layout.trade_tagged_count_sum.is_empty()
+        || !layout.trade_stations_tagged_gte.is_empty()
+        || !layout.manu_tagged_count_sum.is_empty()
+        || resolved.power_rooms.iter().any(|room| {
+            room.layout.other_power_has_platform
+                || room.layout.other_platform_in_power
+                || room.layout.other_laterano_in_power
+        })
+    {
+        return Err(Error::msg(
+            "assert-invariants auto_cross_station_disabled failed",
+        ));
     }
     Ok(())
 }

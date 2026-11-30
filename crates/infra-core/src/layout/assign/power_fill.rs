@@ -132,7 +132,11 @@ pub(super) fn assign_power_rooms_with_instances(
     let mut opts = power_opts;
     opts.station_count = empty_rooms.len().min(255) as u8;
     let report = search_power_assignment(&sub, table, &opts)?;
+    let mut placed_count = 0usize;
     for (room_id, station) in empty_rooms.iter().zip(report.assignments.iter()) {
+        if options.auto_rotation && station.hit.final_efficiency <= crate::Efficiency::ZERO {
+            continue;
+        }
         let op = pool
             .entry(&station.hit.name)
             .map(|e| AssignedOperator::from_progress(&station.hit.name, e.progress))
@@ -149,8 +153,9 @@ pub(super) fn assign_power_rooms_with_instances(
             vec![op],
             Some(power_efficiency_snapshot(&station.hit)),
         );
+        placed_count += 1;
     }
-    if report.assignments.len() < empty_rooms.len() {
+    if !options.auto_rotation && placed_count < empty_rooms.len() {
         let mut fillers: Vec<_> = pool
             .entries
             .iter()

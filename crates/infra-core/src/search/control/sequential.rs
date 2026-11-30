@@ -621,7 +621,7 @@ pub(super) fn search_control_in_order(
     }
     select_regional_optima(&ctx, &mut selected);
     select_global_recovery(&ctx, &mut selected);
-    if !fill_mood_and_ordinary(&ctx, &mut selected) {
+    if !ctx.options.layout.auto_rotation && !fill_mood_and_ordinary(&ctx, &mut selected) {
         return Ok(Vec::new());
     }
     if !options

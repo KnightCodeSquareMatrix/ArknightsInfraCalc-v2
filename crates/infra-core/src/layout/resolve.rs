@@ -184,13 +184,62 @@ fn resolve_base_core(
     let mut layout = layout_from_blueprint(blueprint);
     layout.auto_rotation = assignment.auto_rotation;
     layout.work_hours = assignment.work_hours;
+    layout.gold_manu_line_count = blueprint.gold_manu_line_count();
+    if assignment.auto_rotation {
+        // 自动轮换只保留纯物理建筑静态字段与中枢无条件 flat 效率注入，
+        // 全部跨设施人员/标签/资源池统计清零；仅保留 control_operators 供制造心情时间积分自洽。
+        layout.global = crate::global_resource::GlobalResourcePool::default();
+        layout.elite_facility_count = 0;
+        layout.sui_facility_count = 0;
+        layout.dorm_occupant_count = 0;
+        layout.rhine_life_in_base = 0;
+        layout.durin_in_base = 0;
+        layout.platform_count_in_power = 0;
+        layout.control_operators = workforce.control_operators.clone();
+        crate::profile::record_resolve_phase(
+            crate::profile::ResolvePhase::Layout,
+            phase_started.elapsed(),
+        );
+
+        if !stop_before_control {
+            if let (Some(instances), Some(table)) = (instances, table) {
+                let mechanics_started = Instant::now();
+                let control_ops: Vec<ControlOperator> = assignment
+                    .control_operators()
+                    .iter()
+                    .map(|op| to_control_operator(instances, op))
+                    .collect::<Result<_>>()?;
+                if !control_ops.is_empty() {
+                    if trace_enabled {
+                        let (_, control_trace) = apply_control_to_layout_with_trace(
+                            &mut layout,
+                            &control_ops,
+                            table,
+                            mood,
+                        );
+                        trace.control = Some(control_trace);
+                    } else {
+                        apply_control_to_layout(&mut layout, &control_ops, table, mood);
+                    }
+                }
+                crate::profile::record_resolve_phase(
+                    crate::profile::ResolvePhase::Mechanics,
+                    mechanics_started.elapsed(),
+                );
+            }
+        }
+        return Ok(ResolvedBaseCore {
+            workforce,
+            layout,
+            trace,
+        });
+    }
     layout.elite_facility_count =
         effective_elite_facility_count(blueprint, assignment, &workforce, instances);
     workforce.apply_to_layout(&mut layout);
     if let Some(instances) = instances {
         workforce.apply_cross_facility_stats(&mut layout, blueprint, Some(instances));
     }
-    layout.gold_manu_line_count = blueprint.gold_manu_line_count();
     crate::profile::record_resolve_phase(
         crate::profile::ResolvePhase::Layout,
         phase_started.elapsed(),
@@ -634,7 +683,9 @@ fn build_support_rooms(
             },
             &registry,
         )?;
-        meeting_inject = meeting_inject.max(result.meeting_speed_inject_pct);
+        if !layout.auto_rotation {
+            meeting_inject = meeting_inject.max(result.meeting_speed_inject_pct);
+        }
         office_rooms.push(ResolvedSupportRoom {
             id: room.id.clone(),
             result: Some(result),
@@ -797,6 +848,9 @@ pub(crate) fn deduct_room_global_atoms<I>(
     I: IntoIterator,
     I::Item: AsRef<[CompiledAtom]>,
 {
+    if layout.auto_rotation {
+        return;
+    }
     for atoms in compiled_atoms_iter {
         for ca in atoms.as_ref() {
             if ca.atom.scope != AtomScope::Global {
@@ -838,6 +892,9 @@ fn scope_global_contribution(atom: &crate::types::EffectAtom, layout: &LayoutCon
 fn room_layout_for_trade(layout: &LayoutContext, operators: &[TradeOperator]) -> LayoutContext {
     crate::profile::record_resolve_construction(0, 1, 0, 0, 1);
     let mut room_layout = layout.clone();
+    if layout.auto_rotation {
+        return room_layout;
+    }
     deduct_room_global_atoms(
         &mut room_layout.global,
         operators.iter().map(|op| &op.compiled_atoms),
@@ -854,6 +911,9 @@ fn room_layout_for_manu(
 ) -> LayoutContext {
     crate::profile::record_resolve_construction(0, 1, 0, 0, 1);
     let mut room_layout = layout.clone();
+    if layout.auto_rotation {
+        return room_layout;
+    }
     for op in operators {
         if let Some(atoms) = op.compiled_atoms.as_deref() {
             deduct_room_global_atoms(&mut room_layout.global, std::iter::once(atoms), layout);

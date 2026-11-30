@@ -307,7 +307,9 @@ pub(super) fn finish_peak_trade_prefix(
             &mut run.used,
         )?;
     }
-    if !operator_is_in_normal_base(run.blueprint, &run.assignment, ULPIANUS_NAME) {
+    if !run.options.auto_rotation
+        && !operator_is_in_normal_base(run.blueprint, &run.assignment, ULPIANUS_NAME)
+    {
         // Deepcolor's trade bonus requires Ulpianus to remain in the normal base.
         // This pipeline does not place Ulpianus beyond the producer anchor, so
         // exclude Deepcolor from every subsequent peak trade branch.
@@ -328,19 +330,18 @@ pub(super) fn finish_peak_trade_prefix(
         &mut run.used,
         run.instances,
     )?;
-    let joint = !run.options.auto_rotation
-        && super::super::trade_joint::assign_trade_joint(
-            run.blueprint,
-            &trade_pool,
-            run.table,
-            run.instances,
-            run.options,
-            Some(run.durin_plan),
-            Some(plan),
-            None,
-            &mut run.assignment,
-            &mut run.used,
-        )?;
+    let joint = super::super::trade_joint::assign_trade_joint(
+        run.blueprint,
+        &trade_pool,
+        run.table,
+        run.instances,
+        run.options,
+        Some(run.durin_plan),
+        Some(plan),
+        None,
+        &mut run.assignment,
+        &mut run.used,
+    )?;
     if !joint {
         assign_trade_remainder_with_plan_anchors(
             run.blueprint,

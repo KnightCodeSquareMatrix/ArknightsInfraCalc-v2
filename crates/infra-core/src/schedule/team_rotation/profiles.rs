@@ -279,7 +279,6 @@ pub(crate) fn solve_policy_backup_with_continuous_targets(
         let mut seed = BaseAssignment::default();
         seed.auto_rotation = true;
         seed.work_hours = Some(shift_hours);
-        seed.auto_dorm_support_rooms = main.auto_dorm_support_rooms.clone();
         for room in blueprint
             .rooms
             .iter()
@@ -287,10 +286,6 @@ pub(crate) fn solve_policy_backup_with_continuous_targets(
         {
             seed.set_room(room.id.clone(), main.operators_in(&room.id).to_vec());
         }
-        // 主力已完成并冻结；备中枢只使用剩余工作成员。
-        super::super::auto_rotation::select_control(
-            blueprint, &available, instances, table, options, &mut seed,
-        )?;
         if targets.is_empty() {
             return solve_owned_peak_seed(
                 blueprint,

@@ -360,6 +360,9 @@ impl WorkforceIndex {
     ) -> LayoutContext {
         crate::profile::record_resolve_construction(0, 1, 0, 0, 1);
         let mut layout = base.clone();
+        if base.auto_rotation {
+            return layout;
+        }
         let (other_power_has_platform, other_platform_in_power, other_laterano_in_power) =
             self.power_room_flags(room_id, operator_name, instances);
         layout.other_power_has_platform = other_power_has_platform;

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::error::{Error, Result};
 use crate::layout::assignment::BaseAssignment;
-use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomProduct};
+use crate::layout::blueprint::{BaseBlueprint, RoomProduct};
 use crate::layout::shift::AssignShiftMode;
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
@@ -25,22 +25,10 @@ pub(crate) fn apply_system_anchors(
     anchors: &[SystemAnchor],
     assignment: &mut BaseAssignment,
     used: &mut HashSet<String>,
-    auto_rotation: bool,
     reject_on_quality: bool,
 ) -> Result<()> {
     for anchor in anchors {
         if used.contains(&anchor.operator) {
-            if auto_rotation
-                && anchor.proactive_support
-                && anchor.facility == FacilityKind::Dormitory
-                && anchor.room_id.as_ref().is_some_and(|room| {
-                    assignment.operators_in(room).iter().any(|operator| {
-                        operator.name == anchor.operator && operator.elite == anchor.elite
-                    })
-                })
-            {
-                continue;
-            }
             let message = format!(
                 "planned operator {} for {} was occupied before execute",
                 anchor.operator, anchor.system_id
@@ -115,7 +103,6 @@ pub fn execute_plan(
             &plan.anchors,
             &mut assignment,
             &mut used,
-            plan.auto_rotation,
             false,
         )?;
     }
@@ -126,16 +113,5 @@ pub fn execute_plan(
             .flat_map(|reserve| reserve.operators.iter().cloned()),
     );
 
-    if plan.auto_rotation {
-        assignment.auto_dorm_support_rooms = super::auto_support::claim_support_rooms(
-            &assignment,
-            &plan.anchors,
-            &plan.active_dependencies,
-            &seed.auto_dorm_support_rooms,
-        )
-        .ok_or_else(|| {
-            crate::error::Error::msg("auto_explicit_support_ownership: conflicting dorm roles")
-        })?;
-    }
     Ok(ExecuteResult { assignment, used })
 }

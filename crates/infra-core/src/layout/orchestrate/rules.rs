@@ -72,7 +72,7 @@ pub(crate) fn assert_support_combination_policy(
         let plan = plans.get(shift.plan_index).ok_or_else(|| {
             Error::msg("assert-invariants support_combination_policy failed: missing Plan")
         })?;
-        if plan.support_combinations_enable || plan.auto_rotation {
+        if plan.support_combinations_enable {
             continue;
         }
         // Candidate lists overlap with ordinary domain winners; preserve role provenance.

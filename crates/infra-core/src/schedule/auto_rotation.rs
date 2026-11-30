@@ -195,62 +195,29 @@ pub(super) fn continuous_target_drains(
         .collect())
 }
 
-pub(crate) fn select_control(
+fn fallback_empty_shift(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     instances: &OperatorInstances,
     table: &SkillTable,
     options: &AssignBaseOptions,
-    seed: &mut BaseAssignment,
-) -> Result<()> {
-    if !blueprint
-        .rooms
-        .iter()
-        .any(|room| room.kind == FacilityKind::ControlCenter)
-    {
-        return Ok(());
-    }
-    let control_operbox = crate::pool::auto_rotation_control_roster(operbox, instances, table)?;
-    let mut pool =
-        crate::pool::build_control_pool_with_fillers(&control_operbox, instances, table)?;
-    crate::pool::admit_control_roster(
-        &mut pool,
-        options.control_work_hours,
-        options.mood,
-        &seed
-            .control_operators()
-            .into_iter()
-            .map(|op| op.name)
-            .collect(),
-    )?;
-    let layout = crate::layout::resolve_layout_snapshot(
+    seed: &BaseAssignment,
+) -> Result<AssignShiftResult> {
+    let mut assignment = seed.clone();
+    assignment.auto_rotation = true;
+    assignment.work_hours = Some(options.shift_hours);
+    let mut plan = AssignmentPlan::empty();
+    plan.auto_rotation = true;
+    let mut result = AssignShiftResult { assignment, plan };
+    crate::layout::complete_standalone_assignment(
         blueprint,
-        seed,
-        Some(instances),
-        Some(table),
-        options.mood,
-        None,
-    )?;
-    let mut used = seed.operator_names();
-    crate::layout::assign_control_with_saileach(
-        seed,
-        &pool,
+        operbox,
+        instances,
         table,
-        &layout,
         options,
-        &[],
-        &Default::default(),
-        None,
-        false,
-        None,
-        &mut used,
-    )
-}
-
-fn fixed_main_backup_error(stage: &str, reason: impl std::fmt::Display) -> Error {
-    Error::msg(format!(
-        "自动轮换：当前固定主力下未找到兼容替补方案（{stage}）；第一次主力保持不变：{reason}"
-    ))
+        &mut result,
+    )?;
+    Ok(result)
 }
 
 pub fn schedule_auto_rotation(
@@ -278,8 +245,7 @@ pub fn schedule_auto_rotation(
     let mut seed = BaseAssignment::default();
     seed.auto_rotation = true;
     seed.work_hours = Some(options.shift_hours);
-    select_control(blueprint, &operbox, instances, table, &options, &mut seed)?;
-    let main = super::team_rotation::solve_owned_peak_seed(
+    let mut main = match super::team_rotation::solve_owned_peak_seed(
         blueprint,
         &operbox,
         instances,
@@ -287,14 +253,22 @@ pub fn schedule_auto_rotation(
         &options,
         timing.shift_hours[0],
         &seed,
-    )?;
-    let mut main = AssignShiftResult {
-        assignment: main.assignment,
-        plan: main.plan,
+    ) {
+        Ok(main) => {
+            let mut main = AssignShiftResult {
+                assignment: main.assignment,
+                plan: main.plan,
+            };
+            crate::layout::complete_standalone_assignment(
+                blueprint, &operbox, instances, table, &options, &mut main,
+            )?;
+            main
+        }
+        Err(Error::NoCandidate(_)) => {
+            fallback_empty_shift(blueprint, &operbox, instances, table, &options, &seed)?
+        }
+        Err(error) => return Err(error),
     };
-    crate::layout::complete_standalone_assignment(
-        blueprint, &operbox, instances, table, &options, &mut main,
-    )?;
     // 第一次完整主力的工作名单在此冻结；菲亚仅允许已确认目标同房续班。
     let mut backup_options = options.clone();
     backup_options.shift_hours = timing.shift_hours[1];
@@ -439,10 +413,37 @@ pub fn schedule_auto_rotation(
     }
     let mut backup = match selected_backup {
         Some(backup) => backup,
-        None => solve_backup(&main, &[])
-            .map_err(|error| fixed_main_backup_error("替补选人与补位", error))?,
+        None => match solve_backup(&main, &[]) {
+            Ok(backup) => backup,
+            Err(Error::NoCandidate(_)) => {
+                let excluded = main.assignment.work_position_operator_names(blueprint);
+                let available = backup_operbox.excluding(&excluded);
+                let mut backup_seed = BaseAssignment::default();
+                backup_seed.auto_rotation = true;
+                backup_seed.work_hours = Some(timing.shift_hours[1]);
+                for room in blueprint
+                    .rooms
+                    .iter()
+                    .filter(|room| room.kind == FacilityKind::Dormitory)
+                {
+                    backup_seed.set_room(
+                        room.id.clone(),
+                        main.assignment.operators_in(&room.id).to_vec(),
+                    );
+                }
+                fallback_empty_shift(
+                    blueprint,
+                    &available,
+                    instances,
+                    table,
+                    &backup_options,
+                    &backup_seed,
+                )?
+            }
+            Err(error) => return Err(error),
+        },
     };
-    // 替补阶段新增的显式挂件成为两态常驻；归属继承固定主力的工作房。
+    // 两态宿舍保持一致（仅可能包含菲亚梅塔，不再存在主动宿舍挂件）。
     for room in blueprint
         .rooms
         .iter()
@@ -472,11 +473,6 @@ pub fn schedule_auto_rotation(
         &backup.assignment,
         instances,
         table,
-    )?;
-    invariants::validate_explicit_supports(
-        blueprint,
-        [&main.assignment, &backup.assignment],
-        [&main.plan, &backup.plan],
     )?;
     let model = crate::mood::default_mood_model()?;
     let main_eta =

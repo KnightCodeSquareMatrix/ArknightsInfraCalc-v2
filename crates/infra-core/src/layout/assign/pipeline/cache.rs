@@ -78,14 +78,7 @@ pub(super) fn build_shared_shift_pools(
     plan: &AssignmentPlan,
     control_operators: &[crate::layout::AssignedOperator],
 ) -> Result<SharedShiftPools> {
-    let control_operbox;
-    let control_source = if options.auto_rotation {
-        control_operbox = crate::pool::auto_rotation_control_roster(operbox, instances, table)?;
-        &control_operbox
-    } else {
-        operbox
-    };
-    let mut control_pool = build_control_pool_with_fillers(control_source, instances, table)?;
+    let mut control_pool = build_control_pool_with_fillers(operbox, instances, table)?;
     crate::pool::admit_control_roster(
         &mut control_pool,
         options.control_work_hours,

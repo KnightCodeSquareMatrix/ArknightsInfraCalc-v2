@@ -89,8 +89,8 @@ pub(super) fn try_admit_rule<'a>(
     used: &HashSet<String>,
     excluded: &HashSet<String>,
     existing_constraints: &[SystemConstraint],
-    existing_anchors: &[SystemAnchor],
-    existing_dependencies: &[ActiveDependency],
+    _existing_anchors: &[SystemAnchor],
+    _existing_dependencies: &[ActiveDependency],
     initial_control_reservations: usize,
     disabled_conditional_packs: &HashSet<String>,
 ) -> Result<Option<(&'a AlternativeSpec, AdmittedCandidate)>> {
@@ -224,7 +224,7 @@ pub(super) fn try_admit_rule<'a>(
             break;
         }
         let Some((
-            mut candidate_assignment,
+            candidate_assignment,
             candidate_anchors,
             candidate_constraints,
             selected_roles,
@@ -239,27 +239,6 @@ pub(super) fn try_admit_rule<'a>(
 
         let candidate_dependencies =
             compile_active_dependencies(&alternative.active_dependencies, &selected_roles);
-        if seed.auto_rotation {
-            let anchors: Vec<_> = existing_anchors
-                .iter()
-                .chain(&candidate_anchors)
-                .cloned()
-                .collect();
-            let dependencies: Vec<_> = existing_dependencies
-                .iter()
-                .chain(&candidate_dependencies)
-                .cloned()
-                .collect();
-            let Some(claims) = super::super::auto_support::claim_support_rooms(
-                &candidate_assignment,
-                &anchors,
-                &dependencies,
-                &seed.auto_dorm_support_rooms,
-            ) else {
-                continue;
-            };
-            candidate_assignment.auto_dorm_support_rooms = claims;
-        }
         return Ok(Some((
             alternative,
             AdmittedCandidate {
@@ -355,9 +334,6 @@ pub(in crate::layout::orchestrate) fn compile_rule_specs(
     }
 
     for rule in rules {
-        if rule.auto_only && !seed.auto_rotation {
-            continue;
-        }
         if rule.peak_only && seed.auto_rotation {
             continue;
         }
@@ -400,9 +376,7 @@ pub(in crate::layout::orchestrate) fn compile_rule_specs(
                             .iter()
                             .find(|candidate| candidate.id == fallback_id)
                         {
-                            if !(fallback_rule.auto_only && !seed.auto_rotation)
-                                && !(fallback_rule.peak_only && seed.auto_rotation)
-                            {
+                            if !(fallback_rule.peak_only && seed.auto_rotation) {
                                 if let Some((fallback_alt, fallback_admitted)) = try_admit_rule(
                                     fallback_rule,
                                     ctx,

@@ -58,7 +58,8 @@ pub(super) fn assign_trade_joint(
     let mut unavailable = used.clone();
     unavailable.retain(|name| !required_names.contains(name));
     // Blackkey's employment is decided by the upstream cross-facility Plan.
-    if !required_names.contains("黑键") {
+    // 自动轮换不硬编码姓名黑名单：失去跨站感知后黑键按真实效率自然落选。
+    if !options.auto_rotation && !required_names.contains("黑键") {
         unavailable.insert("黑键".into());
     }
     let pool = filter_trade_pool(pool, &unavailable);
@@ -81,22 +82,24 @@ pub(super) fn assign_trade_joint(
         return Ok(false);
     }
     let index_of = |name: &str| pool.entries.iter().position(|entry| entry.name == name);
-    let required_by_room: Vec<Vec<usize>> = room_members
-        .iter()
-        .map(|members| {
-            members
-                .iter()
-                .map(|member| {
-                    index_of(&member.name).ok_or_else(|| {
-                        Error::no_candidate(format!(
-                            "required trade operator {} missing from admitted pool",
-                            member.name
-                        ))
-                    })
-                })
-                .collect()
-        })
-        .collect::<Result<_>>()?;
+    let mut required_by_room: Vec<Vec<usize>> = Vec::with_capacity(room_members.len());
+    for members in &room_members {
+        let mut room_req = Vec::with_capacity(members.len());
+        for member in members {
+            let Some(idx) = index_of(&member.name) else {
+                if options.auto_rotation {
+                    stage.finish();
+                    return Ok(false);
+                }
+                return Err(Error::no_candidate(format!(
+                    "required trade operator {} missing from admitted pool",
+                    member.name
+                )));
+            };
+            room_req.push(idx);
+        }
+        required_by_room.push(room_req);
+    }
     let required: Vec<_> = required_by_room.iter().flatten().copied().collect();
     let named_targets: HashSet<_> = pool
         .entries
@@ -128,28 +131,32 @@ pub(super) fn assign_trade_joint(
             .filter(|rule| matches!(rule.count_scope, TradeTaggedCountScope::AllTradeRooms))
             .map(|rule| rule.target_tag.clone()),
     );
-    let sources: Vec<_> = pool
-        .entries
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            (!required.contains(&index)
-                && (named_targets.contains(&entry.name)
-                    || (layout.durin_in_base < 4
-                        && entry.tags.iter().any(|tag| tag == crate::layout::TAG_DURIN))
-                    || entry.tags.iter().any(|tag| counted_tags.contains(tag))
-                    || crate::trade::gold_flow::virtual_line_yield(
-                        &entry.buff_ids,
-                        blueprint.gold_manu_line_count(),
-                        4,
-                    ) > 0
-                    || entry.compiled_atoms.iter().any(|compiled| {
-                        compiled.atom.scope == AtomScope::Global
-                            && matches!(compiled.atom.action, Action::StateProduce { .. })
-                    })))
-            .then_some(index)
-        })
-        .collect();
+    let sources: Vec<_> = if options.auto_rotation {
+        // 自动轮换禁用跨设施与跨贸易站联动，单态即可完成多贸易站联合效率竞争。
+        Vec::new()
+    } else {
+        pool.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                (!required.contains(&index)
+                    && (named_targets.contains(&entry.name)
+                        || (layout.durin_in_base < 4
+                            && entry.tags.iter().any(|tag| tag == crate::layout::TAG_DURIN))
+                        || entry.tags.iter().any(|tag| counted_tags.contains(tag))
+                        || crate::trade::gold_flow::virtual_line_yield(
+                            &entry.buff_ids,
+                            blueprint.gold_manu_line_count(),
+                            4,
+                        ) > 0
+                        || entry.compiled_atoms.iter().any(|compiled| {
+                            compiled.atom.scope == AtomScope::Global
+                                && matches!(compiled.atom.action, Action::StateProduce { .. })
+                        })))
+                .then_some(index)
+            })
+            .collect()
+    };
     let varying_global = sources.iter().any(|&index| {
         pool.entries[index].compiled_atoms.iter().any(|compiled| {
             compiled.atom.scope == AtomScope::Global
@@ -264,28 +271,37 @@ pub(super) fn assign_trade_joint(
         varying,
         forbidden_pairs,
     };
-    let winner = search_trade_allocation(&pool, table, &request).map_err(|error| {
-        if let (Error::NoCandidate(message), Some(plan)) = (&error, plan) {
-            if let Some(anchor) = plan.anchors.iter().find(|anchor| {
-                anchor.optional_trade_role.is_some() && required_names.contains(&anchor.operator)
-            }) {
-                return Error::OptionalTradeRoleInfeasible {
-                    system_id: anchor.system_id.clone(),
-                    role_id: anchor.optional_trade_role.clone().unwrap_or_default(),
-                    operator: anchor.operator.clone(),
-                    message: message.clone(),
-                };
-            }
-            if plan.anchors.iter().any(|anchor| {
-                anchor.system_id == "pozyomka_durin" && required_names.contains(&anchor.operator)
-            }) {
-                return Error::GoldFlowCoreInfeasible {
-                    message: message.clone(),
-                };
-            }
+    let winner = match search_trade_allocation(&pool, table, &request) {
+        Ok(winner) => winner,
+        Err(Error::NoCandidate(_)) if options.auto_rotation => {
+            stage.finish();
+            return Ok(false);
         }
-        error
-    })?;
+        Err(error) => {
+            if let (Error::NoCandidate(message), Some(plan)) = (&error, plan) {
+                if let Some(anchor) = plan.anchors.iter().find(|anchor| {
+                    anchor.optional_trade_role.is_some()
+                        && required_names.contains(&anchor.operator)
+                }) {
+                    return Err(Error::OptionalTradeRoleInfeasible {
+                        system_id: anchor.system_id.clone(),
+                        role_id: anchor.optional_trade_role.clone().unwrap_or_default(),
+                        operator: anchor.operator.clone(),
+                        message: message.clone(),
+                    });
+                }
+                if plan.anchors.iter().any(|anchor| {
+                    anchor.system_id == "pozyomka_durin"
+                        && required_names.contains(&anchor.operator)
+                }) {
+                    return Err(Error::GoldFlowCoreInfeasible {
+                        message: message.clone(),
+                    });
+                }
+            }
+            return Err(error);
+        }
+    };
     for (room_index, (room, members)) in rooms.iter().zip(&winner.rooms).enumerate() {
         if members.is_empty() {
             continue;
@@ -302,6 +318,16 @@ pub(super) fn assign_trade_joint(
                 None,
             )
             .ok_or_else(|| Error::msg("selected trade allocation could not be materialized"))?;
+        if options.auto_rotation
+            && required_by_room[room_index].is_empty()
+            && hit.mechanic_equivalent_efficiency <= crate::Efficiency::ZERO
+            && hit
+                .breakdown
+                .as_ref()
+                .is_some_and(|b| b.skill_efficiency <= crate::Efficiency::ZERO)
+        {
+            continue;
+        }
         commit_trade_room(assignment, &room.id, &hit, &pool, used)?;
     }
     stage.finish();

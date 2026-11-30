@@ -165,6 +165,9 @@ impl LayoutContext {
 
     /// operbox 规划：宿舍杜林上界与编制内计数取较大值（至多 4）。
     pub fn apply_durin_dorm_planning(&mut self, owned_durin_in_box: u8) {
+        if self.auto_rotation {
+            return;
+        }
         self.durin_in_base = self.durin_in_base.max(owned_durin_in_box.min(4));
     }
 
