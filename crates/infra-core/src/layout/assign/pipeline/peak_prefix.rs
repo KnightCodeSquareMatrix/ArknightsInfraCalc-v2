@@ -464,7 +464,7 @@ fn completed_production_key(candidate: &PeakPrefixCandidate<'_>) -> Result<[i64;
     for e in a.iter_rooms().filter_map(|r| r.efficiency.as_ref()) {
         lmd += e.trade_output_per_day;
         shards += e.trade_originium_shards_per_day;
-        manu += e.manufacture_total_efficiency;
+        manu += e.manufacture_final_efficiency;
     }
     Ok([
         (lmd * 1000.).round() as i64,

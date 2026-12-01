@@ -555,7 +555,7 @@ pub(super) fn trade_manufacture_efficiency_totals(
             };
             (
                 trade_total + snapshot.trade_total_efficiency,
-                manufacture_total + snapshot.manufacture_total_efficiency,
+                manufacture_total + snapshot.manufacture_final_efficiency,
             )
         },
     )
