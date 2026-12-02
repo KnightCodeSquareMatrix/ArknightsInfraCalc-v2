@@ -111,6 +111,7 @@ pub struct TradeSearchOptions {
     pub shift_hours: f64,
     pub order_mode: TradeSearchOrderMode,
     pub full_pool: bool,
+    pub cancel: crate::cancel::CancelToken,
 }
 
 impl Default for TradeSearchOptions {
@@ -125,6 +126,7 @@ impl Default for TradeSearchOptions {
             shift_hours: 24.0,
             order_mode: TradeSearchOrderMode::default(),
             full_pool: false,
+            cancel: crate::cancel::CancelToken::none(),
         }
     }
 }
@@ -603,6 +605,7 @@ impl TradeSearchOptions {
             shift_hours,
             order_mode: _,
             full_pool: _,
+            cancel: _,
         } = self;
         TradeAllocationScoreContext {
             order_is_gold: order_kind.is_gold(),

@@ -18,6 +18,12 @@ pub(super) use catalog::{
     configure_support_admission, default_rule_catalog, restrict_auto_rotation_catalog,
     validate_rule_preferences,
 };
+
+pub(crate) fn warmup_rule_catalogs() -> Result<()> {
+    let _ = default_rule_catalog()?;
+    let _ = auto_rotation_rule_catalog()?;
+    Ok(())
+}
 pub(super) use compile::{compile_rule_specs, compile_rules, roles_with_conditional_pack};
 pub(crate) use explain::explain_orchestration_rules;
 pub(super) use placement::role_matches_room;

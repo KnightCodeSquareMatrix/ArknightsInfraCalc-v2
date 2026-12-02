@@ -148,6 +148,7 @@ pub(super) fn assign_power_rooms_with_occupancy(
         mood: options.mood,
         shift_hours: options.shift_hours,
         layout: layout.clone(),
+        ..PowerSearchOptions::default()
     };
 
     let empty_rooms: Vec<RoomId> = rooms

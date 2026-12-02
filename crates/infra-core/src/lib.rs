@@ -26,19 +26,25 @@
 //! [`Error::Msg`].
 
 pub mod box_profile;
+pub mod cancel;
+pub mod contracts;
 pub mod cross_facility;
 pub mod eff_ramp;
 pub mod efficiency;
 pub mod error;
 pub mod global_resource;
 pub mod instances;
+pub mod manual_eval;
 pub mod mood;
+pub mod mood_sim;
 pub mod operbox;
+pub mod plan_app;
 pub mod pool;
 pub mod profile;
 pub mod recycle;
 pub mod response_dependency;
 pub mod roster;
+pub mod runtime;
 pub mod schedule;
 pub mod scoring;
 pub mod search;
@@ -62,6 +68,7 @@ pub use box_profile::{
     baseline_path_or_default, build_box_profile, render_box_profile_narrative, ActionKind,
     BoxProfile, BoxProfileOptions, GapSeverity, ProfileAction,
 };
+pub use cancel::CancelToken;
 pub use control::{
     apply_control_to_layout, solve_control, ControlCenterResult, ControlOperator, ControlRoomInput,
 };
@@ -113,6 +120,7 @@ pub use response_dependency::{
     ProducerRule, ProducerRuleCatalog, ResolvedProducerDependency, ScheduleDependencyRelation,
 };
 pub use roster::{OperatorProgress, Roster};
+pub use runtime::SolverCoreData;
 pub use schedule::{
     evaluate_base_assignment_efficiencies, operator_team_map, schedule_team_rotation,
     schedule_timed_rotation_request, DailyTotals, DormRestPlan, GenericRotationTiming,

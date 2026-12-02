@@ -16,6 +16,12 @@ pub enum Error {
     /// Domain, unsupported-state, or contextualized failure with reader-facing context.
     #[error("{0}")]
     Msg(String),
+    /// Operation cancelled via [`crate::cancel::CancelToken`].
+    #[error("operation cancelled")]
+    Cancelled,
+    /// Operation or entry point is not implemented or unsupported.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
     /// A normal search exhausted its legal candidates. Timed construction
     /// retains its state and continues ordinary completion.
     #[error("{0}")]

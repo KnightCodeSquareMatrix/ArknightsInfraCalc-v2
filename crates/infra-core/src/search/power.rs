@@ -92,6 +92,7 @@ pub struct PowerSearchOptions {
     pub mood: f64,
     pub shift_hours: f64,
     pub layout: LayoutContext,
+    pub cancel: crate::cancel::CancelToken,
 }
 
 impl Default for PowerSearchOptions {
@@ -101,6 +102,7 @@ impl Default for PowerSearchOptions {
             mood: 24.0,
             shift_hours: 24.0,
             layout: LayoutContext::search_baseline(),
+            cancel: crate::cancel::CancelToken::none(),
         }
     }
 }

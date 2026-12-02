@@ -5,7 +5,9 @@ mod context;
 mod occupancy;
 pub(crate) use occupancy::*;
 mod orchestrate;
-pub(crate) use orchestrate::{assert_auto_rotation_plan_policy, assert_support_combination_policy};
+pub(crate) use orchestrate::{
+    assert_auto_rotation_plan_policy, assert_support_combination_policy, warmup_rule_catalogs,
+};
 mod resolve;
 mod shift;
 pub mod tier;

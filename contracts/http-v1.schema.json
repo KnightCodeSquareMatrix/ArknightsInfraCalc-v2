@@ -1,0 +1,2766 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "HttpV1ContractBundle",
+  "description": "Aggregate schema root used by `infra-cli export-contracts` to emit a single unified JSON Schema bundle.",
+  "type": "object",
+  "required": [
+    "capabilities",
+    "error",
+    "health",
+    "job_status_response",
+    "job_submit_request",
+    "job_submit_response",
+    "manual_evaluate_request",
+    "manual_evaluate_response",
+    "mood_rates_snapshot_request",
+    "mood_rates_snapshot_response",
+    "mood_simulate_request",
+    "mood_simulate_response",
+    "solve_request",
+    "solve_response"
+  ],
+  "properties": {
+    "capabilities": {
+      "$ref": "#/definitions/CapabilitiesResponse"
+    },
+    "error": {
+      "$ref": "#/definitions/ApiErrorResponse"
+    },
+    "health": {
+      "$ref": "#/definitions/HealthResponse"
+    },
+    "job_status_response": {
+      "$ref": "#/definitions/JobStatusResponse"
+    },
+    "job_submit_request": {
+      "$ref": "#/definitions/JobSubmitRequest"
+    },
+    "job_submit_response": {
+      "$ref": "#/definitions/JobSubmitResponse"
+    },
+    "manual_evaluate_request": {
+      "$ref": "#/definitions/ManualEvaluateRequest"
+    },
+    "manual_evaluate_response": {
+      "$ref": "#/definitions/ManualEvaluateResponse"
+    },
+    "mood_rates_snapshot_request": {
+      "$ref": "#/definitions/MoodRatesSnapshotRequest"
+    },
+    "mood_rates_snapshot_response": {
+      "$ref": "#/definitions/MoodRatesSnapshotResponse"
+    },
+    "mood_simulate_request": {
+      "$ref": "#/definitions/MoodSimulateRequest"
+    },
+    "mood_simulate_response": {
+      "$ref": "#/definitions/MoodSimulateResponse"
+    },
+    "solve_request": {
+      "$ref": "#/definitions/SolveRequest"
+    },
+    "solve_response": {
+      "$ref": "#/definitions/SolveResponse"
+    }
+  },
+  "definitions": {
+    "ApiErrorResponse": {
+      "description": "Deterministic JSON error envelope for HTTP endpoints.",
+      "type": "object",
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      }
+    },
+    "CapabilitiesResponse": {
+      "description": "Capability and fingerprint negotiation response for `GET /v1/capabilities`.",
+      "type": "object",
+      "required": [
+        "data_fingerprint",
+        "features",
+        "http_api_version",
+        "lanes",
+        "protocol_version",
+        "solver_executable_sha256",
+        "supported_plan_schema_versions"
+      ],
+      "properties": {
+        "data_fingerprint": {
+          "type": "string"
+        },
+        "features": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "http_api_version": {
+          "type": "string"
+        },
+        "lanes": {
+          "$ref": "#/definitions/LanesStatusDto"
+        },
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "solver_built_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "solver_executable_sha256": {
+          "type": "string"
+        },
+        "solver_git_commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "supported_plan_schema_versions": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          }
+        }
+      }
+    },
+    "ContractAutoRoomSummary": {
+      "description": "Auto-rotation room summary DTO.",
+      "type": "object",
+      "required": [
+        "backup",
+        "backup_complete",
+        "backup_missing_seats",
+        "facility",
+        "main",
+        "main_complete",
+        "main_missing_seats",
+        "room_id"
+      ],
+      "properties": {
+        "backup": true,
+        "backup_complete": {
+          "type": "boolean"
+        },
+        "backup_missing_seats": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "facility": {
+          "$ref": "#/definitions/ContractFacilityKind"
+        },
+        "main": true,
+        "main_complete": {
+          "type": "boolean"
+        },
+        "main_missing_seats": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "room_id": {
+          "type": "string"
+        }
+      }
+    },
+    "ContractAutoRotationMetadata": {
+      "description": "Auto-rotation metadata projection (`auto_rotation` field).",
+      "type": "object",
+      "required": [
+        "assignment_plans",
+        "complete",
+        "constant_dorm_support",
+        "fiammetta",
+        "maa_execution_complete",
+        "mode",
+        "rooms",
+        "timing"
+      ],
+      "properties": {
+        "assignment_plans": {
+          "type": "array",
+          "items": true
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "constant_dorm_support": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "fiammetta": true,
+        "maa_execution_complete": {
+          "type": "boolean"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "rooms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractAutoRoomSummary"
+          }
+        },
+        "timing": {
+          "$ref": "#/definitions/ContractAutoRotationTiming"
+        }
+      }
+    },
+    "ContractAutoRotationTiming": {
+      "description": "Auto-rotation timing DTO.",
+      "type": "object",
+      "required": [
+        "shift_hours"
+      ],
+      "properties": {
+        "shift_hours": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          },
+          "maxItems": 2,
+          "minItems": 2
+        }
+      }
+    },
+    "ContractBaseBlueprint": {
+      "description": "Base layout blueprint wire DTO.",
+      "type": "object",
+      "required": [
+        "rooms"
+      ],
+      "properties": {
+        "drone_cap": {
+          "default": 135,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "rooms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractRoomBlueprint"
+          }
+        },
+        "scenario": {
+          "default": {},
+          "allOf": [
+            {
+              "$ref": "#/definitions/ContractBlueprintScenario"
+            }
+          ]
+        },
+        "template": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ContractBlueprintScenario": {
+      "description": "Blueprint scenario overrides.",
+      "type": "object",
+      "properties": {
+        "base_workforce": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "dorm_occupant_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "elite_facility_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "initial_global": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "sui_facility_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ContractDailyProduction": {
+      "description": "Daily production totals.",
+      "type": "object",
+      "required": [
+        "battle_records",
+        "lmd",
+        "originium_shards",
+        "orundum",
+        "pure_gold"
+      ],
+      "properties": {
+        "battle_records": {
+          "type": "number",
+          "format": "double"
+        },
+        "equivalent_gold": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "lmd": {
+          "type": "number",
+          "format": "double"
+        },
+        "originium_shards": {
+          "type": "number",
+          "format": "double"
+        },
+        "orundum": {
+          "type": "number",
+          "format": "double"
+        },
+        "pure_gold": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "ContractDailyTotals": {
+      "description": "Aggregated daily efficiencies and output projections.",
+      "type": "object",
+      "required": [
+        "manufacture",
+        "power",
+        "production",
+        "trade"
+      ],
+      "properties": {
+        "drone_production": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ContractDroneProduction"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "manufacture": {
+          "type": "number",
+          "format": "double"
+        },
+        "power": {
+          "type": "number",
+          "format": "double"
+        },
+        "production": {
+          "$ref": "#/definitions/ContractDailyProduction"
+        },
+        "trade": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "ContractDroneProduction": {
+      "description": "Daily drone production contribution.",
+      "type": "object",
+      "required": [
+        "battle_records",
+        "lmd",
+        "pure_gold"
+      ],
+      "properties": {
+        "battle_records": {
+          "type": "number",
+          "format": "double"
+        },
+        "lmd": {
+          "type": "number",
+          "format": "double"
+        },
+        "pure_gold": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "ContractFacilityKind": {
+      "description": "Facility kind wire enum.",
+      "type": "string",
+      "enum": [
+        "control_center",
+        "trade_post",
+        "factory",
+        "power_plant",
+        "dormitory",
+        "office",
+        "meeting_room",
+        "training_room",
+        "workshop",
+        "recycle"
+      ]
+    },
+    "ContractFactoryProductSpec": {
+      "description": "Factory room product payload.",
+      "type": "object",
+      "required": [
+        "recipe"
+      ],
+      "properties": {
+        "recipe": {
+          "$ref": "#/definitions/ContractFactoryRecipeKind"
+        }
+      }
+    },
+    "ContractFactoryRecipeKind": {
+      "description": "Factory recipe kind wire enum.",
+      "type": "string",
+      "enum": [
+        "all",
+        "battle_record",
+        "gold",
+        "originium"
+      ]
+    },
+    "ContractJobState": {
+      "description": "Job execution lifecycle state.",
+      "type": "string",
+      "enum": [
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "ContractMaaDrones": {
+      "description": "MAA drone configuration DTO.",
+      "type": "object",
+      "required": [
+        "enable",
+        "index",
+        "order",
+        "room"
+      ],
+      "properties": {
+        "enable": {
+          "type": "boolean"
+        },
+        "index": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "order": {
+          "type": "string"
+        },
+        "room": {
+          "type": "string"
+        }
+      }
+    },
+    "ContractMaaFiammetta": {
+      "description": "MAA Fiammetta configuration DTO.",
+      "type": "object",
+      "required": [
+        "enable",
+        "order",
+        "target"
+      ],
+      "properties": {
+        "enable": {
+          "type": "boolean"
+        },
+        "order": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      }
+    },
+    "ContractMaaPlan": {
+      "description": "MAA single shift plan DTO.",
+      "type": "object",
+      "required": [
+        "Fiammetta",
+        "description",
+        "drones",
+        "name",
+        "rooms"
+      ],
+      "properties": {
+        "Fiammetta": {
+          "$ref": "#/definitions/ContractMaaFiammetta"
+        },
+        "description": {
+          "type": "string"
+        },
+        "drones": {
+          "$ref": "#/definitions/ContractMaaDrones"
+        },
+        "name": {
+          "type": "string"
+        },
+        "rooms": {
+          "$ref": "#/definitions/ContractMaaRooms"
+        }
+      }
+    },
+    "ContractMaaRecycleSlot": {
+      "description": "MAA recycle room slot DTO.",
+      "type": "object",
+      "required": [
+        "autofill",
+        "operators"
+      ],
+      "properties": {
+        "autofill": {
+          "type": "boolean"
+        },
+        "operators": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ContractMaaRoomSlot": {
+      "description": "MAA room slot DTO.",
+      "type": "object",
+      "required": [
+        "autofill",
+        "operators",
+        "skip",
+        "sort"
+      ],
+      "properties": {
+        "autofill": {
+          "type": "boolean"
+        },
+        "operators": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "product": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skip": {
+          "type": "boolean"
+        },
+        "sort": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ContractMaaRooms": {
+      "description": "MAA room collections DTO.",
+      "type": "object",
+      "properties": {
+        "control": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractMaaRoomSlot"
+          }
+        },
+        "dormitory": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractMaaRoomSlot"
+          }
+        },
+        "hire": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractMaaRoomSlot"
+          }
+        },
+        "manufacture": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractMaaRoomSlot"
+          }
+        },
+        "meeting": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractMaaRoomSlot"
+          }
+        },
+        "power": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractMaaRoomSlot"
+          }
+        },
+        "processing": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractMaaRoomSlot"
+          }
+        },
+        "recycle": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractMaaRecycleSlot"
+          }
+        },
+        "trading": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractMaaRoomSlot"
+          }
+        }
+      }
+    },
+    "ContractMaaSchedule": {
+      "description": "Complete MAA schedule export DTO.",
+      "type": "object",
+      "required": [
+        "plans"
+      ],
+      "properties": {
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "buildingType": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "planTimes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plans": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractMaaPlan"
+          }
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ContractOperBoxEntry": {
+      "description": "Operator progression box entry.",
+      "type": "object",
+      "required": [
+        "elite",
+        "id",
+        "name",
+        "own"
+      ],
+      "properties": {
+        "elite": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "id": {
+          "type": "string"
+        },
+        "level": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "name": {
+          "type": "string"
+        },
+        "own": {
+          "type": "boolean"
+        },
+        "potential": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "rarity": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ContractPlanComputeError": {
+      "description": "Plan-level partial failure payload inside `SolveResponse`.",
+      "type": "object",
+      "required": [
+        "code",
+        "message",
+        "stage"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        }
+      }
+    },
+    "ContractPlanLabels": {
+      "description": "Request labels for diagnostics.",
+      "type": "object",
+      "properties": {
+        "layout": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "operbox": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ContractRoomBlueprint": {
+      "description": "Blueprint room definition.",
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "level"
+      ],
+      "properties": {
+        "dorm_ambience_level": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "dorm_beds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/ContractFacilityKind"
+        },
+        "level": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "product": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ContractRoomProduct"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ContractRoomEfficiencyLine": {
+      "description": "Single room efficiency line inside a shift.",
+      "type": "object",
+      "required": [
+        "operator_count",
+        "room_id"
+      ],
+      "properties": {
+        "base_efficiency": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "combined_output_value": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "equivalent_efficiency": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "global_efficiency": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "gold_equivalent_efficiency": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "manufacture_efficiency": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "manufacture_output_per_day": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "manufacture_skill_efficiency": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "manufacture_unit_output_per_day": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "operator_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "operator_efficiency": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "order_multiplier": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "power_efficiency": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "power_skill_efficiency": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "room_id": {
+          "type": "string"
+        },
+        "station_efficiency": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "total_efficiency": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "trade_efficiency": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "trade_equivalent_efficiency": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "trade_output_per_day": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "trade_rule_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trade_skill_efficiency": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "unit_gold_per_day": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "unit_originium_per_day": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        },
+        "unit_trade_per_day": {
+          "default": 0.0,
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "ContractRoomProduct": {
+      "description": "Production room product configuration.",
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "trade"
+          ],
+          "properties": {
+            "trade": {
+              "$ref": "#/definitions/ContractTradeProductSpec"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "factory"
+          ],
+          "properties": {
+            "factory": {
+              "$ref": "#/definitions/ContractFactoryProductSpec"
+            }
+          }
+        }
+      ]
+    },
+    "ContractRotationMode": {
+      "description": "Explicit rotation execution mode discriminator.",
+      "type": "string",
+      "enum": [
+        "auto_rotation",
+        "timed"
+      ]
+    },
+    "ContractRotationPreset": {
+      "description": "Named rotation profiles accepted on the wire.",
+      "type": "string",
+      "enum": [
+        "abc_12_6_6",
+        "abc_12_12_12",
+        "main_backup_12_12",
+        "main_backup_24_24",
+        "fiammetta_8_8_4_4",
+        "abyssal_7_5_7_5",
+        "auto"
+      ]
+    },
+    "ContractRotationShiftSummary": {
+      "description": "Shift summary inside solve rotation response.",
+      "type": "object",
+      "required": [
+        "assignment",
+        "duration_hours",
+        "efficiencies",
+        "index",
+        "weighted_manufacture",
+        "weighted_power",
+        "weighted_trade"
+      ],
+      "properties": {
+        "active_teams": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "assignment": true,
+        "duration_hours": {
+          "type": "number",
+          "format": "double"
+        },
+        "efficiencies": {
+          "$ref": "#/definitions/ContractShiftEfficiencies"
+        },
+        "index": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "resting_team": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "weighted_manufacture": {
+          "type": "number",
+          "format": "double"
+        },
+        "weighted_power": {
+          "type": "number",
+          "format": "double"
+        },
+        "weighted_trade": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "ContractRotationTopologySpec": {
+      "description": "Explicit rotation topology + duration specification.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "shift_hours",
+            "topology"
+          ],
+          "properties": {
+            "shift_hours": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "double"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            },
+            "topology": {
+              "type": "string",
+              "enum": [
+                "main_backup"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "shift_hours",
+            "topology"
+          ],
+          "properties": {
+            "shift_hours": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "double"
+              },
+              "maxItems": 3,
+              "minItems": 3
+            },
+            "topology": {
+              "type": "string",
+              "enum": [
+                "abc"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "shift_hours",
+            "topology"
+          ],
+          "properties": {
+            "shift_hours": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "double"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            },
+            "topology": {
+              "type": "string",
+              "enum": [
+                "auto"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ContractShiftEfficiencies": {
+      "description": "Shift-level efficiency summary.",
+      "type": "object",
+      "required": [
+        "manufacture_efficiency",
+        "power_efficiency",
+        "room_lines",
+        "trade_efficiency"
+      ],
+      "properties": {
+        "manufacture_efficiency": {
+          "type": "number",
+          "format": "double"
+        },
+        "power_efficiency": {
+          "type": "number",
+          "format": "double"
+        },
+        "room_lines": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractRoomEfficiencyLine"
+          }
+        },
+        "trade_efficiency": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "ContractSolveOptions": {
+      "description": "Solver execution options.",
+      "type": "object",
+      "properties": {
+        "assert_invariants": {
+          "default": false,
+          "type": "boolean"
+        },
+        "fiammetta_enable": {
+          "default": true,
+          "type": "boolean"
+        },
+        "maa_title": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rotation": {
+          "default": "abc_12_6_6",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ContractSolveRotationInput"
+            }
+          ]
+        },
+        "support_combinations_enable": {
+          "default": false,
+          "type": "boolean"
+        },
+        "system_preferences": {
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "top": {
+          "default": 20,
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ContractSolveRotation": {
+      "description": "Rotation summary in `SolveResponse`.",
+      "type": "object",
+      "required": [
+        "daily",
+        "daily_is_estimate",
+        "profile",
+        "rotation_mode",
+        "shifts"
+      ],
+      "properties": {
+        "auto_rotation": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ContractAutoRotationMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "daily": {
+          "$ref": "#/definitions/ContractDailyTotals"
+        },
+        "daily_is_estimate": {
+          "type": "boolean"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "rotation_mode": {
+          "$ref": "#/definitions/ContractRotationMode"
+        },
+        "shifts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractRotationShiftSummary"
+          }
+        },
+        "warnings": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ContractSolveRotationInput": {
+      "description": "Rotation selection input: named preset, bare `\"auto\"`, or explicit `{ topology, shift_hours }`.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ContractRotationPreset"
+        },
+        {
+          "$ref": "#/definitions/ContractRotationTopologySpec"
+        }
+      ]
+    },
+    "ContractTradeOrderKind": {
+      "description": "Trade order kind wire enum.",
+      "type": "string",
+      "enum": [
+        "gold",
+        "originium"
+      ]
+    },
+    "ContractTradeProductSpec": {
+      "description": "Trade room product payload.",
+      "type": "object",
+      "required": [
+        "order"
+      ],
+      "properties": {
+        "order": {
+          "$ref": "#/definitions/ContractTradeOrderKind"
+        }
+      }
+    },
+    "HealthResponse": {
+      "description": "Health probe response for `GET /healthz`.",
+      "type": "object",
+      "required": [
+        "data_fingerprint",
+        "http_api_version",
+        "ok"
+      ],
+      "properties": {
+        "data_fingerprint": {
+          "type": "string"
+        },
+        "http_api_version": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      }
+    },
+    "JobStatusResponse": {
+      "description": "Asynchronous job status/result/cancel response (`GET /v1/jobs/:id`, `DELETE /v1/jobs/:id`).",
+      "type": "object",
+      "required": [
+        "attempt",
+        "status",
+        "task_id"
+      ],
+      "properties": {
+        "attempt": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "client_job_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "elapsed_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApiErrorResponse"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SolveResponse"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/ContractJobState"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      }
+    },
+    "JobSubmitRequest": {
+      "description": "Asynchronous solve job submission request for `POST /v1/jobs`.",
+      "type": "object",
+      "required": [
+        "request"
+      ],
+      "properties": {
+        "client_job_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request": {
+          "$ref": "#/definitions/SolveRequest"
+        }
+      }
+    },
+    "JobSubmitResponse": {
+      "description": "Asynchronous job submission response (`202 Accepted`).",
+      "type": "object",
+      "required": [
+        "attempt",
+        "status",
+        "task_id"
+      ],
+      "properties": {
+        "attempt": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "client_job_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/ContractJobState"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      }
+    },
+    "LaneStatusDto": {
+      "description": "Per-lane concurrency and queue occupancy snapshot.",
+      "type": "object",
+      "required": [
+        "active",
+        "capacity",
+        "wait_limit",
+        "waiting"
+      ],
+      "properties": {
+        "active": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "capacity": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "wait_limit": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "waiting": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "LanesStatusDto": {
+      "description": "Slow and fast lane status summary.",
+      "type": "object",
+      "required": [
+        "fast",
+        "slow"
+      ],
+      "properties": {
+        "fast": {
+          "$ref": "#/definitions/LaneStatusDto"
+        },
+        "slow": {
+          "$ref": "#/definitions/LaneStatusDto"
+        }
+      }
+    },
+    "ManualDroneAccounting": {
+      "description": "Aggregated drone accounting across all shifts.",
+      "type": "object",
+      "required": [
+        "per_shift",
+        "total_battle_records_per_day",
+        "total_lmd_per_day",
+        "total_pure_gold_per_day"
+      ],
+      "properties": {
+        "per_shift": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ManualShiftDroneSummary"
+          }
+        },
+        "total_battle_records_per_day": {
+          "type": "number",
+          "format": "double"
+        },
+        "total_lmd_per_day": {
+          "type": "number",
+          "format": "double"
+        },
+        "total_pure_gold_per_day": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "ManualEvaluateMode": {
+      "description": "Manual evaluation calculation mode.",
+      "type": "string",
+      "enum": [
+        "schedule",
+        "efficiency"
+      ]
+    },
+    "ManualEvaluateRequest": {
+      "description": "Manual schedule evaluation request for `POST /v1/manual/evaluate`.",
+      "type": "object",
+      "required": [
+        "layout",
+        "mode",
+        "operbox",
+        "shifts"
+      ],
+      "properties": {
+        "cycles": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "dorm_locks": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "external_operator_names": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fiammetta_enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "layout": {
+          "$ref": "#/definitions/ContractBaseBlueprint"
+        },
+        "maa_import": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ManualMaaImportMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "maa_title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/definitions/ManualEvaluateMode"
+        },
+        "operbox": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractOperBoxEntry"
+          }
+        },
+        "schedule_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ManualScheduleMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "shifts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ManualShiftInput"
+          }
+        },
+        "start_time": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ManualEvaluateResponse": {
+      "description": "Manual schedule evaluation response for `POST /v1/manual/evaluate`.",
+      "type": "object",
+      "required": [
+        "daily",
+        "drone_accounting",
+        "effective_dorm_locks",
+        "elapsed_ms",
+        "maa_lossy_notes",
+        "maa_plan",
+        "mode",
+        "rooms_by_shift",
+        "shifts",
+        "warnings"
+      ],
+      "properties": {
+        "daily": {
+          "$ref": "#/definitions/ContractDailyTotals"
+        },
+        "drone_accounting": {
+          "$ref": "#/definitions/ManualDroneAccounting"
+        },
+        "effective_dorm_locks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maa_lossy_notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "maa_plan": {
+          "$ref": "#/definitions/ContractMaaSchedule"
+        },
+        "mode": {
+          "$ref": "#/definitions/ManualEvaluateMode"
+        },
+        "rooms_by_shift": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/ManualRoomEvaluation"
+            }
+          }
+        },
+        "shifts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ManualShiftSummary"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ManualEvaluationWarning"
+          }
+        }
+      }
+    },
+    "ManualEvaluationWarning": {
+      "description": "Structured warning emitted by manual evaluation.",
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "operator": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "operators": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "room_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shift_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ManualMaaImportMeta": {
+      "description": "Preserved MAA import metadata for manual schedule round-trip export.",
+      "type": "object",
+      "properties": {
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "raw_json": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ManualOutputKind": {
+      "description": "Output kind for a manual room evaluation.",
+      "type": "string",
+      "enum": [
+        "lmd",
+        "pure_gold",
+        "battle_records",
+        "originium_shards",
+        "power"
+      ]
+    },
+    "ManualRoomAssignmentInput": {
+      "description": "Per-shift room assignment input for manual evaluation and mood simulation.",
+      "type": "object",
+      "properties": {
+        "autofill": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "autofill_slots": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          }
+        },
+        "candidates": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "manual_skill_efficiency_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "operators": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "product": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ContractRoomProduct"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "skip": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "use_groups": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "ManualRoomEvaluation": {
+      "description": "Per-room evaluation metrics in a manual shift.",
+      "type": "object",
+      "required": [
+        "base_efficiency",
+        "facility",
+        "final_efficiency",
+        "global_efficiency",
+        "gold_equivalent_efficiency",
+        "members",
+        "order_multiplier",
+        "room_id",
+        "skill_efficiency",
+        "total_efficiency"
+      ],
+      "properties": {
+        "base_efficiency": {
+          "type": "number",
+          "format": "double"
+        },
+        "daily_output": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "facility": {
+          "$ref": "#/definitions/ContractFacilityKind"
+        },
+        "final_efficiency": {
+          "type": "number",
+          "format": "double"
+        },
+        "global_efficiency": {
+          "type": "number",
+          "format": "double"
+        },
+        "gold_equivalent_efficiency": {
+          "type": "number",
+          "format": "double"
+        },
+        "gold_output_multiplier": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "order_multiplier": {
+          "type": "number",
+          "format": "double"
+        },
+        "output_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ManualOutputKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "room_id": {
+          "type": "string"
+        },
+        "rule_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skill_efficiency": {
+          "type": "number",
+          "format": "double"
+        },
+        "total_efficiency": {
+          "type": "number",
+          "format": "double"
+        },
+        "trade_equivalent_efficiency": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      }
+    },
+    "ManualScheduleMode": {
+      "description": "Manual schedule timing mode.",
+      "type": "string",
+      "enum": [
+        "sequential",
+        "period"
+      ]
+    },
+    "ManualShiftDroneSummary": {
+      "description": "Drone accounting entry per shift.",
+      "type": "object",
+      "required": [
+        "battle_records_per_day",
+        "lmd_per_day",
+        "pure_gold_per_day",
+        "shift_index"
+      ],
+      "properties": {
+        "battle_records_per_day": {
+          "type": "number",
+          "format": "double"
+        },
+        "lmd_per_day": {
+          "type": "number",
+          "format": "double"
+        },
+        "pure_gold_per_day": {
+          "type": "number",
+          "format": "double"
+        },
+        "shift_index": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "target_facility": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ContractFacilityKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target_room_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ManualShiftInput": {
+      "description": "Per-shift manual schedule definition.",
+      "type": "object",
+      "required": [
+        "duration_hours"
+      ],
+      "properties": {
+        "drone_target_room_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "duration_hours": {
+          "type": "number",
+          "format": "double"
+        },
+        "empty_recycle": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "fiammetta_target": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rooms": {
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/ManualRoomAssignmentInput"
+          }
+        },
+        "training_assist": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ManualShiftSummary": {
+      "description": "Per-shift summary for manual evaluation.",
+      "type": "object",
+      "required": [
+        "duration_hours",
+        "index",
+        "manufacture_efficiency",
+        "power_efficiency",
+        "trade_efficiency",
+        "weighted_manufacture",
+        "weighted_power",
+        "weighted_trade"
+      ],
+      "properties": {
+        "duration_hours": {
+          "type": "number",
+          "format": "double"
+        },
+        "index": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "manufacture_efficiency": {
+          "type": "number",
+          "format": "double"
+        },
+        "power_efficiency": {
+          "type": "number",
+          "format": "double"
+        },
+        "trade_efficiency": {
+          "type": "number",
+          "format": "double"
+        },
+        "weighted_manufacture": {
+          "type": "number",
+          "format": "double"
+        },
+        "weighted_power": {
+          "type": "number",
+          "format": "double"
+        },
+        "weighted_trade": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "MoodEventKind": {
+      "description": "Mood event classification.",
+      "type": "string",
+      "enum": [
+        "entry",
+        "idle",
+        "skipped",
+        "shift_change",
+        "mood_zero",
+        "mood_full"
+      ]
+    },
+    "MoodFiammettaMode": {
+      "description": "Fiammetta rule mode for mood simulation.",
+      "type": "string",
+      "enum": [
+        "specified",
+        "previous",
+        "auto"
+      ]
+    },
+    "MoodFiammettaRuleInput": {
+      "description": "Fiammetta auxiliary rule configuration for a shift boundary.",
+      "type": "object",
+      "required": [
+        "enabled",
+        "mode",
+        "wait"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/definitions/MoodFiammettaMode"
+        },
+        "wait": {
+          "type": "boolean"
+        }
+      }
+    },
+    "MoodIdleCandidate": {
+      "description": "Idle operator entry emitted for interactive UI selection.",
+      "type": "object",
+      "required": [
+        "cycle",
+        "mood",
+        "operator",
+        "options",
+        "shift"
+      ],
+      "properties": {
+        "cycle": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "mood": {
+          "type": "number",
+          "format": "double"
+        },
+        "operator": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MoodIdleDormOption"
+          }
+        },
+        "room": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shift": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "MoodIdleDormOperator": {
+      "description": "Candidate dorm placement option for an idle operator.",
+      "type": "object",
+      "required": [
+        "mood",
+        "name"
+      ],
+      "properties": {
+        "mood": {
+          "type": "number",
+          "format": "double"
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "MoodIdleDormOption": {
+      "description": "Dorm room option for an idle operator.",
+      "type": "object",
+      "required": [
+        "free",
+        "operators",
+        "room"
+      ],
+      "properties": {
+        "free": {
+          "type": "boolean"
+        },
+        "operators": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MoodIdleDormOperator"
+          }
+        },
+        "room": {
+          "type": "string"
+        }
+      }
+    },
+    "MoodIdleRuleInput": {
+      "description": "Idle auxiliary rule configuration for `\"cycle:shift:operator\"`.",
+      "type": "object",
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "dorm": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "target": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "MoodOperatorRateLedger": {
+      "description": "Per-operator rate ledger within a `[t_start, t_end)` timeline segment.",
+      "type": "object",
+      "required": [
+        "consume",
+        "items",
+        "net",
+        "recover"
+      ],
+      "properties": {
+        "consume": {
+          "type": "number",
+          "format": "double"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MoodRateItem"
+          }
+        },
+        "net": {
+          "type": "number",
+          "format": "double"
+        },
+        "recover": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "MoodRateItem": {
+      "description": "Single rule contribution in a mood rate ledger.",
+      "type": "object",
+      "required": [
+        "applied",
+        "delta",
+        "label",
+        "rule_id",
+        "scope",
+        "side"
+      ],
+      "properties": {
+        "applied": {
+          "type": "boolean"
+        },
+        "delta": {
+          "type": "number",
+          "format": "double"
+        },
+        "label": {
+          "type": "string"
+        },
+        "owner": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rule_id": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "side": {
+          "$ref": "#/definitions/MoodRateSide"
+        },
+        "skill": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "MoodRateSide": {
+      "description": "Mood contribution polarity.",
+      "type": "string",
+      "enum": [
+        "consume",
+        "recover"
+      ]
+    },
+    "MoodRatesSnapshotRequest": {
+      "description": "Static room mood rate snapshot request (for 3,131-case rate verification probe).",
+      "type": "object",
+      "required": [
+        "layout",
+        "operbox",
+        "rooms"
+      ],
+      "properties": {
+        "layout": {
+          "$ref": "#/definitions/ContractBaseBlueprint"
+        },
+        "moods": {
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "operbox": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractOperBoxEntry"
+          }
+        },
+        "rooms": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "MoodRatesSnapshotResponse": {
+      "description": "Static room mood rate snapshot response.",
+      "type": "object",
+      "required": [
+        "rates",
+        "warnings"
+      ],
+      "properties": {
+        "rates": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/MoodOperatorRateLedger"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "MoodSimulateRequest": {
+      "description": "Mood trajectory simulation request for `POST /v1/mood/simulate`.",
+      "type": "object",
+      "required": [
+        "input_version",
+        "layout",
+        "operbox",
+        "shifts"
+      ],
+      "properties": {
+        "cycles": {
+          "default": 1,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "dorm_locks": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fiammetta_enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "fiammetta_rules": {
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/MoodFiammettaRuleInput"
+          }
+        },
+        "idle_enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "idle_rules": {
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/MoodIdleRuleInput"
+          }
+        },
+        "input_version": {
+          "type": "string"
+        },
+        "layout": {
+          "$ref": "#/definitions/ContractBaseBlueprint"
+        },
+        "operbox": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractOperBoxEntry"
+          }
+        },
+        "shifts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ManualShiftInput"
+          }
+        }
+      }
+    },
+    "MoodSimulateResponse": {
+      "description": "Mood trajectory simulation response for `POST /v1/mood/simulate`.",
+      "type": "object",
+      "required": [
+        "breakpoints",
+        "cycle_ends",
+        "effective_dorm_locks",
+        "elapsed_ms",
+        "events",
+        "idle_candidates",
+        "input_version",
+        "names",
+        "segments",
+        "total_hours",
+        "warnings"
+      ],
+      "properties": {
+        "breakpoints": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "cycle_ends": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number",
+              "format": "double"
+            }
+          }
+        },
+        "effective_dorm_locks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MoodTimelineEvent"
+          }
+        },
+        "idle_candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MoodIdleCandidate"
+          }
+        },
+        "input_version": {
+          "type": "string"
+        },
+        "names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "segments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MoodTimelineSegment"
+          }
+        },
+        "total_hours": {
+          "type": "number",
+          "format": "double"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "MoodTimelineEvent": {
+      "description": "Deterministic timeline event with exact left/right mood and room limits.",
+      "type": "object",
+      "required": [
+        "cycle",
+        "kind",
+        "moods_after",
+        "moods_before",
+        "operator",
+        "rooms_after",
+        "rooms_before",
+        "seq",
+        "shift",
+        "time"
+      ],
+      "properties": {
+        "cycle": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "kind": {
+          "$ref": "#/definitions/MoodEventKind"
+        },
+        "moods_after": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "moods_before": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "operator": {
+          "type": "string"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "room": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rooms_after": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "rooms_before": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "shift": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "target": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "time": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "MoodTimelineSegment": {
+      "description": "Half-open timeline segment `[start, end)` with active room occupancy and exact rate ledgers.",
+      "type": "object",
+      "required": [
+        "cycle",
+        "end",
+        "rates",
+        "rooms",
+        "shift",
+        "start"
+      ],
+      "properties": {
+        "cycle": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "end": {
+          "type": "number",
+          "format": "double"
+        },
+        "rates": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/MoodOperatorRateLedger"
+          }
+        },
+        "rooms": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "shift": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "start": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "SolveRequest": {
+      "description": "Synchronous solve request for `POST /v1/solve`.",
+      "type": "object",
+      "required": [
+        "layout",
+        "operbox"
+      ],
+      "properties": {
+        "labels": {
+          "default": {
+            "layout": null,
+            "operbox": null
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/ContractPlanLabels"
+            }
+          ]
+        },
+        "layout": {
+          "$ref": "#/definitions/ContractBaseBlueprint"
+        },
+        "operbox": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContractOperBoxEntry"
+          }
+        },
+        "options": {
+          "default": {
+            "assert_invariants": false,
+            "fiammetta_enable": true,
+            "maa_title": null,
+            "rotation": "abc_12_6_6",
+            "support_combinations_enable": false,
+            "system_preferences": {},
+            "top": 20
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/ContractSolveOptions"
+            }
+          ]
+        },
+        "schema_version": {
+          "default": 8,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SolveResponse": {
+      "description": "Unified HTTP solve response for `POST /v1/solve` and completed `/v1/jobs/:id`.",
+      "type": "object",
+      "required": [
+        "daily_is_estimate",
+        "maa_execution_complete",
+        "rotation_mode",
+        "schema_version"
+      ],
+      "properties": {
+        "daily_is_estimate": {
+          "type": "boolean"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ContractPlanComputeError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "maa": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ContractMaaSchedule"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "maa_execution_complete": {
+          "type": "boolean"
+        },
+        "profile": true,
+        "rotation": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ContractSolveRotation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rotation_mode": {
+          "$ref": "#/definitions/ContractRotationMode"
+        },
+        "schema_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "training_advice": true
+      }
+    }
+  }
+}

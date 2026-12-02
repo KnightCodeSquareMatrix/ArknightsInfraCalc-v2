@@ -1,6 +1,8 @@
 mod advice;
 mod auto_protocol;
 mod debug;
+mod export_contracts;
+mod http_serve;
 mod layout;
 mod plan;
 mod plan_compute;
@@ -11,6 +13,8 @@ pub(crate) mod verify;
 
 pub use advice::advice_cmd;
 pub use debug::debug_cmd;
+pub use export_contracts::export_contracts_cmd;
+pub use http_serve::http_serve_cmd;
 pub use layout::layout_cmd;
 pub use plan::plan_cmd;
 pub use profile::profile_cmd;

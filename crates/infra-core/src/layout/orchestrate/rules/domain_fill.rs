@@ -175,6 +175,7 @@ fn complete_manufacture_role(
         recipe_mode: crate::manufacture::ManuSearchRecipeMode::Single(recipe),
         must_include_name: (!optional_receiver).then(|| required[0].clone()),
         full_pool: true,
+        ..crate::search::ManuSearchOptions::default()
     };
     let Ok(candidate_report) =
         crate::search::search_manufacture_triples(&candidate_pool, ctx.table, &candidate_options)
@@ -258,6 +259,7 @@ fn select_power_role(
             mood: ctx.mood,
             shift_hours: ctx.shift_hours,
             layout,
+            ..crate::search::PowerSearchOptions::default()
         },
     )
     .ok()?;

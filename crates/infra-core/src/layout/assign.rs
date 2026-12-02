@@ -77,6 +77,7 @@ pub struct AssignBaseOptions {
     /// Frozen timed-rotation preclaim room.  A shadow production rebuild must
     /// leave this room and its anchored members untouched.
     pub preclaimed_factory_room: Option<crate::layout::RoomId>,
+    pub cancel: crate::cancel::CancelToken,
 }
 
 impl Default for AssignBaseOptions {
@@ -97,6 +98,7 @@ impl Default for AssignBaseOptions {
             dynamic_producer_policy: ScoringPolicyId::ControlInjectRawSumV0,
             trade_manufacture_weights: TradeManufactureEfficiencyWeights::default(),
             preclaimed_factory_room: None,
+            cancel: crate::cancel::CancelToken::none(),
         }
     }
 }

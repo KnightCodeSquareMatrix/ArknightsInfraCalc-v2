@@ -173,6 +173,7 @@ pub(super) fn dynamic_gates_match(
                     shift_hours: ctx.shift_hours,
                     order_mode: crate::trade::input::TradeSearchOrderMode::Single(*order),
                     full_pool: true,
+                    ..crate::search::TradeSearchOptions::default()
                 };
                 let first_room = matching_rooms[0];
                 if first_room.operator_capacity() < 3 {

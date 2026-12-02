@@ -120,6 +120,7 @@ pub struct ManuSearchOptions {
     pub shift_hours: Option<f64>,
     pub must_include_name: Option<String>,
     pub full_pool: bool,
+    pub cancel: crate::cancel::CancelToken,
 }
 
 impl Default for ManuSearchOptions {
@@ -134,6 +135,7 @@ impl Default for ManuSearchOptions {
             shift_hours: None,
             must_include_name: None,
             full_pool: false,
+            cancel: crate::cancel::CancelToken::none(),
         }
     }
 }

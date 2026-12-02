@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
+use crate::error::{Error, Result};
 use crate::skill_table::data_path;
 use crate::tier::PromotionTier;
 use crate::trade::input::TradeOrderKind;
@@ -189,6 +190,13 @@ fn load_standalone_roster() -> Option<&'static StandaloneRoster> {
             Some(roster)
         })
         .as_ref()
+}
+
+pub(crate) fn ensure_standalone_roster_loaded() -> Result<()> {
+    if load_standalone_roster().is_none() {
+        return Err(Error::msg("failed to load standalone_roster.json"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Default)]

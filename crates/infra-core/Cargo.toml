@@ -12,3 +12,4 @@ csv.workspace = true
 rayon.workspace = true
 calamine.workspace = true
 smallvec = "1"
+schemars.workspace = true

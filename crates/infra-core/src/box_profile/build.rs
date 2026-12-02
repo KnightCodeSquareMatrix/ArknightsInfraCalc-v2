@@ -30,6 +30,7 @@ pub struct BoxProfileOptions {
     pub baseline_schedule: Option<PathBuf>,
     pub gap_warn: f64,
     pub gap_critical: f64,
+    pub cancel: crate::cancel::CancelToken,
 }
 
 impl Default for BoxProfileOptions {
@@ -45,6 +46,7 @@ impl Default for BoxProfileOptions {
             baseline_schedule: None,
             gap_warn: 0.08,
             gap_critical: 0.20,
+            cancel: crate::cancel::CancelToken::none(),
         }
     }
 }

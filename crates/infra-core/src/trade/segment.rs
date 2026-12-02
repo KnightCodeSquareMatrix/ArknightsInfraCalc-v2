@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 use smallvec::SmallVec;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::global_resource::GlobalInjectManifest;
 use crate::skill_table::{data_path, SkillTable};
 use crate::trade::input::{TradeOperator, TradeOperatorRef};
@@ -126,6 +126,13 @@ pub(crate) fn trade_segment_cache() -> Option<&'static TradeSegmentCache> {
             Some(TradeSegmentCache::build(file))
         })
         .as_ref()
+}
+
+pub(crate) fn ensure_trade_segments_loaded() -> Result<()> {
+    if trade_segment_cache().is_none() {
+        return Err(Error::msg("failed to load trade_segments.json"));
+    }
+    Ok(())
 }
 
 pub fn segment_producer_active(

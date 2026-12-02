@@ -9,8 +9,8 @@
 
 | 路径 | 职责 | 说明 |
 |---|---|---|
-| `crates/infra-core/` | 机制解释、搜索、编排、排班、导出、练卡建议 | 31 个 `pub mod`；M2 已移除 `candidate.rs`、`bake*`、`layout/system.rs` |
-| `crates/infra-cli/` | CLI 分发、Worker `serve`、格式化输出、验证回归 | 11 个顶层命令，`crates/infra-cli/src/` 下 26 个 `.rs` 源码文件（含 `crates/infra-cli/build.rs` 共 27 个 `.rs`） |
+| `crates/infra-core/` | 机制解释、搜索、编排、排班、导出、练卡建议 | 37 个 `pub mod`；M2 已移除 `candidate.rs`、`bake*`、`layout/system.rs`，新增契约/取消/运行态/手排/心情桩模块 |
+| `crates/infra-cli/` | CLI 分发、Worker `serve`/`http-serve`、契约导出、格式化输出、验证回归 | 13 个顶层命令，`crates/infra-cli/src/` 下 28 个 `.rs` 源码文件（含 `crates/infra-cli/build.rs` 共 29 个 `.rs`） |
 | `data/` | 技能、干员实例、声明式编排规则、shortcut、夹具 | 不裁决业务语义；`orchestration_rules.json`（14 条）是唯一体系编排真源 |
 | `contracts/` | `plan.compute` v1–v8 JSON Schema 与说明、`training_advice.narrative` v1 | 协议字段以机器 schema 为准 |
 | `scripts/` | 批量不变量验证、发布部署、反馈同步、`scripts/codex/` 门禁 | 禁止源码测试文件 |
@@ -18,11 +18,13 @@
 
 ## `infra-core` 模块索引
 
-以下表格覆盖 `crates/infra-core/src/lib.rs` 全部 31 个 `pub mod`（由 `check_repository_facts.py` 强制核对）：
+以下表格覆盖 `crates/infra-core/src/lib.rs` 全部 37 个 `pub mod`（由 `check_repository_facts.py` 强制核对）：
 
 | 模块 | 源码入口 | 核心职责与 M2 子模块结构 |
 |---|---|---|
 | `box_profile` | `crates/infra-core/src/box_profile/mod.rs` | 账号练度画像与基准盒对比（`probe.rs` / `build.rs`） |
+| `cancel` | `crates/infra-core/src/cancel.rs` | 跨搜索与评估的协作式取消令牌 `CancelToken` |
+| `contracts` | `crates/infra-core/src/contracts.rs` | HTTP v1 协议 DTO 单一真源（`Serialize`/`Deserialize`/`JsonSchema`） |
 | `control` | `crates/infra-core/src/control/mod.rs` | 控制中枢机制解释与 `ControlEffectLedger` 效果账本 |
 | `cross_facility` | `crates/infra-core/src/cross_facility/mod.rs` | 跨设施全局资源汇总、producer/consumer 与条件求值 |
 | `eff_ramp` | `crates/infra-core/src/eff_ramp.rs` | 随时间暖机效率曲线积分与均值结算 |
@@ -32,18 +34,22 @@
 | `global_resource` | `crates/infra-core/src/global_resource/mod.rs` | 全局资源注册表 `REGISTRY`、转化边与注入族常量 |
 | `instances` | `crates/infra-core/src/instances.rs` | `OperatorInstances` 加载、干员技能绑定与回收站真实精英检查 |
 | `layout` | `crates/infra-core/src/layout/mod.rs` | 布局上下文、`resolve_layout_snapshot`/`resolve_base`、`orchestrate/`（含 `rules.rs` + 7 子模块）、`assign/pipeline.rs`（+ 6 子模块） |
+| `manual_eval` | `crates/infra-core/src/manual_eval/mod.rs` | 手动排班评估器入口（按排班/按效率双模式与 MAA 导出） |
 | `manufacture` | `crates/infra-core/src/manufacture/mod.rs` | 制造站 L1/L2 结算、基础仓容/暖机与轻量无分配求解 |
 | `meeting` | `crates/infra-core/src/meeting/mod.rs` | 会客室线索速度静态求值与选位 |
 | `mood` | `crates/infra-core/src/mood/mod.rs` | 心情模型、宿舍恢复率、ETA 试算与净耗计算 |
+| `mood_sim` | `crates/infra-core/src/mood_sim/mod.rs` | 完整心情轨迹模拟器与静态速率快照探针入口 |
 | `notes` | `crates/infra-core/src/notes.rs` | 解释说明与提示文本载体 |
 | `office` | `crates/infra-core/src/office/mod.rs` | 办公室（人力）静态求值与候选排序 |
 | `operbox` | `crates/infra-core/src/operbox/mod.rs` | `OperBox` JSON/CSV/一图流 xlsx 解析与练度合法性校验 |
+| `plan_app` | `crates/infra-core/src/plan_app.rs` | `serve` 与 `http-serve` 共用的应用层求解入口 |
 | `pool` | `crates/infra-core/src/pool/mod.rs` | 各设施合法候选池构建与过滤（`trade`/`manufacture`/`power`/`control`/`standalone`） |
 | `power` | `crates/infra-core/src/power/mod.rs` | 发电站 L1/L2 效率、暖机与无人机充能结算 |
 | `profile` | `crates/infra-core/src/profile.rs` | 门面（19 行）+ `profile/` 3 子模块（`counters`, `json`, `trace`）：热点计数器与性能埋点 |
 | `recycle` | `crates/infra-core/src/recycle.rs` | 回收站静态技能效率计算与双人选型支持 |
 | `response_dependency` | `crates/infra-core/src/response_dependency.rs` | 门面（13 行）+ `response_dependency/` 2 子模块（`runtime`, `types`）：加载与解析 `producer_rules.json` |
 | `roster` | `crates/infra-core/src/roster.rs` | 干员花名册与基础练度结构 |
+| `runtime` | `crates/infra-core/src/runtime.rs` | `SolverCoreData` 只读数据集载体与全库 `OnceLock` 启动预热 |
 | `schedule` | `crates/infra-core/src/schedule/mod.rs` | `team_rotation.rs`（+ 19 子模块）、`auto_rotation.rs`（+ 1 子模块 `invariants`）、`rotation_types.rs`、`fiammetta_events.rs`、`cycle_mood.rs` |
 | `scoring` | `crates/infra-core/src/scoring/mod.rs` | 跨域具名目标策略 `ScoringPolicyId` 与评价指标 |
 | `search` | `crates/infra-core/src/search/mod.rs` | 各域组合搜索、`search/control.rs`（+ 3 子模块）、`search/memo.rs` 与 `trade_allocation.rs` |
@@ -70,7 +76,7 @@
 
 ## `infra-cli` 命令
 
-以下表格覆盖 `crates/infra-cli/src/main.rs` 全部 11 个顶层命令、`layout.rs` 4 个子命令与 `profile.rs` 2 个子命令（由 `check_cli_help_map` 与 `check_project_map_owner_contract` 强制核对）：
+以下表格覆盖 `crates/infra-cli/src/main.rs` 全部 13 个顶层命令、`layout.rs` 4 个子命令与 `profile.rs` 2 个子命令（由 `check_cli_help_map` 与 `check_project_map_owner_contract` 强制核对）：
 
 | 命令 | 源码入口 | 职责说明 |
 |---|---|---|
@@ -83,6 +89,8 @@
 | `bench` | `crates/infra-cli/src/main.rs` | 单站贸易/制造搜索性能基准测试 |
 | `debug` (`debug rerun`) | `crates/infra-cli/src/commands/debug.rs` | 安全重放线上/反馈 `debug-bundle.json`（只读 `bundle`/`fingerprint`/`projection`） |
 | `serve` | `crates/infra-cli/src/commands/serve.rs` | stdin/stdout NDJSON 常驻 Worker（`ping`, `plan`, `plan.compute` v1–v8） |
+| `http-serve` | `crates/infra-cli/src/main.rs` | Tokio HTTP 常驻服务后端入口（由 `commands/http_serve.rs` 承接，当前为契约桩） |
+| `export-contracts` | `crates/infra-cli/src/main.rs` | 确定性导出 `http-v1.schema.json`、`http-v1.openapi.json` 与 `solver-http.ts`（由 `commands/export_contracts.rs` 实现） |
 | `layout test` | `crates/infra-cli/src/commands/layout.rs` | 单班布局分配、候选 Top-K 与 `--explain-systems` |
 | `layout analyze` | `crates/infra-cli/src/commands/layout.rs` | 单布局账号画像对比 |
 | `layout eval` | `crates/infra-cli/src/commands/layout.rs` | 对给定 `--assignment` 执行 `resolve_base` 并输出文本或 `--explain-json` |
