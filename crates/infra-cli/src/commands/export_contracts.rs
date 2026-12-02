@@ -350,6 +350,28 @@ fn is_null_only_schema(val: &Value) -> bool {
     false
 }
 
+fn oas3_null_branch() -> Value {
+    json!({
+        "type": "string",
+        "nullable": true,
+        "enum": [null]
+    })
+}
+
+fn push_nullable_any_of(map: &mut serde_json::Map<String, Value>, non_null: Value) {
+    let nullable_any_of = vec![non_null, oas3_null_branch()];
+    if map.contains_key("anyOf") {
+        let mut all_of = match map.remove("allOf") {
+            Some(Value::Array(arr)) => arr,
+            _ => Vec::new(),
+        };
+        all_of.push(json!({ "anyOf": nullable_any_of }));
+        map.insert("allOf".to_string(), Value::Array(all_of));
+    } else {
+        map.insert("anyOf".to_string(), Value::Array(nullable_any_of));
+    }
+}
+
 fn sanitize_openapi3_schema(schema: Value) -> Value {
     match schema {
         Value::Bool(true) => json!({}),
@@ -394,7 +416,10 @@ fn sanitize_openapi3_schema(schema: Value) -> Value {
             match map.get("type").cloned() {
                 Some(Value::String(ty)) if ty == "null" => {
                     map.remove("type");
+                    map.insert("type".to_string(), Value::String("string".to_string()));
                     map.insert("nullable".to_string(), Value::Bool(true));
+                    map.entry("enum".to_string())
+                        .or_insert_with(|| Value::Array(vec![Value::Null]));
                 }
                 Some(Value::Array(types)) => {
                     let mut non_null = Vec::new();
@@ -408,23 +433,32 @@ fn sanitize_openapi3_schema(schema: Value) -> Value {
                             }
                         }
                     }
-                    if saw_null {
-                        map.insert("nullable".to_string(), Value::Bool(true));
-                    }
                     match non_null.len() {
                         0 => {
                             map.remove("type");
+                            if saw_null {
+                                map.insert("type".to_string(), Value::String("string".to_string()));
+                                map.insert("nullable".to_string(), Value::Bool(true));
+                                map.entry("enum".to_string())
+                                    .or_insert_with(|| Value::Array(vec![Value::Null]));
+                            }
                         }
                         1 => {
                             map.insert(
                                 "type".to_string(),
                                 Value::String(non_null.into_iter().next().expect("checked len")),
                             );
+                            if saw_null {
+                                map.insert("nullable".to_string(), Value::Bool(true));
+                            }
                         }
                         _ => {
                             map.remove("type");
-                            let branches: Vec<Value> =
+                            let mut branches: Vec<Value> =
                                 non_null.into_iter().map(|t| json!({ "type": t })).collect();
+                            if saw_null {
+                                branches.push(oas3_null_branch());
+                            }
                             if map.contains_key("anyOf") {
                                 let mut all_of = match map.remove("allOf") {
                                     Some(Value::Array(arr)) => arr,
@@ -499,36 +533,70 @@ fn sanitize_openapi3_schema(schema: Value) -> Value {
                             kept.push(sanitize_openapi3_schema(variant));
                         }
                     }
-                    if saw_null {
-                        map.insert("nullable".to_string(), Value::Bool(true));
-                    }
                     match kept.len() {
-                        0 => {}
+                        0 => {
+                            if saw_null {
+                                if map.contains_key("type") {
+                                    map.insert("nullable".to_string(), Value::Bool(true));
+                                } else {
+                                    map.insert(
+                                        "type".to_string(),
+                                        Value::String("string".to_string()),
+                                    );
+                                    map.insert("nullable".to_string(), Value::Bool(true));
+                                    map.entry("enum".to_string())
+                                        .or_insert_with(|| Value::Array(vec![Value::Null]));
+                                }
+                            }
+                        }
                         1 if saw_null => {
                             let single = kept.into_iter().next().expect("checked len");
                             let can_merge = single.as_object().is_some_and(|obj| {
                                 !obj.contains_key("$ref")
-                                    && obj.keys().all(|k| !map.contains_key(k))
+                                    && (obj.is_empty()
+                                        || obj.contains_key("type")
+                                        || map.contains_key("type"))
+                                    && obj.keys().all(|k| k != "nullable" && !map.contains_key(k))
                             });
                             if can_merge {
+                                map.insert("nullable".to_string(), Value::Bool(true));
                                 if let Value::Object(obj) = single {
                                     for (k, v) in obj {
                                         map.insert(k, v);
                                     }
                                 }
                             } else {
-                                let mut all_of = match map.remove("allOf") {
-                                    Some(Value::Array(arr)) => arr,
-                                    _ => Vec::new(),
-                                };
-                                all_of.push(single);
-                                map.insert("allOf".to_string(), Value::Array(all_of));
+                                push_nullable_any_of(&mut map, single);
                             }
                         }
                         _ => {
+                            if saw_null {
+                                if map.contains_key("type") {
+                                    map.insert("nullable".to_string(), Value::Bool(true));
+                                } else {
+                                    kept.push(oas3_null_branch());
+                                }
+                            }
                             map.insert(key.to_string(), Value::Array(kept));
                         }
                     }
+                }
+            }
+
+            // OAS 3.0.3 `nullable: true` is only effective when `type` is explicitly set
+            // on the same Schema Object; never leave `allOf: [$ref]` + `nullable: true`.
+            if map.get("nullable").and_then(Value::as_bool) == Some(true)
+                && !map.contains_key("type")
+                && map.contains_key("allOf")
+            {
+                if let Some(Value::Array(all_of)) = map.remove("allOf") {
+                    map.remove("nullable");
+                    let non_null = match all_of.len() {
+                        0 => json!({}),
+                        1 => all_of.into_iter().next().expect("checked len"),
+                        _ => json!({ "allOf": all_of }),
+                    };
+                    push_nullable_any_of(&mut map, non_null);
                 }
             }
 

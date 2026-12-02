@@ -306,12 +306,18 @@
         "description": "Aggregated daily efficiencies and output projections.",
         "properties": {
           "drone_production": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/ContractDroneProduction"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
               }
-            ],
-            "nullable": true
+            ]
           },
           "manufacture": {
             "format": "double",
@@ -495,12 +501,18 @@
             "type": "string"
           },
           "drones": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/ContractMaaDrones"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
               }
-            ],
-            "nullable": true
+            ]
           },
           "duration": {
             "format": "double",
@@ -551,12 +563,18 @@
           },
           "operators": {
             "items": {
-              "allOf": [
+              "anyOf": [
                 {
                   "$ref": "#/components/schemas/ContractMaaOperatorEntry"
+                },
+                {
+                  "enum": [
+                    null
+                  ],
+                  "nullable": true,
+                  "type": "string"
                 }
-              ],
-              "nullable": true
+              ]
             },
             "type": "array"
           },
@@ -603,12 +621,18 @@
           },
           "operators": {
             "items": {
-              "allOf": [
+              "anyOf": [
                 {
                   "$ref": "#/components/schemas/ContractMaaOperatorEntry"
+                },
+                {
+                  "enum": [
+                    null
+                  ],
+                  "nullable": true,
+                  "type": "string"
                 }
-              ],
-              "nullable": true
+              ]
             },
             "type": "array"
           },
@@ -885,12 +909,18 @@
             "type": "integer"
           },
           "product": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/ContractRoomProduct"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
               }
-            ],
-            "nullable": true
+            ]
           }
         },
         "required": [
@@ -1285,12 +1315,18 @@
         "description": "Rotation summary in `SolveResponse`.",
         "properties": {
           "auto_rotation": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/ContractAutoRotationMetadata"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
               }
-            ],
-            "nullable": true
+            ]
           },
           "daily": {
             "$ref": "#/components/schemas/ContractDailyTotals"
@@ -1461,24 +1497,36 @@
             "type": "integer"
           },
           "error": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/ApiErrorResponse"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
               }
-            ],
-            "nullable": true
+            ]
           },
           "job_id": {
             "description": "Unique backend job identifier mapped 1-to-1 from `client_job_key` / `(task_id, attempt)`.",
             "type": "string"
           },
           "result": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/SolveResponse"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
               }
-            ],
-            "nullable": true
+            ]
           },
           "status": {
             "$ref": "#/components/schemas/ContractJobState"
@@ -1668,12 +1716,18 @@
             "$ref": "#/components/schemas/ContractBaseBlueprint"
           },
           "maa_import": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/ManualMaaImportMeta"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
               }
-            ],
-            "nullable": true
+            ]
           },
           "maa_title": {
             "nullable": true,
@@ -1689,12 +1743,18 @@
             "type": "array"
           },
           "schedule_mode": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/ManualScheduleMode"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
               }
-            ],
-            "nullable": true
+            ]
           },
           "shifts": {
             "items": {
@@ -1897,12 +1957,18 @@
             "type": "array"
           },
           "product": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/ContractRoomProduct"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
               }
-            ],
-            "nullable": true
+            ]
           },
           "skip": {
             "nullable": true,
@@ -1958,12 +2024,18 @@
             "type": "number"
           },
           "output_kind": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/ManualOutputKind"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
               }
-            ],
-            "nullable": true
+            ]
           },
           "room_id": {
             "type": "string"
@@ -2029,12 +2101,18 @@
             "type": "integer"
           },
           "target_facility": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/ContractFacilityKind"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
               }
-            ],
-            "nullable": true
+            ]
           },
           "target_room_id": {
             "nullable": true,
@@ -2801,20 +2879,32 @@
             "type": "boolean"
           },
           "error": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/ContractPlanComputeError"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
               }
-            ],
-            "nullable": true
+            ]
           },
           "maa": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/ContractMaaSchedule"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
               }
-            ],
-            "nullable": true
+            ]
           },
           "maa_execution_complete": {
             "type": "boolean"
@@ -2823,12 +2913,18 @@
             "nullable": true
           },
           "rotation": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/ContractSolveRotation"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
               }
-            ],
-            "nullable": true
+            ]
           },
           "rotation_mode": {
             "$ref": "#/components/schemas/ContractRotationMode"
