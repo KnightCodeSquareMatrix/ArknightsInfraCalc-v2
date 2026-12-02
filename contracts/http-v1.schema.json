@@ -204,12 +204,23 @@
           "type": "boolean"
         },
         "constant_dorm_support": {
-          "type": "object",
-          "additionalProperties": {
+          "description": "Ordered `[room_id, operators]` pairs matching `auto_protocol.rs` serialization order.",
+          "type": "array",
+          "items": {
             "type": "array",
-            "items": {
-              "type": "string"
-            }
+            "items": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "maxItems": 2,
+            "minItems": 2
           }
         },
         "fiammetta": true,
@@ -498,6 +509,12 @@
         },
         "room": {
           "type": "string"
+        },
+        "rule": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -526,8 +543,6 @@
       "type": "object",
       "required": [
         "Fiammetta",
-        "description",
-        "drones",
         "name",
         "rooms"
       ],
@@ -536,13 +551,45 @@
           "$ref": "#/definitions/ContractMaaFiammetta"
         },
         "description": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "drones": {
-          "$ref": "#/definitions/ContractMaaDrones"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ContractMaaDrones"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
+        "duration": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "groups": true,
         "name": {
           "type": "string"
+        },
+        "period": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 2,
+            "minItems": 2
+          }
         },
         "rooms": {
           "$ref": "#/definitions/ContractMaaRooms"
@@ -560,11 +607,38 @@
         "autofill": {
           "type": "boolean"
         },
+        "candidates": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
         "operators": {
           "type": "array",
           "items": {
             "type": "string"
           }
+        },
+        "skip": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "sort": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "use_operator_groups": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       }
     },
@@ -580,6 +654,26 @@
       "properties": {
         "autofill": {
           "type": "boolean"
+        },
+        "autofill_slots": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          }
+        },
+        "candidates": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
         },
         "operators": {
           "type": "array",
@@ -598,6 +692,12 @@
         },
         "sort": {
           "type": "boolean"
+        },
+        "use_operator_groups": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       }
     },
@@ -658,6 +758,15 @@
           "items": {
             "$ref": "#/definitions/ContractMaaRoomSlot"
           }
+        },
+        "training": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/ContractMaaTrainingSlot"
+          }
         }
       }
     },
@@ -711,6 +820,36 @@
         "title": {
           "type": [
             "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ContractMaaTrainingSlot": {
+      "description": "MAA training room slot DTO (`operatorsA` / `operatorsB` / `skip`).",
+      "type": "object",
+      "properties": {
+        "operatorsA": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "operatorsB": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "skip": {
+          "type": [
+            "boolean",
             "null"
           ]
         }
@@ -1339,6 +1478,8 @@
       "type": "object",
       "required": [
         "attempt",
+        "client_job_key",
+        "job_id",
         "status",
         "task_id"
       ],
@@ -1349,10 +1490,7 @@
           "minimum": 0.0
         },
         "client_job_key": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "elapsed_ms": {
           "type": [
@@ -1371,6 +1509,10 @@
               "type": "null"
             }
           ]
+        },
+        "job_id": {
+          "description": "Unique backend job identifier mapped 1-to-1 from `client_job_key` / `(task_id, attempt)`.",
+          "type": "string"
         },
         "result": {
           "anyOf": [
@@ -1394,15 +1536,13 @@
       "description": "Asynchronous solve job submission request for `POST /v1/jobs`.",
       "type": "object",
       "required": [
+        "client_job_key",
         "request"
       ],
       "properties": {
         "client_job_key": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Required idempotency key formatted as `\"task:<task_id>:attempt:<attempt>\"`. `POST /v1/jobs` maps each `client_job_key` (1-to-1 with `(task_id, attempt)`) idempotently to its dedicated `job_id`.",
+          "type": "string"
         },
         "request": {
           "$ref": "#/definitions/SolveRequest"
@@ -1414,6 +1554,8 @@
       "type": "object",
       "required": [
         "attempt",
+        "client_job_key",
+        "job_id",
         "status",
         "task_id"
       ],
@@ -1424,10 +1566,11 @@
           "minimum": 0.0
         },
         "client_job_key": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
+        },
+        "job_id": {
+          "description": "Unique backend job identifier mapped 1-to-1 from `client_job_key` / `(task_id, attempt)`.",
+          "type": "string"
         },
         "status": {
           "$ref": "#/definitions/ContractJobState"
@@ -1548,6 +1691,15 @@
             "type": "string"
           }
         },
+        "export_cycle": {
+          "description": "Selected cycle index (0-based, defaults to `0`) for the primary `maa_plan` export.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
         "external_operator_names": {
           "default": [],
           "type": "array",
@@ -1652,6 +1804,16 @@
         },
         "maa_plan": {
           "$ref": "#/definitions/ContractMaaSchedule"
+        },
+        "maa_plans_by_cycle": {
+          "description": "Lossless per-cycle MAA schedule projections when multiple cycles have distinct dorm locks.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/ContractMaaSchedule"
+          }
         },
         "mode": {
           "$ref": "#/definitions/ManualEvaluateMode"
@@ -2440,12 +2602,14 @@
         "idle_candidates",
         "input_version",
         "names",
+        "points",
         "segments",
         "total_hours",
         "warnings"
       ],
       "properties": {
         "breakpoints": {
+          "description": "Sorted breakpoint timestamps (`t = 0`, threshold crossings, event boundaries, `t = total_hours`).",
           "type": "array",
           "items": {
             "type": "number",
@@ -2492,6 +2656,13 @@
           "type": "array",
           "items": {
             "type": "string"
+          }
+        },
+        "points": {
+          "description": "Exact mood and rate ledger snapshots at each breakpoint for lossless client-side cursor lookup.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MoodTimelinePoint"
           }
         },
         "segments": {
@@ -2605,8 +2776,39 @@
         }
       }
     },
+    "MoodTimelinePoint": {
+      "description": "Exact mood values and rate ledgers evaluated at a timeline breakpoint (`t = 0`, mood threshold crossings, event boundaries, or `t = total_hours`).",
+      "type": "object",
+      "required": [
+        "moods",
+        "rates",
+        "time"
+      ],
+      "properties": {
+        "moods": {
+          "description": "Exact operator mood snapshot (`operator -> mood` in `[0.0, 24.0]`) evaluated at `time`.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "rates": {
+          "description": "Exact per-operator mood rate ledgers evaluated at `time`.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/MoodOperatorRateLedger"
+          }
+        },
+        "time": {
+          "description": "Breakpoint timestamp in hours from simulation start (`[0, total_hours]`).",
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
     "MoodTimelineSegment": {
-      "description": "Half-open timeline segment `[start, end)` with active room occupancy and exact rate ledgers.",
+      "description": "Half-open timeline segment `[start, end)` strictly between consecutive breakpoints (no mood threshold crossing occurs inside `(start, end)`).\n\nFor any cursor `t` strictly inside `(start, end)`, operator moods interpolate linearly from the adjacent `points` / post-event boundary state using `rates`, and `rates` applies identically at `t - epsilon` and `t + epsilon` inside the segment; exact queries at `t = 0`, threshold crossings, events, or `t = total_hours` read `points` (and `events` left/right limits on instantaneous jumps) with zero backend requests.",
       "type": "object",
       "required": [
         "cycle",
@@ -2618,21 +2820,25 @@
       ],
       "properties": {
         "cycle": {
+          "description": "Zero-based cycle index covering `[start, end)`.",
           "type": "integer",
           "format": "uint8",
           "minimum": 0.0
         },
         "end": {
+          "description": "Segment end time in hours (exclusive, or `total_hours` at simulation end).",
           "type": "number",
           "format": "double"
         },
         "rates": {
+          "description": "Exact per-operator mood consumption/recovery rate ledgers active across `(start, end)`.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/definitions/MoodOperatorRateLedger"
           }
         },
         "rooms": {
+          "description": "Active room occupancy (`room_id -> operator names`) throughout `[start, end)`.",
           "type": "object",
           "additionalProperties": {
             "type": "array",
@@ -2642,11 +2848,13 @@
           }
         },
         "shift": {
+          "description": "Zero-based shift index within `cycle`.",
           "type": "integer",
           "format": "uint",
           "minimum": 0.0
         },
         "start": {
+          "description": "Segment start time in hours (inclusive).",
           "type": "number",
           "format": "double"
         }

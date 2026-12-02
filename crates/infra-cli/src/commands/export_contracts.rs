@@ -164,9 +164,10 @@ fn build_openapi_document() -> Value {
             "post": {
                 "operationId": "postJob",
                 "summary": "Submit an asynchronous automatic rotation solve job",
+                "description": "Idempotently maps `client_job_key` (required format `task:<task_id>:attempt:<attempt>`) 1-to-1 with `(task_id, attempt)` to a dedicated `job_id`. Resubmitting the same `client_job_key` returns the existing `job_id` and current status without dispatching duplicate work; a new `attempt` receives a distinct `job_id`.",
                 "requestBody": json_request_body("JobSubmitRequest"),
                 "responses": {
-                    "202": json_response("Job accepted", "JobSubmitResponse"),
+                    "202": json_response("Job accepted (or idempotent replay returning existing job_id for client_job_key)", "JobSubmitResponse"),
                     "400": json_response("Invalid JSON or protocol envelope", "ApiErrorResponse"),
                     "422": json_response("Domain or schema validation failed", "ApiErrorResponse"),
                     "429": json_response("Slow lane queue limit exceeded", "ApiErrorResponse"),
@@ -182,10 +183,12 @@ fn build_openapi_document() -> Value {
             "get": {
                 "operationId": "getJobStatus",
                 "summary": "Poll asynchronous job status and result",
+                "description": "Queries status and result for the single unique `job_id` mapped 1-to-1 from `(task_id, attempt)` via `client_job_key`.",
                 "parameters": [{
                     "name": "id",
                     "in": "path",
                     "required": true,
+                    "description": "Unique backend job_id mapped 1-to-1 from `(task_id, attempt)` via `client_job_key`",
                     "schema": { "type": "string" }
                 }],
                 "responses": {
@@ -197,14 +200,16 @@ fn build_openapi_document() -> Value {
             "delete": {
                 "operationId": "cancelJob",
                 "summary": "Cancel an asynchronous job and abort underlying computation",
+                "description": "Cancels only the specified unique `job_id` and aborts its underlying computation. If that `job_id` is already in a terminal state (`succeeded`, `failed`, or `cancelled`), returns idempotently with its current `JobStatusResponse`. Never cancels or affects any other `attempt` or `job_id` of the same `task_id`.",
                 "parameters": [{
                     "name": "id",
                     "in": "path",
                     "required": true,
+                    "description": "Unique backend job_id to cancel; never affects other attempts of the same task_id",
                     "schema": { "type": "string" }
                 }],
                 "responses": {
-                    "200": json_response("Job cancellation status", "JobStatusResponse"),
+                    "200": json_response("Job cancellation status (idempotent if already in terminal state)", "JobStatusResponse"),
                     "404": json_response("Job not found", "ApiErrorResponse"),
                     "500": json_response("Internal solver error", "ApiErrorResponse")
                 }

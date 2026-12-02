@@ -126,13 +126,24 @@
             "type": "boolean"
           },
           "constant_dorm_support": {
-            "additionalProperties": {
-              "items": {
-                "type": "string"
-              },
+            "description": "Ordered `[room_id, operators]` pairs matching `auto_protocol.rs` serialization order.",
+            "items": {
+              "items": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ],
+              "maxItems": 2,
+              "minItems": 2,
               "type": "array"
             },
-            "type": "object"
+            "type": "array"
           },
           "fiammetta": {},
           "maa_execution_complete": {
@@ -412,6 +423,10 @@
           },
           "room": {
             "type": "string"
+          },
+          "rule": {
+            "nullable": true,
+            "type": "string"
           }
         },
         "required": [
@@ -449,13 +464,39 @@
             "$ref": "#/components/schemas/ContractMaaFiammetta"
           },
           "description": {
+            "nullable": true,
             "type": "string"
           },
           "drones": {
-            "$ref": "#/components/schemas/ContractMaaDrones"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ContractMaaDrones"
+              }
+            ],
+            "nullable": true
+          },
+          "duration": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "groups": {
+            "nullable": true
           },
           "name": {
             "type": "string"
+          },
+          "period": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "rooms": {
             "$ref": "#/components/schemas/ContractMaaRooms"
@@ -463,8 +504,6 @@
         },
         "required": [
           "Fiammetta",
-          "description",
-          "drones",
           "name",
           "rooms"
         ],
@@ -476,11 +515,30 @@
           "autofill": {
             "type": "boolean"
           },
+          "candidates": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "operators": {
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "skip": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "sort": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "use_operator_groups": {
+            "nullable": true,
+            "type": "boolean"
           }
         },
         "required": [
@@ -494,6 +552,22 @@
         "properties": {
           "autofill": {
             "type": "boolean"
+          },
+          "autofill_slots": {
+            "items": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "candidates": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "operators": {
             "items": {
@@ -509,6 +583,10 @@
             "type": "boolean"
           },
           "sort": {
+            "type": "boolean"
+          },
+          "use_operator_groups": {
+            "nullable": true,
             "type": "boolean"
           }
         },
@@ -576,6 +654,13 @@
               "$ref": "#/components/schemas/ContractMaaRoomSlot"
             },
             "type": "array"
+          },
+          "training": {
+            "items": {
+              "$ref": "#/components/schemas/ContractMaaTrainingSlot"
+            },
+            "nullable": true,
+            "type": "array"
           }
         },
         "type": "object"
@@ -621,6 +706,30 @@
         "required": [
           "plans"
         ],
+        "type": "object"
+      },
+      "ContractMaaTrainingSlot": {
+        "description": "MAA training room slot DTO (`operatorsA` / `operatorsB` / `skip`).",
+        "properties": {
+          "operatorsA": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "operatorsB": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "skip": {
+            "nullable": true,
+            "type": "boolean"
+          }
+        },
         "type": "object"
       },
       "ContractOperBoxEntry": {
@@ -1297,7 +1406,6 @@
             "type": "integer"
           },
           "client_job_key": {
-            "nullable": true,
             "type": "string"
           },
           "elapsed_ms": {
@@ -1313,6 +1421,10 @@
               }
             ],
             "nullable": true
+          },
+          "job_id": {
+            "description": "Unique backend job identifier mapped 1-to-1 from `client_job_key` / `(task_id, attempt)`.",
+            "type": "string"
           },
           "result": {
             "allOf": [
@@ -1331,6 +1443,8 @@
         },
         "required": [
           "attempt",
+          "client_job_key",
+          "job_id",
           "status",
           "task_id"
         ],
@@ -1340,8 +1454,7 @@
         "description": "Asynchronous solve job submission request for `POST /v1/jobs`.",
         "properties": {
           "client_job_key": {
-            "default": null,
-            "nullable": true,
+            "description": "Required idempotency key formatted as `\"task:<task_id>:attempt:<attempt>\"`. `POST /v1/jobs` maps each `client_job_key` (1-to-1 with `(task_id, attempt)`) idempotently to its dedicated `job_id`.",
             "type": "string"
           },
           "request": {
@@ -1349,6 +1462,7 @@
           }
         },
         "required": [
+          "client_job_key",
           "request"
         ],
         "type": "object"
@@ -1362,7 +1476,10 @@
             "type": "integer"
           },
           "client_job_key": {
-            "nullable": true,
+            "type": "string"
+          },
+          "job_id": {
+            "description": "Unique backend job identifier mapped 1-to-1 from `client_job_key` / `(task_id, attempt)`.",
             "type": "string"
           },
           "status": {
@@ -1374,6 +1491,8 @@
         },
         "required": [
           "attempt",
+          "client_job_key",
+          "job_id",
           "status",
           "task_id"
         ],
@@ -1481,6 +1600,13 @@
             },
             "type": "array"
           },
+          "export_cycle": {
+            "description": "Selected cycle index (0-based, defaults to `0`) for the primary `maa_plan` export.",
+            "format": "uint8",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
           "external_operator_names": {
             "default": [],
             "items": {
@@ -1571,6 +1697,14 @@
           },
           "maa_plan": {
             "$ref": "#/components/schemas/ContractMaaSchedule"
+          },
+          "maa_plans_by_cycle": {
+            "description": "Lossless per-cycle MAA schedule projections when multiple cycles have distinct dorm locks.",
+            "items": {
+              "$ref": "#/components/schemas/ContractMaaSchedule"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "mode": {
             "$ref": "#/components/schemas/ManualEvaluateMode"
@@ -2302,6 +2436,7 @@
         "description": "Mood trajectory simulation response for `POST /v1/mood/simulate`.",
         "properties": {
           "breakpoints": {
+            "description": "Sorted breakpoint timestamps (`t = 0`, threshold crossings, event boundaries, `t = total_hours`).",
             "items": {
               "format": "double",
               "type": "number"
@@ -2350,6 +2485,13 @@
             },
             "type": "array"
           },
+          "points": {
+            "description": "Exact mood and rate ledger snapshots at each breakpoint for lossless client-side cursor lookup.",
+            "items": {
+              "$ref": "#/components/schemas/MoodTimelinePoint"
+            },
+            "type": "array"
+          },
           "segments": {
             "items": {
               "$ref": "#/components/schemas/MoodTimelineSegment"
@@ -2376,6 +2518,7 @@
           "idle_candidates",
           "input_version",
           "names",
+          "points",
           "segments",
           "total_hours",
           "warnings"
@@ -2469,15 +2612,48 @@
         ],
         "type": "object"
       },
+      "MoodTimelinePoint": {
+        "description": "Exact mood values and rate ledgers evaluated at a timeline breakpoint (`t = 0`, mood threshold crossings, event boundaries, or `t = total_hours`).",
+        "properties": {
+          "moods": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "description": "Exact operator mood snapshot (`operator -> mood` in `[0.0, 24.0]`) evaluated at `time`.",
+            "type": "object"
+          },
+          "rates": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/MoodOperatorRateLedger"
+            },
+            "description": "Exact per-operator mood rate ledgers evaluated at `time`.",
+            "type": "object"
+          },
+          "time": {
+            "description": "Breakpoint timestamp in hours from simulation start (`[0, total_hours]`).",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "moods",
+          "rates",
+          "time"
+        ],
+        "type": "object"
+      },
       "MoodTimelineSegment": {
-        "description": "Half-open timeline segment `[start, end)` with active room occupancy and exact rate ledgers.",
+        "description": "Half-open timeline segment `[start, end)` strictly between consecutive breakpoints (no mood threshold crossing occurs inside `(start, end)`).\n\nFor any cursor `t` strictly inside `(start, end)`, operator moods interpolate linearly from the adjacent `points` / post-event boundary state using `rates`, and `rates` applies identically at `t - epsilon` and `t + epsilon` inside the segment; exact queries at `t = 0`, threshold crossings, events, or `t = total_hours` read `points` (and `events` left/right limits on instantaneous jumps) with zero backend requests.",
         "properties": {
           "cycle": {
+            "description": "Zero-based cycle index covering `[start, end)`.",
             "format": "uint8",
             "minimum": 0.0,
             "type": "integer"
           },
           "end": {
+            "description": "Segment end time in hours (exclusive, or `total_hours` at simulation end).",
             "format": "double",
             "type": "number"
           },
@@ -2485,6 +2661,7 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/MoodOperatorRateLedger"
             },
+            "description": "Exact per-operator mood consumption/recovery rate ledgers active across `(start, end)`.",
             "type": "object"
           },
           "rooms": {
@@ -2494,14 +2671,17 @@
               },
               "type": "array"
             },
+            "description": "Active room occupancy (`room_id -> operator names`) throughout `[start, end)`.",
             "type": "object"
           },
           "shift": {
+            "description": "Zero-based shift index within `cycle`.",
             "format": "uint",
             "minimum": 0.0,
             "type": "integer"
           },
           "start": {
+            "description": "Segment start time in hours (inclusive).",
             "format": "double",
             "type": "number"
           }
@@ -2691,6 +2871,7 @@
     },
     "/v1/jobs": {
       "post": {
+        "description": "Idempotently maps `client_job_key` (required format `task:<task_id>:attempt:<attempt>`) 1-to-1 with `(task_id, attempt)` to a dedicated `job_id`. Resubmitting the same `client_job_key` returns the existing `job_id` and current status without dispatching duplicate work; a new `attempt` receives a distinct `job_id`.",
         "operationId": "postJob",
         "requestBody": {
           "content": {
@@ -2711,7 +2892,7 @@
                 }
               }
             },
-            "description": "Job accepted"
+            "description": "Job accepted (or idempotent replay returning existing job_id for client_job_key)"
           },
           "400": {
             "content": {
@@ -2769,9 +2950,11 @@
     },
     "/v1/jobs/{id}": {
       "delete": {
+        "description": "Cancels only the specified unique `job_id` and aborts its underlying computation. If that `job_id` is already in a terminal state (`succeeded`, `failed`, or `cancelled`), returns idempotently with its current `JobStatusResponse`. Never cancels or affects any other `attempt` or `job_id` of the same `task_id`.",
         "operationId": "cancelJob",
         "parameters": [
           {
+            "description": "Unique backend job_id to cancel; never affects other attempts of the same task_id",
             "in": "path",
             "name": "id",
             "required": true,
@@ -2789,7 +2972,7 @@
                 }
               }
             },
-            "description": "Job cancellation status"
+            "description": "Job cancellation status (idempotent if already in terminal state)"
           },
           "404": {
             "content": {
@@ -2815,9 +2998,11 @@
         "summary": "Cancel an asynchronous job and abort underlying computation"
       },
       "get": {
+        "description": "Queries status and result for the single unique `job_id` mapped 1-to-1 from `(task_id, attempt)` via `client_job_key`.",
         "operationId": "getJobStatus",
         "parameters": [
           {
+            "description": "Unique backend job_id mapped 1-to-1 from `(task_id, attempt)` via `client_job_key`",
             "in": "path",
             "name": "id",
             "required": true,

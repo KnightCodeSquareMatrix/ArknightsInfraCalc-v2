@@ -671,7 +671,8 @@ pub struct ContractAutoRotationMetadata {
     pub timing: ContractAutoRotationTiming,
     pub complete: bool,
     pub rooms: Vec<ContractAutoRoomSummary>,
-    pub constant_dorm_support: BTreeMap<String, Vec<String>>,
+    /// Ordered `[room_id, operators]` pairs matching `auto_protocol.rs` serialization order.
+    pub constant_dorm_support: Vec<(String, Vec<String>)>,
     pub assignment_plans: Vec<serde_json::Value>,
     pub fiammetta: serde_json::Value,
     pub maa_execution_complete: bool,
@@ -721,6 +722,8 @@ pub struct ContractMaaDrones {
     pub enable: bool,
     pub room: String,
     pub index: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
     pub order: String,
 }
 
@@ -733,6 +736,12 @@ pub struct ContractMaaRoomSlot {
     pub operators: Vec<String>,
     pub sort: bool,
     pub autofill: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_operator_groups: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autofill_slots: Option<Vec<usize>>,
 }
 
 /// MAA recycle room slot DTO.
@@ -740,6 +749,33 @@ pub struct ContractMaaRoomSlot {
 pub struct ContractMaaRecycleSlot {
     pub operators: Vec<String>,
     pub autofill: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_operator_groups: Option<bool>,
+}
+
+/// MAA training room slot DTO (`operatorsA` / `operatorsB` / `skip`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractMaaTrainingSlot {
+    #[serde(
+        rename = "operatorsA",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub operators_a: Option<Vec<String>>,
+    #[serde(
+        rename = "operatorsB",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub operators_b: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip: Option<bool>,
 }
 
 /// MAA room collections DTO.
@@ -763,21 +799,31 @@ pub struct ContractMaaRooms {
     pub processing: Vec<ContractMaaRoomSlot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recycle: Vec<ContractMaaRecycleSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training: Option<Vec<ContractMaaTrainingSlot>>,
 }
 
 /// MAA single shift plan DTO.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ContractMaaPlan {
     pub name: String,
-    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<Vec<[String; 2]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<serde_json::Value>,
     #[serde(rename = "Fiammetta")]
     pub fiammetta: ContractMaaFiammetta,
-    pub drones: ContractMaaDrones,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drones: Option<ContractMaaDrones>,
     pub rooms: ContractMaaRooms,
 }
 
 /// Complete MAA schedule export DTO.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ContractMaaSchedule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
@@ -828,8 +874,10 @@ pub struct SolveResponse {
 /// Asynchronous solve job submission request for `POST /v1/jobs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct JobSubmitRequest {
-    #[serde(default)]
-    pub client_job_key: Option<String>,
+    /// Required idempotency key formatted as `"task:<task_id>:attempt:<attempt>"`.
+    /// `POST /v1/jobs` maps each `client_job_key` (1-to-1 with `(task_id, attempt)`)
+    /// idempotently to its dedicated `job_id`.
+    pub client_job_key: String,
     pub request: SolveRequest,
 }
 
@@ -847,9 +895,10 @@ pub enum ContractJobState {
 /// Asynchronous job submission response (`202 Accepted`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct JobSubmitResponse {
+    /// Unique backend job identifier mapped 1-to-1 from `client_job_key` / `(task_id, attempt)`.
+    pub job_id: String,
     pub task_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_job_key: Option<String>,
+    pub client_job_key: String,
     pub attempt: u64,
     pub status: ContractJobState,
 }
@@ -857,9 +906,10 @@ pub struct JobSubmitResponse {
 /// Asynchronous job status/result/cancel response (`GET /v1/jobs/:id`, `DELETE /v1/jobs/:id`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct JobStatusResponse {
+    /// Unique backend job identifier mapped 1-to-1 from `client_job_key` / `(task_id, attempt)`.
+    pub job_id: String,
     pub task_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_job_key: Option<String>,
+    pub client_job_key: String,
     pub attempt: u64,
     pub status: ContractJobState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -959,6 +1009,9 @@ pub struct ManualEvaluateRequest {
     pub maa_import: Option<ManualMaaImportMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maa_title: Option<String>,
+    /// Selected cycle index (0-based, defaults to `0`) for the primary `maa_plan` export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_cycle: Option<u8>,
 }
 
 /// Output kind for a manual room evaluation.
@@ -1057,6 +1110,9 @@ pub struct ManualEvaluateResponse {
     pub drone_accounting: ManualDroneAccounting,
     pub effective_dorm_locks: Vec<String>,
     pub maa_plan: ContractMaaSchedule,
+    /// Lossless per-cycle MAA schedule projections when multiple cycles have distinct dorm locks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maa_plans_by_cycle: Option<Vec<ContractMaaSchedule>>,
     pub maa_lossy_notes: Vec<String>,
     pub warnings: Vec<ManualEvaluationWarning>,
     pub elapsed_ms: u64,
@@ -1179,14 +1235,39 @@ pub struct MoodTimelineEvent {
     pub rooms_after: BTreeMap<String, Vec<String>>,
 }
 
-/// Half-open timeline segment `[start, end)` with active room occupancy and exact rate ledgers.
+/// Exact mood values and rate ledgers evaluated at a timeline breakpoint (`t = 0`,
+/// mood threshold crossings, event boundaries, or `t = total_hours`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MoodTimelinePoint {
+    /// Breakpoint timestamp in hours from simulation start (`[0, total_hours]`).
+    pub time: f64,
+    /// Exact operator mood snapshot (`operator -> mood` in `[0.0, 24.0]`) evaluated at `time`.
+    pub moods: BTreeMap<String, f64>,
+    /// Exact per-operator mood rate ledgers evaluated at `time`.
+    pub rates: BTreeMap<String, MoodOperatorRateLedger>,
+}
+
+/// Half-open timeline segment `[start, end)` strictly between consecutive breakpoints
+/// (no mood threshold crossing occurs inside `(start, end)`).
+///
+/// For any cursor `t` strictly inside `(start, end)`, operator moods interpolate linearly
+/// from the adjacent `points` / post-event boundary state using `rates`, and `rates`
+/// applies identically at `t - epsilon` and `t + epsilon` inside the segment; exact
+/// queries at `t = 0`, threshold crossings, events, or `t = total_hours` read `points`
+/// (and `events` left/right limits on instantaneous jumps) with zero backend requests.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MoodTimelineSegment {
+    /// Segment start time in hours (inclusive).
     pub start: f64,
+    /// Segment end time in hours (exclusive, or `total_hours` at simulation end).
     pub end: f64,
+    /// Zero-based cycle index covering `[start, end)`.
     pub cycle: u8,
+    /// Zero-based shift index within `cycle`.
     pub shift: usize,
+    /// Active room occupancy (`room_id -> operator names`) throughout `[start, end)`.
     pub rooms: BTreeMap<String, Vec<String>>,
+    /// Exact per-operator mood consumption/recovery rate ledgers active across `(start, end)`.
     pub rates: BTreeMap<String, MoodOperatorRateLedger>,
 }
 
@@ -1223,7 +1304,10 @@ pub struct MoodSimulateResponse {
     pub input_version: String,
     pub names: Vec<String>,
     pub total_hours: f64,
+    /// Sorted breakpoint timestamps (`t = 0`, threshold crossings, event boundaries, `t = total_hours`).
     pub breakpoints: Vec<f64>,
+    /// Exact mood and rate ledger snapshots at each breakpoint for lossless client-side cursor lookup.
+    pub points: Vec<MoodTimelinePoint>,
     pub events: Vec<MoodTimelineEvent>,
     pub segments: Vec<MoodTimelineSegment>,
     pub idle_candidates: Vec<MoodIdleCandidate>,
