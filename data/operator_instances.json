@@ -598,7 +598,9 @@
     "佩佩@tier_0": {
       "name": "佩佩",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "trade": {
           "buff_ids": [
@@ -611,7 +613,9 @@
     "佩佩@tier_up": {
       "name": "佩佩",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "trade": {
           "buff_ids": [
@@ -1236,7 +1240,9 @@
     "吽@tier_up": {
       "name": "吽",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.lee"
+      ],
       "facilities": {
         "control": {
           "buff_ids": [
@@ -1340,7 +1346,9 @@
     "图耶@tier_0": {
       "name": "图耶",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "trade": {
           "buff_ids": [
@@ -1353,7 +1361,9 @@
     "图耶@tier_up": {
       "name": "图耶",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "trade": {
           "buff_ids": [
@@ -1695,7 +1705,9 @@
     "子月@tier_0": {
       "name": "子月",
       "tier": "tier_0",
-      "tags": ["cc.g.siracusa"],
+      "tags": [
+        "cc.g.siracusa"
+      ],
       "facilities": {
         "dorm": {
           "buff_ids": [
@@ -1708,7 +1720,9 @@
     "子月@tier_up": {
       "name": "子月",
       "tier": "tier_up",
-      "tags": ["cc.g.siracusa"],
+      "tags": [
+        "cc.g.siracusa"
+      ],
       "facilities": {
         "dorm": {
           "buff_ids": [
@@ -1870,7 +1884,9 @@
     "寒檀@tier_0": {
       "name": "寒檀",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sami"
+      ],
       "facilities": {
         "dorm": {
           "buff_ids": [
@@ -1883,7 +1899,9 @@
     "寒檀@tier_up": {
       "name": "寒檀",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sami"
+      ],
       "facilities": {
         "dorm": {
           "buff_ids": [
@@ -2059,7 +2077,9 @@
     "帕拉斯@tier_0": {
       "name": "帕拉斯",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.minos"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -2072,7 +2092,9 @@
     "帕拉斯@tier_up": {
       "name": "帕拉斯",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.minos"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -2117,7 +2139,9 @@
     "异客@tier_0": {
       "name": "异客",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "power": {
           "buff_ids": [
@@ -2130,7 +2154,9 @@
     "异客@tier_up": {
       "name": "异客",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -2582,7 +2608,9 @@
     "斥罪@tier_up": {
       "name": "斥罪",
       "tier": "tier_up",
-      "tags": ["cc.g.siracusa"],
+      "tags": [
+        "cc.g.siracusa"
+      ],
       "facilities": {
         "dorm": {
           "buff_ids": [
@@ -2608,7 +2636,9 @@
     "断罪者@tier_0": {
       "name": "断罪者",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.minos"
+      ],
       "facilities": {
         "dorm": {
           "buff_ids": [
@@ -2621,7 +2651,9 @@
     "断罪者@tier_up": {
       "name": "断罪者",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.minos"
+      ],
       "facilities": {
         "dorm": {
           "buff_ids": [
@@ -3077,7 +3109,9 @@
     "柏喙@tier_0": {
       "name": "柏喙",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sami"
+      ],
       "facilities": {
         "trade": {
           "buff_ids": [
@@ -3090,7 +3124,9 @@
     "柏喙@tier_up": {
       "name": "柏喙",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sami"
+      ],
       "facilities": {
         "trade": {
           "buff_ids": [
@@ -3220,7 +3256,9 @@
     "森蚺@tier_up": {
       "name": "森蚺",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "control": {
           "buff_ids": [
@@ -3266,7 +3304,9 @@
     "槐琥@tier_0": {
       "name": "槐琥",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.lee"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -3279,7 +3319,9 @@
     "槐琥@tier_up": {
       "name": "槐琥",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.lee"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -3419,7 +3461,9 @@
     "泡泡@tier_0": {
       "name": "泡泡",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -3432,7 +3476,9 @@
     "泡泡@tier_up": {
       "name": "泡泡",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -4093,7 +4139,9 @@
     "火神@tier_0": {
       "name": "火神",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.minos"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -4106,7 +4154,9 @@
     "火神@tier_up": {
       "name": "火神",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.minos"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -4506,7 +4556,9 @@
     "特米米@tier_0": {
       "name": "特米米",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "dorm": {
           "buff_ids": [
@@ -4519,7 +4571,9 @@
     "特米米@tier_up": {
       "name": "特米米",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "dorm": {
           "buff_ids": [
@@ -4655,7 +4709,9 @@
       "tags": [],
       "facilities": {
         "control": {
-          "buff_ids": ["control_hire_spd[000]"],
+          "buff_ids": [
+            "control_hire_spd[000]"
+          ],
           "stepwise": false
         },
         "dorm": {
@@ -4874,7 +4930,9 @@
     "稀音@tier_0": {
       "name": "稀音",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -4887,7 +4945,9 @@
     "稀音@tier_up": {
       "name": "稀音",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -5083,7 +5143,9 @@
     "红云@tier_0": {
       "name": "红云",
       "tier": "tier_0",
-      "tags": ["cc.g.siracusa"],
+      "tags": [
+        "cc.g.siracusa"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -5096,7 +5158,9 @@
     "红云@tier_up": {
       "name": "红云",
       "tier": "tier_up",
-      "tags": ["cc.g.siracusa"],
+      "tags": [
+        "cc.g.siracusa"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -5136,7 +5200,9 @@
     "红隼@tier_0": {
       "name": "红隼",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "control": {
           "buff_ids": [
@@ -5149,7 +5215,9 @@
     "红隼@tier_up": {
       "name": "红隼",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "control": {
           "buff_ids": [
@@ -5331,7 +5399,9 @@
     "老鲤@tier_0": {
       "name": "老鲤",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.lee"
+      ],
       "facilities": {
         "control": {
           "buff_ids": [
@@ -5344,7 +5414,9 @@
     "老鲤@tier_up": {
       "name": "老鲤",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.lee"
+      ],
       "facilities": {
         "control": {
           "buff_ids": [
@@ -5440,7 +5512,8 @@
       "name": "至简",
       "tier": "tier_0",
       "tags": [
-        "cc.g.durin"
+        "cc.g.durin",
+        "cc.g.sargon"
       ],
       "facilities": {
         "manufacture": {
@@ -5456,7 +5529,8 @@
       "name": "至简",
       "tier": "tier_up",
       "tags": [
-        "cc.g.durin"
+        "cc.g.durin",
+        "cc.g.sargon"
       ],
       "facilities": {
         "manufacture": {
@@ -5471,7 +5545,9 @@
     "艾丝黛尔@tier_up": {
       "name": "艾丝黛尔",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "dorm": {
           "buff_ids": [
@@ -5715,7 +5791,9 @@
     "菲莱@tier_0": {
       "name": "菲莱",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "power": {
           "buff_ids": [
@@ -5728,7 +5806,9 @@
     "菲莱@tier_up": {
       "name": "菲莱",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "power": {
           "buff_ids": [
@@ -5861,7 +5941,9 @@
     "衡沙@tier_0": {
       "name": "衡沙",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "trade": {
           "buff_ids": [
@@ -5874,7 +5956,9 @@
     "衡沙@tier_up": {
       "name": "衡沙",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "trade": {
           "buff_ids": [
@@ -5887,11 +5971,13 @@
     "裁度@tier_0": {
       "name": "裁度",
       "tier": "tier_0",
-      "tags": ["cc.g.siracusa"],
+      "tags": [
+        "cc.g.siracusa"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
-            "manu_prod_spd&limit&cost[200]"
+            "manu_prod_spd&limit&cost[100]"
           ],
           "stepwise": false
         }
@@ -5900,11 +5986,13 @@
     "裁度@tier_up": {
       "name": "裁度",
       "tier": "tier_up",
-      "tags": ["cc.g.siracusa"],
+      "tags": [
+        "cc.g.siracusa"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
-            "manu_prod_spd&limit&cost[100]"
+            "manu_prod_spd&limit&cost[200]"
           ],
           "stepwise": true
         }
@@ -6281,7 +6369,9 @@
     "远山@tier_0": {
       "name": "远山",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sami"
+      ],
       "facilities": {
         "trade": {
           "buff_ids": [
@@ -6294,7 +6384,9 @@
     "远山@tier_up": {
       "name": "远山",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sami"
+      ],
       "facilities": {
         "trade": {
           "buff_ids": [
@@ -6560,7 +6652,9 @@
     "钼铅@tier_0": {
       "name": "钼铅",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -6573,7 +6667,9 @@
     "钼铅@tier_up": {
       "name": "钼铅",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -6587,7 +6683,9 @@
     "铅踝@tier_0": {
       "name": "铅踝",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -6600,7 +6698,9 @@
     "铅踝@tier_up": {
       "name": "铅踝",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -6862,7 +6962,9 @@
     "阿罗玛@tier_0": {
       "name": "阿罗玛",
       "tier": "tier_0",
-      "tags": ["cc.g.siracusa"],
+      "tags": [
+        "cc.g.siracusa"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -6875,7 +6977,9 @@
     "阿罗玛@tier_up": {
       "name": "阿罗玛",
       "tier": "tier_up",
-      "tags": ["cc.g.siracusa"],
+      "tags": [
+        "cc.g.siracusa"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -7901,7 +8005,9 @@
     "安洁莉娜@tier_0": {
       "name": "安洁莉娜",
       "tier": "tier_0",
-      "tags": ["cc.g.siracusa"],
+      "tags": [
+        "cc.g.siracusa"
+      ],
       "facilities": {
         "meeting": {
           "buff_ids": [
@@ -7914,7 +8020,9 @@
     "安洁莉娜@tier_up": {
       "name": "安洁莉娜",
       "tier": "tier_up",
-      "tags": ["cc.g.siracusa"],
+      "tags": [
+        "cc.g.siracusa"
+      ],
       "facilities": {
         "meeting": {
           "buff_ids": [
@@ -7954,7 +8062,9 @@
     "普罗旺斯@tier_0": {
       "name": "普罗旺斯",
       "tier": "tier_0",
-      "tags": ["cc.g.siracusa"],
+      "tags": [
+        "cc.g.siracusa"
+      ],
       "facilities": {
         "office": {
           "buff_ids": [
@@ -7967,7 +8077,9 @@
     "普罗旺斯@tier_up": {
       "name": "普罗旺斯",
       "tier": "tier_up",
-      "tags": ["cc.g.siracusa"],
+      "tags": [
+        "cc.g.siracusa"
+      ],
       "facilities": {
         "office": {
           "buff_ids": [
@@ -8084,7 +8196,9 @@
     "雪绒@tier_0": {
       "name": "雪绒",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sami"
+      ],
       "facilities": {
         "office": {
           "buff_ids": [
@@ -8097,7 +8211,9 @@
     "雪绒@tier_up": {
       "name": "雪绒",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sami"
+      ],
       "facilities": {
         "office": {
           "buff_ids": [
@@ -8151,7 +8267,9 @@
     "阿@tier_0": {
       "name": "阿",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.lee"
+      ],
       "facilities": {
         "control": {
           "buff_ids": [
@@ -8164,7 +8282,9 @@
     "阿@tier_up": {
       "name": "阿",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.lee"
+      ],
       "facilities": {
         "control": {
           "buff_ids": [
@@ -8192,7 +8312,9 @@
     "娜仁图亚@tier_0": {
       "name": "娜仁图亚",
       "tier": "tier_0",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -8205,7 +8327,9 @@
     "娜仁图亚@tier_up": {
       "name": "娜仁图亚",
       "tier": "tier_up",
-      "tags": [],
+      "tags": [
+        "cc.g.sargon"
+      ],
       "facilities": {
         "manufacture": {
           "buff_ids": [
@@ -8249,126 +8373,126 @@
       "facilities": {}
     },
     "岳羽由加莉@tier_up": {
-        "name": "岳羽由加莉",
-        "tier": "tier_up",
-        "tags": [
-            "cc_tag_sees"
-        ],
-        "facilities": {
-            "office": {
-                "buff_ids": [
-                    "hire_spd_cost_999"
-                ],
-                "stepwise": true
-            }
+      "name": "岳羽由加莉",
+      "tier": "tier_up",
+      "tags": [
+        "cc_tag_sees"
+      ],
+      "facilities": {
+        "office": {
+          "buff_ids": [
+            "hire_spd_cost_999"
+          ],
+          "stepwise": true
         }
+      }
     },
     "岳羽由加莉@tier_0": {
-        "name": "岳羽由加莉",
-        "tier": "tier_0",
-        "tags": [
-            "cc_tag_sees"
-        ],
-        "facilities": {
-            "office": {
-                "buff_ids": [
-                    "hire_spd_cost_999"
-                ],
-                "stepwise": false
-            }
+      "name": "岳羽由加莉",
+      "tier": "tier_0",
+      "tags": [
+        "cc_tag_sees"
+      ],
+      "facilities": {
+        "office": {
+          "buff_ids": [
+            "hire_spd_cost_999"
+          ],
+          "stepwise": false
         }
+      }
     },
     "结城理@tier_up": {
-        "name": "结城理",
-        "tier": "tier_up",
-        "tags": [
-            "cc_tag_sees"
-        ],
-        "facilities": {
-            "control": {
-                "buff_ids": [
-                    "control_prod_spd_999"
-                ],
-                "stepwise": true
-            },
-            "manufacture": {
-                "buff_ids": [
-                    "manu_prod_spd&bd_000"
-                ],
-                "stepwise": true
-            }
+      "name": "结城理",
+      "tier": "tier_up",
+      "tags": [
+        "cc_tag_sees"
+      ],
+      "facilities": {
+        "control": {
+          "buff_ids": [
+            "control_prod_spd_999"
+          ],
+          "stepwise": true
+        },
+        "manufacture": {
+          "buff_ids": [
+            "manu_prod_spd&bd_000"
+          ],
+          "stepwise": true
         }
+      }
     },
     "埃癸斯@tier_up": {
-        "name": "埃癸斯",
-        "tier": "tier_up",
-        "tags": [
-            "cc_tag_sees"
-        ],
-        "facilities": {
-            "power": {
-                "buff_ids": [
-                    "power_rec_spd_P2_999"
-                ],
-                "stepwise": true
-            }
+      "name": "埃癸斯",
+      "tier": "tier_up",
+      "tags": [
+        "cc_tag_sees"
+      ],
+      "facilities": {
+        "power": {
+          "buff_ids": [
+            "power_rec_spd_P2_999"
+          ],
+          "stepwise": true
         }
+      }
     },
     "结城理@tier_0": {
-        "name": "结城理",
-        "tier": "tier_0",
-        "tags": [
-            "cc_tag_sees"
-        ],
-        "facilities": {
-            "control": {
-                "buff_ids": [
-                    "control_prod_spd_999"
-                ],
-                "stepwise": false
-            }
+      "name": "结城理",
+      "tier": "tier_0",
+      "tags": [
+        "cc_tag_sees"
+      ],
+      "facilities": {
+        "control": {
+          "buff_ids": [
+            "control_prod_spd_999"
+          ],
+          "stepwise": false
         }
+      }
     },
     "虎狼丸@tier_0": {
-        "name": "虎狼丸",
-        "tier": "tier_0",
-        "tags": [
-            "cc_tag_sees"
-        ],
-        "facilities": {
-            "dorm": {
-                "buff_ids": [],
-                "stepwise": false
-            }
+      "name": "虎狼丸",
+      "tier": "tier_0",
+      "tags": [
+        "cc_tag_sees"
+      ],
+      "facilities": {
+        "dorm": {
+          "buff_ids": [],
+          "stepwise": false
         }
+      }
     },
     "埃癸斯@tier_0": {
-        "name": "埃癸斯",
-        "tier": "tier_0",
-        "tags": [
-            "cc_tag_sees"
-        ],
-        "facilities": {
-            "power": {
-                "buff_ids": [
-                    "power_rec_spd_P2_999"
-                ],
-                "stepwise": false
-            }
+      "name": "埃癸斯",
+      "tier": "tier_0",
+      "tags": [
+        "cc_tag_sees"
+      ],
+      "facilities": {
+        "power": {
+          "buff_ids": [
+            "power_rec_spd_P2_999"
+          ],
+          "stepwise": false
         }
+      }
     },
     "虎狼丸@tier_up": {
-        "name": "虎狼丸",
-        "tier": "tier_up",
-        "tags": [
-            "cc_tag_sees"
-        ],
-        "facilities": {
-            "dorm": {
-                "buff_ids": [],
-                "stepwise": true
-            }
+      "name": "虎狼丸",
+      "tier": "tier_up",
+      "tags": [
+        "cc_tag_sees"
+      ],
+      "facilities": {
+        "dorm": {
+          "buff_ids": [],
+          "stepwise": true
         }
+      }
     },
     "德·托莱多@tier_0": {
       "name": "德·托莱多",
@@ -8393,6 +8517,12 @@
             "hire_spd_cost[122]"
           ],
           "stepwise": false
+        },
+        "dorm": {
+          "buff_ids": [
+            "dorm_hireToRecAll[002]"
+          ],
+          "stepwise": false
         }
       }
     },
@@ -8406,6 +8536,12 @@
             "trade_ord_spd&share[100]"
           ],
           "stepwise": false
+        },
+        "dorm": {
+          "buff_ids": [
+            "dorm_rec_all&unfull[100]"
+          ],
+          "stepwise": false
         }
       }
     },
@@ -8417,6 +8553,12 @@
         "trade": {
           "buff_ids": [
             "trade_ord_spd&share[110]"
+          ],
+          "stepwise": false
+        },
+        "dorm": {
+          "buff_ids": [
+            "dorm_rec_all&unfull[100]"
           ],
           "stepwise": false
         }
@@ -8589,7 +8731,15 @@
       "tags": [
         "cc.g.elite_op"
       ],
-      "facilities": {}
+      "facilities": {
+        "manufacture": {
+          "buff_ids": [
+            "manu_formula_spd[011]",
+            "manu_prod_cost_min[001]"
+          ],
+          "stepwise": true
+        }
+      }
     },
     "达格达@tier_0": {
       "name": "达格达",
@@ -8942,6 +9092,2792 @@
         "cc.g.snhunt"
       ],
       "facilities": {}
+    },
+    "12F@tier_0": {
+      "name": "12F",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[020]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "12F@tier_up": {
+      "name": "12F",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[020]"
+          ],
+          "stepwise": false
+        },
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[300]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "猎蜂@tier_0": {
+      "name": "猎蜂",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[020]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "猎蜂@tier_up": {
+      "name": "猎蜂",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[020]"
+          ],
+          "stepwise": false
+        },
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[300]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "嘉维尔@tier_0": {
+      "name": "嘉维尔",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[110]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "嘉维尔@tier_up": {
+      "name": "嘉维尔",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[070]"
+          ],
+          "stepwise": false
+        },
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[110]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "蓝毒@tier_0": {
+      "name": "蓝毒",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[111]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "蓝毒@tier_up": {
+      "name": "蓝毒",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[121]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "守林人@tier_0": {
+      "name": "守林人",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "守林人@tier_up": {
+      "name": "守林人",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[020]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "天火@tier_0": {
+      "name": "天火",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[050]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "天火@tier_up": {
+      "name": "天火",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[051]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "华法琳@tier_0": {
+      "name": "华法琳",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[070]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "华法琳@tier_up": {
+      "name": "华法琳",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[071]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "白金@tier_0": {
+      "name": "白金",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[040]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "白金@tier_up": {
+      "name": "白金",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[041]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "狮蝎@tier_0": {
+      "name": "狮蝎",
+      "tier": "tier_0",
+      "tags": [
+        "cc.g.sargon"
+      ],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[080]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "狮蝎@tier_up": {
+      "name": "狮蝎",
+      "tier": "tier_up",
+      "tags": [
+        "cc.g.sargon"
+      ],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[081]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "陨星@tier_0": {
+      "name": "陨星",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[112]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "陨星@tier_up": {
+      "name": "陨星",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[122]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "格拉尼@tier_0": {
+      "name": "格拉尼",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[010]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "格拉尼@tier_up": {
+      "name": "格拉尼",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[011]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "苏苏洛@tier_0": {
+      "name": "苏苏洛",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[070]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "苏苏洛@tier_up": {
+      "name": "苏苏洛",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[070]"
+          ],
+          "stepwise": false
+        },
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[120]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "星极@tier_0": {
+      "name": "星极",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&team[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "星极@tier_up": {
+      "name": "星极",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&team[110]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "炎客@tier_0": {
+      "name": "炎客",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "炎客@tier_up": {
+      "name": "炎客",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[020]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "微风@tier_0": {
+      "name": "微风",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&team[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "微风@tier_up": {
+      "name": "微风",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&team[071]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "梅@tier_0": {
+      "name": "梅",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[0020]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "梅@tier_up": {
+      "name": "梅",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[0020]",
+            "meet_team[020]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "慑砂@tier_0": {
+      "name": "慑砂",
+      "tier": "tier_0",
+      "tags": [
+        "cc.g.sargon"
+      ],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost3[120]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "慑砂@tier_up": {
+      "name": "慑砂",
+      "tier": "tier_up",
+      "tags": [
+        "cc.g.sargon"
+      ],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost3[120]",
+            "workshop_formula_probability[119]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "惊蛰@tier_0": {
+      "name": "惊蛰",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "control": {
+          "buff_ids": [
+            "control_clue_cost[010]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "惊蛰@tier_up": {
+      "name": "惊蛰",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "control": {
+          "buff_ids": [
+            "control_clue_cost[011]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "傀影@tier_0": {
+      "name": "傀影",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[080]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "傀影@tier_up": {
+      "name": "傀影",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[180]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "刻刀@tier_0": {
+      "name": "刻刀",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[300]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "刻刀@tier_up": {
+      "name": "刻刀",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[300]",
+            "workshop_formula_cost3[300]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "铸铁@tier_0": {
+      "name": "铸铁",
+      "tier": "tier_0",
+      "tags": [
+        "cc.g.minos"
+      ],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[020]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "铸铁@tier_up": {
+      "name": "铸铁",
+      "tier": "tier_up",
+      "tags": [
+        "cc.g.minos"
+      ],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[320]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "W@tier_0": {
+      "name": "W",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[040]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "W@tier_up": {
+      "name": "W",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[640]",
+            "train_cost&profession[340]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "极境@tier_0": {
+      "name": "极境",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_team[060]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "极境@tier_up": {
+      "name": "极境",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_team[060]",
+            "meet_flag[060]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "莱恩哈特@tier_0": {
+      "name": "莱恩哈特",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[220]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "莱恩哈特@tier_up": {
+      "name": "莱恩哈特",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[220]",
+            "workshop_formula_cost3[220]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "断崖@tier_0": {
+      "name": "断崖",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "断崖@tier_up": {
+      "name": "断崖",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[020]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "亚叶@tier_0": {
+      "name": "亚叶",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[111]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "亚叶@tier_up": {
+      "name": "亚叶",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[111]",
+            "workshop_formula_cost3[100]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "蜜蜡@tier_0": {
+      "name": "蜜蜡",
+      "tier": "tier_0",
+      "tags": [
+        "cc.g.sargon"
+      ],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[050]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "蜜蜡@tier_up": {
+      "name": "蜜蜡",
+      "tier": "tier_up",
+      "tags": [
+        "cc.g.sargon"
+      ],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[051]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "棘刺@tier_0": {
+      "name": "棘刺",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_proc_probability[012]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "棘刺@tier_up": {
+      "name": "棘刺",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_proc_probability[012]",
+            "workshop_formula_recovery[000]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "燧石@tier_0": {
+      "name": "燧石",
+      "tier": "tier_0",
+      "tags": [
+        "cc.g.sargon"
+      ],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[020]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "燧石@tier_up": {
+      "name": "燧石",
+      "tier": "tier_up",
+      "tags": [
+        "cc.g.sargon"
+      ],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[220]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "史尔特尔@tier_0": {
+      "name": "史尔特尔",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[020]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "史尔特尔@tier_up": {
+      "name": "史尔特尔",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[120]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "泥岩@tier_0": {
+      "name": "泥岩",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost4[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "泥岩@tier_up": {
+      "name": "泥岩",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost4[000]",
+            "workshop_formula_device[050]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "山@tier_0": {
+      "name": "山",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "office": {
+          "buff_ids": [
+            "hire_spd&clue2[230]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "山@tier_up": {
+      "name": "山",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_flag[010]"
+          ],
+          "stepwise": false
+        },
+        "office": {
+          "buff_ids": [
+            "hire_spd&clue2[230]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "罗宾@tier_0": {
+      "name": "罗宾",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[080]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "罗宾@tier_up": {
+      "name": "罗宾",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[180]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "松果@tier_0": {
+      "name": "松果",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[200]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "松果@tier_up": {
+      "name": "松果",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[200]",
+            "workshop_formula_cost3[200]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "嵯峨@tier_0": {
+      "name": "嵯峨",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[010]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "嵯峨@tier_up": {
+      "name": "嵯峨",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[110]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "熔泉@tier_0": {
+      "name": "熔泉",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost3[111]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "熔泉@tier_up": {
+      "name": "熔泉",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost3[111]",
+            "workshop_formula_device[020]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "浊心斯卡蒂@tier_0": {
+      "name": "浊心斯卡蒂",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[060]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "浊心斯卡蒂@tier_up": {
+      "name": "浊心斯卡蒂",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[660]",
+            "train_cost&profession[360]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "赤冬@tier_0": {
+      "name": "赤冬",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[020]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "赤冬@tier_up": {
+      "name": "赤冬",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[120]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "卡涅利安@tier_0": {
+      "name": "卡涅利安",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[050]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "卡涅利安@tier_up": {
+      "name": "卡涅利安",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession[150]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "假日威龙陈@tier_0": {
+      "name": "假日威龙陈",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[040]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "假日威龙陈@tier_up": {
+      "name": "假日威龙陈",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[440]",
+            "train_cost&profession[140]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "羽毛笔@tier_0": {
+      "name": "羽毛笔",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost3[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "羽毛笔@tier_up": {
+      "name": "羽毛笔",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost3[000]",
+            "workshop_formula_probability[030]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "蚀清@tier_0": {
+      "name": "蚀清",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[113]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "蚀清@tier_up": {
+      "name": "蚀清",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[123]",
+            "workshop_formula_drop[030]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "九色鹿@tier_0": {
+      "name": "九色鹿",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_bonus1[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "九色鹿@tier_up": {
+      "name": "九色鹿",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_bonus1[000]",
+            "workshop_formula_bonus2[000]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "暮落@tier_0": {
+      "name": "暮落",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession3[130]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "暮落@tier_up": {
+      "name": "暮落",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession3[131]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "夜半@tier_0": {
+      "name": "夜半",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[010]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "夜半@tier_up": {
+      "name": "夜半",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[110]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "夏栎@tier_0": {
+      "name": "夏栎",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_team[070]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "夏栎@tier_up": {
+      "name": "夏栎",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_team[070]",
+            "meet_flag[070]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "风丸@tier_0": {
+      "name": "风丸",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[010]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "风丸@tier_up": {
+      "name": "风丸",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[010]",
+            "meet_spd_condChar[000]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "号角@tier_0": {
+      "name": "号角",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost3[112]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "号角@tier_up": {
+      "name": "号角",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost3[112]",
+            "workshop_formula_device[111]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "洛洛@tier_0": {
+      "name": "洛洛",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_proc_probability[031]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "洛洛@tier_up": {
+      "name": "洛洛",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_proc_probability[031]",
+            "workshop_formula_drop[020]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "归溟幽灵鲨@tier_0": {
+      "name": "归溟幽灵鲨",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[080]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "归溟幽灵鲨@tier_up": {
+      "name": "归溟幽灵鲨",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[680]",
+            "train_cost&profession[380]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "艾丽妮@tier_0": {
+      "name": "艾丽妮",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd_doubleProf[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "艾丽妮@tier_up": {
+      "name": "艾丽妮",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd_doubleProf[000]",
+            "train_spd_reduceTime[000]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "埃拉托@tier_0": {
+      "name": "埃拉托",
+      "tier": "tier_0",
+      "tags": [
+        "cc.g.minos"
+      ],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[040]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "埃拉托@tier_up": {
+      "name": "埃拉托",
+      "tier": "tier_up",
+      "tags": [
+        "cc.g.minos"
+      ],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[240]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "百炼嘉维尔@tier_0": {
+      "name": "百炼嘉维尔",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[020]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "百炼嘉维尔@tier_up": {
+      "name": "百炼嘉维尔",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[620]",
+            "train_cost&profession[320]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "晓歌@tier_0": {
+      "name": "晓歌",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd_notOwned[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "晓歌@tier_up": {
+      "name": "晓歌",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd_notOwned[010]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "罗小黑@tier_0": {
+      "name": "罗小黑",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_proc_cost[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "罗小黑@tier_up": {
+      "name": "罗小黑",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_proc_cost[000]",
+            "workshop_formula_lolxh[000]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "白铁@tier_0": {
+      "name": "白铁",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost&dorm[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "白铁@tier_up": {
+      "name": "白铁",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost&dorm[000]",
+            "workshop_formula_dorm[002]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "缄默德克萨斯@tier_0": {
+      "name": "缄默德克萨斯",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd_doubleProf2[001]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "缄默德克萨斯@tier_up": {
+      "name": "缄默德克萨斯",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd_doubleProf2[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "谜图@tier_0": {
+      "name": "谜图",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&team[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "谜图@tier_up": {
+      "name": "谜图",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&team[000]",
+            "meet_spd_notOwned[001]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "仇白@tier_0": {
+      "name": "仇白",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession3[160]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "仇白@tier_up": {
+      "name": "仇白",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession3[161]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "休谟斯@tier_0": {
+      "name": "休谟斯",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_proc_probability[013]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "休谟斯@tier_up": {
+      "name": "休谟斯",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_proc_probability[013]",
+            "workshop_formula_rub[000]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "玫拉@tier_0": {
+      "name": "玫拉",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[040]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "玫拉@tier_up": {
+      "name": "玫拉",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[630]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "提丰@tier_0": {
+      "name": "提丰",
+      "tier": "tier_0",
+      "tags": [
+        "cc.g.sami"
+      ],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&sami[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "提丰@tier_up": {
+      "name": "提丰",
+      "tier": "tier_up",
+      "tags": [
+        "cc.g.sami"
+      ],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&sami[000]"
+          ],
+          "stepwise": false
+        },
+        "training": {
+          "buff_ids": [
+            "train_spd&profession3[170]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "凛视@tier_0": {
+      "name": "凛视",
+      "tier": "tier_0",
+      "tags": [
+        "cc.g.sami"
+      ],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&bd[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "凛视@tier_up": {
+      "name": "凛视",
+      "tier": "tier_up",
+      "tags": [
+        "cc.g.sami"
+      ],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&bd[010]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "青枳@tier_0": {
+      "name": "青枳",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[221]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "青枳@tier_up": {
+      "name": "青枳",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[221]",
+            "workshop_formula_cost3[221]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "维荻@tier_0": {
+      "name": "维荻",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost3[101]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "维荻@tier_up": {
+      "name": "维荻",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost3[101]",
+            "workshop_formula_device[060]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "止颂@tier_0": {
+      "name": "止颂",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost4[010]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "止颂@tier_up": {
+      "name": "止颂",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost4[011]",
+            "workshop_formula_probability[139]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "跃跃@tier_0": {
+      "name": "跃跃",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&team[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "跃跃@tier_up": {
+      "name": "跃跃",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&team[000]",
+            "meet_spd&exchange[000]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "哈洛德@tier_0": {
+      "name": "哈洛德",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "哈洛德@tier_up": {
+      "name": "哈洛德",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[000]",
+            "meet_team&char[000]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "莱伊@tier_0": {
+      "name": "莱伊",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[116]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "莱伊@tier_up": {
+      "name": "莱伊",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[126]",
+            "workshop_formula_drop[040]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "左乐@tier_0": {
+      "name": "左乐",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd[001]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "左乐@tier_up": {
+      "name": "左乐",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd[001]",
+            "train_spd_bd&reduceTime[000]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "万顷@tier_0": {
+      "name": "万顷",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_proc_probability[032]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "万顷@tier_up": {
+      "name": "万顷",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_proc_probability[032]",
+            "workshop_formula_cost3[400]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "奥达@tier_0": {
+      "name": "奥达",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&cost_condChar[001]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "奥达@tier_up": {
+      "name": "奥达",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&cost_condChar[011]",
+            "meet_spd&condChar_mustget[100]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "露托@tier_0": {
+      "name": "露托",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost3[100]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "露托@tier_up": {
+      "name": "露托",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost3[100]",
+            "workshop_formula_probability[101]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "莎草@tier_0": {
+      "name": "莎草",
+      "tier": "tier_0",
+      "tags": [
+        "cc.g.sargon"
+      ],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession3[182]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "莎草@tier_up": {
+      "name": "莎草",
+      "tier": "tier_up",
+      "tags": [
+        "cc.g.sargon"
+      ],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession3[183]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "莱欧斯@tier_0": {
+      "name": "莱欧斯",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[021]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "莱欧斯@tier_up": {
+      "name": "莱欧斯",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[021]",
+            "meet_spd_bd[001]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "凯瑟琳@tier_0": {
+      "name": "凯瑟琳",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_proc_probability&ext[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "凯瑟琳@tier_up": {
+      "name": "凯瑟琳",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_proc_probability&ext[001]",
+            "workshop_formula_cost[001]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "云迹@tier_0": {
+      "name": "云迹",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[102]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "云迹@tier_up": {
+      "name": "云迹",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[102]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "诺威尔@tier_0": {
+      "name": "诺威尔",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[117]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "诺威尔@tier_up": {
+      "name": "诺威尔",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[117]",
+            "workshop_formula_cost3[102]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "死芒@tier_0": {
+      "name": "死芒",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[052]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "死芒@tier_up": {
+      "name": "死芒",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[650]",
+            "train_cost&profession[350]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "骋风@tier_0": {
+      "name": "骋风",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&clue[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "骋风@tier_up": {
+      "name": "骋风",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&clue[000]",
+            "meet_spd_notOwned&exchange[000]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "蒂比@tier_0": {
+      "name": "蒂比",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_proc_probability[033]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "蒂比@tier_up": {
+      "name": "蒂比",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_proc_probability[033]",
+            "workshop_formula_cost3[500]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "录武官@tier_0": {
+      "name": "录武官",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession3[184]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "录武官@tier_up": {
+      "name": "录武官",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession3[184]",
+            "train_spd[002]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "松桐@tier_0": {
+      "name": "松桐",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[1000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "松桐@tier_up": {
+      "name": "松桐",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[1000]",
+            "meet_spd_notOwned[002]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "折桠@tier_0": {
+      "name": "折桠",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost5[100]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "折桠@tier_up": {
+      "name": "折桠",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost5[100]",
+            "workshop_formula_device[021]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "哈蒂娅@tier_0": {
+      "name": "哈蒂娅",
+      "tier": "tier_0",
+      "tags": [
+        "cc.g.sargon"
+      ],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[321]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "哈蒂娅@tier_up": {
+      "name": "哈蒂娅",
+      "tier": "tier_up",
+      "tags": [
+        "cc.g.sargon"
+      ],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession2[322]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "缇缇@tier_0": {
+      "name": "缇缇",
+      "tier": "tier_0",
+      "tags": [
+        "cc.g.sargon"
+      ],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[118]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "缇缇@tier_up": {
+      "name": "缇缇",
+      "tier": "tier_up",
+      "tags": [
+        "cc.g.sargon"
+      ],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[128]",
+            "workshop_formula_cost3[600]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "摆渡人@tier_0": {
+      "name": "摆渡人",
+      "tier": "tier_0",
+      "tags": [
+        "cc.g.minos"
+      ],
+      "facilities": {
+        "control": {
+          "buff_ids": [
+            "control_meeting&mp_cost[000]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "摆渡人@tier_up": {
+      "name": "摆渡人",
+      "tier": "tier_up",
+      "tags": [
+        "cc.g.minos"
+      ],
+      "facilities": {
+        "control": {
+          "buff_ids": [
+            "control_meeting&mp_cost[100]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "赤刃明霄陈@tier_0": {
+      "name": "赤刃明霄陈",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd_notOwned[003]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "赤刃明霄陈@tier_up": {
+      "name": "赤刃明霄陈",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd_notOwned[003]",
+            "meet_spd_bd[002]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "矩@tier_0": {
+      "name": "矩",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost2[110]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "矩@tier_up": {
+      "name": "矩",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost2[111]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "伯塔尼@tier_0": {
+      "name": "伯塔尼",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost3[001]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "伯塔尼@tier_up": {
+      "name": "伯塔尼",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_cost3[001]",
+            "workshop_formula_probability[032]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "佩德洛@tier_0": {
+      "name": "佩德洛",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession3[190]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "佩德洛@tier_up": {
+      "name": "佩德洛",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd&profession3[191]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "珊比@tier_0": {
+      "name": "珊比",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "dorm": {
+          "buff_ids": [
+            "dorm_rec_oneself[002]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "珊比@tier_up": {
+      "name": "珊比",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "dorm": {
+          "buff_ids": [
+            "dorm_rec_oneself[002]"
+          ],
+          "stepwise": false
+        },
+        "office": {
+          "buff_ids": [
+            "hire_spd[013]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "嘉辛塔@tier_0": {
+      "name": "嘉辛塔",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "trade": {
+          "buff_ids": [
+            "trade_ord_wt&cost[004]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "嘉辛塔@tier_up": {
+      "name": "嘉辛塔",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd[023]"
+          ],
+          "stepwise": false
+        },
+        "trade": {
+          "buff_ids": [
+            "trade_ord_wt&cost[004]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "时隙@tier_0": {
+      "name": "时隙",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[301]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "时隙@tier_up": {
+      "name": "时隙",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "power": {
+          "buff_ids": [
+            "power_rec_spd[027]"
+          ],
+          "stepwise": false
+        },
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[301]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "克莱门莎@tier_0": {
+      "name": "克莱门莎",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&cost[110]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "克莱门莎@tier_up": {
+      "name": "克莱门莎",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&cost[110]",
+            "meet_spd&cost_char[000]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "塔露拉@tier_0": {
+      "name": "塔露拉",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd_doubleProf[302]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "塔露拉@tier_up": {
+      "name": "塔露拉",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "training": {
+          "buff_ids": [
+            "train_spd_doubleProf[302]",
+            "train_spd_branches[000]"
+          ],
+          "stepwise": true
+        }
+      }
+    },
+    "奥尔佳@tier_0": {
+      "name": "奥尔佳",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&sami[200]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "奥尔佳@tier_up": {
+      "name": "奥尔佳",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&sami[210]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "镜匠@tier_0": {
+      "name": "镜匠",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[1111]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "镜匠@tier_up": {
+      "name": "镜匠",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_probability[1121]",
+            "workshop_formula_drop[050]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "莫菲丝@tier_0": {
+      "name": "莫菲丝",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "trade": {
+          "buff_ids": [
+            "trade_ord_spd&limit&bd[001]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "莫菲丝@tier_up": {
+      "name": "莫菲丝",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "trade": {
+          "buff_ids": [
+            "trade_ord_spd&limit&bd[002]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "罗兰@tier_0": {
+      "name": "罗兰",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "dorm": {
+          "buff_ids": [
+            "dorm_rec_all[015]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "罗兰@tier_up": {
+      "name": "罗兰",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "dorm": {
+          "buff_ids": [
+            "dorm_rec_all[031]"
+          ],
+          "stepwise": false
+        },
+        "meeting": {
+          "buff_ids": [
+            "meet_spd_notOwned[005]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "初旬@tier_0": {
+      "name": "初旬",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "office": {
+          "buff_ids": [
+            "hire_spd_cost[240]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "初旬@tier_up": {
+      "name": "初旬",
+      "tier": "tier_up",
+      "tags": [],
+      "facilities": {
+        "office": {
+          "buff_ids": [
+            "hire_spd_cost[250]"
+          ],
+          "stepwise": false
+        }
+      }
     }
   }
 }

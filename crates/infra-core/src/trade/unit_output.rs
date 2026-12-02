@@ -9,8 +9,8 @@ use crate::efficiency::Efficiency;
 use super::efficiency::{TradeEfficiency, GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY};
 use super::interpreter::{MechanicCaps, TradeEvaluationContext};
 use super::order_mechanic::{
-    unit_per_slot_per_day, GoldDistribution, OrderMechanicResult, SpecialOrderKind,
-    PEPE_ORDER_DURATION_MIN, PEPE_ORDER_LMD,
+    eureka_unit_per_slot_per_day, unit_per_slot_per_day, GoldDistribution, OrderMechanicResult,
+    SpecialOrderKind, PEPE_ORDER_DURATION_MIN, PEPE_ORDER_LMD,
 };
 
 pub use super::order_mechanic::baseline_unit_trade_lv3_regular;
@@ -133,6 +133,10 @@ pub fn compute_unit_output(
             SpecialOrderKind::ClosureSpecial => {
                 let (t, g) = closure_unit_per_slot_day();
                 (t, g, 0.0, g)
+            }
+            SpecialOrderKind::Eureka => {
+                let (t, g) = eureka_unit_per_slot_per_day(&mechanic.gold_distribution);
+                (t, g, 0.0, 0.0)
             }
             SpecialOrderKind::PepeExclusive => {
                 let (t, g) = pepe_unit_per_slot_day();
