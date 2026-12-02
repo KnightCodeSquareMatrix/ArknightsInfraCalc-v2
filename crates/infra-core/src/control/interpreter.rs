@@ -1,32 +1,34 @@
 use std::collections::HashMap;
 
+use smallvec::SmallVec;
+
 use crate::control::input::{ControlOperator, ControlRoomInput};
 use crate::control::{ControlEffectKey, ControlEffectLedger};
-use crate::global_resource::GlobalResourcePool;
 use crate::global_resource::{
-    GlobalInjectManifest, InjectMergeExplanation, ManuInjectCandidate, ManuInjectCandidateKind,
-    TradeTaggedCountScope, INJECT_FAMILY_MANU_GLOBAL_ALL, INJECT_FAMILY_TRADE_GLOBAL_FLAT,
+    GlobalInjectManifest, GlobalResourceKey, GlobalResourcePool, InjectMergeExplanation,
+    ManuInjectCandidate, ManuInjectCandidateKind, RoomState, TradeTaggedCountScope,
+    INJECT_FAMILY_MANU_GLOBAL_ALL, INJECT_FAMILY_TRADE_GLOBAL_FLAT,
 };
 use crate::layout::{trade_station_tagged_gte_key, LayoutContext};
 use crate::skill_table::SkillTable;
 use crate::types::{Action, Condition, EffectAtom, Phase, RecipeKind, Selector, StateKey};
 
-#[derive(Debug, Clone, Default)]
-struct ControlOperatorRuntime {
-    name: String,
-    buff_ids: Vec<String>,
-    tags: Vec<String>,
-    mood_drain_delta: f64,
-}
-
-#[derive(Debug, Clone)]
 struct ControlContext<'a> {
-    operators: Vec<ControlOperatorRuntime>,
+    operators: &'a [ControlOperator],
+    mood_drains: SmallVec<[f64; 5]>,
     layout: &'a LayoutContext,
     mood: f64,
-    state_pool: HashMap<StateKey, f64>,
+    state_pool: RoomState,
     inject: GlobalInjectManifest,
     effect_ledger: ControlEffectLedger,
+}
+
+struct ControlAtomRef<'a> {
+    atom: &'a EffectAtom,
+    atom_id: &'a str,
+    owner: &'a str,
+    source_buff_id: &'a str,
+    sort_key: (i32, bool, i32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -161,49 +163,42 @@ fn solve_control_inner(
     trace_enabled: bool,
 ) -> (ControlCenterResult, Option<ControlSettlementTrace>) {
     let mut ctx = ControlContext {
-        operators: operators
-            .iter()
-            .map(|o| ControlOperatorRuntime {
-                name: o.name.clone(),
-                buff_ids: o.buff_ids.clone(),
-                tags: o.tags.clone(),
-                mood_drain_delta: 0.0,
-            })
-            .collect(),
+        operators,
+        mood_drains: smallvec::smallvec![0.0; operators.len()],
         layout,
         mood,
-        state_pool: layout.global.to_room_state(),
+        state_pool: layout.global.to_fixed_room_state(),
         inject: GlobalInjectManifest::default(),
         effect_ledger: ControlEffectLedger::default(),
     };
     if !layout.auto_rotation {
-        for operator in &ctx.operators {
+        for operator in ctx.operators {
             for buff_id in &operator.buff_ids {
                 ctx.inject.record_active_source_buff(buff_id);
             }
         }
     }
 
-    let atoms = collect_control_atoms(&ctx.operators, table);
+    let atoms = collect_control_atoms(ctx.operators, table);
     let mut trace_events = trace_enabled.then(Vec::new);
-    for (atom, atom_id, owner, source_buff_id) in atoms {
+    for item in atoms {
         // 联络阈值消费本次已结算的普通办公室区域，不读输入快照的旧中枢值。
-        if matches!(atom.condition, Some(Condition::OfficeHireSpeedBelow { .. })) {
+        if item.sort_key.1 {
             ctx.effect_ledger.freeze();
         }
-        let condition_status = evaluate_condition(&atom.condition, &ctx, &owner);
+        let condition_status = evaluate_condition(&item.atom.condition, &ctx, item.owner);
         if condition_status == ControlConditionStatus::Failed {
             if let Some(events) = &mut trace_events {
                 events.push(ControlTraceEvent {
-                    source_operator: owner,
-                    source_buff_id,
-                    atom_id,
-                    phase: atom.phase,
-                    phase_order: atom.phase_order,
-                    condition: atom.condition.clone(),
+                    source_operator: item.owner.to_string(),
+                    source_buff_id: item.source_buff_id.to_string(),
+                    atom_id: item.atom_id.to_string(),
+                    phase: item.atom.phase,
+                    phase_order: item.atom.phase_order,
+                    condition: item.atom.condition.clone(),
                     condition_status,
-                    selector: atom.selector.clone(),
-                    action: atom.action.clone(),
+                    selector: item.atom.selector.clone(),
+                    action: item.atom.action.clone(),
                     outcome: ControlTraceOutcome::ConditionNotMet,
                 });
             }
@@ -211,23 +206,23 @@ fn solve_control_inner(
         }
         let outcome = apply_atom(
             &mut ctx,
-            atom,
-            &atom_id,
-            &owner,
-            &source_buff_id,
+            item.atom,
+            item.atom_id,
+            item.owner,
+            item.source_buff_id,
             trace_enabled,
         );
         if let Some(events) = &mut trace_events {
             events.push(ControlTraceEvent {
-                source_operator: owner,
-                source_buff_id,
-                atom_id,
-                phase: atom.phase,
-                phase_order: atom.phase_order,
-                condition: atom.condition.clone(),
+                source_operator: item.owner.to_string(),
+                source_buff_id: item.source_buff_id.to_string(),
+                atom_id: item.atom_id.to_string(),
+                phase: item.atom.phase,
+                phase_order: item.atom.phase_order,
+                condition: item.atom.condition.clone(),
                 condition_status,
-                selector: atom.selector.clone(),
-                action: atom.action.clone(),
+                selector: item.atom.selector.clone(),
+                action: item.atom.action.clone(),
                 outcome: outcome.unwrap_or(ControlTraceOutcome::Ignored),
             });
         }
@@ -238,27 +233,27 @@ fn solve_control_inner(
         finalize_inject_trace(events, &ctx.inject);
     }
     let final_state = trace_enabled.then(|| {
-        crate::global_resource::GlobalResourceKey::ALL
+        GlobalResourceKey::ALL
             .iter()
             .filter_map(|key| {
-                let value = ctx.state_pool.get(key).copied().unwrap_or(0.0);
+                let value = ctx.state_pool[*key];
                 (value != 0.0).then_some(ControlStateValue { key: *key, value })
             })
             .collect::<Vec<_>>()
     });
 
     let mut global = layout.global.clone();
-    for (key, value) in ctx.state_pool {
+    for &key in GlobalResourceKey::ALL {
+        let value = ctx.state_pool[key];
         if value != 0.0 {
             global.set(key, value);
         }
     }
 
-    let operator_mood_drains = ctx
-        .operators
-        .iter()
-        .map(|o| (o.name.clone(), o.mood_drain_delta))
-        .collect();
+    let mut operator_mood_drains = HashMap::with_capacity(operators.len());
+    for (op, drain) in operators.iter().zip(ctx.mood_drains.iter()) {
+        operator_mood_drains.insert(op.name.clone(), *drain);
+    }
 
     (
         ControlCenterResult {
@@ -279,13 +274,18 @@ fn solve_control_inner(
 }
 
 fn collect_control_atoms<'a>(
-    ops: &[ControlOperatorRuntime],
+    ops: &'a [ControlOperator],
     table: &'a SkillTable,
-) -> Vec<(&'a EffectAtom, String, String, String)> {
-    let mut atoms = Vec::new();
+) -> SmallVec<[ControlAtomRef<'a>; 16]> {
+    let mut atoms: SmallVec<[ControlAtomRef<'a>; 16]> = SmallVec::new();
+    let mut already_sorted = true;
+    let mut prev_key: Option<(i32, bool, i32)> = None;
     for op in ops {
         for bid in &op.buff_ids {
-            let Some(skill) = table.get(bid) else {
+            let Some(skill) = table
+                .dense_id_of(bid)
+                .and_then(|id| table.get_by_dense_id(id))
+            else {
                 continue;
             };
             if skill.facility != "control" {
@@ -295,23 +295,31 @@ fn collect_control_atoms<'a>(
                 let Some(atom_id) = atom.atom_id.as_deref() else {
                     continue;
                 };
-                atoms.push((atom, atom_id.to_string(), op.name.clone(), bid.clone()));
+                // 同阶段的联络条件必须晚于全部普通来源，包括同 phase_order 的来源。
+                let sort_key = (
+                    atom.phase.sort_key(),
+                    matches!(atom.condition, Some(Condition::OfficeHireSpeedBelow { .. })),
+                    atom.phase_order,
+                );
+                if let Some(prev) = prev_key {
+                    if sort_key < prev {
+                        already_sorted = false;
+                    }
+                }
+                prev_key = Some(sort_key);
+                atoms.push(ControlAtomRef {
+                    atom,
+                    atom_id,
+                    owner: op.name.as_str(),
+                    source_buff_id: bid.as_str(),
+                    sort_key,
+                });
             }
         }
     }
-    atoms.sort_by(|(a, _, _, _), (b, _, _, _)| {
-        let pa = a.phase.sort_key();
-        let pb = b.phase.sort_key();
-        pa.cmp(&pb)
-            // 同阶段的联络条件必须晚于全部普通来源，包括同 phase_order 的来源。
-            .then_with(|| {
-                matches!(a.condition, Some(Condition::OfficeHireSpeedBelow { .. })).cmp(&matches!(
-                    b.condition,
-                    Some(Condition::OfficeHireSpeedBelow { .. })
-                ))
-            })
-            .then(a.phase_order.cmp(&b.phase_order))
-    });
+    if !already_sorted {
+        atoms.sort_by_key(|item| item.sort_key);
+    }
     atoms
 }
 
@@ -436,19 +444,19 @@ fn apply_mood_action(ctx: &mut ControlContext<'_>, action: &Action, owner: &str)
     match action {
         Action::MoodDrainDelta { delta, scope } => match scope {
             crate::types::MoodDrainScope::SelfOp => {
-                if let Some(op) = ctx.operators.iter_mut().find(|o| o.name == owner) {
-                    op.mood_drain_delta += delta;
+                if let Some(idx) = ctx.operators.iter().position(|o| o.name == owner) {
+                    ctx.mood_drains[idx] += delta;
                 }
             }
             crate::types::MoodDrainScope::RoomOperators => {
-                for op in &mut ctx.operators {
-                    op.mood_drain_delta += delta;
+                for drain in &mut ctx.mood_drains {
+                    *drain += delta;
                 }
             }
         },
         Action::MoodDrainDeltaForOperator { operator, delta } => {
-            if let Some(op) = ctx.operators.iter_mut().find(|op| op.name == *operator) {
-                op.mood_drain_delta += delta;
+            if let Some(idx) = ctx.operators.iter().position(|op| op.name == *operator) {
+                ctx.mood_drains[idx] += delta;
             }
         }
         Action::MoodDrainPerStateStep {
@@ -460,7 +468,7 @@ fn apply_mood_action(ctx: &mut ControlContext<'_>, action: &Action, owner: &str)
             let Some(sk) = StateKey::parse(key) else {
                 return;
             };
-            let state = ctx.state_pool.get(&sk).copied().unwrap_or(0.0);
+            let state = ctx.state_pool[sk];
             let steps = if *step_size > 0.0 {
                 (state / step_size).floor()
             } else {
@@ -469,26 +477,26 @@ fn apply_mood_action(ctx: &mut ControlContext<'_>, action: &Action, owner: &str)
             let delta = steps * delta_per_step;
             match scope {
                 crate::types::MoodDrainScope::SelfOp => {
-                    if let Some(op) = ctx.operators.iter_mut().find(|o| o.name == owner) {
-                        op.mood_drain_delta += delta;
+                    if let Some(idx) = ctx.operators.iter().position(|o| o.name == owner) {
+                        ctx.mood_drains[idx] += delta;
                     }
                 }
                 crate::types::MoodDrainScope::RoomOperators => {
-                    for op in &mut ctx.operators {
-                        op.mood_drain_delta += delta;
+                    for drain in &mut ctx.mood_drains {
+                        *drain += delta;
                     }
                 }
             }
         }
         Action::ClearMoodDrain { scope } => match scope {
             crate::types::MoodDrainScope::SelfOp => {
-                if let Some(op) = ctx.operators.iter_mut().find(|o| o.name == owner) {
-                    op.mood_drain_delta = 0.0;
+                if let Some(idx) = ctx.operators.iter().position(|o| o.name == owner) {
+                    ctx.mood_drains[idx] = 0.0;
                 }
             }
             crate::types::MoodDrainScope::RoomOperators => {
-                for op in &mut ctx.operators {
-                    op.mood_drain_delta = 0.0;
+                for drain in &mut ctx.mood_drains {
+                    *drain = 0.0;
                 }
             }
         },
@@ -512,9 +520,9 @@ fn apply_state_write(
             } else {
                 *amount
             };
-            let before = ctx.state_pool.get(&sk).copied().unwrap_or(0.0);
+            let before = ctx.state_pool[sk];
             let after = before + add;
-            ctx.state_pool.insert(sk, after);
+            ctx.state_pool[sk] = after;
             trace_enabled.then_some(ControlTraceOutcome::StateWrite {
                 key: sk,
                 delta: add,
@@ -859,7 +867,7 @@ fn resolve_selector_value(ctx: &ControlContext<'_>, selector: Option<&Selector>)
             let Some(sk) = StateKey::parse(key) else {
                 return 0.0;
             };
-            let v = ctx.state_pool.get(&sk).copied().unwrap_or(0.0);
+            let v = ctx.state_pool[sk];
             if *div <= 0.0 {
                 0.0
             } else {

@@ -479,18 +479,18 @@ pub(super) fn meeting_candidates(
     candidates.into_iter().map(|(_, op)| op).collect()
 }
 
-pub(super) fn meeting_pair_score(
+pub(super) fn meeting_pair_score_with_registry(
     members: &[AssignedOperator],
     layout: &LayoutContext,
     hours: f64,
     mood_state: Option<&HashMap<String, f64>>,
     extra_recruit_slots: u8,
+    registry: &crate::support_facility::SupportRegistry,
 ) -> Result<f64> {
     if members.is_empty() {
         return Ok(0.0);
     }
-    let registry = crate::support_facility::SupportRegistry::load_default_shared()?;
-    let operators: Vec<_> = members
+    let operators: smallvec::SmallVec<[crate::support_facility::SupportOperator; 2]> = members
         .iter()
         .map(|member| crate::support_facility::SupportOperator {
             name: member.name.clone(),
@@ -512,7 +512,7 @@ pub(super) fn meeting_pair_score(
             external_speed_bonus_pct: 0.0,
             layout,
         },
-        &registry,
+        registry,
     )?
     .skill_speed_bonus_pct)
 }
@@ -548,6 +548,7 @@ pub(super) fn assign_meetings_for_shift(
         .map(|room| room.level.saturating_sub(1))
         .max()
         .unwrap_or(0);
+    let (full_control, control_ops) = crate::mood::control_context_for_eta(blueprint, assignment);
     let mut used = assignment.occupied_operator_names();
     for room in blueprint.rooms_of(FacilityKind::MeetingRoom) {
         let mut fixed = assignment.operators_in(&room.id).to_vec();
@@ -581,13 +582,22 @@ pub(super) fn assign_meetings_for_shift(
                     )
             })
             .collect();
+        let mut rested_by_name: HashMap<&str, bool> =
+            HashMap::with_capacity(fixed.len() + available.len());
+        for op in fixed.iter().chain(available.iter().copied()) {
+            rested_by_name
+                .entry(op.name.as_str())
+                .or_insert_with(|| budget.is_rested(&op.name));
+        }
+        let use_frozen_control = room.id.0 != "control" && room.kind != FacilityKind::ControlCenter;
         let mut best = fixed.clone();
-        let mut best_score = meeting_pair_score(
+        let mut best_score = meeting_pair_score_with_registry(
             &fixed,
             layout,
             budget.hours,
             Some(budget.mood),
             extra_recruit_slots,
+            &registry,
         )?;
         let mut consider = |members: Vec<AssignedOperator>| -> Result<()> {
             if members.len() > room.operator_capacity()
@@ -596,17 +606,35 @@ pub(super) fn assign_meetings_for_shift(
             {
                 return Ok(());
             }
-            let mut trial = assignment.clone();
-            trial.set_room(room.id.clone(), members.clone());
-            if !budget.fits_room(&trial, &room.id) {
-                return Ok(());
+            if use_frozen_control {
+                if !budget.fits_room_members_with_control_and_rested(
+                    &room.id,
+                    &members,
+                    full_control,
+                    &control_ops,
+                    |name| {
+                        rested_by_name
+                            .get(name)
+                            .copied()
+                            .unwrap_or_else(|| budget.is_rested(name))
+                    },
+                ) {
+                    return Ok(());
+                }
+            } else {
+                let mut trial = assignment.clone();
+                trial.set_room(room.id.clone(), members.clone());
+                if !budget.fits_room(&trial, &room.id) {
+                    return Ok(());
+                }
             }
-            let score = meeting_pair_score(
+            let score = meeting_pair_score_with_registry(
                 &members,
                 layout,
                 budget.hours,
                 Some(budget.mood),
                 extra_recruit_slots,
+                &registry,
             )?;
             if members.len() > best.len() || (members.len() == best.len() && score > best_score) {
                 best = members;

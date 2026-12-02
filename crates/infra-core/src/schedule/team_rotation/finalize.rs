@@ -354,7 +354,6 @@ pub(super) fn finalize_timed_rotation(
     let stage_before = total_before;
     let mut stage_after;
     for shift in &mut report.shifts {
-        clear_production_efficiencies(blueprint, &mut shift.assignment);
         shift.efficiencies = if shift.transition == ShiftTransition::FiammettaOnly {
             let action = shift
                 .fiammetta
@@ -384,6 +383,7 @@ pub(super) fn finalize_timed_rotation(
                 Err(error) => return Err(error),
             }
         };
+        clear_production_efficiencies(blueprint, &mut shift.assignment);
         shift.weighted_trade = shift
             .efficiencies
             .weighted_trade_for_cycle(shift.duration_hours, cycle_hours);
@@ -564,11 +564,9 @@ pub(super) fn score_fiammetta_continuation(
     durin_plan: u8,
     target_room: &RoomId,
 ) -> Result<ShiftEfficiencies> {
-    let mut clean = assignment.clone();
-    clear_production_efficiencies(blueprint, &mut clean);
     let first = evaluate_base_assignment_efficiencies(
         blueprint,
-        &clean,
+        assignment,
         instances,
         table,
         8.0,
@@ -576,7 +574,7 @@ pub(super) fn score_fiammetta_continuation(
     )?;
     let total = evaluate_base_assignment_efficiencies(
         blueprint,
-        &clean,
+        assignment,
         instances,
         table,
         16.0,
@@ -636,15 +634,13 @@ pub(super) fn build_rotation_report_shell(
                 state.owner_index
             ))
         })?;
-        let mut assignment = owner.assignment.clone();
-        clear_production_efficiencies(blueprint, &mut assignment);
         shifts.push(TeamShiftResult {
             index,
             plan_index: state.owner_index,
             duration_hours: state.duration_hours,
             active_teams: state.active_teams.clone(),
             resting_team: state.resting_team,
-            assignment,
+            assignment: owner.assignment.clone(),
             fiammetta: state.fiammetta.clone(),
             dorm_rest: state.dorm_rest.clone(),
             drone: drone_action(blueprint, state.transition),

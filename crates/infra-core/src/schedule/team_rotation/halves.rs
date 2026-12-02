@@ -3,9 +3,9 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{
-    assign_team_gamma_half, resolve_layout_snapshot, AssignBaseOptions, AssignedOperator,
-    AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, ReserveReusePolicy,
-    ResolvedRoleReserve, RoomId,
+    resolve_layout_snapshot, AssignBaseOptions, AssignedOperator, AssignmentPlan, BaseAssignment,
+    BaseBlueprint, FacilityKind, OccupancyState, ReserveReusePolicy, ResolvedRoleReserve, RoomId,
+    SeatOrigin,
 };
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
@@ -174,7 +174,7 @@ pub(super) fn assign_gamma_half(
     required_manu_by_room: &HashMap<RoomId, Vec<String>>,
     plan: &AssignmentPlan,
     assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) -> Result<()> {
     let layout = resolve_layout_snapshot(
         blueprint,
@@ -185,7 +185,7 @@ pub(super) fn assign_gamma_half(
         durin_dorm_planning,
     )?;
     let trade_pool = pools.trade.clone();
-    assign_team_gamma_half(
+    crate::layout::assign::assign_team_gamma_half_with_occupancy(
         blueprint,
         instances,
         coexist_assignment,
@@ -202,7 +202,7 @@ pub(super) fn assign_gamma_half(
         required_manu_by_room,
         plan,
         assignment,
-        used,
+        occupancy,
     )
 }
 
@@ -246,7 +246,7 @@ pub(super) fn place_rotation_reserve_at(
     reserve: &ResolvedRoleReserve,
     room_id: &RoomId,
     assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) -> Result<()> {
     let room = blueprint.room(room_id).ok_or_else(|| {
         Error::msg(format!(
@@ -262,7 +262,10 @@ pub(super) fn place_rotation_reserve_at(
     }
     if !assignment.operators_in(room_id).is_empty()
         || reserve.operators.len() > room.operator_capacity()
-        || reserve.operators.iter().any(|name| used.contains(name))
+        || reserve
+            .operators
+            .iter()
+            .any(|name| occupancy.is_blocked(name, Some(room.kind), false))
     {
         return Err(Error::schedule_quality(format!(
             "rotation reserve {} cannot occupy {}",
@@ -282,7 +285,9 @@ pub(super) fn place_rotation_reserve_at(
             Ok(AssignedOperator::from_progress(name, progress))
         })
         .collect::<Result<Vec<_>>>()?;
-    used.extend(reserve.operators.iter().cloned());
+    for name in &reserve.operators {
+        occupancy.mark_seat(name.clone(), room_id.clone(), room.kind, SeatOrigin::Seed);
+    }
     assignment.set_room(room_id.clone(), operators);
     Ok(())
 }
@@ -293,17 +298,17 @@ pub(super) fn place_rotation_reserves_for_halves(
     reserves: &[ResolvedRoleReserve],
     h1: &FacilityHalf,
     assignment_h1: &mut BaseAssignment,
-    used_h1: &mut HashSet<String>,
+    occupancy_h1: &mut OccupancyState,
     h2: &FacilityHalf,
     assignment_h2: &mut BaseAssignment,
-    used_h2: &mut HashSet<String>,
+    occupancy_h2: &mut OccupancyState,
 ) -> Result<Vec<String>> {
     let mut issues = Vec::new();
     for reserve in reserves {
         let mut trial_h1 = assignment_h1.clone();
         let mut trial_h2 = assignment_h2.clone();
-        let mut trial_used_h1 = used_h1.clone();
-        let mut trial_used_h2 = used_h2.clone();
+        let mut trial_occupancy_h1 = occupancy_h1.clone();
+        let mut trial_occupancy_h2 = occupancy_h2.clone();
         let outcome = (|| -> Result<()> {
             let target_h1 = reserve_target_for_half(blueprint, reserve, h1)?;
             let target_h2 = reserve_target_for_half(blueprint, reserve, h2)?;
@@ -316,7 +321,7 @@ pub(super) fn place_rotation_reserves_for_halves(
                             reserve,
                             &target,
                             &mut trial_h1,
-                            &mut trial_used_h1,
+                            &mut trial_occupancy_h1,
                         )?;
                     } else if let Some(target) = target_h2 {
                         place_rotation_reserve_at(
@@ -325,7 +330,7 @@ pub(super) fn place_rotation_reserves_for_halves(
                             reserve,
                             &target,
                             &mut trial_h2,
-                            &mut trial_used_h2,
+                            &mut trial_occupancy_h2,
                         )?;
                     } else {
                         return Err(Error::schedule_quality(format!(
@@ -353,7 +358,7 @@ pub(super) fn place_rotation_reserves_for_halves(
                         reserve,
                         &target_h1,
                         &mut trial_h1,
-                        &mut trial_used_h1,
+                        &mut trial_occupancy_h1,
                     )?;
                     place_rotation_reserve_at(
                         blueprint,
@@ -361,7 +366,7 @@ pub(super) fn place_rotation_reserves_for_halves(
                         reserve,
                         &target_h2,
                         &mut trial_h2,
-                        &mut trial_used_h2,
+                        &mut trial_occupancy_h2,
                     )?;
                 }
             }
@@ -371,8 +376,8 @@ pub(super) fn place_rotation_reserves_for_halves(
             Ok(()) => {
                 *assignment_h1 = trial_h1;
                 *assignment_h2 = trial_h2;
-                *used_h1 = trial_used_h1;
-                *used_h2 = trial_used_h2;
+                *occupancy_h1 = trial_occupancy_h1;
+                *occupancy_h2 = trial_occupancy_h2;
             }
             Err(Error::ScheduleQuality(message)) => issues.push(message),
             Err(error) => return Err(error),

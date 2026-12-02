@@ -96,15 +96,12 @@ impl<'a, L: TradeLayout> TradeEvaluationContext<'a, L> {
             real_gold_lines: input
                 .gold_production_lines
                 .unwrap_or(input.layout.base.gold_manu_line_count),
-            virtual_gold_lines: input
-                .layout
-                .global()
-                .get_u32(GlobalResourceKey::VirtualGoldLines),
+            virtual_gold_lines: input.layout.global_u32(GlobalResourceKey::VirtualGoldLines),
             durin_virtual_lines: input
                 .durin_virtual_lines
                 .unwrap_or_else(|| input.layout.durin_lines()),
             active_order_kind: input.active_order_kind,
-            state_pool: input.layout.global().to_fixed_room_state(),
+            state_pool: input.layout.to_fixed_room_state(),
             limit_gross: 0,
             limit_compression: 0,
             order_tags: Vec::new(),
@@ -175,16 +172,14 @@ impl<'a, L: TradeLayout> TradeEvaluationContext<'a, L> {
     }
 
     pub fn order_eff_total(&self) -> f64 {
+        let layout = self.layout.trade_layout();
         self.order_eff_base()
             + self.order_eff_skill()
-            + self
-                .layout
-                .trade_layout()
-                .inject()
-                .trade_eff_pct_with_current_room_count(
-                    self.layout.trade_layout().tag_counts(),
-                    |tag| self.current_room_tag_count(tag),
-                )
+            + layout.inject().trade_eff_pct_with_scoped_lookup(
+                |tag| layout.tag_count(tag),
+                |tag| self.current_room_tag_count(tag),
+                |tag, min, resolved_count| layout.qualified_rule_count(tag, min, resolved_count),
+            )
     }
 
     /// Count every tag occurrence, matching the former per-room u8 map.
@@ -713,20 +708,15 @@ fn resolve_selector_value(
         Some(Selector::FacilityLevelSumExclMeeting) => {
             f64::from(layout.base.facility_level_sum_excl_meeting).min(64.0)
         }
-        Some(Selector::TaggedCountInTradeSum { tag }) => {
-            f64::from(*layout.tag_counts().get(tag).unwrap_or(&0))
-        }
+        Some(Selector::TaggedCountInTradeSum { tag }) => f64::from(layout.tag_count(tag)),
         Some(Selector::TaggedCountInCurrentTradeRoom { tag }) => ctx
             .operators
             .iter()
             .filter(|operator| operator.tags.iter().any(|candidate| candidate == tag))
             .count() as f64,
-        Some(Selector::TradeStationsWithTaggedGte { tag, min }) => f64::from(
-            *layout
-                .qualified_counts()
-                .get(&crate::layout::trade_station_tagged_gte_key(tag, *min))
-                .unwrap_or(&0),
-        ),
+        Some(Selector::TradeStationsWithTaggedGte { tag, min }) => {
+            f64::from(layout.qualified_count(tag, *min))
+        }
         Some(Selector::TaggedCountInManuSum { tag }) => {
             f64::from(*layout.base.manu_tagged_count_sum.get(tag).unwrap_or(&0))
         }

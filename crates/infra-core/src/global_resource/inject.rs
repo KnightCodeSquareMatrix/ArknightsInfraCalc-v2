@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
+use smallvec::SmallVec;
+
 use crate::types::RecipeKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -40,6 +42,12 @@ pub struct KarlanPrecision {
     pub limit_per_karlan: i32,
 }
 
+#[derive(Debug, Clone)]
+struct TradeFamilyEvalPlan {
+    static_values: Vec<f64>,
+    rule_slots: Vec<usize>,
+}
+
 /// 中枢 `GlobalInject` 汇总：同 `inject_family` 取最高，不同族相加。
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct GlobalInjectManifest {
@@ -55,6 +63,10 @@ pub struct GlobalInjectManifest {
     active_source_buffs: BTreeSet<String>,
     /// 灵知·精密计算规则（单一中枢，不与自身叠加）。
     karlan_precision: Option<KarlanPrecision>,
+    /// 仅缓存 `trade_by_family.keys() ∪ trade_tagged.family` 的严格字典序并集键顺序与规则槽位索引，
+    /// 绝不缓存随 `count_of` 变化的最终数值；贸易输入变更时立即失效。
+    #[serde(skip)]
+    trade_family_plan_cache: OnceLock<TradeFamilyEvalPlan>,
     /// 同一实例按配方复用首次原算法结算值；制造输入变更时全槽失效。
     #[serde(skip)]
     manu_eff_cache: [OnceLock<f64>; 4],
@@ -152,12 +164,25 @@ impl GlobalInjectManifest {
         all_trade_counts: &HashMap<String, u8>,
         current_room_count: impl Fn(&str) -> u8,
     ) -> f64 {
+        self.trade_eff_pct_with_scoped_lookup(
+            |tag| all_trade_counts.get(tag).copied().unwrap_or(0),
+            current_room_count,
+            |_, _, resolved| resolved,
+        )
+    }
+
+    pub(crate) fn trade_eff_pct_with_scoped_lookup(
+        &self,
+        all_trade_count: impl Fn(&str) -> u8,
+        current_room_count: impl Fn(&str) -> u8,
+        qualified_room_count: impl Fn(&str, u8, u8) -> u8,
+    ) -> f64 {
         self.trade_eff_pct_by(|rule| match rule.count_scope {
-            TradeTaggedCountScope::AllTradeRooms => {
-                all_trade_counts.get(&rule.target_tag).copied().unwrap_or(0)
-            }
+            TradeTaggedCountScope::AllTradeRooms => all_trade_count(&rule.target_tag),
             TradeTaggedCountScope::CurrentTradeRoom => current_room_count(&rule.target_tag),
-            TradeTaggedCountScope::QualifiedTradeRooms { .. } => rule.resolved_count,
+            TradeTaggedCountScope::QualifiedTradeRooms { min } => {
+                qualified_room_count(&rule.target_tag, min, rule.resolved_count)
+            }
         })
     }
 
@@ -180,39 +205,77 @@ impl GlobalInjectManifest {
         all_trade_counts: &HashMap<String, u8>,
         current_room_count: impl Fn(&str) -> u8,
     ) -> f64 {
+        self.trade_eff_pct_for_family_with_scoped_lookup(
+            family,
+            |tag| all_trade_counts.get(tag).copied().unwrap_or(0),
+            current_room_count,
+            |_, _, resolved| resolved,
+        )
+    }
+
+    pub(crate) fn trade_eff_pct_for_family_with_scoped_lookup(
+        &self,
+        family: &str,
+        all_trade_count: impl Fn(&str) -> u8,
+        current_room_count: impl Fn(&str) -> u8,
+        qualified_room_count: impl Fn(&str, u8, u8) -> u8,
+    ) -> f64 {
         let static_value = self.trade_by_family.get(family).copied().unwrap_or(0.0);
         self.trade_tagged
             .iter()
             .filter(|rule| rule.family == family)
-            .map(|rule| match rule.count_scope {
-                TradeTaggedCountScope::AllTradeRooms => {
-                    all_trade_counts.get(&rule.target_tag).copied().unwrap_or(0)
-                }
-                TradeTaggedCountScope::CurrentTradeRoom => current_room_count(&rule.target_tag),
-                TradeTaggedCountScope::QualifiedTradeRooms { .. } => rule.resolved_count,
+            .map(|rule| {
+                let count = match rule.count_scope {
+                    TradeTaggedCountScope::AllTradeRooms => all_trade_count(&rule.target_tag),
+                    TradeTaggedCountScope::CurrentTradeRoom => current_room_count(&rule.target_tag),
+                    TradeTaggedCountScope::QualifiedTradeRooms { min } => {
+                        qualified_room_count(&rule.target_tag, min, rule.resolved_count)
+                    }
+                };
+                f64::from(count) * rule.value_per_operator
             })
-            .map(f64::from)
-            .zip(
-                self.trade_tagged
-                    .iter()
-                    .filter(|rule| rule.family == family)
-                    .map(|rule| rule.value_per_operator),
-            )
-            .map(|(count, value)| count * value)
             .fold(static_value, f64::max)
+    }
+
+    fn trade_family_plan(&self) -> &TradeFamilyEvalPlan {
+        self.trade_family_plan_cache.get_or_init(|| {
+            let mut union: BTreeMap<&str, f64> = self
+                .trade_by_family
+                .iter()
+                .map(|(family, &value)| (family.as_str(), value))
+                .collect();
+            for rule in &self.trade_tagged {
+                union.entry(rule.family.as_str()).or_insert(0.0);
+            }
+            let mut static_values = Vec::with_capacity(union.len());
+            let mut slot_of: HashMap<&str, usize> = HashMap::with_capacity(union.len());
+            for (slot, (family, value)) in union.into_iter().enumerate() {
+                slot_of.insert(family, slot);
+                static_values.push(value);
+            }
+            let rule_slots = self
+                .trade_tagged
+                .iter()
+                .map(|rule| slot_of[rule.family.as_str()])
+                .collect();
+            TradeFamilyEvalPlan {
+                static_values,
+                rule_slots,
+            }
+        })
     }
 
     fn trade_eff_pct_by(&self, count_of: impl Fn(&TaggedTradeInject) -> u8) -> f64 {
         if self.trade_tagged.is_empty() {
             return self.trade_by_family.values().sum();
         }
-        let mut by_family = self.trade_by_family.clone();
-        for rule in &self.trade_tagged {
+        let plan = self.trade_family_plan();
+        let mut values: SmallVec<[f64; 16]> = SmallVec::from_slice(&plan.static_values);
+        for (rule, &slot) in self.trade_tagged.iter().zip(&plan.rule_slots) {
             let value = f64::from(count_of(rule)) * rule.value_per_operator;
-            let entry = by_family.entry(rule.family.clone()).or_insert(0.0);
-            *entry = entry.max(value);
+            values[slot] = values[slot].max(value);
         }
-        by_family.values().sum()
+        values.into_iter().sum()
     }
 
     pub fn explain_resolved_trade_candidate(
@@ -385,6 +448,7 @@ impl GlobalInjectManifest {
     }
 
     pub fn record_trade(&mut self, family: &str, value: f64) {
+        self.invalidate_trade_family_plan_cache();
         let entry = self
             .trade_by_family
             .entry(family.to_string())
@@ -402,6 +466,7 @@ impl GlobalInjectManifest {
         resolved_count: u8,
         count_scope: TradeTaggedCountScope,
     ) {
+        self.invalidate_trade_family_plan_cache();
         self.trade_tagged.push(TaggedTradeInject {
             source_operator: source_operator.to_string(),
             source_buff_id: source_buff_id.to_string(),
@@ -418,6 +483,7 @@ impl GlobalInjectManifest {
     }
 
     pub fn refresh_qualified_trade_counts(&mut self, counts: &HashMap<String, u8>) {
+        self.invalidate_trade_family_plan_cache();
         for rule in &mut self.trade_tagged {
             let TradeTaggedCountScope::QualifiedTradeRooms { min } = rule.count_scope else {
                 continue;
@@ -425,6 +491,10 @@ impl GlobalInjectManifest {
             let key = crate::layout::trade_station_tagged_gte_key(&rule.target_tag, min);
             rule.resolved_count = counts.get(&key).copied().unwrap_or(0);
         }
+    }
+
+    fn invalidate_trade_family_plan_cache(&mut self) {
+        self.trade_family_plan_cache.take();
     }
 
     pub fn has_dynamic_trade_inject(&self) -> bool {

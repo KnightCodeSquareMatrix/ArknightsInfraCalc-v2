@@ -11,9 +11,10 @@ mod recovery;
 
 pub use drain::{operator_net_drain, workable_hours, DrainInputs};
 pub(crate) use drain::{operator_net_drain_refs, DrainInputsRef};
+pub(crate) use eta::{control_context_for_eta, room_operators_drain_per_hour_with_context};
 pub use eta::{
-    fits_work_budget, shift_eta, shift_eta_in_context, shift_eta_with_instances, OperatorEta,
-    ShiftEta,
+    fits_work_budget, room_operator_drains_with_instances, shift_eta, shift_eta_in_context,
+    shift_eta_with_instances, OperatorEta, ShiftEta,
 };
 pub use recovery::{dorm_recovery_rates, DormOccupant};
 
@@ -266,6 +267,18 @@ impl MoodModel {
         facility: FacilityKind,
         control_operators: &[(String, u8)],
     ) -> f64 {
+        let refs: smallvec::SmallVec<[(&str, u8); 5]> = control_operators
+            .iter()
+            .map(|(name, elite)| (name.as_str(), *elite))
+            .collect();
+        self.control_uniform_recovery_for_facility_refs(facility, &refs)
+    }
+
+    pub(crate) fn control_uniform_recovery_for_facility_refs(
+        &self,
+        facility: FacilityKind,
+        control_operators: &[(&str, u8)],
+    ) -> f64 {
         let global = facility_key(facility).map_or(0.0, |key| {
             self.control_global_recovery
                 .iter()
@@ -273,15 +286,15 @@ impl MoodModel {
                 .filter(|entry| {
                     control_operators
                         .iter()
-                        .any(|(name, elite)| name == &entry.name && *elite >= entry.elite)
+                        .any(|&(name, elite)| name == entry.name && elite >= entry.elite)
                 })
-                .map(|entry| control_global_recovery_value(entry, control_operators))
+                .map(|entry| control_global_recovery_value_refs(entry, control_operators))
                 .fold(0.0_f64, f64::max)
         });
         global
-            + self.control_smiley_recovery_for_facility(facility, control_operators)
+            + self.control_smiley_recovery_for_facility_refs(facility, control_operators)
             + if facility == FacilityKind::ControlCenter {
-                self.control_faction_recovery_value(control_operators)
+                self.control_faction_recovery_value_refs(control_operators)
             } else {
                 0.0
             }
@@ -381,24 +394,56 @@ impl MoodModel {
     /// The facility-wide recovery family admits at most one active owner per
     /// control-center state. Other mood sources remain independently additive.
     pub fn control_global_recovery_has_conflict(&self, control_operators: &[(String, u8)]) -> bool {
-        self.control_global_recovery_summary(control_operators)
-            .redundant_owner_count
-            > 0
+        let refs: smallvec::SmallVec<[(&str, u8); 5]> = control_operators
+            .iter()
+            .map(|(name, elite)| (name.as_str(), *elite))
+            .collect();
+        self.control_global_recovery_has_conflict_refs(&refs)
+    }
+
+    pub(crate) fn control_global_recovery_has_conflict_refs(
+        &self,
+        control_operators: &[(&str, u8)],
+    ) -> bool {
+        let mut active_count = 0usize;
+        for entry in &self.control_global_recovery {
+            if control_operators
+                .iter()
+                .any(|&(name, elite)| name == entry.name && elite >= entry.elite)
+            {
+                active_count += 1;
+                if active_count > 1 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn control_faction_recovery_value(&self, control_operators: &[(String, u8)]) -> f64 {
+        let refs: smallvec::SmallVec<[(&str, u8); 5]> = control_operators
+            .iter()
+            .map(|(name, elite)| (name.as_str(), *elite))
+            .collect();
+        self.control_faction_recovery_value_refs(&refs)
+    }
+
+    pub(crate) fn control_faction_recovery_value_refs(
+        &self,
+        control_operators: &[(&str, u8)],
+    ) -> f64 {
         self.control_faction_recovery
             .iter()
             .map(|entry| {
                 let providers = entry
                     .providers
                     .iter()
-                    .filter(|name| control_operators.iter().any(|(active, _)| active == *name))
+                    .filter(|name| control_operators.iter().any(|&(active, _)| active == *name))
                     .count();
                 let members = entry
                     .members
                     .iter()
-                    .filter(|name| control_operators.iter().any(|(active, _)| active == *name))
+                    .filter(|name| control_operators.iter().any(|&(active, _)| active == *name))
                     .count();
                 providers as f64 * members as f64 * entry.per_member
             })
@@ -414,6 +459,18 @@ impl MoodModel {
         facility: FacilityKind,
         control_operators: &[(String, u8)],
     ) -> f64 {
+        let refs: smallvec::SmallVec<[(&str, u8); 5]> = control_operators
+            .iter()
+            .map(|(name, elite)| (name.as_str(), *elite))
+            .collect();
+        self.control_smiley_recovery_for_facility_refs(facility, &refs)
+    }
+
+    pub(crate) fn control_smiley_recovery_for_facility_refs(
+        &self,
+        facility: FacilityKind,
+        control_operators: &[(&str, u8)],
+    ) -> f64 {
         let Some(smiley) = &self.control_smiley_recovery else {
             return 0.0;
         };
@@ -423,7 +480,7 @@ impl MoodModel {
             .filter(|provider| {
                 control_operators
                     .iter()
-                    .any(|(name, elite)| name == &provider.name && *elite >= provider.elite)
+                    .any(|&(name, elite)| name == provider.name && elite >= provider.elite)
             })
             .count();
         if provider_count == 0 {
@@ -447,7 +504,7 @@ impl MoodModel {
             entry.spread_smiley
                 && control_operators
                     .iter()
-                    .any(|(name, elite)| name == &entry.name && *elite >= entry.elite)
+                    .any(|&(name, elite)| name == entry.name && elite >= entry.elite)
         });
         if spread {
             total
@@ -568,6 +625,21 @@ pub(crate) fn control_global_recovery_value(
             control_operators
                 .iter()
                 .any(|(operator, _)| operator == name)
+        });
+    entry.value + if bonus_active { entry.bonus_value } else { 0.0 }
+}
+
+pub(crate) fn control_global_recovery_value_refs(
+    entry: &ControlGlobalRecovery,
+    control_operators: &[(&str, u8)],
+) -> f64 {
+    let bonus_active = entry
+        .bonus_when_control_contains
+        .as_deref()
+        .is_some_and(|name| {
+            control_operators
+                .iter()
+                .any(|&(operator, _)| operator == name)
         });
     entry.value + if bonus_active { entry.bonus_value } else { 0.0 }
 }

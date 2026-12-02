@@ -70,15 +70,13 @@ pub fn apply_gold_flow_chain(
 ) {
     let real = ctx.real_gold_lines;
     let mut virtual_lines = ctx.virtual_gold_lines;
-    for (name, amount, _) in ctx.layout.trade_layout().gold_sources() {
-        if ctx
-            .operators
-            .iter()
-            .any(|operator| operator.name == name.as_str())
-        {
-            virtual_lines = virtual_lines.saturating_sub(*amount);
-        }
-    }
+    ctx.layout
+        .trade_layout()
+        .for_each_gold_source(|name, amount| {
+            if ctx.operators.iter().any(|operator| operator.name == name) {
+                virtual_lines = virtual_lines.saturating_sub(amount);
+            }
+        });
     for owner_idx in 0..ctx.operators.len() {
         let name = ctx.operators[owner_idx].name;
         // Preserve the existing first-matching owner behavior for duplicate names.

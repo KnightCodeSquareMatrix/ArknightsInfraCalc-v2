@@ -240,10 +240,11 @@ fn solve_trade_with_shift_inner<'a, 'layout, T>(
     let siracusa_skill_eff = input
         .layout
         .inject()
-        .trade_eff_pct_for_family_with_current_room_count(
+        .trade_eff_pct_for_family_with_scoped_lookup(
             "trade_siracusa_scaling",
-            input.layout.tag_counts(),
+            |tag| input.layout.tag_count(tag),
             |tag| ctx.current_room_tag_count(tag),
+            |tag, min, resolved_count| input.layout.qualified_rule_count(tag, min, resolved_count),
         );
     let order_eff_skill = ctx.order_eff_skill() + siracusa_skill_eff;
     let order_eff_pre = ctx.order_eff_total();

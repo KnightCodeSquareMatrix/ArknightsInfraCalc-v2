@@ -8,8 +8,27 @@ pub use crate::layout::{LayoutContext, SharedLayout, DEFAULT_DORM_OCCUPANT_COUNT
 pub type TradeLayoutContext = LayoutContext;
 
 use super::layout::TradeLayoutView;
+use crate::skill_table::SkillTable;
 use crate::tier::PromotionTier;
-use crate::types::{CompiledAtom, RecipeKind};
+use crate::types::{Action, CompiledAtom, Phase, RecipeKind};
+
+pub(crate) const PRED_DOCUS_BUFF: u16 = 1 << 0;
+pub(crate) const PRED_WITCH_E2: u16 = 1 << 1;
+pub(crate) const PRED_LONG_INVEST: u16 = 1 << 2;
+pub(crate) const PRED_LONG_TIER_UP: u16 = 1 << 3;
+pub(crate) const PRED_LONG_TIER_0: u16 = 1 << 4;
+pub(crate) const PRED_TAILOR_BETA: u16 = 1 << 5;
+pub(crate) const PRED_TAILOR_ALPHA: u16 = 1 << 6;
+pub(crate) const PRED_PEPE_EXCLUSIVE: u16 = 1 << 7;
+pub(crate) const PRED_PEPE_FORBIDDEN_FLAT_EFF: u16 = 1 << 8;
+pub(crate) const PRED_CLOSURE: u16 = 1 << 9;
+pub(crate) const PRED_BLACKKEY_PERCEPTION: u16 = 1 << 10;
+pub(crate) const PRED_TEX_MOQI: u16 = 1 << 11;
+
+/// 德克萨斯 E2「默契」；企鹅物流德能 bond 识别用。
+pub(crate) const TEX_MOQI_BUFF: &str = "trade_ord_limit&cost_P[010]";
+/// 黑键·乐感（宿舍人数 → 感知）；E2 组合短路识别用。
+pub(crate) const BLACKKEY_PERCEPTION_BUFF: &str = "trade_ord_spd_bd_n1[000]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,12 +105,218 @@ pub(crate) struct TradeOperatorRef<'a> {
     pub buff_ids: &'a [String],
     pub tags: &'a [String],
     pub compiled_atoms: &'a [CompiledAtom],
+    pub static_predicate_mask: Option<u16>,
 }
 
 impl TradeOperatorRef<'_> {
     pub(crate) fn tier(&self) -> PromotionTier {
         PromotionTier::from_elite(self.elite)
     }
+
+    #[inline]
+    pub(crate) fn static_predicates(&self) -> Option<u16> {
+        self.static_predicate_mask
+    }
+}
+
+pub(crate) fn compute_trade_static_predicate_mask(
+    name: &str,
+    elite: u8,
+    buff_ids: &[String],
+    table: &SkillTable,
+) -> u16 {
+    let tier = PromotionTier::from_elite(elite);
+    let mut mask = 0u16;
+    if is_docus_buff_uncached(buff_ids, table) {
+        mask |= PRED_DOCUS_BUFF;
+    }
+    if is_witch_e2_uncached(name, tier, buff_ids, table) {
+        mask |= PRED_WITCH_E2;
+    }
+    if is_long_invest_uncached(name, buff_ids, table) {
+        mask |= PRED_LONG_INVEST;
+    }
+    if name == "龙舌兰" && tier == PromotionTier::TierUp {
+        mask |= PRED_LONG_TIER_UP;
+    }
+    if name == "龙舌兰" && tier == PromotionTier::Tier0 {
+        mask |= PRED_LONG_TIER_0;
+    }
+    if is_tailor_beta_uncached(buff_ids, table) {
+        mask |= PRED_TAILOR_BETA;
+    }
+    if is_tailor_alpha_uncached(buff_ids, table) {
+        mask |= PRED_TAILOR_ALPHA;
+    }
+    if is_pepe_exclusive_uncached(buff_ids, table) {
+        mask |= PRED_PEPE_EXCLUSIVE;
+    }
+    if is_pepe_forbidden_flat_eff_uncached(name, buff_ids, table) {
+        mask |= PRED_PEPE_FORBIDDEN_FLAT_EFF;
+    }
+    if is_closure_uncached(tier, buff_ids, table) {
+        mask |= PRED_CLOSURE;
+    }
+    if is_blackkey_perception_uncached(tier, buff_ids) {
+        mask |= PRED_BLACKKEY_PERCEPTION;
+    }
+    if is_tex_moqi_uncached(name, buff_ids) {
+        mask |= PRED_TEX_MOQI;
+    }
+    mask
+}
+
+pub(crate) fn is_docus_buff_uncached(buff_ids: &[String], table: &SkillTable) -> bool {
+    buff_ids.iter().any(|bid| {
+        bid == "trade_ord_law[000]"
+            || table.get(bid).is_some_and(|s| {
+                s.atoms.iter().any(|a| {
+                    matches!(
+                        a.action,
+                        Action::TagOrder { ref tag } if tag == "breach"
+                    )
+                })
+            })
+    })
+}
+
+pub(crate) fn is_witch_e2_uncached(
+    name: &str,
+    tier: PromotionTier,
+    buff_ids: &[String],
+    table: &SkillTable,
+) -> bool {
+    name == "巫恋"
+        && tier == PromotionTier::TierUp
+        && buff_ids.iter().any(|bid| {
+            table
+                .get(bid)
+                .and_then(|s| {
+                    s.atoms.iter().find_map(|a| match a.action {
+                        Action::PeerEffAbsorb { rate_per_peer } => Some(rate_per_peer),
+                        _ => None,
+                    })
+                })
+                .is_some_and(|r| r > 0.0)
+        })
+}
+
+pub(crate) fn is_long_invest_uncached(name: &str, buff_ids: &[String], table: &SkillTable) -> bool {
+    name == "龙舌兰"
+        && buff_ids.iter().any(|bid| {
+            bid.starts_with("trade_ord_long")
+                || table.get(bid).is_some_and(|s| {
+                    s.atoms.iter().any(|a| {
+                        matches!(a.action, Action::AddOrderLmdBonus { .. })
+                            || matches!(
+                                a.action,
+                                Action::TagOrder { ref tag } if tag == "long_invest"
+                            )
+                    })
+                })
+        })
+}
+
+pub(crate) fn is_tailor_beta_uncached(buff_ids: &[String], table: &SkillTable) -> bool {
+    buff_ids.iter().any(|bid| {
+        matches!(
+            bid.as_str(),
+            "trade_ord_wt&cost[010]" | "trade_ord_wt&cost[011]" | "trade_ord_wt&cost[012]"
+        ) || table.get(bid).is_some_and(|s| {
+            s.atoms.iter().any(|a| {
+                matches!(
+                    a.action,
+                    Action::TagOrder { ref tag } if tag == "tailor_beta"
+                )
+            })
+        })
+    })
+}
+
+pub(crate) fn is_tailor_alpha_uncached(buff_ids: &[String], table: &SkillTable) -> bool {
+    buff_ids.iter().any(|bid| {
+        matches!(
+            bid.as_str(),
+            "trade_ord_wt&cost[000]"
+                | "trade_ord_wt&cost[001]"
+                | "trade_ord_wt&cost[002]"
+                | "trade_ord_wt&cost[003]"
+        ) || table.get(bid).is_some_and(|s| {
+            s.atoms.iter().any(|a| {
+                matches!(
+                    a.action,
+                    Action::TagOrder { ref tag } if tag == "tailor_alpha"
+                )
+            })
+        })
+    })
+}
+
+pub(crate) fn is_pepe_exclusive_uncached(buff_ids: &[String], table: &SkillTable) -> bool {
+    buff_ids.iter().any(|bid| {
+        bid.starts_with("trade_ord_pepe")
+            || table.get(bid).is_some_and(|s| {
+                s.atoms.iter().any(|a| {
+                    matches!(
+                        a.action,
+                        Action::TagOrder { ref tag } if tag == "pepe_exclusive"
+                    )
+                })
+            })
+    })
+}
+
+/// `constant` 阶段 `AddFlatEff` 之和（佩佩站互斥判定用）。
+pub(crate) fn is_pepe_forbidden_flat_eff_uncached(
+    name: &str,
+    buff_ids: &[String],
+    table: &SkillTable,
+) -> bool {
+    if name == "佩佩" {
+        return false;
+    }
+    let mut flat = 0.0;
+    for bid in buff_ids {
+        let Some(skill) = table.get(bid) else {
+            continue;
+        };
+        for atom in &skill.atoms {
+            if atom.phase == Phase::Constant {
+                if let Action::AddFlatEff { value, .. } = atom.action {
+                    flat += value;
+                }
+            }
+        }
+    }
+    flat > 0.0
+}
+
+pub(crate) fn is_closure_uncached(
+    tier: PromotionTier,
+    buff_ids: &[String],
+    table: &SkillTable,
+) -> bool {
+    if tier == PromotionTier::Tier0 {
+        return false;
+    }
+    buff_ids.iter().any(|bid| {
+        table.get(bid).is_some_and(|s| {
+            s.atoms.iter().any(|a| {
+                matches!(
+                    a.action,
+                    Action::TagOrder { ref tag } if tag == "closure_special"
+                )
+            })
+        })
+    })
+}
+
+pub(crate) fn is_blackkey_perception_uncached(tier: PromotionTier, buff_ids: &[String]) -> bool {
+    tier == PromotionTier::TierUp && buff_ids.iter().any(|b| b == BLACKKEY_PERCEPTION_BUFF)
+}
+
+pub(crate) fn is_tex_moqi_uncached(name: &str, buff_ids: &[String]) -> bool {
+    name == "德克萨斯" && buff_ids.iter().any(|b| b == TEX_MOQI_BUFF)
 }
 
 impl Default for TradeOperator {
@@ -108,6 +333,7 @@ impl TradeOperator {
             buff_ids: &self.buff_ids,
             tags: &self.tags,
             compiled_atoms: &self.compiled_atoms,
+            static_predicate_mask: None,
         }
     }
 

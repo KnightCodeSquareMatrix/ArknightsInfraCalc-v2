@@ -7,7 +7,7 @@ use crate::instances::OperatorInstances;
 use crate::layout::{
     assign_shift_with_plan_skip, pinned_assignment_excluding, resolve_layout_snapshot,
     AssignBaseOptions, AssignShiftMode, AssignedOperator, AssignmentPlan, BaseAssignment,
-    BaseBlueprint, FacilityKind, LayoutContext, RoomId,
+    BaseBlueprint, BranchDisableScope, FacilityKind, LayoutContext, OccupancyState, RoomId,
 };
 use crate::mood::{default_mood_model, shift_eta_with_instances, MoodModel, ShiftEta};
 use crate::operbox::OperBox;
@@ -426,45 +426,40 @@ fn split_and_build_gamma_halves(
     // working role before the meeting cohorts are frozen.
     used_ab.extend(scaffold.rotating_meeting_names.iter().cloned());
 
+    let build_gamma_occupancy = |coexist: &BaseAssignment| {
+        let mut occupancy = OccupancyState::new();
+        for name in &used_ab {
+            // 候选分支的菲亚续命目标跨班复用：目标在 peak（S1）已上岗时，其原房会
+            // 通过 coexist 延续到 S2/S3；γ 只在目标尚未在 coexist 在岗的班次放行它，
+            // 避免跨班时在另一间贸易房重复落位（multiple room slots）。目标是各组合
+            // 的唯一 core，不参与 shift_bind / rotation_reserves / active dependency
+            // 的绑定闭包，也不出现在办公室/宿舍，移除无副作用。
+            if gamma_relaxed.contains(&name.as_str()) && !coexist.has_operator(name) {
+                continue;
+            }
+            occupancy.mark_branch_disabled(name.clone(), BranchDisableScope::BranchAll);
+        }
+        occupancy
+    };
+
     let mut gamma_h1 = BaseAssignment::default();
-    let mut used_g1 = used_ab.clone();
     let gamma_h1_context =
         gamma_production_coexist_seed(blueprint, shared, peak, &shift_binds, &h1, &beta);
+    let mut occupancy_g1 = build_gamma_occupancy(&gamma_h1_context.assignment);
     let mut gamma_h2 = BaseAssignment::default();
-    let mut used_g2 = used_ab.clone();
     let gamma_h2_context =
         gamma_production_coexist_seed(blueprint, shared, peak, &shift_binds, &h2, &alpha);
-    for relaxed in gamma_relaxed {
-        // 候选分支的菲亚续命目标跨班复用：目标在 peak（S1）已上岗时，其原房会
-        // 通过 coexist 延续到 S2/S3；γ 只在目标尚未在 coexist 在岗的班次放行它，
-        // 避免跨班时在另一间贸易房重复落位（multiple room slots）。目标是各组合
-        // 的唯一 core，不参与 shift_bind / rotation_reserves / active dependency
-        // 的绑定闭包，也不出现在办公室/宿舍，移除无副作用。
-        if !gamma_h1_context
-            .assignment
-            .operator_names()
-            .contains(*relaxed)
-        {
-            used_g1.remove(*relaxed);
-        }
-        if !gamma_h2_context
-            .assignment
-            .operator_names()
-            .contains(*relaxed)
-        {
-            used_g2.remove(*relaxed);
-        }
-    }
+    let mut occupancy_g2 = build_gamma_occupancy(&gamma_h2_context.assignment);
     construction_issues.extend(place_rotation_reserves_for_halves(
         blueprint,
         operbox,
         &peak_plan.rotation_reserves,
         &h1,
         &mut gamma_h1,
-        &mut used_g1,
+        &mut occupancy_g1,
         &h2,
         &mut gamma_h2,
-        &mut used_g2,
+        &mut occupancy_g2,
     )?);
     let mut gamma_h1_coexist = gamma_h1_context.assignment.clone();
     merge_rooms(&mut gamma_h1_coexist, &gamma_h1);
@@ -472,7 +467,7 @@ fn split_and_build_gamma_halves(
         // Deepcolor's trade bonus has a final-state ULPianus presence requirement.
         // This gamma branch does not own a ULPianus placement, so it may only use
         // Deepcolor when the shared/coexisting assignment already proves presence.
-        used_g1.insert(SPHINX_NAME.to_string());
+        occupancy_g1.mark_branch_disabled(SPHINX_NAME, BranchDisableScope::BranchAll);
     }
     let mut gamma_h1_perf = crate::profile::start_solver_stage("rotation_abc", "gamma_h1");
     assign_gamma_half(
@@ -487,7 +482,7 @@ fn split_and_build_gamma_halves(
         &required_manu_by_room,
         peak_plan,
         &mut gamma_h1,
-        &mut used_g1,
+        &mut occupancy_g1,
     )?;
     print_trade_rotation_debug("gamma_h1 after fill", &gamma_h1);
     let mut gamma_h1_full_context = gamma_h1_context.assignment.clone();
@@ -507,7 +502,7 @@ fn split_and_build_gamma_halves(
     let mut gamma_h2_coexist = gamma_h2_context.assignment.clone();
     merge_rooms(&mut gamma_h2_coexist, &gamma_h2);
     if !gamma_h2_coexist.is_in_normal_base(blueprint, ULPIANUS_NAME) {
-        used_g2.insert(SPHINX_NAME.to_string());
+        occupancy_g2.mark_branch_disabled(SPHINX_NAME, BranchDisableScope::BranchAll);
     }
 
     let mut gamma_h2_perf = crate::profile::start_solver_stage("rotation_abc", "gamma_h2");
@@ -523,7 +518,7 @@ fn split_and_build_gamma_halves(
         &required_manu_by_room,
         peak_plan,
         &mut gamma_h2,
-        &mut used_g2,
+        &mut occupancy_g2,
     )?;
     gamma_h2_perf.finish();
     drop(gamma_h2_perf);

@@ -5,7 +5,7 @@ use crate::layout::assignment::{AssignedOperator, BaseAssignment};
 use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId};
 use crate::layout::context::LayoutContext;
 use crate::layout::{OccupancyState, SeatOrigin};
-use crate::pool::{filter_power_pool, try_filter_standalone, PowerPool};
+use crate::pool::{try_filter_standalone, PowerPool};
 use crate::search::{search_power_assignment, PowerSearchOptions};
 use crate::skill_table::SkillTable;
 
@@ -164,11 +164,16 @@ pub(super) fn assign_power_rooms_with_occupancy(
         return Ok(());
     }
 
-    let excluded = occupancy
-        .query_for_room(Some(FacilityKind::PowerPlant))
-        .to_excluded_set();
-    let mut full_pool = filter_power_pool(pool, &excluded);
-    full_pool.entries.retain(|entry| !entry.buff_ids.is_empty());
+    let query = occupancy.query_for_room(Some(FacilityKind::PowerPlant));
+    let full_pool = PowerPool {
+        entries: pool
+            .entries
+            .iter()
+            .filter(|entry| !entry.buff_ids.is_empty() && !query.is_blocked(&entry.name))
+            .cloned()
+            .collect(),
+        skipped: pool.skipped.clone(),
+    };
     let sub = try_filter_standalone(&full_pool, FacilityKind::PowerPlant, empty_rooms.len());
     let sub = if sub.entries.len() < empty_rooms.len() {
         full_pool

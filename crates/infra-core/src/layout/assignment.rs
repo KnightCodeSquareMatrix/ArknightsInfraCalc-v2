@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -164,7 +165,7 @@ pub(crate) struct SnapshotEvalContext {
     pub(crate) room_id: RoomId,
     pub(crate) assigned_operators: Vec<AssignedOperator>,
     pub(crate) domain: SnapshotEvalDomain,
-    pub(crate) layout: LayoutContext,
+    pub(crate) layout: Arc<LayoutContext>,
     pub(crate) effective_hours: f64,
     pub(crate) mood: f64,
     pub(crate) auto_rotation: bool,
@@ -436,7 +437,7 @@ impl RoomEfficiencySnapshot {
             || ctx.effective_hours != effective_hours
             || ctx.durin_plan != durin_plan
             || ctx.assigned_operators.as_slice() != assigned_operators
-            || ctx.layout != room.layout
+            || *ctx.layout != room.layout
         {
             return false;
         }
@@ -480,7 +481,7 @@ impl RoomEfficiencySnapshot {
             || ctx.effective_hours != effective_hours
             || ctx.durin_plan != durin_plan
             || ctx.assigned_operators.as_slice() != assigned_operators
-            || ctx.layout != room.layout
+            || *ctx.layout != room.layout
         {
             return false;
         }

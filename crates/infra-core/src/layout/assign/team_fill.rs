@@ -5,7 +5,7 @@ use crate::layout::assignment::BaseAssignment;
 use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId, RoomProduct};
 use crate::layout::context::LayoutContext;
 use crate::layout::orchestrate::AssignmentPlan;
-use crate::layout::{OccupancyState, SeatOrigin};
+use crate::layout::OccupancyState;
 use crate::pool::{ManuPool, PowerPool, TradePool};
 use crate::skill_table::SkillTable;
 
@@ -15,7 +15,7 @@ use super::manufacture_fill::{
     manufacture_candidate_pool_for_demand, pick_capacity_manu_hit, pick_manu_hit,
 };
 use super::pipeline::forbid_same_room_pairs;
-use super::power_fill::assign_power_rooms_with_instances as assign_power_rooms;
+use super::power_fill::assign_power_rooms_with_occupancy;
 use super::trade_fill::{
     pick_trade_meta_then_plain_readonly, take_next_trade_room_with_occupancy, trade_order_from_room,
 };
@@ -169,7 +169,7 @@ pub fn assign_team_gamma_half(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn assign_team_gamma_half_with_occupancy(
+pub(crate) fn assign_team_gamma_half_with_occupancy(
     blueprint: &BaseBlueprint,
     instances: &crate::instances::OperatorInstances,
     coexist_assignment: &BaseAssignment,
@@ -221,8 +221,7 @@ pub(super) fn assign_team_gamma_half_with_occupancy(
             assignment,
             occupancy,
         )?;
-        let mut power_used = occupancy.project_blocking_names(Some(FacilityKind::PowerPlant));
-        assign_power_rooms(
+        assign_power_rooms_with_occupancy(
             blueprint,
             power_pool,
             table,
@@ -230,21 +229,9 @@ pub(super) fn assign_team_gamma_half_with_occupancy(
             options,
             power_rooms,
             assignment,
-            &mut power_used,
+            occupancy,
             Some(instances),
         )?;
-        for room_id in power_rooms {
-            for op in assignment.operators_in(room_id) {
-                if !occupancy.is_real_seat(&op.name) {
-                    occupancy.mark_seat(
-                        op.name.clone(),
-                        room_id.clone(),
-                        FacilityKind::PowerPlant,
-                        SeatOrigin::PipelineFill,
-                    );
-                }
-            }
-        }
         Ok(())
     })();
     assignment.clear_production_room_efficiencies(blueprint);
@@ -326,9 +313,8 @@ fn assign_team_trade_meta_rooms(
             );
             continue;
         }
-        let room_used = occupancy
-            .query_for_room(Some(FacilityKind::TradePost))
-            .to_excluded_set();
+        let query = occupancy.query_for_room(Some(FacilityKind::TradePost));
+        let room_used = query.to_excluded_set();
         eprintln!(
             "[rotation-debug] gamma trade select room={} remaining_rooms={:?} used_before={:?} partial={:?}",
             room.id.0,
@@ -357,7 +343,7 @@ fn assign_team_trade_meta_rooms(
             options,
             order,
             room.level,
-            &room_used,
+            &query,
             &[],
             false,
         );
@@ -406,8 +392,8 @@ fn assign_team_manu_rooms(
     assignment: &mut BaseAssignment,
     occupancy: &mut OccupancyState,
 ) -> Result<()> {
-    let initial_used = occupancy.project_blocking_names(Some(FacilityKind::Factory));
-    let candidate_pool = manufacture_candidate_pool_for_demand(manu_pool, &initial_used);
+    let initial_query = occupancy.query_for_room(Some(FacilityKind::Factory));
+    let candidate_pool = manufacture_candidate_pool_for_demand(manu_pool, &initial_query);
 
     for room_id in manu_rooms {
         if !assignment.operators_in(room_id).is_empty() {
@@ -474,17 +460,15 @@ fn assign_team_manu_rooms(
                 &forbidden,
             )?;
         } else {
-            let room_used = occupancy
-                .query_for_room(Some(FacilityKind::Factory))
-                .to_excluded_set();
+            let room_query = occupancy.query_for_room(Some(FacilityKind::Factory));
             let hit = pick_manu_hit(
                 &candidate_pool,
                 table,
                 opts.clone(),
-                &room_used,
+                &room_query,
                 options.top_k,
             )
-            .or_else(|_| pick_manu_hit(manu_pool, table, opts, &room_used, options.top_k))
+            .or_else(|_| pick_manu_hit(manu_pool, table, opts, &room_query, options.top_k))
             .or_else(|_| {
                 pick_capacity_manu_hit(
                     manu_pool,
@@ -492,7 +476,7 @@ fn assign_team_manu_rooms(
                     &current_layout,
                     options,
                     recipe,
-                    &room_used,
+                    &room_query,
                     room.level,
                 )
             });

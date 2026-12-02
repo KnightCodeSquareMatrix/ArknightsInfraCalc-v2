@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::layout::{FacilityKind, LayoutContext, SharedLayout};
-use crate::pool::{filter_trade_pool, karlan_precision_active, try_filter_standalone, TradePool};
+use crate::layout::{BlockedNameLookup, FacilityKind, LayoutContext, SharedLayout};
+use crate::pool::{karlan_precision_active, try_filter_standalone, TradePool};
 use crate::skill_table::SkillTable;
 use crate::trade::input::{TradeOrderKind, TradeSearchOrderMode};
 use crate::trade::legality::{
@@ -41,13 +41,13 @@ pub(crate) struct TradeMetaPickOptions {
 /// 未被 plan 认领的金单贸易站：但书 -> 可露希尔 -> 完整龙巫 -> 巫恋兜底 -> 企鹅 -> 普通散件。
 ///
 /// 无副作用只读查询：供编排准入与单班填房共用。
-pub(crate) fn query_trade_meta_then_plain(
+pub(crate) fn query_trade_meta_then_plain<U: BlockedNameLookup + ?Sized>(
     pool: &TradePool,
     table: &SkillTable,
     layout: &LayoutContext,
     order: TradeOrderKind,
     options: TradeMetaPickOptions,
-    used: &HashSet<String>,
+    used: &U,
     required_names: &[String],
 ) -> Result<TradeSearchHit> {
     if order == TradeOrderKind::Originium
@@ -61,19 +61,28 @@ pub(crate) fn query_trade_meta_then_plain(
     }
 
     let shared_layout = Arc::new(layout.clone());
-    let mut role_used = used.clone();
-    for name in required_names {
-        role_used.remove(name);
-    }
+    let role_is_blocked = |name: &str| -> bool {
+        !required_names.iter().any(|req| req == name) && used.is_blocked_name(name)
+    };
+    let mut role_used_cache: Option<HashSet<String>> = None;
+    let build_role_used = || -> HashSet<String> {
+        pool.entries
+            .iter()
+            .filter(|entry| role_is_blocked(&entry.name))
+            .map(|entry| entry.name.clone())
+            .collect()
+    };
+
     let witch_preferred = order == TradeOrderKind::Gold && options.prefer_witch;
-    if witch_preferred && !role_used.contains(WITCH_TRADE_NAME) {
+    if witch_preferred && !role_is_blocked(WITCH_TRADE_NAME) {
+        let role_used = role_used_cache.get_or_insert_with(build_role_used);
         if let Ok(hit) = pick_trade_role_hit_requiring(
             "witch",
             pool,
             table,
             trade_room_options(&shared_layout, options, TradeOrderKind::Gold),
             layout,
-            &role_used,
+            role_used,
             options.top_k,
             required_names,
         ) {
@@ -83,16 +92,17 @@ pub(crate) fn query_trade_meta_then_plain(
         }
     }
     if order == TradeOrderKind::Gold
-        && !role_used.contains(DOCUS_TRADE_NAME)
+        && !role_is_blocked(DOCUS_TRADE_NAME)
         && pool.entry(DOCUS_TRADE_NAME).is_some()
     {
+        let role_used = role_used_cache.get_or_insert_with(build_role_used);
         match pick_trade_role_hit_requiring(
             "docus",
             pool,
             table,
             trade_room_options(&shared_layout, options, TradeOrderKind::Gold),
             layout,
-            &role_used,
+            role_used,
             options.top_k,
             required_names,
         ) {
@@ -108,32 +118,34 @@ pub(crate) fn query_trade_meta_then_plain(
         }
     }
     if order == TradeOrderKind::Gold
-        && !role_used.contains(CLOSURE_TRADE_NAME)
+        && !role_is_blocked(CLOSURE_TRADE_NAME)
         && pool
             .entry(CLOSURE_TRADE_NAME)
             .is_some_and(|entry| entry.elite >= 2)
     {
+        let role_used = role_used_cache.get_or_insert_with(build_role_used);
         if let Ok(hit) = pick_trade_role_hit_requiring(
             "closure",
             pool,
             table,
             trade_room_options(&shared_layout, options, TradeOrderKind::Gold),
             layout,
-            &role_used,
+            role_used,
             options.top_k,
             required_names,
         ) {
             return Ok(hit);
         }
     }
-    if order == TradeOrderKind::Gold && !role_used.contains(WITCH_TRADE_NAME) {
+    if order == TradeOrderKind::Gold && !role_is_blocked(WITCH_TRADE_NAME) {
+        let role_used = role_used_cache.get_or_insert_with(build_role_used);
         if let Ok(hit) = pick_trade_role_hit_requiring(
             "witch",
             pool,
             table,
             trade_room_options(&shared_layout, options, TradeOrderKind::Gold),
             layout,
-            &role_used,
+            role_used,
             options.top_k,
             required_names,
         ) {
@@ -143,18 +155,19 @@ pub(crate) fn query_trade_meta_then_plain(
         }
     }
     if order == TradeOrderKind::Gold
-        && !role_used.contains(WITCH_TRADE_NAME)
+        && !role_is_blocked(WITCH_TRADE_NAME)
         && pool
             .entry(TEQUILA_TRADE_NAME)
-            .is_none_or(|_| role_used.contains(TEQUILA_TRADE_NAME))
+            .is_none_or(|_| role_is_blocked(TEQUILA_TRADE_NAME))
     {
+        let role_used = role_used_cache.get_or_insert_with(build_role_used);
         if let Ok(hit) = pick_trade_role_hit_requiring(
             "witch_fallback",
             pool,
             table,
             trade_room_options(&shared_layout, options, TradeOrderKind::Gold),
             layout,
-            &role_used,
+            role_used,
             options.top_k,
             required_names,
         ) {
@@ -164,13 +177,14 @@ pub(crate) fn query_trade_meta_then_plain(
         }
     }
     if order == TradeOrderKind::Gold {
+        let role_used = role_used_cache.get_or_insert_with(build_role_used);
         if let Ok(hit) = pick_trade_role_hit_requiring(
             "penguin",
             pool,
             table,
             trade_room_options(&shared_layout, options, TradeOrderKind::Gold),
             layout,
-            &role_used,
+            role_used,
             options.top_k,
             required_names,
         ) {
@@ -181,10 +195,11 @@ pub(crate) fn query_trade_meta_then_plain(
         .iter()
         .map(|&(a, b)| (a.to_string(), b.to_string()))
         .collect();
-    let mut plain_used = used.clone();
-    if order == TradeOrderKind::Originium {
-        plain_used.extend(GOLD_ORDER_CORE_NAMES.map(str::to_string));
-    }
+    let plain_blocked = PlainTradeBlocked {
+        base: used,
+        forbid_gold_core: order == TradeOrderKind::Originium,
+        allow_names: required_names,
+    };
     let mut search_options = trade_room_options(&shared_layout, options, order);
     search_options.full_pool = options.full_pool;
     pick_trade_plain_hit(
@@ -196,24 +211,44 @@ pub(crate) fn query_trade_meta_then_plain(
             forbidden_pairs: plain_forbidden_pairs,
             ..SearchTripleFilter::default()
         },
-        &plain_used,
+        &plain_blocked,
         options.top_k,
     )
 }
 
-fn pick_trade_plain_hit(
+struct PlainTradeBlocked<'a, U: BlockedNameLookup + ?Sized> {
+    base: &'a U,
+    forbid_gold_core: bool,
+    allow_names: &'a [String],
+}
+
+impl<U: BlockedNameLookup + ?Sized> PlainTradeBlocked<'_, U> {
+    fn is_blocked(&self, name: &str) -> bool {
+        if self.allow_names.iter().any(|allowed| allowed == name) {
+            return false;
+        }
+        (self.forbid_gold_core && GOLD_ORDER_CORE_NAMES.contains(&name))
+            || self.base.is_blocked_name(name)
+    }
+}
+
+fn pick_trade_plain_hit<U: BlockedNameLookup + ?Sized>(
     pool: &TradePool,
     table: &SkillTable,
     search_opts: TradeSearchOptions,
     filter: SearchTripleFilter,
-    used: &HashSet<String>,
+    blocked: &PlainTradeBlocked<'_, U>,
     top_k: usize,
 ) -> Result<TradeSearchHit> {
-    let mut used_for_filter = used.clone();
-    for anchor in filter.must_include_names() {
-        used_for_filter.remove(&anchor);
-    }
-    let base_sub = filter_trade_pool(pool, &used_for_filter);
+    let base_sub = TradePool {
+        entries: pool
+            .entries
+            .iter()
+            .filter(|entry| !blocked.is_blocked(&entry.name))
+            .cloned()
+            .collect(),
+        skipped: pool.skipped.clone(),
+    };
     // Search the reduced standalone pool first; expand only when it cannot
     // provide a complete legal room.
     let reduced_sub = if search_opts.full_pool || filter.has_must_include() {
@@ -266,7 +301,7 @@ fn pick_trade_plain_hit(
         }
         Err(error) => Err(error),
     }
-    .and_then(|report| pick_first_disjoint_trade_hit(report.best, report.top, &used_for_filter));
+    .and_then(|report| pick_first_disjoint_trade_hit(report.best, report.top, blocked));
 
     // The standalone pool omits this two-line gold-flow pair. Compare its best
     // legal third teammate against the ordinary winner without claiming the core Plan.
@@ -285,9 +320,7 @@ fn pick_trade_plain_hit(
         if let Ok(report) =
             search_trade_triples_filtered(&full_pool, table, &pair_opts, pair_filter)
         {
-            if let Ok(pair) =
-                pick_first_disjoint_trade_hit(report.best, report.top, &used_for_filter)
-            {
+            if let Ok(pair) = pick_first_disjoint_trade_hit(report.best, report.top, blocked) {
                 let score = |hit: &TradeSearchHit| {
                     hit.breakdown
                         .as_ref()
@@ -315,14 +348,14 @@ fn trade_hit_names(hit: &TradeSearchHit) -> &[String] {
     }
 }
 
-fn pick_first_disjoint_trade_hit(
+fn pick_first_disjoint_trade_hit<U: BlockedNameLookup + ?Sized>(
     best: TradeSearchHit,
     top: Vec<TradeSearchHit>,
-    used: &HashSet<String>,
+    blocked: &PlainTradeBlocked<'_, U>,
 ) -> Result<TradeSearchHit> {
     top.into_iter()
         .chain(std::iter::once(best))
-        .find(|h| !trade_hit_names(h).iter().any(|n| used.contains(n)))
+        .find(|h| !trade_hit_names(h).iter().any(|n| blocked.is_blocked(n)))
         .ok_or_else(|| Error::no_candidate("no disjoint trade triple"))
 }
 

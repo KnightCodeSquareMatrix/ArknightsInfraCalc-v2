@@ -4,7 +4,10 @@ use crate::efficiency::Efficiency;
 use crate::global_resource::GlobalInjectManifest;
 use crate::skill_table::SkillTable;
 use crate::tier::PromotionTier;
-use crate::trade::input::{TradeOperator, TradeOperatorRef};
+use crate::trade::input::{
+    is_blackkey_perception_uncached, is_tex_moqi_uncached, TradeOperator, TradeOperatorRef,
+    PRED_BLACKKEY_PERCEPTION, PRED_LONG_TIER_0, PRED_LONG_TIER_UP, PRED_TEX_MOQI,
+};
 use crate::trade::order_mechanic::GoldDistribution;
 
 use super::cache::trade_shortcut_cache;
@@ -17,11 +20,6 @@ use super::{ShortcutTailorTier, TradeShortcutEntry, TradeShortcutMatch};
 
 /// 公孙：但书单走最终效率 = 纸面效率 × 社区单位产出倍率。
 pub const DOCUS_MECHANIC_GOLD_PCT: f64 = 55.0;
-
-/// 德克萨斯 E2「默契」；企鹅物流德能 bond 识别用。
-const TEX_MOQI_BUFF: &str = "trade_ord_limit&cost_P[010]";
-/// 黑键·乐感（宿舍人数 → 感知）；E2 组合短路识别用。
-const BLACKKEY_PERCEPTION_BUFF: &str = "trade_ord_spd_bd_n1[000]";
 
 /// 但书 + 工具人三人站（搜索/轮换均为 C(n,3)）。
 pub fn is_docus_solo_station(ops: &[TradeOperator], table: &SkillTable) -> bool {
@@ -146,7 +144,7 @@ pub(crate) fn is_blackkey_closure_station_refs(
     table: &SkillTable,
 ) -> bool {
     ops.len() >= 3
-        && room_has_blackkey_perception(ops, table)
+        && room_has_blackkey_perception(ops)
         && has_closure(ops, table)
         && !room_has_witch_side_group_refs(ops, table)
         && !room_has_docus_mechanic(ops, table)
@@ -222,7 +220,7 @@ pub(crate) fn is_penguin_texangel_e2_station_refs(
     table: &SkillTable,
 ) -> bool {
     ops.len() >= 3
-        && room_has_named_buff(ops, "德克萨斯", TEX_MOQI_BUFF)
+        && room_has_tex_moqi(ops)
         && ops.iter().any(|o| o.name == "能天使")
         && !ops
             .iter()
@@ -430,10 +428,10 @@ fn classify_witch_room(ops: &[TradeOperatorRef<'_>], table: &SkillTable) -> Opti
         return None;
     }
 
-    let long = find_op(ops, "龙舌兰");
+    let long = find_long_op(ops);
     // 龙舌兰是 5 星：精 0 / 精 1 都解析为运行时 tier_0，精 2 才是 tier_up。
-    let long_tier_up = long.is_some_and(|o| o.tier() == PromotionTier::TierUp);
-    let long_tier_0 = long.is_some_and(|o| o.tier() == PromotionTier::Tier0);
+    let long_tier_up = long.is_some_and(is_long_tier_up);
+    let long_tier_0 = long.is_some_and(is_long_tier_0);
 
     let has_beta = ops
         .iter()
@@ -466,23 +464,56 @@ fn classify_witch_room(ops: &[TradeOperatorRef<'_>], table: &SkillTable) -> Opti
     None
 }
 
-fn room_has_named_buff(ops: &[TradeOperatorRef<'_>], name: &str, buff: &str) -> bool {
-    ops.iter()
-        .any(|o| o.name == name && o.buff_ids.iter().any(|b| b == buff))
+#[inline]
+fn has_tex_moqi(op: &TradeOperatorRef<'_>) -> bool {
+    if let Some(mask) = op.static_predicates() {
+        return (mask & PRED_TEX_MOQI) != 0;
+    }
+    is_tex_moqi_uncached(op.name, op.buff_ids)
 }
 
-fn room_has_blackkey_perception(ops: &[TradeOperatorRef<'_>], _table: &SkillTable) -> bool {
-    ops.iter().any(|op| {
-        op.tier() == PromotionTier::TierUp
-            && op.buff_ids.iter().any(|b| b == BLACKKEY_PERCEPTION_BUFF)
-    })
+fn room_has_tex_moqi(ops: &[TradeOperatorRef<'_>]) -> bool {
+    ops.iter().any(has_tex_moqi)
 }
 
-fn find_op<'a, 'b>(
-    ops: &'a [TradeOperatorRef<'b>],
-    name: &str,
-) -> Option<&'a TradeOperatorRef<'b>> {
-    ops.iter().find(|o| o.name == name)
+#[inline]
+fn has_blackkey_perception(op: &TradeOperatorRef<'_>) -> bool {
+    if let Some(mask) = op.static_predicates() {
+        return (mask & PRED_BLACKKEY_PERCEPTION) != 0;
+    }
+    is_blackkey_perception_uncached(op.tier(), op.buff_ids)
+}
+
+fn room_has_blackkey_perception(ops: &[TradeOperatorRef<'_>]) -> bool {
+    ops.iter().any(has_blackkey_perception)
+}
+
+#[inline]
+fn is_long_op(op: &TradeOperatorRef<'_>) -> bool {
+    if let Some(mask) = op.static_predicates() {
+        return (mask & (PRED_LONG_TIER_UP | PRED_LONG_TIER_0)) != 0;
+    }
+    op.name == "龙舌兰"
+}
+
+#[inline]
+fn is_long_tier_up(op: &TradeOperatorRef<'_>) -> bool {
+    if let Some(mask) = op.static_predicates() {
+        return (mask & PRED_LONG_TIER_UP) != 0;
+    }
+    op.name == "龙舌兰" && op.tier() == PromotionTier::TierUp
+}
+
+#[inline]
+fn is_long_tier_0(op: &TradeOperatorRef<'_>) -> bool {
+    if let Some(mask) = op.static_predicates() {
+        return (mask & PRED_LONG_TIER_0) != 0;
+    }
+    op.name == "龙舌兰" && op.tier() == PromotionTier::Tier0
+}
+
+fn find_long_op<'a, 'b>(ops: &'a [TradeOperatorRef<'b>]) -> Option<&'a TradeOperatorRef<'b>> {
+    ops.iter().find(|o| is_long_op(o))
 }
 
 fn is_mechanic_filler(op: &TradeOperatorRef<'_>, table: &SkillTable) -> bool {

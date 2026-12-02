@@ -17,6 +17,7 @@ pub(crate) use control_fill::assign_control_with_saileach;
 pub(crate) use manufacture_fill::assign_manu_room_with_anchors;
 pub(crate) use manufacture_fill::refill_manu_room_with_core;
 pub use power_fill::{assign_power_rooms, assign_power_stations};
+pub(crate) use team_fill::assign_team_gamma_half_with_occupancy;
 pub use team_fill::{assign_team_gamma_half, assign_team_producer_rooms};
 pub(crate) use trade_fill::{
     beta_tailor_names, refill_trade_room_with_core, refill_witch_room_with_tailor,
@@ -521,7 +522,7 @@ pub(crate) fn refresh_standalone_efficiency(
             let hours = room.layout.evaluation_hours(options.shift_hours)?;
             let resolved_operator =
                 crate::layout::assignment::ResolvedOperatorKey::from_power(&room.operator);
-            let eval_layout = room.layout.clone();
+            let eval_layout = std::sync::Arc::new(room.layout.clone());
             let solved = crate::power::solve_power(
                 &crate::power::PowerRoomInput {
                     operator: room.operator,

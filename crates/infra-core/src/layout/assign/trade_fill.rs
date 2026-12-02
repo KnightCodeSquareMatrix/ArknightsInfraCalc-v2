@@ -8,7 +8,7 @@ use crate::layout::blueprint::{
     station_operator_capacity, BaseBlueprint, FacilityKind, RoomBlueprint, RoomId, RoomProduct,
 };
 use crate::layout::context::LayoutContext;
-use crate::layout::OccupancyState;
+use crate::layout::{BlockedNameLookup, OccupancyState};
 use crate::pool::TradePool;
 use crate::search::{
     pick_trade_role_hit_requiring, query_trade_meta_then_plain, TradeMetaPickOptions,
@@ -114,7 +114,6 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
         }
         let mut query = occupancy.query_for_room(Some(FacilityKind::TradePost));
         query.allow_room_seats(assignment, &room.id);
-        let room_used = query.to_excluded_set();
         let hit = pick_trade_meta_then_plain_readonly(
             pool,
             table,
@@ -123,7 +122,7 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
             options,
             order,
             room.level,
-            &room_used,
+            &query,
             &anchors,
             false,
         );
@@ -321,10 +320,8 @@ pub(crate) fn refill_trade_room_with_core(
 
     assignment.remove_operators_where(|_, operator| operator.name == core);
     assignment.set_room(room_id.clone(), Vec::new());
-    let occupancy = OccupancyState::from_seed(blueprint, assignment);
-    let mut query = occupancy.query_for_room(Some(FacilityKind::TradePost));
-    query.forbid_names(forbidden_names.iter().cloned());
-    let used = query.to_excluded_set();
+    let mut used = assignment.operator_names();
+    used.extend(forbidden_names.iter().cloned());
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
@@ -422,10 +419,7 @@ pub(crate) fn refill_witch_room_with_tailor(
         ) || operator.name == tailor
     });
     assignment.set_room(room_id.clone(), Vec::new());
-    let occupancy = OccupancyState::from_seed(blueprint, assignment);
-    let used = occupancy
-        .query_for_room(Some(FacilityKind::TradePost))
-        .to_excluded_set();
+    let used = assignment.operator_names();
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
@@ -583,7 +577,6 @@ pub(super) fn refresh_resolved_trade_efficiencies(
         let hours = input.layout.evaluation_hours(options.shift_hours)?;
         let solved = crate::trade::solve_trade_with_shift(&input, table, hours)?;
         let operators = assignment.operators_in(&room.id).to_vec();
-        let layout = Arc::try_unwrap(input.layout).unwrap_or_else(|arc| (*arc).clone());
         let eval_context = crate::layout::assignment::SnapshotEvalContext {
             table_identity: table.identity(),
             room_id: room.id.clone(),
@@ -594,7 +587,7 @@ pub(super) fn refresh_resolved_trade_efficiencies(
                 gold_production_lines: gold_lines,
                 operators: resolved_operators,
             },
-            layout,
+            layout: input.layout,
             effective_hours: hours,
             mood: options.mood,
             auto_rotation: options.auto_rotation,
@@ -659,7 +652,7 @@ pub(super) fn trade_order_from_room(room: &RoomBlueprint) -> Result<TradeOrderKi
 ///
 /// Peak 的首个但书 / 一贸可露希尔通常已由 Plan 落位；同一入口也供 gamma fill 使用。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn pick_trade_meta_then_plain_readonly(
+pub(super) fn pick_trade_meta_then_plain_readonly<U: BlockedNameLookup + ?Sized>(
     pool: &TradePool,
     table: &SkillTable,
     layout: &LayoutContext,
@@ -667,7 +660,7 @@ pub(super) fn pick_trade_meta_then_plain_readonly(
     options: &AssignBaseOptions,
     order: TradeOrderKind,
     room_level: u8,
-    used: &HashSet<String>,
+    used: &U,
     required_names: &[String],
     full_pool: bool,
 ) -> Result<TradeSearchHit> {

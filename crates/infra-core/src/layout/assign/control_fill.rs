@@ -416,32 +416,45 @@ fn filter_control_pool_for_fill(
     admitted: &HashSet<String>,
     excluded: &HashSet<String>,
 ) -> Result<ControlPool> {
-    let automatically_excluded: HashSet<_> = pool
-        .entries
-        .iter()
-        .map(|entry| {
-            crate::response_dependency::control_buff_is_automatically_excluded(
-                table,
-                entry.buff_ids.iter().map(String::as_str),
-            )
-            .map(|excluded| (entry.name.as_str(), excluded))
-        })
-        .collect::<Result<_>>()?;
+    let mut excluded_rule_buffs: Option<HashSet<&str>> = None;
+    let mut entries = Vec::with_capacity(pool.entries.len());
+    for e in &pool.entries {
+        let excluded_set = match &excluded_rule_buffs {
+            Some(set) => set,
+            None => {
+                let catalog = crate::response_dependency::producer_rule_catalog(table)?;
+                excluded_rule_buffs.insert(
+                    catalog
+                        .rules
+                        .iter()
+                        .filter(|rule| {
+                            rule.admission
+                                == crate::response_dependency::ProducerAdmission::ExcludedAutomatic
+                        })
+                        .map(|rule| rule.source_buff_id.as_str())
+                        .collect(),
+                )
+            }
+        };
+        let is_auto_excluded = !e.buff_ids.is_empty()
+            && (e
+                .buff_ids
+                .iter()
+                .any(|bid| excluded_set.contains(bid.as_str()))
+                || crate::response_dependency::control_buffs_have_karlan_precision(
+                    table,
+                    e.buff_ids.iter().map(String::as_str),
+                ));
+        if !query.is_blocked(&e.name)
+            && (pinned.contains(&e.name)
+                || (!excluded.contains(&e.name)
+                    && (admitted.contains(&e.name) || !is_auto_excluded)))
+        {
+            entries.push(e.clone());
+        }
+    }
     Ok(ControlPool {
-        entries: pool
-            .entries
-            .iter()
-            .filter(|e| {
-                (pinned.contains(&e.name)
-                    || (!excluded.contains(&e.name)
-                        && (admitted.contains(&e.name)
-                            || !automatically_excluded
-                                .iter()
-                                .any(|(name, excluded)| *excluded && *name == e.name))))
-                    && !query.is_blocked(&e.name)
-            })
-            .cloned()
-            .collect(),
+        entries,
         skipped: pool.skipped.clone(),
     })
 }

@@ -32,5 +32,6 @@ pub use trade::{
     TradePool, TradePoolEntry, JIE_TRADE_NAME,
 };
 pub(crate) use trade::{
-    build_trade_combo_operator_refs, trade_operator_refs_require_candidate_projection,
+    build_trade_combo_operator_refs_with_masks, compute_trade_pool_static_predicates,
+    trade_operator_refs_require_candidate_projection,
 };

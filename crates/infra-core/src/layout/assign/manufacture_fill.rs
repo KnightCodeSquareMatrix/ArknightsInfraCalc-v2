@@ -7,13 +7,11 @@ use crate::layout::blueprint::{
     station_operator_capacity, BaseBlueprint, FacilityKind, RoomId, RoomProduct,
 };
 use crate::layout::context::LayoutContext;
-use crate::layout::OccupancyState;
+use crate::layout::{BlockedNameLookup, OccupancyState};
 use crate::manufacture::input::ManuRoomInput;
 use crate::manufacture::input::ManuSearchRecipeMode;
 use crate::operbox::OperBox;
-use crate::pool::{
-    filter_general_manufacture_search_pool, filter_manufacture_pool, ManuPool, ManuPoolEntry,
-};
+use crate::pool::{filter_general_manufacture_search_pool, ManuPool, ManuPoolEntry};
 use crate::search::{search_manufacture_triples, ManuSearchHit, ManuSearchOptions};
 use crate::skill_table::SkillTable;
 use crate::types::RecipeKind;
@@ -82,11 +80,13 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
         _ => 99,
     });
 
-    let initial_used = occupancy.project_blocking_names(Some(FacilityKind::Factory));
-    let candidate_pool = if options.auto_rotation {
-        filter_manufacture_pool(pool, &initial_used)
-    } else {
-        manufacture_candidate_pool_for_demand(pool, &initial_used)
+    let candidate_pool = {
+        let initial_query = occupancy.query_for_room(Some(FacilityKind::Factory));
+        if options.auto_rotation {
+            filter_manufacture_pool_by_lookup(pool, &initial_query)
+        } else {
+            manufacture_candidate_pool_for_demand(pool, &initial_query)
+        }
     };
 
     for room in rooms {
@@ -137,17 +137,15 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
             continue;
         }
         let hit = if existing.is_empty() {
-            let room_used = occupancy
-                .query_for_room(Some(FacilityKind::Factory))
-                .to_excluded_set();
+            let room_query = occupancy.query_for_room(Some(FacilityKind::Factory));
             pick_manu_hit(
                 &candidate_pool,
                 table,
                 opts.clone(),
-                &room_used,
+                &room_query,
                 options.top_k,
             )
-            .or_else(|_| pick_manu_hit(pool, table, opts, &room_used, options.top_k))
+            .or_else(|_| pick_manu_hit(pool, table, opts, &room_query, options.top_k))
             .or_else(|_| {
                 pick_capacity_manu_hit(
                     pool,
@@ -155,7 +153,7 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
                     &current_layout,
                     options,
                     recipe,
-                    &room_used,
+                    &room_query,
                     room.level,
                 )
             })
@@ -166,12 +164,11 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
             let mut query = occupancy.query_for_room(Some(FacilityKind::Factory));
             query.allow_room_seats(assignment, &room.id);
             query.forbid_names(forbidden.iter().cloned());
-            let room_used = query.to_excluded_set();
             pick_manu_hit_with_anchor(
                 pool,
                 table,
                 opts,
-                &room_used,
+                &query,
                 options.top_k,
                 &anchor,
                 &forbidden,
@@ -363,7 +360,6 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
         let hours = input.layout.evaluation_hours(options.shift_hours)?;
         let solved = crate::manufacture::solve_manufacture_with_shift(&input, table, hours)?;
         let operators = assignment.operators_in(&room.id).to_vec();
-        let layout = Arc::try_unwrap(input.layout).unwrap_or_else(|arc| (*arc).clone());
         let eval_context = crate::layout::assignment::SnapshotEvalContext {
             table_identity: table.identity(),
             room_id: room.id.clone(),
@@ -373,7 +369,7 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
                 recipe: room.recipe,
                 operators: resolved_operators,
             },
-            layout,
+            layout: input.layout,
             effective_hours: hours,
             mood: options.mood,
             auto_rotation: options.auto_rotation,
@@ -416,50 +412,70 @@ pub(super) fn forbidden_teammates(
     out
 }
 
-pub(super) fn manufacture_candidate_pool_for_demand(
+fn filter_manufacture_pool_by_lookup<U: BlockedNameLookup + ?Sized>(
     pool: &ManuPool,
-    used: &HashSet<String>,
+    exclude: &U,
 ) -> ManuPool {
-    filter_general_manufacture_search_pool(&filter_manufacture_pool(pool, used))
+    ManuPool {
+        entries: pool
+            .entries
+            .iter()
+            .filter(|entry| !exclude.is_blocked_name(&entry.name))
+            .cloned()
+            .collect(),
+        skipped: pool.skipped.clone(),
+    }
 }
 
-pub(super) fn pick_manu_hit(
+pub(super) fn manufacture_candidate_pool_for_demand<U: BlockedNameLookup + ?Sized>(
+    pool: &ManuPool,
+    used: &U,
+) -> ManuPool {
+    filter_general_manufacture_search_pool(&filter_manufacture_pool_by_lookup(pool, used))
+}
+
+pub(super) fn pick_manu_hit<U: BlockedNameLookup + ?Sized>(
     pool: &ManuPool,
     table: &SkillTable,
     search_opts: ManuSearchOptions,
-    used: &HashSet<String>,
+    used: &U,
     top_k: usize,
 ) -> Result<ManuSearchHit> {
-    let sub = filter_manufacture_pool(pool, used);
+    let sub = filter_manufacture_pool_by_lookup(pool, used);
     search_manu_hit_in_pool(&sub, table, search_opts, used, top_k, "manufacture pool")
 }
 
-pub(super) fn pick_manu_hit_with_anchor(
+pub(super) fn pick_manu_hit_with_anchor<U: BlockedNameLookup + ?Sized>(
     pool: &ManuPool,
     table: &SkillTable,
     search_opts: ManuSearchOptions,
-    used: &HashSet<String>,
+    used: &U,
     top_k: usize,
     anchor: &str,
     forbidden: &HashSet<String>,
 ) -> Result<ManuSearchHit> {
-    let mut used_for_filter = used.clone();
-    used_for_filter.remove(anchor);
-    // forbid-same-room：把禁止同房的干员当作「已占用」滤出候选池，搜索自然不会选中。
-    for name in forbidden {
-        used_for_filter.insert(name.clone());
+    struct AnchorManuBlocked<'a, U: BlockedNameLookup + ?Sized> {
+        base: &'a U,
+        anchor: &'a str,
+        forbidden: &'a HashSet<String>,
     }
-    let sub = filter_manufacture_pool(pool, &used_for_filter);
+
+    impl<U: BlockedNameLookup + ?Sized> BlockedNameLookup for AnchorManuBlocked<'_, U> {
+        fn is_blocked_name(&self, name: &str) -> bool {
+            self.forbidden.contains(name)
+                || (name != self.anchor && self.base.is_blocked_name(name))
+        }
+    }
+
+    let anchor_used = AnchorManuBlocked {
+        base: used,
+        anchor,
+        forbidden,
+    };
+    let sub = filter_manufacture_pool_by_lookup(pool, &anchor_used);
     let mut search_opts = search_opts;
     search_opts.must_include_name = Some(anchor.to_string());
-    search_manu_hit_in_pool(
-        &sub,
-        table,
-        search_opts,
-        &used_for_filter,
-        top_k,
-        "anchor pool",
-    )
+    search_manu_hit_in_pool(&sub, table, search_opts, &anchor_used, top_k, "anchor pool")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -491,7 +507,6 @@ pub(crate) fn refill_manu_room_with_core(
     let forbidden: HashSet<String> = forbidden_names.iter().cloned().collect();
     let mut query = occupancy.query_for_room(Some(FacilityKind::Factory));
     query.forbid_names(forbidden.iter().cloned());
-    let used = query.to_excluded_set();
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
@@ -514,7 +529,7 @@ pub(crate) fn refill_manu_room_with_core(
             must_include_name: Some(core.to_string()),
             full_pool: true,
         },
-        &used,
+        &query,
         options.top_k,
         core,
         &forbidden,
@@ -815,21 +830,18 @@ fn score_manu_entries(
     })
 }
 
-pub(super) fn pick_capacity_manu_hit(
+pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
     pool: &ManuPool,
     table: &SkillTable,
     layout: &LayoutContext,
     options: &AssignBaseOptions,
     recipe: RecipeKind,
-    used: &HashSet<String>,
+    used: &U,
     room_level: u8,
 ) -> Result<ManuSearchHit> {
     let capacity = station_operator_capacity(room_level);
     if options.auto_rotation {
-        let mut ready_pool = pool.clone();
-        ready_pool
-            .entries
-            .retain(|entry| !used.contains(&entry.name));
+        let ready_pool = filter_manufacture_pool_by_lookup(pool, used);
         // 缺员兜底也枚举最终名单（包含自动化等完整合法池）；单人前缀撑不满，不能推出补齐后撑不满。
         for count in (1..=capacity.min(ready_pool.entries.len())).rev() {
             let mut opts = manu_options(layout, options, recipe, room_level);
@@ -853,7 +865,7 @@ pub(super) fn pick_capacity_manu_hit(
     let entries: Vec<_> = general_pool
         .entries
         .iter()
-        .filter(|entry| !used.contains(&entry.name))
+        .filter(|entry| !used.is_blocked_name(&entry.name))
         .take(capacity)
         .cloned()
         .collect();
@@ -913,11 +925,11 @@ pub(super) fn pick_capacity_manu_hit(
     })
 }
 
-fn search_manu_hit_in_pool(
+fn search_manu_hit_in_pool<U: BlockedNameLookup + ?Sized>(
     pool: &ManuPool,
     table: &SkillTable,
     search_opts: ManuSearchOptions,
-    used: &HashSet<String>,
+    used: &U,
     top_k: usize,
     label: &str,
 ) -> Result<ManuSearchHit> {
@@ -938,13 +950,26 @@ fn search_manu_hit_in_pool(
             "{label} produced no manufacture triple"
         )));
     }
-    pick_disjoint_from_report(
-        report.best,
-        report.top,
-        manu_hit_names,
-        used,
-        "no disjoint manufacture triple",
-    )
+    if let Some(used_set) = used.as_hash_set() {
+        pick_disjoint_from_report(
+            report.best,
+            report.top,
+            manu_hit_names,
+            used_set,
+            "no disjoint manufacture triple",
+        )
+    } else {
+        report
+            .top
+            .into_iter()
+            .chain(std::iter::once(report.best))
+            .find(|hit| {
+                manu_hit_names(hit)
+                    .iter()
+                    .all(|name| !used.is_blocked_name(name))
+            })
+            .ok_or_else(|| Error::no_candidate("no disjoint manufacture triple"))
+    }
 }
 
 pub(super) fn manu_options(

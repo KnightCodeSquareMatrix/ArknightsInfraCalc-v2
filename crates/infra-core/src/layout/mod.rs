@@ -45,9 +45,6 @@ pub use orchestrate::{
     SystemAnchor, SystemConstraint, SystemExplainEntry, SystemExplainReason, SystemExplainReport,
     SystemExplainStatus, SystemSlotExplain,
 };
-pub(crate) use resolve::{
-    deduct_room_global_atoms, resolve_control_input_layout, resolve_layout_snapshot,
-};
 pub use resolve::{
     resolve_automation_group_1_layout, resolve_base, resolve_base_with_trace,
     resolve_search_baseline_layout, resolve_snhunt_baseline_layout,
@@ -55,6 +52,7 @@ pub use resolve::{
     ResolveTrace, ResolvedBase, ResolvedManuRoom, ResolvedPowerRoom, ResolvedSupportRoom,
     ResolvedTradeRoom,
 };
+pub(crate) use resolve::{resolve_control_input_layout, resolve_layout_snapshot};
 pub use shift::AssignShiftMode;
 pub use tier::OperatorTier;
 pub(crate) use vacancy_fill::plan_admits_workplace_candidate;

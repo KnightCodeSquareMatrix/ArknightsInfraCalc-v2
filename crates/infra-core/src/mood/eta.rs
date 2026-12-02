@@ -97,6 +97,115 @@ pub fn fits_work_budget(
     drain_per_hour * hours <= budget + 1e-9
 }
 
+pub(crate) fn control_context_for_eta(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+) -> (bool, Vec<(String, u8)>) {
+    // 中枢是否满 5 人 → 全局 −0.25。
+    let full_control = assignment
+        .iter_rooms()
+        .find(|r| {
+            blueprint
+                .room(&r.room_id)
+                .is_some_and(|bp| bp.kind == FacilityKind::ControlCenter)
+        })
+        .is_some_and(|r| r.operators.len() >= 5);
+
+    let control_ops: Vec<(String, u8)> = assignment
+        .control_operators()
+        .iter()
+        .map(|o| (o.name.clone(), o.elite))
+        .collect();
+
+    (full_control, control_ops)
+}
+
+/// 仅计算单个非中枢工作房（如会客室/办公室）内指定干员列表的每小时净心情消耗。
+/// 严格复刻 `shift_eta_with_instances` 的公式与浮点顺序；遇到 `ControlCenter` 或
+/// 非工作设施时返回 `None`，由调用方回退整班 ETA。
+pub(crate) fn room_operators_drain_per_hour_with_context(
+    model: &MoodModel,
+    blueprint: &BaseBlueprint,
+    instances: &crate::instances::OperatorInstances,
+    room_id: &crate::layout::RoomId,
+    operators: &[crate::layout::AssignedOperator],
+    full_control: bool,
+    control_ops: &[(String, u8)],
+) -> Option<Vec<f64>> {
+    let bp = blueprint.room(room_id)?;
+    if facility_key(bp.kind).is_none()
+        || bp.kind == FacilityKind::Dormitory
+        || bp.kind == FacilityKind::ControlCenter
+    {
+        return None;
+    }
+    let recipe = match bp.product.as_ref() {
+        Some(RoomProduct::Factory { recipe }) => recipe_key(*recipe),
+        _ => None,
+    };
+    let room_ops: Vec<(String, u8)> = operators
+        .iter()
+        .map(|o| (o.name.clone(), o.elite))
+        .collect();
+    let drains = operators
+        .iter()
+        .map(|op| {
+            let inputs = DrainInputs {
+                name: &op.name,
+                elite: op.elite,
+                facility: bp.kind,
+                room_ops: &room_ops,
+                full_control,
+                control_ops,
+                recipe,
+            };
+            let sui_member = instances
+                .tags_for(&op.name, op.tier())
+                .iter()
+                .any(|tag| tag == "cc.g.sui");
+            operator_net_drain_with_sui(model, &inputs, sui_member)
+        })
+        .collect();
+    Some(drains)
+}
+
+/// 仅计算单个目标房间内干员的每小时净心情消耗（带实例上下文），
+/// 与 `shift_eta_with_instances` 中该房间干员的 `drain_per_hour` 严格等价。
+pub fn room_operator_drains_with_instances(
+    model: &MoodModel,
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &crate::instances::OperatorInstances,
+    room_id: &crate::layout::RoomId,
+) -> Option<Vec<f64>> {
+    let bp = blueprint.room(room_id)?;
+    if facility_key(bp.kind).is_none() || bp.kind == FacilityKind::Dormitory {
+        return None;
+    }
+    if bp.kind == FacilityKind::ControlCenter {
+        let eta = shift_eta_with_instances(model, blueprint, assignment, instances);
+        let drains = assignment
+            .operators_in(room_id)
+            .iter()
+            .filter_map(|op| {
+                eta.operator_in_room(&op.name, &room_id.0)
+                    .map(|detail| detail.drain_per_hour)
+            })
+            .collect();
+        return Some(drains);
+    }
+    let (full_control, control_ops) = control_context_for_eta(blueprint, assignment);
+    room_operators_drain_per_hour_with_context(
+        model,
+        blueprint,
+        instances,
+        room_id,
+        assignment.operators_in(room_id),
+        full_control,
+        &control_ops,
+    )
+}
+
 fn shift_eta_inner(
     model: &MoodModel,
     blueprint: &BaseBlueprint,

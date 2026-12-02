@@ -8,7 +8,6 @@ use crate::layout::{AssignBaseOptions, AssignedOperator, BaseAssignment, BaseBlu
 use crate::skill_table::SkillTable;
 
 use super::super::base_rotation::evaluate_base_assignment_efficiencies;
-use super::super::rotation_scoring::clear_production_efficiencies;
 use super::super::rotation_types::{
     ShiftEfficiencies, ShiftTransition, TeamLabel, TeamShiftResult,
 };
@@ -103,7 +102,7 @@ fn assign_shift_control_and_aux(
                        room: &crate::layout::RoomBlueprint,
                        op: &AssignedOperator| {
             crate::layout::plan_admits_workplace_candidate(blueprint, peak_plan, trial, room, op)
-                && auxiliary_budget.fits_room(trial, &room.id)
+                && auxiliary_budget.fits_office_room_trial(trial, &room.id, op)
         };
         let choice = if let Some(final_pool) = final_pool {
             crate::layout::assign::office_control::choose(
@@ -228,7 +227,6 @@ fn assemble_abc_s2_abyssal_shift(
         &mut base_warmup_rooms,
         &scaffold.originium_pair,
     );
-    clear_production_efficiencies(blueprint, &mut base);
     let score_base = evaluate_base_assignment_efficiencies(
         blueprint,
         &base,
@@ -303,7 +301,6 @@ fn assemble_abc_s2_abyssal_shift(
         {
             continue;
         }
-        clear_production_efficiencies(blueprint, &mut candidate.assignment);
         let score_aby = evaluate_base_assignment_efficiencies(
             blueprint,
             &candidate.assignment,

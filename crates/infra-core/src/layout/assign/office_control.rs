@@ -2,7 +2,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::control::{
-    project_office_inputs as projection, solve_control, ControlEffectKey, ControlRoomInput,
+    project_office_inputs as projection, solve_control, ControlEffectKey, ControlOperator,
+    ControlRoomInput,
 };
 use crate::error::Result;
 use crate::layout::{
@@ -214,6 +215,7 @@ fn named(n: &str) -> usize {
     TRADERS.iter().position(|t| *t == n).map_or(0, |i| 1 << i)
 }
 
+#[derive(Clone)]
 struct Scenario {
     need: usize,
     counts: Vec<u8>,
@@ -278,12 +280,33 @@ fn scenarios(
     out
 }
 
-/// Enumerate optional contributors including the empty subset. Identity ties
-/// survive until real occupancy/shift admission is known; no top-K cutoff.
+struct PaperMaskEntry {
+    seats: usize,
+    names: Vec<String>,
+    ops: Vec<ControlOperator>,
+    projected: LayoutContext,
+    input: ControlRoomInput,
+    ops_named_mask: usize,
+    scored_by_own_bits: HashMap<u64, PaperEffects>,
+    office_effects: Vec<Option<PaperEffects>>,
+    none_effects: Option<PaperEffects>,
+}
+
+struct PaperPrecomputed<'a> {
+    core: HashSet<String>,
+    capacity: usize,
+    office_room: Option<&'a RoomBlueprint>,
+    all_offices: Vec<&'a AssignedOperator>,
+    base_speed: Vec<Option<f64>>,
+    masks: Vec<PaperMaskEntry>,
+    scenarios_fixed_trade: Vec<Scenario>,
+    scenarios_tagged_candidate: Vec<Scenario>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn paper(
-    bp: &BaseBlueprint,
-    a: &BaseAssignment,
+fn build_paper_precomputed<'a>(
+    bp: &'a BaseBlueprint,
+    a: &'a BaseAssignment,
     plan: &AssignmentPlan,
     bx: &OperBox,
     pool: &ControlPool,
@@ -291,12 +314,13 @@ fn paper(
     layout: &LayoutContext,
     mood: f64,
     hours: f64,
-    office_pool: &[AssignedOperator],
+    offices: &'a [AssignedOperator],
     occupancy: &OccupancyState,
     required: &HashSet<String>,
     excluded: &HashSet<String>,
     fixed_trade: bool,
-) -> Result<List> {
+    registry: &SupportRegistry,
+) -> Result<Option<PaperPrecomputed<'a>>> {
     let office_room = bp.rooms_of(FacilityKind::Office).into_iter().next();
     let locked = office_room.and_then(|r| a.operators_in(&r.id).first());
     let core: HashSet<_> = a
@@ -310,7 +334,7 @@ fn paper(
         .map(|n| pool.entry(n).map(|e| e.to_control_operator()))
         .collect::<Option<Vec<_>>>()
     else {
-        return Ok(List::new());
+        return Ok(None);
     };
     base_ops.sort_by(|a, b| a.name.cmp(&b.name));
     let capacity = bp
@@ -318,26 +342,20 @@ fn paper(
         .first()
         .map_or(0, |r| r.operator_capacity());
     if core.len() > capacity {
-        return Ok(List::new());
+        return Ok(None);
     }
-    let office: Vec<Option<&AssignedOperator>> = if let Some(op) = locked {
-        vec![Some(op)]
+    let all_offices: Vec<&AssignedOperator> = if let Some(op) = locked {
+        vec![op]
     } else {
-        let mut os: Vec<_> = office_pool
+        offices
             .iter()
             .filter(|o| {
                 office_room.is_some()
                     && !occupancy.is_blocked(&o.name, Some(FacilityKind::Office), false)
                     && !core.contains(&o.name)
             })
-            .map(Some)
-            .collect();
-        if os.is_empty() {
-            os.push(None)
-        }
-        os
+            .collect()
     };
-    let registry = SupportRegistry::load_default_shared()?;
     let model = default_mood_model()?;
     let variable: HashSet<_> = registry
         .entries
@@ -354,13 +372,12 @@ fn paper(
         })
         .map(|e| e.operator.as_str())
         .collect();
-    let base_speed = office
+    let base_speed = all_offices
         .iter()
-        .map(|op| match (op, office_room) {
-            (Some(op), Some(r)) if !variable.contains(op.name.as_str()) => {
-                speed(op, r, layout, mood, hours, &registry).map(Some)
+        .map(|op| match office_room {
+            Some(r) if !variable.contains(op.name.as_str()) => {
+                speed(op, r, layout, mood, hours, registry).map(Some)
             }
-            (None, _) => Ok(Some(0.)),
             _ => Ok(None),
         })
         .collect::<Result<Vec<_>>>()?;
@@ -377,78 +394,181 @@ fn paper(
         .filter(|e| !e.buff_ids.is_empty() || e.tags.iter().any(|t| t == "cc.g.rainbow"))
         .map(|e| e.to_control_operator())
         .collect();
-    // A faster option at a higher seat cost cannot eliminate a cheaper one
-    // before control has filled the remaining seats. Keep both for settlement.
-    let mut bins = (0..8 * (capacity - core.len() + 1))
-        .map(|_| Bin::default())
-        .collect::<Vec<_>>();
+    let mut masks = Vec::new();
     for mask in 0usize..(1 << extra.len()) {
         let seats = mask.count_ones() as usize;
         if core.len() + seats > capacity {
             continue;
         }
-        let mut ops = base_ops.clone();
-        ops.extend(
-            extra
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| mask & (1 << i) != 0)
-                .map(|(_, o)| o.clone()),
-        );
-        if model.control_global_recovery_has_conflict(
-            &ops.iter()
-                .map(|o| (o.name.clone(), o.elite))
-                .collect::<Vec<_>>(),
-        ) {
+        let mut ops = Vec::with_capacity(base_ops.len() + seats);
+        ops.extend(base_ops.iter().cloned());
+        let mut names = Vec::with_capacity(seats);
+        for (i, o) in extra.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                ops.push(o.clone());
+                names.push(o.name.clone());
+            }
+        }
+        let has_conflict = {
+            let control_refs: smallvec::SmallVec<[(&str, u8); 5]> =
+                ops.iter().map(|o| (o.name.as_str(), o.elite)).collect();
+            model.control_global_recovery_has_conflict_refs(&control_refs)
+        };
+        if has_conflict {
             continue;
         }
         let projected = projection(layout, &ops, mood, table);
+        let ops_named_mask = ops.iter().fold(0, |m, o| m | named(&o.name));
         let mut input = ControlRoomInput {
-            operators: ops,
+            operators: ops.clone(),
             layout: layout.clone(),
             mood,
         };
         input.layout.control_office_hire_spd_pct = 0.;
-        let mut scored = HashMap::new();
-        for (oi, &o) in office.iter().enumerate() {
-            if o.is_some_and(|o| input.operators.iter().any(|c| c.name == o.name)) {
-                continue;
-            }
-            let own = match base_speed[oi] {
-                Some(v) => v,
-                None => speed(
-                    o.unwrap(),
-                    office_room.unwrap(),
-                    &projected,
-                    mood,
-                    hours,
-                    &registry,
-                )?,
-            };
-            let e = *scored.entry(own.to_bits()).or_insert_with(|| {
-                effects(&mut input, own, o.is_some(), core.contains("琴柳"), table)
-            });
-            if !e.legal {
-                continue;
-            }
-            let identities = 3
-                & !o.map_or(0, |o| named(&o.name))
-                & !input.operators.iter().fold(0, |m, o| m | named(&o.name));
-            let b = &mut bins[8 * seats + identities + 4 * usize::from(e.tagged > 0)];
-            let key = [e.trade, e.manufacture, e.contact, -(seats as i64)];
-            if b.best.is_none_or(|old| key > old) {
-                b.best = Some(key);
-                b.bonus = e.tagged;
-                b.members.clear()
-            }
-            if b.best == Some(key) {
-                b.members.push((mask, oi))
+        masks.push(PaperMaskEntry {
+            seats,
+            names,
+            ops,
+            projected,
+            input,
+            ops_named_mask,
+            scored_by_own_bits: HashMap::new(),
+            office_effects: vec![None; all_offices.len()],
+            none_effects: None,
+        });
+    }
+    let scenarios_fixed_trade = scenarios(bp, a, bx, plan, occupancy, true);
+    let scenarios_tagged_candidate = if fixed_trade {
+        scenarios_fixed_trade.clone()
+    } else {
+        scenarios(bp, a, bx, plan, occupancy, false)
+    };
+    Ok(Some(PaperPrecomputed {
+        core,
+        capacity,
+        office_room,
+        all_offices,
+        base_speed,
+        masks,
+        scenarios_fixed_trade,
+        scenarios_tagged_candidate,
+    }))
+}
+
+/// Enumerate optional contributors including the empty subset. Identity ties
+/// survive until real occupancy/shift admission is known; no top-K cutoff.
+#[allow(clippy::too_many_arguments)]
+fn paper_with_precomputed(
+    pre: &mut PaperPrecomputed<'_>,
+    locked: bool,
+    skip: &BTreeSet<String>,
+    table: &SkillTable,
+    mood: f64,
+    hours: f64,
+    fixed_trade: bool,
+    registry: &SupportRegistry,
+) -> Result<List> {
+    let mut os: Vec<Option<usize>> = if locked {
+        vec![Some(0)]
+    } else {
+        let mut active: Vec<Option<usize>> = pre
+            .all_offices
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| !skip.contains(&o.name))
+            .map(|(oi, _)| Some(oi))
+            .collect();
+        if active.is_empty() {
+            active.push(None);
+        }
+        active
+    };
+    let pinned_saileach = pre.core.contains("琴柳");
+    // A faster option at a higher seat cost cannot eliminate a cheaper one
+    // before control has filled the remaining seats. Keep both for settlement.
+    let mut bins = (0..8 * (pre.capacity - pre.core.len() + 1))
+        .map(|_| Bin::default())
+        .collect::<Vec<_>>();
+    for (mask_idx, entry) in pre.masks.iter_mut().enumerate() {
+        for &opt_oi in &os {
+            if let Some(oi) = opt_oi {
+                let o = pre.all_offices[oi];
+                if entry.ops.iter().any(|c| c.name == o.name) {
+                    continue;
+                }
+                let e = match entry.office_effects[oi] {
+                    Some(cached) => cached,
+                    None => {
+                        let own = match pre.base_speed[oi] {
+                            Some(v) => v,
+                            None => speed(
+                                o,
+                                pre.office_room.unwrap(),
+                                &entry.projected,
+                                mood,
+                                hours,
+                                registry,
+                            )?,
+                        };
+                        let computed = *entry
+                            .scored_by_own_bits
+                            .entry(own.to_bits())
+                            .or_insert_with(|| {
+                                effects(&mut entry.input, own, true, pinned_saileach, table)
+                            });
+                        entry.office_effects[oi] = Some(computed);
+                        computed
+                    }
+                };
+                if !e.legal {
+                    continue;
+                }
+                let identities = 3 & !named(&o.name) & !entry.ops_named_mask;
+                let b = &mut bins[8 * entry.seats + identities + 4 * usize::from(e.tagged > 0)];
+                let key = [e.trade, e.manufacture, e.contact, -(entry.seats as i64)];
+                if b.best.is_none_or(|old| key > old) {
+                    b.best = Some(key);
+                    b.bonus = e.tagged;
+                    b.members.clear();
+                }
+                if b.best == Some(key) {
+                    b.members.push((mask_idx, oi));
+                }
+            } else {
+                let e = match entry.none_effects {
+                    Some(cached) => cached,
+                    None => {
+                        let computed = effects(&mut entry.input, 0., false, pinned_saileach, table);
+                        entry.none_effects = Some(computed);
+                        computed
+                    }
+                };
+                if !e.legal {
+                    continue;
+                }
+                let identities = 3 & !entry.ops_named_mask;
+                let b = &mut bins[8 * entry.seats + identities + 4 * usize::from(e.tagged > 0)];
+                let key = [e.trade, e.manufacture, e.contact, -(entry.seats as i64)];
+                if b.best.is_none_or(|old| key > old) {
+                    b.best = Some(key);
+                    b.bonus = e.tagged;
+                    b.members.clear();
+                }
+                if b.best == Some(key) {
+                    b.members.push((mask_idx, usize::MAX));
+                }
             }
         }
     }
+    os.clear();
     let tagged = bins.iter().any(|b| b.best.is_some() && b.bonus > 0);
+    let scenarios = if fixed_trade || !tagged {
+        &pre.scenarios_fixed_trade
+    } else {
+        &pre.scenarios_tagged_candidate
+    };
     let mut keep = BTreeSet::new();
-    for scenario in scenarios(bp, a, bx, plan, occupancy, fixed_trade || !tagged) {
+    for scenario in scenarios {
         let valid: Vec<_> = bins
             .iter()
             .enumerate()
@@ -470,57 +590,54 @@ fn paper(
     }
     let mut list = List::new();
     for i in keep {
-        for &(mask, oi) in &bins[i].members {
-            let names = extra
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| mask & (1 << i) != 0)
-                .map(|(_, o)| o.name.clone())
-                .collect();
+        for &(mask_idx, oi) in &bins[i].members {
+            let names = pre.masks[mask_idx].names.clone();
             let winners = list.entry(names).or_default();
-            if let Some(op) = office[oi] {
-                winners.insert(op.name.clone());
+            if oi != usize::MAX {
+                winners.insert(pre.all_offices[oi].name.clone());
             }
         }
     }
     Ok(list)
 }
 
+type CompletionCacheKey = (Vec<String>, Vec<String>);
+type CompletionCacheValue = Option<(BaseAssignment, OccupancyState, Vec<String>)>;
+
 /// Complete individual paper prefixes with the normal control policy. Exclude
 /// an office identity only if that completion actually tried to take it.
+/// 仅在调用 `accepts` 回调前复用纯中枢补齐结果，不在未调用 `accepts` 时跳过或缓存跨候选决策。
 #[allow(clippy::too_many_arguments)]
 fn completions(
-    bp: &BaseBlueprint,
+    pre: &mut Option<PaperPrecomputed<'_>>,
+    locked: bool,
+    skip: &BTreeSet<String>,
     a: &BaseAssignment,
-    plan: &AssignmentPlan,
-    bx: &OperBox,
     pool: &ControlPool,
     table: &SkillTable,
     layout: &LayoutContext,
     options: &super::AssignBaseOptions,
-    offices: &[AssignedOperator],
     occupancy: &OccupancyState,
     required: &HashSet<String>,
     excluded: &HashSet<String>,
     groups: &[crate::layout::ControlCandidateRequirement],
     fixed_trade: bool,
+    registry: &SupportRegistry,
+    completion_cache: &mut HashMap<CompletionCacheKey, CompletionCacheValue>,
 ) -> Result<Vec<Offer>> {
-    let lists = paper(
-        bp,
-        a,
-        plan,
-        bx,
-        pool,
-        table,
-        layout,
-        options.mood,
-        options.shift_hours,
-        offices,
-        occupancy,
-        required,
-        excluded,
-        fixed_trade,
-    )?;
+    let lists = match pre {
+        Some(precomputed) => paper_with_precomputed(
+            precomputed,
+            locked,
+            skip,
+            table,
+            options.mood,
+            options.shift_hours,
+            fixed_trade,
+            registry,
+        )?,
+        None => List::new(),
+    };
     let mut seen = BTreeMap::<_, usize>::new();
     let mut out: Vec<Offer> = Vec::new();
     for (add, office) in lists
@@ -540,38 +657,59 @@ fn completions(
                 }
             }
         }
+        let mut need_key: Vec<String> = need.iter().cloned().collect();
+        need_key.sort();
         let mut omit: Vec<Option<String>> = vec![None];
-        while let Some(skip) = omit.pop() {
-            let mut trial = a.clone();
-            let mut occupied = occupancy.clone();
-            let mut e = reject.clone();
-            if let Some(n) = &skip {
-                e.insert(n.clone());
+        while let Some(skip_op) = omit.pop() {
+            let mut e_key: Vec<String> = reject.iter().cloned().collect();
+            if let Some(n) = &skip_op {
+                if !reject.contains(n) {
+                    e_key.push(n.clone());
+                }
             }
-            if !super::control_fill::assign_control_matching_dynamic_set_with_saileach_occupancy(
-                &mut trial,
-                pool,
-                table,
-                layout,
-                options,
-                groups,
-                &need,
-                &e,
-                &HashSet::new(),
-                None,
-                false,
-                None,
-                &mut occupied,
-            )? {
+            e_key.sort();
+            let cache_key = (need_key.clone(), e_key);
+            let cached = if let Some(entry) = completion_cache.get(&cache_key) {
+                entry.clone()
+            } else {
+                let mut trial = a.clone();
+                let mut occupied = occupancy.clone();
+                let mut e = reject.clone();
+                if let Some(n) = &skip_op {
+                    e.insert(n.clone());
+                }
+                let solved = if super::control_fill::assign_control_matching_dynamic_set_with_saileach_occupancy(
+                    &mut trial,
+                    pool,
+                    table,
+                    layout,
+                    options,
+                    groups,
+                    &need,
+                    &e,
+                    &HashSet::new(),
+                    None,
+                    false,
+                    None,
+                    &mut occupied,
+                )? {
+                    let mut ids = trial
+                        .control_operators()
+                        .into_iter()
+                        .map(|o| o.name)
+                        .collect::<Vec<_>>();
+                    ids.sort();
+                    Some((trial, occupied, ids))
+                } else {
+                    None
+                };
+                completion_cache.insert(cache_key, solved.clone());
+                solved
+            };
+            let Some((trial, occupied, ids)) = cached else {
                 continue;
-            }
-            let mut ids = trial
-                .control_operators()
-                .into_iter()
-                .map(|o| o.name)
-                .collect::<Vec<_>>();
-            ids.sort();
-            if skip.is_none() {
+            };
+            if skip_op.is_none() {
                 omit.extend(
                     ids.iter()
                         .filter(|n| office.contains(*n) && !need.contains(*n))
@@ -674,6 +812,24 @@ pub(super) fn choose_with_occupancy(
     let registry = SupportRegistry::load_default_shared()?;
     let pinned_saileach =
         a.control_operators().iter().any(|o| o.name == "琴柳") || required_saileach(plan);
+    let mut precomputed = build_paper_precomputed(
+        bp,
+        a,
+        plan,
+        bx,
+        pool,
+        table,
+        layout,
+        options.mood,
+        options.shift_hours,
+        offices,
+        occupancy,
+        required,
+        excluded,
+        fixed_trade,
+        &registry,
+    )?;
+    let mut completion_cache = HashMap::new();
     let mut best: Option<([i64; 4], Choice)> = None;
     let mut tried = BTreeSet::new();
     let mut pending = vec![BTreeSet::<String>::new()];
@@ -690,20 +846,21 @@ pub(super) fn choose_with_occupancy(
             .cloned()
             .collect();
         for offer in completions(
-            bp,
+            &mut precomputed,
+            fixed.is_some(),
+            &skip,
             a,
-            plan,
-            bx,
             pool,
             table,
             layout,
             options,
-            &available,
             occupancy,
             required,
             excluded,
             groups,
             fixed_trade,
+            &registry,
+            &mut completion_cache,
         )? {
             let ops: Vec<_> = offer
                 .assignment

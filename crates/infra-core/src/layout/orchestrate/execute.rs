@@ -12,12 +12,11 @@ use crate::skill_table::SkillTable;
 
 use super::plan::{AssignmentPlan, SystemAnchor};
 
-/// `execute_plan` 输出：编制结果 + 分层占岗状态 + 兼容旧接口的已占用干员集合。
+/// `execute_plan` 输出：编制结果 + 兼容旧接口的已占用干员集合。
 #[derive(Debug, Clone)]
 pub struct ExecuteResult {
     pub assignment: BaseAssignment,
     pub used: HashSet<String>,
-    pub(crate) occupancy: OccupancyState,
 }
 
 /// 将一组 `SystemAnchor` 写入编制，并按指定 `SeatOrigin` 登记到 `OccupancyState`
@@ -112,14 +111,15 @@ pub(crate) fn apply_system_anchors(
     result
 }
 
-/// 把计划中的规则锚点写入编制。
-pub fn execute_plan(
+/// 内部零投影执行入口：把计划中的规则锚点与排除/预留写入 `assignment` 和 `occupancy`，
+/// 跳过面向旧外部调用方的 `project_blocking_names(None)` 集合分配。
+pub(crate) fn execute_plan_with_occupancy(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     table: &SkillTable,
     plan: &AssignmentPlan,
     seed: &BaseAssignment,
-) -> Result<ExecuteResult> {
+) -> Result<(BaseAssignment, OccupancyState)> {
     let _ = table;
     let mut assignment = seed.clone();
     let mut occupancy = OccupancyState::from_seed(blueprint, &assignment);
@@ -146,10 +146,19 @@ pub fn execute_plan(
         occupancy.mark_rotation_reserve(name.clone());
     }
 
+    Ok((assignment, occupancy))
+}
+
+/// 把计划中的规则锚点写入编制。
+pub fn execute_plan(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    table: &SkillTable,
+    plan: &AssignmentPlan,
+    seed: &BaseAssignment,
+) -> Result<ExecuteResult> {
+    let (assignment, occupancy) =
+        execute_plan_with_occupancy(blueprint, operbox, table, plan, seed)?;
     let used = occupancy.project_blocking_names(None);
-    Ok(ExecuteResult {
-        assignment,
-        used,
-        occupancy,
-    })
+    Ok(ExecuteResult { assignment, used })
 }

@@ -1,7 +1,34 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+
+use smallvec::SmallVec;
 
 use crate::layout::assignment::BaseAssignment;
 use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId};
+
+/// 只读屏蔽名字查询抽象，允许 `OccupancyQuery` 与 `&HashSet<String>` 零拷贝共用搜索/填房路径。
+pub(crate) trait BlockedNameLookup {
+    fn is_blocked_name(&self, name: &str) -> bool;
+
+    fn as_hash_set(&self) -> Option<&HashSet<String>> {
+        None
+    }
+}
+
+impl BlockedNameLookup for OccupancyQuery<'_> {
+    fn is_blocked_name(&self, name: &str) -> bool {
+        self.is_blocked(name)
+    }
+}
+
+impl BlockedNameLookup for HashSet<String> {
+    fn is_blocked_name(&self, name: &str) -> bool {
+        self.contains(name)
+    }
+
+    fn as_hash_set(&self) -> Option<&HashSet<String>> {
+        Some(self)
+    }
+}
 
 /// 干员真实入驻席位的来源标记，用于在局部重填/清空时区分“不可清理的计划锚点”与“可重填席位”。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,6 +60,31 @@ pub(crate) enum BranchDisableScope {
     Facility(FacilityKind),
 }
 
+const BRANCH_ALL_DISABLE_BIT: u16 = 1 << 10;
+
+/// 穷尽映射全部 10 个 `FacilityKind` 到 `u16` 位掩码；新增设施变体时由编译器强制补齐。
+const fn facility_disable_bit(kind: FacilityKind) -> u16 {
+    match kind {
+        FacilityKind::ControlCenter => 1 << 0,
+        FacilityKind::TradePost => 1 << 1,
+        FacilityKind::Factory => 1 << 2,
+        FacilityKind::PowerPlant => 1 << 3,
+        FacilityKind::Dormitory => 1 << 4,
+        FacilityKind::Office => 1 << 5,
+        FacilityKind::MeetingRoom => 1 << 6,
+        FacilityKind::TrainingRoom => 1 << 7,
+        FacilityKind::Workshop => 1 << 8,
+        FacilityKind::Recycle => 1 << 9,
+    }
+}
+
+const fn branch_disable_bit(scope: BranchDisableScope) -> u16 {
+    match scope {
+        BranchDisableScope::BranchAll => BRANCH_ALL_DISABLE_BIT,
+        BranchDisableScope::Facility(kind) => facility_disable_bit(kind),
+    }
+}
+
 /// 单个干员的占用原因结构，允许真实席位、训练副手、计划排除、轮换预留与分支禁用正交叠加。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OperatorOccupancy {
@@ -44,8 +96,8 @@ pub(crate) struct OperatorOccupancy {
     pub plan_excluded: bool,
     /// (3) 轮换预留（`plan.rotation_reserves`）。
     pub rotation_reserve: bool,
-    /// (4) 分支禁用作用域集合（可同时叠加多个 `Facility` 或 `BranchAll`）。
-    pub branch_disabled: BTreeSet<BranchDisableScope>,
+    /// (4) 分支禁用作用域位掩码（可同时叠加多个 `Facility` 或 `BranchAll`）。
+    pub branch_disabled_mask: u16,
 }
 
 impl OperatorOccupancy {
@@ -54,7 +106,7 @@ impl OperatorOccupancy {
             && !self.training_assist
             && !self.plan_excluded
             && !self.rotation_reserve
-            && self.branch_disabled.is_empty()
+            && self.branch_disabled_mask == 0
     }
 }
 
@@ -152,21 +204,12 @@ impl OccupancyState {
         let Some(entry) = self.entries.get(name) else {
             return false;
         };
-        if entry.seat.is_some()
+        let facility_bit = facility.map_or(0, facility_disable_bit);
+        entry.seat.is_some()
             || entry.plan_excluded
             || entry.rotation_reserve
             || (include_training_assist && entry.training_assist)
-            || entry
-                .branch_disabled
-                .contains(&BranchDisableScope::BranchAll)
-        {
-            return true;
-        }
-        facility.is_some_and(|kind| {
-            entry
-                .branch_disabled
-                .contains(&BranchDisableScope::Facility(kind))
-        })
+            || (entry.branch_disabled_mask & (BRANCH_ALL_DISABLE_BIT | facility_bit)) != 0
     }
 
     /// 锚点落位前冲突判定：在 `execute_plan` 阶段此时仅含 (1) Seat，
@@ -213,8 +256,7 @@ impl OccupancyState {
         self.entries
             .entry(name.into())
             .or_default()
-            .branch_disabled
-            .insert(scope);
+            .branch_disabled_mask |= branch_disable_bit(scope);
     }
 
     /// 定点撤销某干员当前的真实席位（若存在），完整保留 `plan_excluded`、`rotation_reserve`、
@@ -267,8 +309,9 @@ impl OccupancyState {
         names: impl IntoIterator<Item = String>,
     ) {
         let scope = BranchDisableScope::Facility(facility);
+        let bit = facility_disable_bit(facility);
         self.entries.retain(|_, entry| {
-            entry.branch_disabled.remove(&scope);
+            entry.branch_disabled_mask &= !bit;
             !entry.is_empty()
         });
         for name in names {
@@ -285,8 +328,8 @@ impl OccupancyState {
             base: self,
             facility,
             include_training_assist: false,
-            allow_names: HashSet::new(),
-            forbid_names: HashSet::new(),
+            allow_names: SmallVec::new(),
+            forbid_names: SmallVec::new(),
         }
     }
 
@@ -333,9 +376,9 @@ pub(crate) struct OccupancyQuery<'a> {
     facility: Option<FacilityKind>,
     include_training_assist: bool,
     /// 仅在本次单房查询中放开的成员（如本房已有 anchors、team_fill required、control pinned）。
-    allow_names: HashSet<String>,
+    allow_names: SmallVec<[String; 4]>,
     /// 仅在本次单房查询中临时禁用的成员（如 forbid_same_room、Originium 禁金单核心、trade_joint 禁黑键）。
-    forbid_names: HashSet<String>,
+    forbid_names: SmallVec<[String; 4]>,
 }
 
 #[allow(dead_code)]
@@ -346,7 +389,10 @@ impl<'a> OccupancyQuery<'a> {
     }
 
     pub(crate) fn allow_name(&mut self, name: impl Into<String>) -> &mut Self {
-        self.allow_names.insert(name.into());
+        let name = name.into();
+        if !self.allow_names.iter().any(|existing| existing == &name) {
+            self.allow_names.push(name);
+        }
         self
     }
 
@@ -354,7 +400,9 @@ impl<'a> OccupancyQuery<'a> {
         &mut self,
         names: impl IntoIterator<Item = S>,
     ) -> &mut Self {
-        self.allow_names.extend(names.into_iter().map(Into::into));
+        for name in names {
+            self.allow_name(name);
+        }
         self
     }
 
@@ -365,13 +413,16 @@ impl<'a> OccupancyQuery<'a> {
         room_id: &RoomId,
     ) -> &mut Self {
         for op in assignment.operators_in(room_id) {
-            self.allow_names.insert(op.name.clone());
+            self.allow_name(op.name.as_str());
         }
         self
     }
 
     pub(crate) fn forbid_name(&mut self, name: impl Into<String>) -> &mut Self {
-        self.forbid_names.insert(name.into());
+        let name = name.into();
+        if !self.forbid_names.iter().any(|existing| existing == &name) {
+            self.forbid_names.push(name);
+        }
         self
     }
 
@@ -379,15 +430,17 @@ impl<'a> OccupancyQuery<'a> {
         &mut self,
         names: impl IntoIterator<Item = S>,
     ) -> &mut Self {
-        self.forbid_names.extend(names.into_iter().map(Into::into));
+        for name in names {
+            self.forbid_name(name);
+        }
         self
     }
 
     pub(crate) fn is_blocked(&self, name: &str) -> bool {
-        if self.allow_names.contains(name) {
+        if self.allow_names.iter().any(|allowed| allowed == name) {
             return false;
         }
-        self.forbid_names.contains(name)
+        self.forbid_names.iter().any(|forbidden| forbidden == name)
             || self
                 .base
                 .is_blocked(name, self.facility, self.include_training_assist)
@@ -401,7 +454,7 @@ impl<'a> OccupancyQuery<'a> {
             }
         }
         for name in &self.forbid_names {
-            if !self.allow_names.contains(name) {
+            if !self.allow_names.iter().any(|allowed| allowed == name) {
                 excluded.insert(name.clone());
             }
         }

@@ -8,7 +8,7 @@ use crate::instances::OperatorInstances;
 use crate::roster::{OperatorProgress, Roster};
 use crate::skill_table::SkillTable;
 use crate::tier::PromotionTier;
-use crate::trade::input::TradeOperatorRef;
+use crate::trade::input::{compute_trade_static_predicate_mask, TradeOperatorRef};
 use crate::trade::TradeOperator;
 use crate::types::{Action, CompiledAtom, Condition, EffectAtom, Phase, Selector, SkillDef};
 
@@ -157,13 +157,17 @@ impl TierTagged for TradePoolEntry {
 }
 
 impl TradePoolEntry {
-    pub(crate) fn as_trade_operator_ref(&self) -> TradeOperatorRef<'_> {
+    pub(crate) fn as_trade_operator_ref_with_mask(
+        &self,
+        static_predicate_mask: Option<u16>,
+    ) -> TradeOperatorRef<'_> {
         TradeOperatorRef {
             name: &self.name,
             elite: self.elite,
             buff_ids: &self.buff_ids,
             tags: &self.tags,
             compiled_atoms: &self.compiled_atoms,
+            static_predicate_mask,
         }
     }
 
@@ -237,9 +241,22 @@ pub fn build_trade_combo_operators_vec(
     operators
 }
 
+pub(crate) fn compute_trade_pool_static_predicates(
+    pool: &TradePool,
+    table: &SkillTable,
+) -> Vec<u16> {
+    pool.entries
+        .iter()
+        .map(|entry| {
+            compute_trade_static_predicate_mask(&entry.name, entry.elite, &entry.buff_ids, table)
+        })
+        .collect()
+}
+
 /// 借用版组合构造；override 选择与赤金链稳定排序同 owned 入口。
-pub(crate) fn build_trade_combo_operator_refs<'a>(
+pub(crate) fn build_trade_combo_operator_refs_with_masks<'a>(
     pool: &'a TradePool,
+    static_predicate_masks: Option<&[u16]>,
     combo: &[usize],
     must_name: Option<&str>,
     override_op: Option<&'a TradeOperator>,
@@ -249,11 +266,15 @@ pub(crate) fn build_trade_combo_operator_refs<'a>(
         .map(|idx| {
             let entry = &pool.entries[*idx];
             if must_name.is_some_and(|n| entry.name == n) {
-                override_op
-                    .map(TradeOperator::as_ref)
-                    .unwrap_or_else(|| entry.as_trade_operator_ref())
+                override_op.map(TradeOperator::as_ref).unwrap_or_else(|| {
+                    entry.as_trade_operator_ref_with_mask(
+                        static_predicate_masks.map(|masks| masks[*idx]),
+                    )
+                })
             } else {
-                entry.as_trade_operator_ref()
+                entry.as_trade_operator_ref_with_mask(
+                    static_predicate_masks.map(|masks| masks[*idx]),
+                )
             }
         })
         .collect();

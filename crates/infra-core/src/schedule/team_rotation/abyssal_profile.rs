@@ -16,7 +16,6 @@ use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
 use super::super::base_rotation::evaluate_base_assignment_efficiencies;
-use super::super::rotation_scoring::clear_production_efficiencies;
 use super::super::rotation_types::{DormRestPlan, TimedRotationProfile};
 use super::*;
 
@@ -264,11 +263,9 @@ pub(super) fn solve_abyssal_profile_main(
             ) {
                 continue;
             }
-            let mut scored = result.assignment.clone();
-            clear_production_efficiencies(blueprint, &mut scored);
             let scores = evaluate_base_assignment_efficiencies(
                 blueprint,
-                &scored,
+                &result.assignment,
                 instances,
                 table,
                 7.0,

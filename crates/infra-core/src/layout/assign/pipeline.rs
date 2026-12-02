@@ -19,7 +19,9 @@ use crate::error::Result;
 use crate::instances::OperatorInstances;
 use crate::layout::assignment::BaseAssignment;
 use crate::layout::blueprint::{BaseBlueprint, FacilityKind};
-use crate::layout::orchestrate::{execute_plan, AssignmentPlan, DeferredControlClaim};
+use crate::layout::orchestrate::{
+    execute_plan_with_occupancy, AssignmentPlan, DeferredControlClaim,
+};
 use crate::layout::shift::AssignShiftMode;
 use crate::operbox::OperBox;
 use crate::pool::{add_owned_jie_market_to_trade_pool, karlan_precision_active};
@@ -99,16 +101,11 @@ fn run_shift_pipeline_with_producer_pruning(
         producer_pruning_enabled(enable_producer_pruning, options.dynamic_producer_policy);
     let mut timer = StageTimer::new("单班");
 
-    // 编排落位（execute_plan：fixed/anchor core → assignment + occupancy）。
-    let executed = execute_plan(blueprint, operbox, table, plan, seed)?;
+    // 编排落位（execute_plan_with_occupancy：fixed/anchor core → assignment + occupancy，跳过无用投影）。
+    let (assignment, occupancy) =
+        execute_plan_with_occupancy(blueprint, operbox, table, plan, seed)?;
     let mut run = AssignmentRun::new(
-        blueprint,
-        operbox,
-        instances,
-        table,
-        options,
-        executed.assignment,
-        executed.occupancy,
+        blueprint, operbox, instances, table, options, assignment, occupancy,
     );
     activate_deferred_monster_provider(&mut run, plan)?;
     timer.mark("plan_execute");

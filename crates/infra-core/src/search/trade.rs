@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,10 +5,12 @@ use serde::Serialize;
 
 use crate::efficiency::Efficiency;
 use crate::error::Result;
+use crate::global_resource::GlobalResourceKey;
 use crate::layout::{LayoutContext, SharedLayout};
 use crate::pool::{
-    build_trade_combo_operator_refs, filter_standalone_exact_with,
-    trade_operator_refs_require_candidate_projection, StandaloneFilter, TradePool,
+    build_trade_combo_operator_refs_with_masks, compute_trade_pool_static_predicates,
+    filter_standalone_exact_with, trade_operator_refs_require_candidate_projection,
+    StandaloneFilter, TradePool,
 };
 use crate::skill_table::SkillTable;
 use crate::trade::input::{
@@ -22,7 +23,7 @@ use crate::trade::solver::{
     solve_trade_with_shift_prevalidated_view, solve_trade_with_shift_prevalidated_view_efficiency,
     TradeResult,
 };
-use crate::types::{Action, AtomScope};
+use crate::types::{Action, AtomScope, EffectAtom, Selector};
 
 use super::enumerate::{evaluate_flat_combinations, flat_combinations};
 
@@ -378,14 +379,16 @@ fn search_trade_single_order(
     );
     let evaluate_started = Instant::now();
     perf.mark_live_started();
+    let entry_masks = compute_trade_pool_static_predicates(&sub, table);
     let batch_counters = perf.hot_path_batch_counters();
     let mut hits: Vec<TradeSearchHit> = evaluate_flat_combinations(
         &flat,
         operator_capacity,
         &batch_counters,
         |_, combo| {
-            eval_combo_hit(
+            eval_combo_hit_with_masks(
                 &sub,
+                Some(&entry_masks),
                 table,
                 options,
                 order_kind,
@@ -523,8 +526,31 @@ impl TradeSearchOptions {
         must_name: Option<&str>,
         override_op: Option<&TradeOperator>,
     ) -> Option<(TradeSearchHit, TradeResult)> {
-        self.finish_trade_combo(
+        self.solve_trade_combo_with_masks(
             pool,
+            None,
+            table,
+            order_kind,
+            combo,
+            must_name,
+            override_op,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_trade_combo_with_masks(
+        &self,
+        pool: &TradePool,
+        static_predicate_masks: Option<&[u16]>,
+        table: &SkillTable,
+        order_kind: TradeOrderKind,
+        combo: &[usize],
+        must_name: Option<&str>,
+        override_op: Option<&TradeOperator>,
+    ) -> Option<(TradeSearchHit, TradeResult)> {
+        self.finish_trade_combo_with_masks(
+            pool,
+            static_predicate_masks,
             table,
             order_kind,
             combo,
@@ -541,15 +567,17 @@ impl TradeSearchOptions {
         )
     }
 
-    pub(super) fn solve_trade_combo_efficiency(
+    pub(super) fn solve_trade_combo_efficiency_with_masks(
         &self,
         pool: &TradePool,
+        static_predicate_masks: Option<&[u16]>,
         table: &SkillTable,
         order_kind: TradeOrderKind,
         combo: &[usize],
     ) -> Option<Efficiency> {
-        self.finish_trade_combo(
+        self.finish_trade_combo_with_masks(
             pool,
+            static_predicate_masks,
             table,
             order_kind,
             combo,
@@ -585,9 +613,11 @@ impl TradeSearchOptions {
         }
     }
 
-    fn finish_trade_combo<T>(
+    #[allow(clippy::too_many_arguments)]
+    fn finish_trade_combo_with_masks<T>(
         &self,
         pool: &TradePool,
+        static_predicate_masks: Option<&[u16]>,
         table: &SkillTable,
         order_kind: TradeOrderKind,
         combo: &[usize],
@@ -595,7 +625,13 @@ impl TradeSearchOptions {
         override_op: Option<&TradeOperator>,
         finish: impl FnOnce(&TradeRoomView<'_, '_>, &SkillTable, f64) -> Result<T>,
     ) -> Option<T> {
-        let ops = build_trade_combo_operator_refs(pool, combo, must_name, override_op);
+        let ops = build_trade_combo_operator_refs_with_masks(
+            pool,
+            static_predicate_masks,
+            combo,
+            must_name,
+            override_op,
+        );
         if trade_station_exclusive_violation_refs(&ops, table) {
             return None;
         }
@@ -677,8 +713,10 @@ fn trade_search_hit_from_result(
     }
 }
 
-fn eval_combo_hit(
+#[allow(clippy::too_many_arguments)]
+fn eval_combo_hit_with_masks(
     pool: &TradePool,
+    static_predicate_masks: Option<&[u16]>,
     table: &SkillTable,
     options: &TradeSearchOptions,
     order_kind: TradeOrderKind,
@@ -687,7 +725,15 @@ fn eval_combo_hit(
     override_op: Option<&TradeOperator>,
 ) -> Option<TradeSearchHit> {
     options
-        .solve_trade_combo(pool, table, order_kind, combo, must_name, override_op)
+        .solve_trade_combo_with_masks(
+            pool,
+            static_predicate_masks,
+            table,
+            order_kind,
+            combo,
+            must_name,
+            override_op,
+        )
         .map(|(hit, _result)| hit)
 }
 
@@ -726,8 +772,39 @@ fn trade_combo_layout<'a>(
     if accounted_atoms.peek().is_none() {
         return projected;
     }
-    crate::layout::deduct_room_global_atoms(projected.global.to_mut(), accounted_atoms, base);
+    for atoms in accounted_atoms {
+        for ca in atoms {
+            if ca.atom.scope != AtomScope::Global {
+                continue;
+            }
+            if let Action::StateProduce { key, .. } = &ca.atom.action {
+                let contribution = trade_scope_global_contribution(&ca.atom, base);
+                if let Some(gk) = GlobalResourceKey::parse(key.as_str()) {
+                    projected.add_global(gk, -contribution);
+                }
+            }
+        }
+    }
     projected
+}
+
+fn trade_scope_global_contribution(atom: &EffectAtom, layout: &LayoutContext) -> f64 {
+    let Some(sel) = &atom.selector else {
+        return 1.0
+            * match &atom.action {
+                Action::StateProduce { amount, .. } => *amount,
+                _ => 0.0,
+            };
+    };
+    let scale = match sel {
+        Selector::DormOccupantCount => f64::from(layout.dorm_occupant_count),
+        Selector::FacilityLevel | Selector::FacilityLevelMinusOne => 0.0,
+        _ => 0.0,
+    };
+    match &atom.action {
+        Action::StateProduce { amount, .. } => scale * amount,
+        _ => 0.0,
+    }
 }
 
 /// 把尚未提交的当前贸易房候选投影进跨设施上下文。
@@ -758,15 +835,16 @@ fn project_trade_combo_layout<'a>(
     let durin_delta = layout
         .durin_lines
         .saturating_sub(base.durin_virtual_lines());
-    if durin_delta > 0 && layout.gold_sources.iter().any(|(_, _, scaled)| *scaled) {
-        for (_, amount, durin_scaled) in layout.gold_sources.to_mut() {
-            if *durin_scaled {
-                *amount += durin_delta;
-                layout.global.to_mut().add(
-                    crate::global_resource::GlobalResourceKey::VirtualGoldLines,
-                    durin_delta as f64,
-                );
+    if durin_delta > 0 {
+        let mut has_scaled = false;
+        for &(_, _, durin_scaled) in &base.trade_gold_line_sources {
+            if durin_scaled {
+                has_scaled = true;
+                layout.add_global(GlobalResourceKey::VirtualGoldLines, f64::from(durin_delta));
             }
+        }
+        if has_scaled {
+            layout.set_durin_delta(durin_delta);
         }
     }
     for operator in operators {
@@ -779,36 +857,25 @@ fn project_trade_combo_layout<'a>(
             layout.durin_lines,
         );
         if amount > 0 {
-            layout.gold_sources.to_mut().push((
-                operator.name.to_owned(),
-                amount,
-                operator
-                    .buff_ids
-                    .iter()
-                    .any(|id| id == "trade_ord_line_durin[010]"),
-            ));
-            layout.global.to_mut().add(
-                crate::global_resource::GlobalResourceKey::VirtualGoldLines,
-                amount as f64,
-            );
+            layout.push_gold_source(operator.name, amount);
+            layout.add_global(GlobalResourceKey::VirtualGoldLines, f64::from(amount));
         }
         layout.trade_names.push(operator.name);
-        let mut seen_tags = HashSet::new();
-        for tag in operator.tags {
-            if seen_tags.insert(tag.as_str()) {
-                *layout.tag_counts.to_mut().entry(tag.clone()).or_insert(0) += 1;
+        for (tag_idx, tag) in operator.tags.iter().enumerate() {
+            if operator.tags[..tag_idx].iter().any(|prev| prev == tag) {
+                continue;
             }
+            layout.increment_tag_count(tag.as_str());
         }
     }
 
-    let mut refresh_qualified = false;
     for rule in base.global_inject.trade_tagged() {
         let crate::global_resource::TradeTaggedCountScope::QualifiedTradeRooms { min } =
             rule.count_scope
         else {
             continue;
         };
-        refresh_qualified = true;
+        layout.mark_refresh_qualified();
         let count = operators
             .iter()
             .filter(|operator| {
@@ -819,15 +886,8 @@ fn project_trade_combo_layout<'a>(
             })
             .count();
         if count >= usize::from(min) {
-            let key = crate::layout::trade_station_tagged_gte_key(&rule.target_tag, min);
-            *layout.qualified_counts.to_mut().entry(key).or_insert(0) += 1;
+            layout.increment_qualified_count(&rule.target_tag, min);
         }
-    }
-    if refresh_qualified {
-        layout
-            .inject
-            .to_mut()
-            .refresh_qualified_trade_counts(&layout.qualified_counts);
     }
 
     layout

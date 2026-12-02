@@ -312,6 +312,7 @@ pub(crate) fn search_trade_allocation(
         .map(|group| vec![None; group.combinations.len()])
         .collect();
     let prepare = prepare_started.elapsed();
+    let entry_masks = crate::pool::compute_trade_pool_static_predicates(pool, table);
     perf.mark_live_started();
     let counters = perf.hot_path_batch_counters();
     let mut best = None;
@@ -367,7 +368,13 @@ pub(crate) fn search_trade_allocation(
                             let score = if combo.is_empty() {
                                 Some(Efficiency::ZERO)
                             } else {
-                                options.solve_trade_combo_efficiency(pool, table, order, combo)
+                                options.solve_trade_combo_efficiency_with_masks(
+                                    pool,
+                                    Some(&entry_masks),
+                                    table,
+                                    order,
+                                    combo,
+                                )
                             };
                             (score, !combo.is_empty())
                         },
