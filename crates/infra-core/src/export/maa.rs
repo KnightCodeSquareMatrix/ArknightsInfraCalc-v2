@@ -1,7 +1,13 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::contracts::{
+    ContractMaaDrones, ContractMaaFiammetta, ContractMaaOperatorEntry, ContractMaaPlan,
+    ContractMaaRecycleSlot, ContractMaaRoomSlot, ContractMaaRooms, ContractMaaSchedule,
+    ContractMaaTrainingSlot, ManualEvaluateRequest, ManualRoomAssignmentInput, ManualScheduleMode,
+};
 use crate::error::{Error, Result};
 use crate::layout::{AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomProduct};
 use crate::operbox::OperBox;
@@ -576,4 +582,644 @@ fn push_room_ops(
     if !ops.is_empty() {
         assignment.set_room(room_id, ops);
     }
+}
+
+// ── 手动排班 MAA 导出适配器 ──────────────────────────────────────────────────
+
+const MINUTES_PER_DAY: u32 = 24 * 60;
+const DEFAULT_START_MINUTES: u32 = 8 * 60;
+
+/// Build a cycle-specific `ContractMaaSchedule` from a manual evaluation request.
+///
+/// - `duration` is emitted in integer **minutes** (`(duration_hours * 60.0).round()`).
+/// - `drones` for shift `k` is written onto MAA plan `(k + 1) % N`, supporting both
+///   `trading` (`trade_post`) and `manufacture` (`factory`), and omitted (`None`) when unset.
+/// - `dorm_locks` protects locked dormitory operators from being overwritten by `autofill`.
+pub fn build_manual_maa_schedule(
+    request: &ManualEvaluateRequest,
+    blueprint: &BaseBlueprint,
+    effective_locks: &BTreeSet<(u8, usize, String)>,
+    cycle: u8,
+) -> Result<(ContractMaaSchedule, Vec<String>)> {
+    let shift_count = request.shifts.len();
+    if shift_count == 0 {
+        return Err(Error::msg("manual schedule requires at least one shift"));
+    }
+
+    let imported_schedule = request
+        .maa_import
+        .as_ref()
+        .and_then(|meta| meta.raw_json.as_deref())
+        .and_then(parse_imported_maa_schedule);
+
+    let shift_minutes: Vec<u32> = request
+        .shifts
+        .iter()
+        .map(|shift| ((shift.duration_hours * 60.0).round().max(1.0)) as u32)
+        .collect();
+    let cycle_minutes: u32 = shift_minutes.iter().sum();
+    let use_daily_periods = request.schedule_mode == Some(ManualScheduleMode::Period)
+        && cycle_minutes == MINUTES_PER_DAY;
+    let first_start = request
+        .start_time
+        .as_deref()
+        .and_then(parse_hhmm)
+        .unwrap_or(DEFAULT_START_MINUTES);
+
+    let mut elapsed_minutes: u32 = 0;
+    let mut plans = Vec::with_capacity(shift_count);
+    let mut lossy_notes = Vec::new();
+    let mut any_locked_in_cycle = false;
+
+    let imported_matching_plans = imported_schedule
+        .as_ref()
+        .filter(|sched| sched.plans.len() == shift_count)
+        .map(|sched| sched.plans.as_slice());
+
+    for (shift_index, shift) in request.shifts.iter().enumerate() {
+        let duration_min = shift_minutes[shift_index];
+        let period = if use_daily_periods {
+            Some(period_for_segment(
+                (first_start + elapsed_minutes) % MINUTES_PER_DAY,
+                duration_min,
+            ))
+        } else {
+            None
+        };
+        elapsed_minutes += duration_min;
+
+        let imported_plan = imported_matching_plans.and_then(|p| p.get(shift_index));
+
+        // Shift `k`'s drone target is stored as pre-action on plan `(k + 1) % N`.
+        let drone_target_shift_index = (shift_index + shift_count - 1) % shift_count;
+        let drones = resolve_manual_drones(
+            blueprint,
+            request.shifts[drone_target_shift_index]
+                .drone_target_room_id
+                .as_deref(),
+        );
+
+        let fiammetta = match shift
+            .fiammetta_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(target) if request.fiammetta_enabled => ContractMaaFiammetta {
+                enable: true,
+                target: target.to_string(),
+                order: "pre".to_string(),
+            },
+            _ => ContractMaaFiammetta {
+                enable: false,
+                target: String::new(),
+                order: "pre".to_string(),
+            },
+        };
+
+        let (rooms, shift_had_lock) = build_manual_maa_rooms(
+            blueprint,
+            shift,
+            shift_index,
+            cycle,
+            effective_locks,
+            imported_plan,
+        );
+        if shift_had_lock {
+            any_locked_in_cycle = true;
+        }
+
+        plans.push(ContractMaaPlan {
+            name: format!("班次 {}", shift_index + 1),
+            description: None,
+            duration: Some(f64::from(duration_min)),
+            period,
+            groups: imported_plan.and_then(|p| p.groups.clone()),
+            fiammetta,
+            drones,
+            rooms,
+        });
+    }
+
+    if any_locked_in_cycle {
+        lossy_notes.push(
+            "标准 MAA 排班 JSON 不原生承载单干员宿舍锁元数据；已保留锁定干员并保护其不被 autofill 覆写。"
+                .to_string(),
+        );
+    }
+
+    let template = blueprint
+        .template
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("custom");
+    let title = request
+        .maa_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            request
+                .maa_import
+                .as_ref()
+                .and_then(|m| m.title.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| format!("手动排班 · {template}"));
+    let author = request
+        .maa_import
+        .as_ref()
+        .and_then(|m| m.author.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let description = request
+        .maa_import
+        .as_ref()
+        .and_then(|m| m.description.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| Some("由可露希尔基建终端手动排班生成".to_string()));
+
+    Ok((
+        ContractMaaSchedule {
+            author,
+            title: Some(title),
+            description,
+            id: None,
+            building_type: None,
+            plan_times: Some(format!("{shift_count}班")),
+            plans,
+        },
+        lossy_notes,
+    ))
+}
+
+fn parse_hhmm(value: &str) -> Option<u32> {
+    let trimmed = value.trim();
+    let (h, m) = trimmed.split_once(':')?;
+    if h.len() != 2 || m.len() != 2 {
+        return None;
+    }
+    let hours: u32 = h.parse().ok()?;
+    let minutes: u32 = m.parse().ok()?;
+    if hours >= 24 || minutes >= 60 {
+        return None;
+    }
+    Some(hours * 60 + minutes)
+}
+
+fn format_hhmm(total_minutes: u32) -> String {
+    let norm = total_minutes % MINUTES_PER_DAY;
+    format!("{:02}:{:02}", norm / 60, norm % 60)
+}
+
+fn period_for_segment(start: u32, duration: u32) -> Vec<[String; 2]> {
+    if duration >= MINUTES_PER_DAY {
+        return vec![["00:00".to_string(), "23:59".to_string()]];
+    }
+    let end = (start + duration - 1) % MINUTES_PER_DAY;
+    if start + duration <= MINUTES_PER_DAY {
+        vec![[format_hhmm(start), format_hhmm(end)]]
+    } else {
+        vec![
+            [format_hhmm(start), "23:59".to_string()],
+            ["00:00".to_string(), format_hhmm(end)],
+        ]
+    }
+}
+
+fn resolve_manual_drones(
+    blueprint: &BaseBlueprint,
+    target_room_id: Option<&str>,
+) -> Option<ContractMaaDrones> {
+    let target_id = target_room_id?.trim();
+    if target_id.is_empty() {
+        return None;
+    }
+    let room = blueprint.rooms.iter().find(|r| r.id.0 == target_id)?;
+    let (maa_room_kind, target_kind) = match room.kind {
+        FacilityKind::TradePost => ("trading", FacilityKind::TradePost),
+        FacilityKind::Factory => ("manufacture", FacilityKind::Factory),
+        _ => return None,
+    };
+    let index = blueprint
+        .rooms
+        .iter()
+        .filter(|r| r.kind == target_kind)
+        .position(|r| r.id.0 == target_id)
+        .map(|i| (i + 1) as u8)?;
+    Some(ContractMaaDrones {
+        enable: true,
+        room: maa_room_kind.to_string(),
+        index,
+        rule: Some("all".to_string()),
+        order: "pre".to_string(),
+    })
+}
+
+fn build_manual_maa_rooms(
+    blueprint: &BaseBlueprint,
+    shift: &crate::contracts::ManualShiftInput,
+    shift_index: usize,
+    cycle: u8,
+    effective_locks: &BTreeSet<(u8, usize, String)>,
+    imported_plan: Option<&ContractMaaPlan>,
+) -> (ContractMaaRooms, bool) {
+    let mut rooms = ContractMaaRooms::default();
+    let mut had_lock = false;
+
+    let mut group_indices: BTreeMap<&'static str, usize> = BTreeMap::new();
+
+    for room in &blueprint.rooms {
+        let assignment = shift.rooms.get(&room.id.0);
+        if room.kind == FacilityKind::Recycle {
+            let has_ops = assignment.is_some_and(|a| {
+                a.operators
+                    .iter()
+                    .flatten()
+                    .any(|name| !name.trim().is_empty())
+            });
+            let has_meta = assignment.is_some_and(|a| {
+                a.autofill == Some(true)
+                    || a.autofill_slots.as_ref().is_some_and(|s| !s.is_empty())
+                    || a.candidates.is_some()
+                    || a.skip.is_some()
+                    || a.use_groups == Some(true)
+            });
+            if has_ops || has_meta {
+                let imported_slot = imported_plan
+                    .and_then(|p| p.rooms.recycle.as_ref())
+                    .and_then(|v| v.first());
+                let slot = build_recycle_slot(room.operator_capacity(), assignment, imported_slot);
+                rooms.recycle = Some(vec![slot]);
+            } else if shift.empty_recycle == Some(true) {
+                rooms.recycle = Some(Vec::new());
+            }
+            continue;
+        }
+
+        if room.kind == FacilityKind::TrainingRoom {
+            let trainee = assignment.and_then(|a| {
+                a.operators
+                    .first()
+                    .and_then(|o| o.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+            let trainer = shift
+                .training_assist
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    assignment.and_then(|a| {
+                        a.operators
+                            .get(1)
+                            .and_then(|o| o.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                });
+            let imported_training = imported_plan
+                .and_then(|p| p.rooms.training.as_ref())
+                .and_then(|v| v.first());
+            if trainee.is_some() || trainer.is_some() {
+                let merge_candidates =
+                    |primary: Option<String>, orig: Option<&Vec<String>>| match primary {
+                        Some(p) => {
+                            let mut list = vec![p.clone()];
+                            if let Some(orig_list) = orig {
+                                for name in orig_list.iter().skip(1) {
+                                    if name != &p {
+                                        list.push(name.clone());
+                                    }
+                                }
+                            }
+                            Some(list)
+                        }
+                        None => Some(Vec::new()),
+                    };
+                rooms.training = Some(vec![ContractMaaTrainingSlot {
+                    operators_a: merge_candidates(
+                        trainer,
+                        imported_training.and_then(|t| t.operators_a.as_ref()),
+                    ),
+                    operators_b: merge_candidates(
+                        trainee,
+                        imported_training.and_then(|t| t.operators_b.as_ref()),
+                    ),
+                    skip: imported_training.and_then(|t| t.skip),
+                }]);
+            } else if imported_plan.is_some_and(|p| p.rooms.training.is_some()) {
+                rooms.training = Some(Vec::new());
+            }
+            continue;
+        }
+
+        let Some(group_key) = maa_group_key(room.kind) else {
+            continue;
+        };
+        let group_idx = *group_indices.get(group_key).unwrap_or(&0);
+        group_indices.insert(group_key, group_idx + 1);
+
+        let imported_slot = imported_plan.and_then(|p| {
+            let vec_ref = match group_key {
+                "trading" => p.rooms.trading.as_ref(),
+                "manufacture" => p.rooms.manufacture.as_ref(),
+                "power" => p.rooms.power.as_ref(),
+                "dormitory" => p.rooms.dormitory.as_ref(),
+                "control" => p.rooms.control.as_ref(),
+                "meeting" => p.rooms.meeting.as_ref(),
+                "hire" => p.rooms.hire.as_ref(),
+                "processing" => p.rooms.processing.as_ref(),
+                _ => None,
+            };
+            vec_ref.and_then(|v| v.get(group_idx))
+        });
+
+        let (slot, room_locked) = build_standard_room_slot(
+            room,
+            assignment,
+            shift_index,
+            cycle,
+            effective_locks,
+            imported_slot,
+        );
+        if room_locked {
+            had_lock = true;
+        }
+
+        let target_vec = match group_key {
+            "trading" => rooms.trading.get_or_insert_with(Vec::new),
+            "manufacture" => rooms.manufacture.get_or_insert_with(Vec::new),
+            "power" => rooms.power.get_or_insert_with(Vec::new),
+            "dormitory" => rooms.dormitory.get_or_insert_with(Vec::new),
+            "control" => rooms.control.get_or_insert_with(Vec::new),
+            "meeting" => rooms.meeting.get_or_insert_with(Vec::new),
+            "hire" => rooms.hire.get_or_insert_with(Vec::new),
+            "processing" => rooms.processing.get_or_insert_with(Vec::new),
+            _ => continue,
+        };
+        target_vec.push(slot);
+    }
+
+    if rooms.recycle.is_none() && shift.empty_recycle == Some(true) {
+        rooms.recycle = Some(Vec::new());
+    }
+
+    (rooms, had_lock)
+}
+
+fn maa_group_key(kind: FacilityKind) -> Option<&'static str> {
+    match kind {
+        FacilityKind::ControlCenter => Some("control"),
+        FacilityKind::TradePost => Some("trading"),
+        FacilityKind::Factory => Some("manufacture"),
+        FacilityKind::PowerPlant => Some("power"),
+        FacilityKind::Dormitory => Some("dormitory"),
+        FacilityKind::Office => Some("hire"),
+        FacilityKind::MeetingRoom => Some("meeting"),
+        FacilityKind::Workshop => Some("processing"),
+        FacilityKind::Recycle => Some("recycle"),
+        FacilityKind::TrainingRoom => None,
+    }
+}
+
+fn manual_room_capacity(room: &crate::layout::RoomBlueprint) -> usize {
+    match room.kind {
+        FacilityKind::Dormitory => room.dorm_bed_count().clamp(1, 5) as usize,
+        FacilityKind::ControlCenter => room.level.clamp(1, 5) as usize,
+        FacilityKind::TradePost | FacilityKind::Factory => room.level.clamp(1, 3) as usize,
+        FacilityKind::MeetingRoom | FacilityKind::TrainingRoom => 2,
+        FacilityKind::Recycle => crate::layout::recycle_operator_capacity(room.level),
+        _ => 1,
+    }
+}
+
+fn build_standard_room_slot(
+    room: &crate::layout::RoomBlueprint,
+    assignment: Option<&ManualRoomAssignmentInput>,
+    shift_index: usize,
+    cycle: u8,
+    effective_locks: &BTreeSet<(u8, usize, String)>,
+    imported_slot: Option<&ContractMaaRoomSlot>,
+) -> (ContractMaaRoomSlot, bool) {
+    let capacity = manual_room_capacity(room);
+    let raw_slots = assignment.map(|a| a.operators.as_slice()).unwrap_or(&[]);
+    let primary_names: Vec<String> = raw_slots
+        .iter()
+        .take(capacity)
+        .filter_map(|opt| opt.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .collect();
+
+    let is_dorm = room.kind == FacilityKind::Dormitory;
+    let has_locked = is_dorm
+        && primary_names
+            .iter()
+            .any(|name| effective_locks.contains(&(cycle, shift_index, name.clone())));
+
+    let imported_matches = imported_slot.is_some_and(|imp| {
+        let imp_names: Vec<&str> = imp
+            .operators
+            .iter()
+            .filter_map(|opt| opt.as_ref().map(entry_name))
+            .collect();
+        imp_names.len() == primary_names.len()
+            && imp_names
+                .iter()
+                .zip(primary_names.iter())
+                .all(|(l, r)| *l == r.as_str())
+    });
+
+    let operators: Vec<Option<ContractMaaOperatorEntry>> = if imported_matches {
+        imported_slot
+            .expect("checked imported_matches")
+            .operators
+            .clone()
+    } else {
+        primary_names
+            .iter()
+            .map(|name| Some(ContractMaaOperatorEntry::Name(name.clone())))
+            .collect()
+    };
+
+    let filtered_autofill_slots: Vec<usize> = assignment
+        .and_then(|a| a.autofill_slots.as_ref())
+        .map(|slots| {
+            let mut valid: Vec<usize> = slots
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    idx < capacity
+                        && raw_slots
+                            .get(idx)
+                            .and_then(|o| o.as_deref())
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                })
+                .collect();
+            valid.sort_unstable();
+            valid.dedup();
+            valid
+        })
+        .unwrap_or_default();
+
+    let free_beds = capacity.saturating_sub(primary_names.len());
+    let base_autofill = assignment.is_some_and(|a| a.autofill == Some(true))
+        || !filtered_autofill_slots.is_empty()
+        || (is_dorm && assignment.is_none_or(|a| a.autofill != Some(false)));
+
+    let (autofill, autofill_slots) = if has_locked && free_beds == 0 {
+        (false, None)
+    } else {
+        (
+            base_autofill,
+            (!filtered_autofill_slots.is_empty()).then_some(filtered_autofill_slots),
+        )
+    };
+
+    let product = effective_maa_product(room, assignment.and_then(|a| a.product.as_ref()));
+    let use_operator_groups = assignment
+        .and_then(|a| a.use_groups)
+        .or_else(|| {
+            imported_matches
+                .then(|| imported_slot.and_then(|s| s.use_operator_groups))
+                .flatten()
+        })
+        .filter(|&v| v);
+    let candidates = assignment
+        .and_then(|a| a.candidates.clone())
+        .or_else(|| imported_slot.and_then(|s| s.candidates.clone()));
+    let skip = assignment
+        .and_then(|a| a.skip)
+        .or_else(|| imported_slot.map(|s| s.skip))
+        .unwrap_or(false);
+
+    (
+        ContractMaaRoomSlot {
+            skip,
+            product,
+            operators,
+            sort: true,
+            autofill,
+            candidates,
+            use_operator_groups,
+            autofill_slots,
+        },
+        has_locked,
+    )
+}
+
+fn build_recycle_slot(
+    capacity: usize,
+    assignment: Option<&ManualRoomAssignmentInput>,
+    imported_slot: Option<&ContractMaaRecycleSlot>,
+) -> ContractMaaRecycleSlot {
+    let raw_slots = assignment.map(|a| a.operators.as_slice()).unwrap_or(&[]);
+    let primary_names: Vec<String> = raw_slots
+        .iter()
+        .take(capacity)
+        .filter_map(|opt| opt.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .collect();
+
+    let imported_matches = imported_slot.is_some_and(|imp| {
+        let imp_names: Vec<&str> = imp
+            .operators
+            .iter()
+            .filter_map(|opt| opt.as_ref().map(entry_name))
+            .collect();
+        imp_names.len() == primary_names.len()
+            && imp_names
+                .iter()
+                .zip(primary_names.iter())
+                .all(|(l, r)| *l == r.as_str())
+    });
+
+    let operators = if imported_matches {
+        imported_slot
+            .expect("checked imported_matches")
+            .operators
+            .clone()
+    } else {
+        primary_names
+            .iter()
+            .map(|name| Some(ContractMaaOperatorEntry::Name(name.clone())))
+            .collect()
+    };
+
+    let autofill = assignment.is_some_and(|a| {
+        a.autofill == Some(true) || a.autofill_slots.as_ref().is_some_and(|s| !s.is_empty())
+    });
+
+    ContractMaaRecycleSlot {
+        operators,
+        autofill,
+        skip: assignment
+            .and_then(|a| a.skip)
+            .or_else(|| imported_slot.and_then(|s| s.skip)),
+        sort: Some(true),
+        candidates: assignment
+            .and_then(|a| a.candidates.clone())
+            .or_else(|| imported_slot.and_then(|s| s.candidates.clone())),
+        use_operator_groups: assignment
+            .and_then(|a| a.use_groups)
+            .or_else(|| {
+                imported_matches
+                    .then(|| imported_slot.and_then(|s| s.use_operator_groups))
+                    .flatten()
+            })
+            .filter(|&v| v),
+    }
+}
+
+fn entry_name(entry: &ContractMaaOperatorEntry) -> &str {
+    match entry {
+        ContractMaaOperatorEntry::Name(name) => name.as_str(),
+        ContractMaaOperatorEntry::Detailed { name, .. } => name.as_str(),
+    }
+}
+
+fn effective_maa_product(
+    room: &crate::layout::RoomBlueprint,
+    override_product: Option<&crate::contracts::ContractRoomProduct>,
+) -> Option<String> {
+    let product: Option<RoomProduct> = override_product
+        .cloned()
+        .map(Into::into)
+        .or_else(|| room.product.clone());
+    match (room.kind, product) {
+        (FacilityKind::TradePost, Some(RoomProduct::Trade { order })) => {
+            let effective = if room.level < 3 && order == TradeOrderKind::Originium {
+                TradeOrderKind::Gold
+            } else {
+                order
+            };
+            Some(maa_trade_product(effective).to_string())
+        }
+        (FacilityKind::TradePost, None) => Some("LMD".to_string()),
+        (FacilityKind::Factory, Some(RoomProduct::Factory { recipe })) => {
+            if recipe == RecipeKind::All {
+                Some("all".to_string())
+            } else {
+                Some(maa_factory_product(recipe).to_string())
+            }
+        }
+        (FacilityKind::Factory, None) => Some("Pure Gold".to_string()),
+        _ => None,
+    }
+}
+
+fn parse_imported_maa_schedule(raw: &str) -> Option<ContractMaaSchedule> {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    serde_json::from_str::<ContractMaaSchedule>(trimmed).ok()
 }

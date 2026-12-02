@@ -1,28 +1,132 @@
 //! Mood trajectory simulator and static mood rate probe entry points.
 
+use std::collections::{BTreeMap, HashSet};
+
 use crate::cancel::CancelToken;
 use crate::contracts::{
-    MoodRatesSnapshotRequest, MoodRatesSnapshotResponse, MoodSimulateRequest, MoodSimulateResponse,
+    ContractGlobalResourceKey, MoodRatesSnapshotRequest, MoodRatesSnapshotResponse,
+    MoodSimulateRequest, MoodSimulateResponse,
 };
 use crate::error::{Error, Result};
 use crate::runtime::SolverCoreData;
 
+pub(crate) mod catalog;
+mod engine;
+
+use catalog::{
+    compute_ledger, compute_variables, ResolvedCatalog, SimOp, SimRoom, SimWorld, MONSTER_CUISINE,
+};
+
 /// Simulate full multi-cycle mood trajectory with deterministic event ordering and rate ledgers.
 pub fn simulate_mood_trajectory(
-    _core: &SolverCoreData,
-    _request: &MoodSimulateRequest,
+    core: &SolverCoreData,
+    request: &MoodSimulateRequest,
     cancel: &CancelToken,
 ) -> Result<MoodSimulateResponse> {
-    cancel.check()?;
-    Err(Error::Unsupported("not implemented yet".into()))
+    engine::simulate_mood_trajectory_impl(core, request, cancel)
 }
 
 /// Evaluate exact per-operator mood rates for a single static room/mood snapshot.
 pub fn evaluate_mood_rates_snapshot(
-    _core: &SolverCoreData,
-    _request: &MoodRatesSnapshotRequest,
+    core: &SolverCoreData,
+    request: &MoodRatesSnapshotRequest,
     cancel: &CancelToken,
 ) -> Result<MoodRatesSnapshotResponse> {
     cancel.check()?;
-    Err(Error::Unsupported("not implemented yet".into()))
+
+    engine::validate_sim_blueprint(&request.layout)?;
+
+    let valid_room_ids: HashSet<&str> =
+        request.layout.rooms.iter().map(|r| r.id.as_str()).collect();
+    for room_id in request.rooms.keys() {
+        if !valid_room_ids.contains(room_id.as_str()) {
+            return Err(Error::msg(format!("Unknown room: {room_id}")));
+        }
+    }
+
+    let catalog = ResolvedCatalog::from_core(core);
+    let owned_map = engine::build_owned_roster_map(&request.operbox)?;
+
+    let mut ops: Vec<SimOp> = Vec::new();
+    let mut assigned: HashSet<String> = HashSet::new();
+    let mut rooms: Vec<SimRoom> = Vec::with_capacity(request.layout.rooms.len());
+    let mut warnings: Vec<String> = Vec::new();
+
+    for r in &request.layout.rooms {
+        let names: Vec<String> = request
+            .rooms
+            .get(&r.id)
+            .map(|list| {
+                list.iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let base_cap = engine::room_capacity_from_blueprint(r.kind, r.level, r.dorm_beds);
+        let capacity = r
+            .dorm_beds
+            .map(|s| (s as usize).clamp(1, 5).max(base_cap))
+            .unwrap_or(base_cap);
+        if names.len() > capacity {
+            return Err(Error::msg(format!("Room capacity exceeded: {}", r.id)));
+        }
+
+        let mut op_ids = Vec::with_capacity(names.len());
+        for name in names {
+            if !assigned.insert(name.clone()) {
+                return Err(Error::msg(format!("Duplicate assignment: {name}")));
+            }
+            let (elite, level) = match owned_map.get(&name) {
+                Some(&(e, l)) => (e, l),
+                None => {
+                    warnings.push(name.clone());
+                    (2, 1)
+                }
+            };
+            let id = ops.len();
+            let mut sim_op = catalog
+                .build_operator(id, &name, elite, level)
+                .ok_or_else(|| Error::msg(format!("Unknown operator: {name}")))?;
+            sim_op.mood = request
+                .moods
+                .get(&name)
+                .copied()
+                .unwrap_or(24.0)
+                .clamp(0.0, 24.0);
+            ops.push(sim_op);
+            op_ids.push(id);
+        }
+
+        rooms.push(SimRoom {
+            id: r.id.clone(),
+            room_type: engine::contract_facility_to_sim_type(r.kind).to_string(),
+            level: r.level,
+            capacity,
+            op_ids,
+        });
+    }
+
+    let mut initial = BTreeMap::new();
+    let monster_cuisine = request
+        .layout
+        .scenario
+        .initial_global
+        .get(&ContractGlobalResourceKey::MonsterCuisine)
+        .copied()
+        .unwrap_or(0.0);
+    initial.insert(MONSTER_CUISINE.to_string(), monster_cuisine);
+
+    let world = SimWorld { rooms, initial };
+    let vars = compute_variables(&catalog, &world, &ops);
+
+    let mut rates = BTreeMap::new();
+    for op in &ops {
+        cancel.check()?;
+        let ledger = compute_ledger(&catalog, &world, &ops, op.id, &vars);
+        rates.insert(op.name.clone(), ledger);
+    }
+
+    Ok(MoodRatesSnapshotResponse { rates, warnings })
 }

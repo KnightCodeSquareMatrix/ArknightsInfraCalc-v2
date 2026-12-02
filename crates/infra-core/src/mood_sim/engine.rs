@@ -1,0 +1,1268 @@
+//! Deterministic multi-cycle mood trajectory simulator (`simulate_mood_trajectory`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::Instant;
+
+use crate::cancel::CancelToken;
+use crate::contracts::{
+    ContractBaseBlueprint, ContractFacilityKind, ContractGlobalResourceKey, ManualShiftInput,
+    MoodEventKind, MoodFiammettaMode, MoodFiammettaRuleInput, MoodIdleCandidate,
+    MoodIdleDormOperator, MoodIdleDormOption, MoodOperatorRateLedger, MoodSimulateRequest,
+    MoodSimulateResponse, MoodTimelineEvent, MoodTimelinePoint, MoodTimelineSegment,
+};
+use crate::error::{Error, Result};
+use crate::runtime::SolverCoreData;
+
+use super::catalog::{
+    compute_ledger, compute_variables, is_working_room, ResolvedCatalog, SimOp, SimRoom, SimWorld,
+    EPS, FIAMMETTA_OPERATOR, FIAMMETTA_SKILL_TEMPLATE, MONSTER_CUISINE,
+};
+
+const MIN_GAP: f64 = 1e-6;
+const MAX_STEP: f64 = 0.25;
+const THRESHOLDS: [f64; 5] = [0.0, 12.0, 18.0, 20.0, 24.0];
+const MAX_ITERATIONS_PER_SHIFT: usize = 20_000;
+
+pub(crate) fn contract_facility_to_sim_type(kind: ContractFacilityKind) -> &'static str {
+    match kind {
+        ContractFacilityKind::ControlCenter => "control_center",
+        ContractFacilityKind::TradePost => "trading",
+        ContractFacilityKind::Factory => "manufacturing",
+        ContractFacilityKind::PowerPlant => "power",
+        ContractFacilityKind::Dormitory => "dormitory",
+        ContractFacilityKind::Office => "office",
+        ContractFacilityKind::MeetingRoom => "reception",
+        ContractFacilityKind::TrainingRoom => "training",
+        ContractFacilityKind::Workshop => "workshop",
+        ContractFacilityKind::Recycle => "recycle",
+    }
+}
+
+pub(crate) fn validate_sim_blueprint(layout: &ContractBaseBlueprint) -> Result<()> {
+    if layout.rooms.is_empty() {
+        return Err(Error::msg("blueprint must contain at least one room"));
+    }
+    let mut seen = HashSet::with_capacity(layout.rooms.len());
+    for room in &layout.rooms {
+        let id = room.id.trim();
+        if id.is_empty() {
+            return Err(Error::msg("blueprint room id must not be empty"));
+        }
+        if !seen.insert(id) {
+            return Err(Error::msg(format!("duplicate blueprint room id: {id}")));
+        }
+        if room.level == 0 {
+            return Err(Error::msg(format!(
+                "blueprint room {id} level must be at least 1"
+            )));
+        }
+        if let Some(beds) = room.dorm_beds {
+            if room.kind == ContractFacilityKind::Dormitory && !(1..=5).contains(&beds) {
+                return Err(Error::msg(format!(
+                    "dormitory {id} dorm_beds must be 1..=5, got {beds}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn room_capacity_from_blueprint(
+    kind: ContractFacilityKind,
+    level: u8,
+    dorm_beds: Option<u8>,
+) -> usize {
+    match kind {
+        ContractFacilityKind::Dormitory => dorm_beds.unwrap_or(5).clamp(1, 5) as usize,
+        ContractFacilityKind::ControlCenter => level.clamp(1, 5) as usize,
+        ContractFacilityKind::TradePost | ContractFacilityKind::Factory => {
+            level.clamp(1, 3) as usize
+        }
+        ContractFacilityKind::MeetingRoom | ContractFacilityKind::TrainingRoom => 2,
+        ContractFacilityKind::Recycle => crate::layout::recycle_operator_capacity(level),
+        ContractFacilityKind::PowerPlant
+        | ContractFacilityKind::Office
+        | ContractFacilityKind::Workshop => 1,
+    }
+}
+
+pub(crate) fn build_owned_roster_map(
+    operbox: &[crate::contracts::ContractOperBoxEntry],
+) -> Result<HashMap<String, (u8, u32)>> {
+    let mut map: HashMap<String, (u8, u32)> = HashMap::new();
+    for entry in operbox {
+        if !entry.own {
+            continue;
+        }
+        if entry.elite > 2 {
+            return Err(Error::msg(format!(
+                "operbox entry {} has invalid elite {}",
+                entry.name, entry.elite
+            )));
+        }
+        let level = entry.level.max(1);
+        map.entry(entry.name.clone())
+            .and_modify(|(e, l)| {
+                if entry.elite > *e {
+                    *e = entry.elite;
+                    *l = level;
+                } else if entry.elite == *e {
+                    *l = (*l).max(level);
+                }
+            })
+            .or_insert((entry.elite, level));
+    }
+    Ok(map)
+}
+
+fn shift_room_operator_names(
+    room_id: &str,
+    room_kind: ContractFacilityKind,
+    shift: &ManualShiftInput,
+) -> Vec<String> {
+    let mut names: Vec<String> = shift
+        .rooms
+        .get(room_id)
+        .map(|a| {
+            a.operators
+                .iter()
+                .filter_map(|opt| opt.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if room_kind == ContractFacilityKind::TrainingRoom && names.len() < 2 {
+        if let Some(trainer) = shift
+            .training_assist
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !names.iter().any(|n| n == trainer) {
+                names.push(trainer.to_string());
+            }
+        }
+    }
+    names
+}
+
+fn prepare_operators(
+    catalog: &ResolvedCatalog,
+    layout: &ContractBaseBlueprint,
+    shifts: &[ManualShiftInput],
+    owned_map: &HashMap<String, (u8, u32)>,
+    operbox: &[crate::contracts::ContractOperBoxEntry],
+) -> Result<(Vec<SimOp>, HashMap<String, usize>, Vec<String>)> {
+    let mut warnings = Vec::new();
+    let mut seen = HashSet::new();
+    let mut ordered_names = Vec::new();
+
+    // Preserve first-assignment order across shifts and rooms (matches reference `prepare()`).
+    for shift in shifts {
+        for room in &layout.rooms {
+            for name in shift_room_operator_names(&room.id, room.kind, shift) {
+                if seen.insert(name.clone()) {
+                    ordered_names.push(name);
+                }
+            }
+        }
+        // Any operators assigned in `shift.rooms` keys not matching blueprint are still validated in `world_for`.
+    }
+    let scheduled_count = ordered_names.len();
+
+    // Then append unassigned owned operators that exist in `catalog` (preserving operbox order).
+    let mut warned_unknown_owned = HashSet::new();
+    for entry in operbox {
+        if !entry.own {
+            continue;
+        }
+        if !catalog.known_operators.contains(&entry.name) {
+            if warned_unknown_owned.insert(entry.name.clone()) {
+                warnings.push(format!("Unknown owned operator ignored: {}", entry.name));
+            }
+            continue;
+        }
+        if seen.insert(entry.name.clone()) {
+            ordered_names.push(entry.name.clone());
+        }
+    }
+
+    let mut ops = Vec::with_capacity(ordered_names.len());
+    let mut name_to_id = HashMap::with_capacity(ordered_names.len());
+    for (idx, name) in ordered_names.into_iter().enumerate() {
+        let (elite, level) = match owned_map.get(&name) {
+            Some(&(e, l)) => (e, l),
+            None => {
+                if idx < scheduled_count {
+                    warnings.push(name.clone());
+                }
+                (2, 1)
+            }
+        };
+        let Some(sim_op) = catalog.build_operator(idx, &name, elite, level) else {
+            return Err(Error::msg(format!("Unknown operator: {name}")));
+        };
+        name_to_id.insert(name, idx);
+        ops.push(sim_op);
+    }
+
+    Ok((ops, name_to_id, warnings))
+}
+
+fn world_for_shift(
+    layout: &ContractBaseBlueprint,
+    shift: &ManualShiftInput,
+    shift_index: usize,
+    name_to_id: &HashMap<String, usize>,
+) -> Result<SimWorld> {
+    let valid_room_ids: HashSet<&str> = layout.rooms.iter().map(|r| r.id.as_str()).collect();
+    for room_id in shift.rooms.keys() {
+        if !valid_room_ids.contains(room_id.as_str()) {
+            return Err(Error::msg(format!(
+                "shift {} references unknown room: {room_id}",
+                shift_index + 1
+            )));
+        }
+    }
+
+    let mut assigned = HashSet::new();
+    let mut rooms = Vec::with_capacity(layout.rooms.len());
+    for r in &layout.rooms {
+        let names = shift_room_operator_names(&r.id, r.kind, shift);
+        let capacity = room_capacity_from_blueprint(r.kind, r.level, r.dorm_beds);
+        if names.len() > capacity {
+            return Err(Error::msg(format!("Room capacity exceeded: {}", r.id)));
+        }
+        let mut op_ids = Vec::with_capacity(names.len());
+        for n in names {
+            if !assigned.insert(n.clone()) {
+                return Err(Error::msg(format!("Duplicate assignment: {n}")));
+            }
+            let &oid = name_to_id
+                .get(&n)
+                .ok_or_else(|| Error::msg(format!("Unknown operator: {n}")))?;
+            op_ids.push(oid);
+        }
+        rooms.push(SimRoom {
+            id: r.id.clone(),
+            room_type: contract_facility_to_sim_type(r.kind).to_string(),
+            level: r.level,
+            capacity,
+            op_ids,
+        });
+    }
+
+    let mut initial = BTreeMap::new();
+    let monster_cuisine = layout
+        .scenario
+        .initial_global
+        .get(&ContractGlobalResourceKey::MonsterCuisine)
+        .copied()
+        .unwrap_or(0.0);
+    initial.insert(MONSTER_CUISINE.to_string(), monster_cuisine);
+
+    Ok(SimWorld { rooms, initial })
+}
+
+fn normalize_sim_dorm_locks(
+    raw_locks: &[String],
+    cycles: u8,
+    shifts: &[ManualShiftInput],
+    layout: &ContractBaseBlueprint,
+) -> (BTreeSet<(u8, usize, String)>, Vec<String>) {
+    let dorm_ids: HashSet<&str> = layout
+        .rooms
+        .iter()
+        .filter(|r| r.kind == ContractFacilityKind::Dormitory)
+        .map(|r| r.id.as_str())
+        .collect();
+
+    let is_in_shift_dorm = |shift: &ManualShiftInput, op_name: &str| -> bool {
+        shift.rooms.iter().any(|(room_id, assignment)| {
+            dorm_ids.contains(room_id.as_str())
+                && assignment
+                    .operators
+                    .iter()
+                    .flatten()
+                    .any(|n| n.trim() == op_name)
+        })
+    };
+
+    let mut effective = BTreeSet::new();
+    for raw in raw_locks {
+        let parts: Vec<&str> = raw.split(':').collect();
+        match parts.as_slice() {
+            [shift_str, op] => {
+                let Ok(shift_idx) = shift_str.trim().parse::<usize>() else {
+                    continue;
+                };
+                let op_name = op.trim();
+                if op_name.is_empty() || shift_idx >= shifts.len() {
+                    continue;
+                }
+                if is_in_shift_dorm(&shifts[shift_idx], op_name) {
+                    for cycle in 0..cycles {
+                        effective.insert((cycle, shift_idx, op_name.to_string()));
+                    }
+                }
+            }
+            [cycle_str, shift_str, op] => {
+                let Ok(cycle) = cycle_str.trim().parse::<u8>() else {
+                    continue;
+                };
+                let Ok(shift_idx) = shift_str.trim().parse::<usize>() else {
+                    continue;
+                };
+                let op_name = op.trim();
+                if op_name.is_empty() || cycle >= cycles || shift_idx >= shifts.len() {
+                    continue;
+                }
+                if is_in_shift_dorm(&shifts[shift_idx], op_name) {
+                    effective.insert((cycle, shift_idx, op_name.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let formatted = effective
+        .iter()
+        .map(|(cycle, shift_idx, op)| format!("{cycle}:{shift_idx}:{op}"))
+        .collect();
+    (effective, formatted)
+}
+
+fn snapshot_moods(ops: &[SimOp]) -> BTreeMap<String, f64> {
+    ops.iter().map(|o| (o.name.clone(), o.mood)).collect()
+}
+
+fn snapshot_rooms(world: &SimWorld, ops: &[SimOp]) -> BTreeMap<String, Vec<String>> {
+    world
+        .rooms
+        .iter()
+        .map(|r| {
+            (
+                r.id.clone(),
+                r.op_ids.iter().map(|&id| ops[id].name.clone()).collect(),
+            )
+        })
+        .collect()
+}
+
+fn evaluate_all_ledgers(
+    catalog: &ResolvedCatalog,
+    world: &SimWorld,
+    ops: &[SimOp],
+) -> BTreeMap<String, MoodOperatorRateLedger> {
+    let vars = compute_variables(catalog, world, ops);
+    let mut present = HashSet::new();
+    for r in &world.rooms {
+        for &oid in &r.op_ids {
+            present.insert(oid);
+        }
+    }
+    ops.iter()
+        .map(|op| {
+            let ledger = if present.contains(&op.id) {
+                compute_ledger(catalog, world, ops, op.id, &vars)
+            } else {
+                MoodOperatorRateLedger::default()
+            };
+            (op.name.clone(), ledger)
+        })
+        .collect()
+}
+
+fn locate_room_index(world: &SimWorld, op_id: usize) -> Option<usize> {
+    world.rooms.iter().position(|r| r.op_ids.contains(&op_id))
+}
+
+fn entry_holders(world: &SimWorld, ops: &[SimOp]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (r_idx, r) in world.rooms.iter().enumerate() {
+        if r.room_type != "dormitory" {
+            continue;
+        }
+        for &oid in &r.op_ids {
+            if ops[oid]
+                .skills
+                .iter()
+                .any(|s| s.template_id == FIAMMETTA_SKILL_TEMPLATE)
+            {
+                out.push((oid, r_idx));
+            }
+        }
+    }
+    out
+}
+
+fn run_swap(
+    world: &SimWorld,
+    ops: &mut [SimOp],
+    rule: &MoodFiammettaRuleInput,
+    target_name: Option<&str>,
+    swapped: &mut HashSet<usize>,
+    time: f64,
+    cycle: u8,
+    shift: usize,
+    rooms_snapshot: &BTreeMap<String, Vec<String>>,
+    events: &mut Vec<MoodTimelineEvent>,
+) -> bool {
+    let mut success = false;
+    let trimmed_target = target_name.map(str::trim).filter(|s| !s.is_empty());
+    let all_occupants: Vec<usize> = world
+        .rooms
+        .iter()
+        .flat_map(|r| r.op_ids.iter().copied())
+        .collect();
+
+    for (o_id, r_idx) in entry_holders(world, ops) {
+        if swapped.contains(&o_id) || ops[o_id].mood < 24.0 - EPS {
+            continue;
+        }
+        let target_id: Option<usize> = match rule.mode {
+            MoodFiammettaMode::Auto => all_occupants
+                .iter()
+                .copied()
+                .filter(|&other| other != o_id)
+                .min_by(|&a, &b| ops[a].mood.total_cmp(&ops[b].mood)),
+            MoodFiammettaMode::Previous => {
+                let r = &world.rooms[r_idx];
+                r.op_ids
+                    .iter()
+                    .position(|&id| id == o_id)
+                    .and_then(|pos| pos.checked_sub(1).map(|prev| r.op_ids[prev]))
+            }
+            MoodFiammettaMode::Specified => {
+                if let Some(tn) = trimmed_target {
+                    all_occupants
+                        .iter()
+                        .copied()
+                        .find(|&other| other != o_id && ops[other].name == tn)
+                } else {
+                    let r = &world.rooms[r_idx];
+                    r.op_ids
+                        .iter()
+                        .position(|&id| id == o_id)
+                        .and_then(|pos| pos.checked_sub(1).map(|prev| r.op_ids[prev]))
+                }
+            }
+        };
+
+        let Some(tid) = target_id else {
+            let moods_snap = snapshot_moods(ops);
+            let seq = events.len();
+            events.push(MoodTimelineEvent {
+                seq,
+                time,
+                cycle,
+                shift,
+                kind: MoodEventKind::Skipped,
+                operator: ops[o_id].name.clone(),
+                target: trimmed_target.map(str::to_string),
+                room: Some(world.rooms[r_idx].id.clone()),
+                reason: Some("entry_target_missing".to_string()),
+                moods_before: moods_snap.clone(),
+                moods_after: moods_snap,
+                rooms_before: rooms_snapshot.clone(),
+                rooms_after: rooms_snapshot.clone(),
+            });
+            continue;
+        };
+
+        let moods_before = snapshot_moods(ops);
+        let before_mood = ops[o_id].mood;
+        ops[o_id].mood = ops[tid].mood;
+        ops[tid].mood = before_mood;
+        let moods_after = snapshot_moods(ops);
+        swapped.insert(o_id);
+        success = true;
+        let seq = events.len();
+        events.push(MoodTimelineEvent {
+            seq,
+            time,
+            cycle,
+            shift,
+            kind: MoodEventKind::Entry,
+            operator: ops[o_id].name.clone(),
+            target: Some(ops[tid].name.clone()),
+            room: Some(world.rooms[r_idx].id.clone()),
+            reason: None,
+            moods_before,
+            moods_after,
+            rooms_before: rooms_snapshot.clone(),
+            rooms_after: rooms_snapshot.clone(),
+        });
+    }
+
+    success
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_idle(
+    catalog: &ResolvedCatalog,
+    world: &mut SimWorld,
+    ops: &[SimOp],
+    request: &MoodSimulateRequest,
+    effective_locks: &BTreeSet<(u8, usize, String)>,
+    cycle: u8,
+    shift: usize,
+    time: f64,
+    events: &mut Vec<MoodTimelineEvent>,
+    idle_candidates: &mut Vec<MoodIdleCandidate>,
+) {
+    let dorm_indices: Vec<usize> = world
+        .rooms
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.room_type == "dormitory")
+        .map(|(idx, _)| idx)
+        .collect();
+    let reverse_dorm_indices: Vec<usize> = dorm_indices.iter().copied().rev().collect();
+
+    let is_locked = |op_id: usize| -> bool {
+        effective_locks.contains(&(cycle, shift, ops[op_id].name.clone()))
+    };
+
+    let mut candidates: Vec<usize> = ops
+        .iter()
+        .filter(|o| {
+            if o.mood >= 24.0 - EPS {
+                return false;
+            }
+            match locate_room_index(world, o.id) {
+                None => true,
+                Some(r_idx) => matches!(
+                    world.rooms[r_idx].room_type.as_str(),
+                    "workshop" | "training"
+                ),
+            }
+        })
+        .map(|o| o.id)
+        .collect();
+
+    candidates.sort_by(|&a, &b| {
+        let fa = u8::from(ops[a].name != FIAMMETTA_OPERATOR);
+        let fb = u8::from(ops[b].name != FIAMMETTA_OPERATOR);
+        let la = u8::from(locate_room_index(world, a).is_some());
+        let lb = u8::from(locate_room_index(world, b).is_some());
+        fa.cmp(&fb)
+            .then_with(|| la.cmp(&lb))
+            .then_with(|| {
+                if (ops[a].mood - ops[b].mood).abs() <= EPS {
+                    std::cmp::Ordering::Equal
+                } else {
+                    ops[a].mood.total_cmp(&ops[b].mood)
+                }
+            })
+            .then_with(|| ops[a].name.cmp(&ops[b].name))
+    });
+
+    let mut removed: HashSet<usize> = HashSet::new();
+
+    for o_id in candidates {
+        let current_room = locate_room_index(world, o_id).map(|idx| world.rooms[idx].id.clone());
+        let options: Vec<MoodIdleDormOption> = dorm_indices
+            .iter()
+            .map(|&r_idx| {
+                let r = &world.rooms[r_idx];
+                MoodIdleDormOption {
+                    room: r.id.clone(),
+                    free: r.op_ids.len() < r.capacity,
+                    operators: r
+                        .op_ids
+                        .iter()
+                        .map(|&pid| MoodIdleDormOperator {
+                            name: ops[pid].name.clone(),
+                            mood: ops[pid].mood,
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+
+        idle_candidates.push(MoodIdleCandidate {
+            cycle,
+            shift,
+            operator: ops[o_id].name.clone(),
+            mood: ops[o_id].mood,
+            room: current_room,
+            options,
+        });
+
+        let rule_key = format!("{cycle}:{shift}:{}", ops[o_id].name);
+        let rule = request.idle_rules.get(&rule_key);
+        if rule.is_some_and(|r| !r.enabled) {
+            continue;
+        }
+
+        let rooms_now = snapshot_rooms(world, ops);
+        let moods_now = snapshot_moods(ops);
+        let emit_skipped =
+            |events: &mut Vec<MoodTimelineEvent>, reason: &str, target: Option<String>| {
+                let seq = events.len();
+                events.push(MoodTimelineEvent {
+                    seq,
+                    time,
+                    cycle,
+                    shift,
+                    kind: MoodEventKind::Skipped,
+                    operator: ops[o_id].name.clone(),
+                    target,
+                    room: None,
+                    reason: Some(reason.to_string()),
+                    moods_before: moods_now.clone(),
+                    moods_after: moods_now.clone(),
+                    rooms_before: rooms_now.clone(),
+                    rooms_after: rooms_now.clone(),
+                });
+            };
+
+        let explicit_dorm = rule
+            .and_then(|r| r.dorm.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut dorm_idx: Option<usize> = if let Some(target_dorm_id) = explicit_dorm {
+            dorm_indices.iter().copied().find(|&r_idx| {
+                let r = &world.rooms[r_idx];
+                r.id == target_dorm_id && r.op_ids.len() < r.capacity
+            })
+        } else {
+            reverse_dorm_indices
+                .iter()
+                .copied()
+                .find(|&r_idx| world.rooms[r_idx].op_ids.len() < world.rooms[r_idx].capacity)
+        };
+
+        if let Some(target_dorm_id) = explicit_dorm {
+            if dorm_idx.is_none() {
+                emit_skipped(events, "dorm_unavailable", Some(target_dorm_id.to_string()));
+                continue;
+            }
+        }
+
+        let mut mate_id: Option<usize> = None;
+        if dorm_idx.is_none() {
+            let vars = compute_variables(catalog, world, ops);
+            let mut before_net: HashMap<usize, f64> = HashMap::new();
+            for r in &world.rooms {
+                for &pid in &r.op_ids {
+                    before_net.insert(pid, compute_ledger(catalog, world, ops, pid, &vars).net);
+                }
+            }
+            let mut pendant_memo: HashMap<usize, bool> = HashMap::new();
+            let mut is_pendant = |p_id: usize| -> bool {
+                if let Some(&cached) = pendant_memo.get(&p_id) {
+                    return cached;
+                }
+                let probe = SimWorld {
+                    rooms: world
+                        .rooms
+                        .iter()
+                        .map(|r| SimRoom {
+                            id: r.id.clone(),
+                            room_type: r.room_type.clone(),
+                            level: r.level,
+                            capacity: r.capacity,
+                            op_ids: r.op_ids.iter().copied().filter(|&q| q != p_id).collect(),
+                        })
+                        .collect(),
+                    initial: world.initial.clone(),
+                };
+                let probe_vars = compute_variables(catalog, &probe, ops);
+                let bad = probe
+                    .rooms
+                    .iter()
+                    .flat_map(|r| r.op_ids.iter())
+                    .any(|&qid| {
+                        let after = compute_ledger(catalog, &probe, ops, qid, &probe_vars).net;
+                        let prev = before_net.get(&qid).copied().unwrap_or(0.0);
+                        after > prev + EPS
+                    });
+                pendant_memo.insert(p_id, bad);
+                bad
+            };
+
+            let mut work_factions: HashSet<String> = HashSet::new();
+            for r in &world.rooms {
+                if is_working_room(&r.room_type) {
+                    for &pid in &r.op_ids {
+                        for f in catalog.factions_of(&ops[pid].name) {
+                            work_factions.insert(f.clone());
+                        }
+                    }
+                }
+            }
+            let protected_faction = |p_id: usize| -> bool {
+                catalog
+                    .factions_of(&ops[p_id].name)
+                    .iter()
+                    .any(|f| work_factions.contains(f))
+            };
+            let mut pickable = |p_id: usize| -> bool {
+                !removed.contains(&p_id)
+                    && !is_locked(p_id)
+                    && ops[p_id].mood >= 24.0 - EPS
+                    && !is_pendant(p_id)
+            };
+
+            for &r_idx in dorm_indices.iter().skip(1).take(3).rev() {
+                if let Some(&cand) = world.rooms[r_idx]
+                    .op_ids
+                    .iter()
+                    .skip(1)
+                    .take(4)
+                    .find(|&&pid| pickable(pid))
+                {
+                    mate_id = Some(cand);
+                    dorm_idx = Some(r_idx);
+                    break;
+                }
+            }
+
+            if mate_id.is_none() {
+                for &r_idx in &reverse_dorm_indices {
+                    let r = &world.rooms[r_idx];
+                    let scan_order: Vec<usize> = r
+                        .op_ids
+                        .iter()
+                        .skip(1)
+                        .take(4)
+                        .chain(r.op_ids.iter().take(1))
+                        .copied()
+                        .collect();
+                    if let Some(cand) = scan_order.into_iter().find(|&pid| {
+                        (ops[pid].name == FIAMMETTA_OPERATOR || !protected_faction(pid))
+                            && pickable(pid)
+                    }) {
+                        mate_id = Some(cand);
+                        dorm_idx = Some(r_idx);
+                        break;
+                    }
+                }
+            }
+
+            let rule_target = rule
+                .and_then(|r| r.target.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if mate_id.is_none() {
+                if let Some(target_name) = rule_target {
+                    for &r_idx in &reverse_dorm_indices {
+                        if let Some(&cand) = world.rooms[r_idx].op_ids.iter().find(|&&pid| {
+                            ops[pid].name == target_name
+                                && !removed.contains(&pid)
+                                && !is_locked(pid)
+                        }) {
+                            mate_id = Some(cand);
+                            dorm_idx = Some(r_idx);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let (Some(mid), Some(_)) = (mate_id, dorm_idx) else {
+                emit_skipped(events, "no_candidate", rule_target.map(str::to_string));
+                continue;
+            };
+            if ops[mid].mood <= ops[o_id].mood + EPS {
+                emit_skipped(events, "target_not_higher", Some(ops[mid].name.clone()));
+                continue;
+            }
+        }
+
+        let target_dorm_idx = dorm_idx.expect("dorm_idx verified above");
+        if let Some(prev_idx) = locate_room_index(world, o_id) {
+            world.rooms[prev_idx].op_ids.retain(|&p| p != o_id);
+        }
+        let evicted_name = if let Some(mid) = mate_id {
+            if let Some(slot) = world.rooms[target_dorm_idx]
+                .op_ids
+                .iter()
+                .position(|&p| p == mid)
+            {
+                world.rooms[target_dorm_idx].op_ids[slot] = o_id;
+            }
+            removed.insert(mid);
+            Some(ops[mid].name.clone())
+        } else {
+            world.rooms[target_dorm_idx].op_ids.push(o_id);
+            None
+        };
+
+        let rooms_after = snapshot_rooms(world, ops);
+        let seq = events.len();
+        events.push(MoodTimelineEvent {
+            seq,
+            time,
+            cycle,
+            shift,
+            kind: MoodEventKind::Idle,
+            operator: ops[o_id].name.clone(),
+            target: evicted_name,
+            room: Some(world.rooms[target_dorm_idx].id.clone()),
+            reason: None,
+            moods_before: moods_now.clone(),
+            moods_after: moods_now,
+            rooms_before: rooms_now,
+            rooms_after,
+        });
+    }
+}
+
+fn ledgers_equal(
+    a: &BTreeMap<String, MoodOperatorRateLedger>,
+    b: &BTreeMap<String, MoodOperatorRateLedger>,
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().all(|(k, la)| {
+        b.get(k).is_some_and(|lb| {
+            (la.net - lb.net).abs() <= EPS && la.items.len() == lb.items.len() && la == lb
+        })
+    })
+}
+
+pub(crate) fn simulate_mood_trajectory_impl(
+    core: &SolverCoreData,
+    request: &MoodSimulateRequest,
+    cancel: &CancelToken,
+) -> Result<MoodSimulateResponse> {
+    let started = Instant::now();
+    cancel.check()?;
+
+    if !(1..=7).contains(&request.cycles) {
+        return Err(Error::msg("Invalid cycle count"));
+    }
+    if request.shifts.is_empty() {
+        return Err(Error::msg("Invalid shift duration"));
+    }
+    for shift in &request.shifts {
+        if !shift.duration_hours.is_finite() || shift.duration_hours <= 0.0 {
+            return Err(Error::msg("Invalid shift duration"));
+        }
+    }
+    let cycle_hours: f64 = request.shifts.iter().map(|s| s.duration_hours).sum();
+    if (cycle_hours - 24.0).abs() > MIN_GAP {
+        return Err(Error::msg("Shift durations must total 24 hours"));
+    }
+
+    validate_sim_blueprint(&request.layout)?;
+
+    let catalog = ResolvedCatalog::from_core(core);
+    let owned_map = build_owned_roster_map(&request.operbox)?;
+    let (mut ops, name_to_id, warnings) = prepare_operators(
+        &catalog,
+        &request.layout,
+        &request.shifts,
+        &owned_map,
+        &request.operbox,
+    )?;
+    let names: Vec<String> = ops.iter().map(|o| o.name.clone()).collect();
+    let total_hours = cycle_hours * f64::from(request.cycles);
+
+    let (effective_lock_set, effective_dorm_locks) = normalize_sim_dorm_locks(
+        &request.dorm_locks,
+        request.cycles,
+        &request.shifts,
+        &request.layout,
+    );
+
+    let mut points: Vec<MoodTimelinePoint> = Vec::new();
+    let mut events: Vec<MoodTimelineEvent> = Vec::new();
+    let mut segments: Vec<MoodTimelineSegment> = Vec::new();
+    let mut idle_candidates: Vec<MoodIdleCandidate> = Vec::new();
+    let mut cycle_ends: Vec<BTreeMap<String, f64>> = Vec::with_capacity(request.cycles as usize);
+
+    let mut t = 0.0f64;
+    let mut prev_rooms: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut last_world: Option<SimWorld> = None;
+
+    points.push(MoodTimelinePoint {
+        time: 0.0,
+        moods: snapshot_moods(&ops),
+        rates: BTreeMap::new(),
+    });
+
+    for cycle in 0..request.cycles {
+        for (shift_idx, shift_input) in request.shifts.iter().enumerate() {
+            cancel.check()?;
+            let mut world = world_for_shift(&request.layout, shift_input, shift_idx, &name_to_id)?;
+            let end = t + shift_input.duration_hours;
+
+            let initial_rooms = snapshot_rooms(&world, &ops);
+            let moods_snap = snapshot_moods(&ops);
+            let seq = events.len();
+            events.push(MoodTimelineEvent {
+                seq,
+                time: t,
+                cycle,
+                shift: shift_idx,
+                kind: MoodEventKind::ShiftChange,
+                operator: String::new(),
+                target: None,
+                room: None,
+                reason: None,
+                moods_before: moods_snap.clone(),
+                moods_after: moods_snap,
+                rooms_before: prev_rooms.clone(),
+                rooms_after: initial_rooms.clone(),
+            });
+
+            let rule = request
+                .fiammetta_rules
+                .get(&(shift_idx as u32))
+                .cloned()
+                .unwrap_or(MoodFiammettaRuleInput {
+                    enabled: true,
+                    mode: MoodFiammettaMode::Specified,
+                    wait: false,
+                });
+
+            let mut swapped = HashSet::new();
+            let mut pending = false;
+
+            if request.fiammetta_enabled && rule.enabled {
+                if (t - 0.0).abs() <= EPS && points.last().is_some_and(|p| p.rates.is_empty()) {
+                    let pre_swap_rates = evaluate_all_ledgers(&catalog, &world, &ops);
+                    if let Some(last) = points.last_mut() {
+                        last.rates = pre_swap_rates;
+                    }
+                }
+                let success = run_swap(
+                    &world,
+                    &mut ops,
+                    &rule,
+                    shift_input.fiammetta_target.as_deref(),
+                    &mut swapped,
+                    t,
+                    cycle,
+                    shift_idx,
+                    &initial_rooms,
+                    &mut events,
+                );
+                if success {
+                    points.push(MoodTimelinePoint {
+                        time: t,
+                        moods: snapshot_moods(&ops),
+                        rates: BTreeMap::new(),
+                    });
+                }
+                let holders_waiting = entry_holders(&world, &ops)
+                    .into_iter()
+                    .any(|(oid, _)| ops[oid].mood < 24.0 - EPS);
+                pending = !success && rule.wait && holders_waiting;
+            }
+
+            if request.idle_enabled {
+                apply_idle(
+                    &catalog,
+                    &mut world,
+                    &ops,
+                    request,
+                    &effective_lock_set,
+                    cycle,
+                    shift_idx,
+                    t,
+                    &mut events,
+                    &mut idle_candidates,
+                );
+            }
+
+            let rooms_map = snapshot_rooms(&world, &ops);
+            prev_rooms = rooms_map.clone();
+
+            let mut cached_ledgers: Option<BTreeMap<String, MoodOperatorRateLedger>> = None;
+            let mut iterations = 0usize;
+
+            while t < end - MIN_GAP * 0.01 {
+                iterations += 1;
+                if iterations > MAX_ITERATIONS_PER_SHIFT {
+                    return Err(Error::msg("Simulation event limit exceeded"));
+                }
+                if (iterations & 63) == 0 {
+                    cancel.check()?;
+                }
+
+                let ledgers = match cached_ledgers.take() {
+                    Some(l) => l,
+                    None => evaluate_all_ledgers(&catalog, &world, &ops),
+                };
+
+                let mut next = end;
+                let mut snaps: HashMap<usize, f64> = HashMap::new();
+                let mut immediate_snaps: Vec<(usize, f64)> = Vec::new();
+
+                for op in &ops {
+                    let rate = ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
+                    if rate.abs() <= EPS {
+                        continue;
+                    }
+                    for &h in &THRESHOLDS {
+                        let crosses =
+                            (rate > 0.0 && op.mood > h + EPS) || (rate < 0.0 && op.mood < h - EPS);
+                        if !crosses {
+                            continue;
+                        }
+                        let dt = (op.mood - h) / rate;
+                        if dt < MIN_GAP {
+                            if (op.mood - h).abs() > EPS {
+                                immediate_snaps.push((op.id, h));
+                            }
+                        } else {
+                            let rem = next - t;
+                            if dt < rem - 1e-12 {
+                                next = t + dt;
+                                snaps.clear();
+                                snaps.insert(op.id, h);
+                            } else if (dt - rem).abs() <= 1e-12 {
+                                snaps.insert(op.id, h);
+                            }
+                        }
+                    }
+                }
+
+                let snapped = !immediate_snaps.is_empty();
+                if snapped {
+                    for (oid, h) in immediate_snaps {
+                        ops[oid].mood = h;
+                        if let Some(last) = points.last_mut() {
+                            last.moods.insert(ops[oid].name.clone(), h);
+                        }
+                    }
+                }
+
+                // Recompute if `snapped` modified threshold boundary right at `t`,
+                // else keep `ledgers` for segment `[t, next)`.
+                let active_ledgers = if snapped {
+                    evaluate_all_ledgers(&catalog, &world, &ops)
+                } else {
+                    ledgers
+                };
+
+                if snapped {
+                    // Recompute `next` and `snaps` against post-snap moods and `active_ledgers`.
+                    next = end;
+                    snaps.clear();
+                    for op in &ops {
+                        let rate = active_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
+                        if rate.abs() <= EPS {
+                            continue;
+                        }
+                        for &h in &THRESHOLDS {
+                            let crosses = (rate > 0.0 && op.mood > h + EPS)
+                                || (rate < 0.0 && op.mood < h - EPS);
+                            if !crosses {
+                                continue;
+                            }
+                            let dt = (op.mood - h) / rate;
+                            if dt >= MIN_GAP {
+                                let rem = next - t;
+                                if dt < rem - 1e-12 {
+                                    next = t + dt;
+                                    snaps.clear();
+                                    snaps.insert(op.id, h);
+                                } else if (dt - rem).abs() <= 1e-12 {
+                                    snaps.insert(op.id, h);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Attach right-limit rates to current boundary point at `t`.
+                if let Some(last) = points.last_mut() {
+                    if (last.time - t).abs() <= 1e-12 {
+                        last.rates = active_ledgers.clone();
+                    }
+                }
+
+                // Same-room crossing check (matches reference engine convention in `engine.ts:123-129`).
+                for r in &world.rooms {
+                    for i in 0..r.op_ids.len() {
+                        for j in (i + 1)..r.op_ids.len() {
+                            let a = &ops[r.op_ids[i]];
+                            let b = &ops[r.op_ids[j]];
+                            let ra = active_ledgers.get(&a.name).map(|l| l.net).unwrap_or(0.0);
+                            let rb = active_ledgers.get(&b.name).map(|l| l.net).unwrap_or(0.0);
+                            let dv = ra - rb;
+                            if dv.abs() <= EPS {
+                                continue;
+                            }
+                            let dt = (b.mood - a.mood) / dv;
+                            if dt >= MIN_GAP - 1e-12 && dt < (next - t) - 1e-12 {
+                                next = t + dt;
+                                snaps.clear();
+                            }
+                        }
+                    }
+                }
+
+                let mut event_fired = !snaps.is_empty() || snapped || next < end - 1e-12;
+                if next - t > MAX_STEP + 1e-12 {
+                    next = t + MAX_STEP;
+                    snaps.clear();
+                    event_fired = snapped;
+                }
+                if (end - next).abs() <= 1e-12 {
+                    next = end;
+                }
+                if next <= t + 1e-14 {
+                    next = end.min(t + MAX_STEP);
+                    snaps.clear();
+                    event_fired = snapped;
+                }
+
+                let t_prev = t;
+                let dt = next - t_prev;
+                let moods_before_step = snapshot_moods(&ops);
+                let mut boundary_hits: Vec<(usize, MoodEventKind)> = Vec::new();
+
+                for op in &mut ops {
+                    let prev_mood = op.mood;
+                    let rate = active_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
+                    let mut new_mood = (prev_mood - rate * dt).clamp(0.0, 24.0);
+                    if let Some(&h) = snaps.get(&op.id) {
+                        new_mood = h;
+                    }
+                    op.mood = new_mood;
+                    if prev_mood > EPS && new_mood <= EPS {
+                        boundary_hits.push((op.id, MoodEventKind::MoodZero));
+                    } else if prev_mood < 24.0 - EPS && new_mood >= 24.0 - EPS {
+                        boundary_hits.push((op.id, MoodEventKind::MoodFull));
+                    }
+                }
+
+                t = next;
+
+                let moods_after_step = snapshot_moods(&ops);
+                for (oid, kind) in boundary_hits {
+                    let room_id =
+                        locate_room_index(&world, oid).map(|idx| world.rooms[idx].id.clone());
+                    let seq = events.len();
+                    events.push(MoodTimelineEvent {
+                        seq,
+                        time: t,
+                        cycle,
+                        shift: shift_idx,
+                        kind,
+                        operator: ops[oid].name.clone(),
+                        target: None,
+                        room: room_id,
+                        reason: None,
+                        moods_before: moods_before_step.clone(),
+                        moods_after: moods_after_step.clone(),
+                        rooms_before: rooms_map.clone(),
+                        rooms_after: rooms_map.clone(),
+                    });
+                }
+
+                if let Some(last_seg) = segments.last_mut() {
+                    if last_seg.cycle == cycle
+                        && last_seg.shift == shift_idx
+                        && (last_seg.end - t_prev).abs() <= 1e-12
+                        && last_seg.rooms == rooms_map
+                        && ledgers_equal(&last_seg.rates, &active_ledgers)
+                    {
+                        last_seg.end = t;
+                    } else {
+                        segments.push(MoodTimelineSegment {
+                            start: t_prev,
+                            end: t,
+                            cycle,
+                            shift: shift_idx,
+                            rooms: rooms_map.clone(),
+                            rates: active_ledgers.clone(),
+                        });
+                    }
+                } else {
+                    segments.push(MoodTimelineSegment {
+                        start: t_prev,
+                        end: t,
+                        cycle,
+                        shift: shift_idx,
+                        rooms: rooms_map.clone(),
+                        rates: active_ledgers.clone(),
+                    });
+                }
+
+                points.push(MoodTimelinePoint {
+                    time: t,
+                    moods: moods_after_step,
+                    rates: active_ledgers.clone(),
+                });
+
+                let holder_ready = pending
+                    && entry_holders(&world, &ops)
+                        .into_iter()
+                        .any(|(oid, _)| ops[oid].mood >= 24.0 - EPS);
+                if holder_ready {
+                    pending = false;
+                    if run_swap(
+                        &world,
+                        &mut ops,
+                        &rule,
+                        shift_input.fiammetta_target.as_deref(),
+                        &mut swapped,
+                        t,
+                        cycle,
+                        shift_idx,
+                        &rooms_map,
+                        &mut events,
+                    ) {
+                        points.push(MoodTimelinePoint {
+                            time: t,
+                            moods: snapshot_moods(&ops),
+                            rates: BTreeMap::new(),
+                        });
+                    }
+                    cached_ledgers = None;
+                } else if event_fired {
+                    cached_ledgers = None;
+                } else {
+                    cached_ledgers = Some(active_ledgers);
+                }
+            }
+
+            t = end;
+            last_world = Some(world);
+        }
+        cycle_ends.push(snapshot_moods(&ops));
+    }
+
+    if let Some(world) = last_world.as_ref() {
+        let final_ledgers = evaluate_all_ledgers(&catalog, world, &ops);
+        if let Some(last) = points.last_mut() {
+            last.rates = final_ledgers;
+        }
+    }
+
+    let mut breakpoints = Vec::with_capacity(points.len());
+    for p in &points {
+        if breakpoints
+            .last()
+            .is_none_or(|&prev: &f64| (prev - p.time).abs() > 1e-12)
+        {
+            breakpoints.push(p.time);
+        }
+    }
+
+    Ok(MoodSimulateResponse {
+        input_version: request.input_version.clone(),
+        names,
+        total_hours,
+        breakpoints,
+        points,
+        events,
+        segments,
+        idle_candidates,
+        cycle_ends,
+        effective_dorm_locks,
+        warnings,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}

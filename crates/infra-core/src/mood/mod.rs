@@ -18,11 +18,11 @@ pub use eta::{
 };
 pub use recovery::{dorm_recovery_rates, DormOccupant};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::error::{Error, Result};
 use crate::layout::FacilityKind;
@@ -211,6 +211,162 @@ pub struct MoodModel {
     pub control_faction_recovery: Vec<ControlFactionRecovery>,
     #[serde(default)]
     pub dorm_recovery_skills: Vec<DormRecoverySkill>,
+    #[serde(default)]
+    pub simulation_catalog: Option<MoodSimulationCatalog>,
+}
+
+fn default_unlock_level_one() -> u32 {
+    1
+}
+
+fn deserialize_f64_or_str<'de, D>(deserializer: D) -> std::result::Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumOrStr {
+        Num(f64),
+        Str(String),
+    }
+    match NumOrStr::deserialize(deserializer)? {
+        NumOrStr::Num(v) => Ok(v),
+        NumOrStr::Str(s) => s.trim().parse::<f64>().map_err(serde::de::Error::custom),
+    }
+}
+
+fn deserialize_opt_f64_or_str<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OptNumOrStr {
+        Num(f64),
+        Str(String),
+    }
+    match Option::<OptNumOrStr>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(OptNumOrStr::Num(v)) => Ok(Some(v)),
+        Some(OptNumOrStr::Str(s)) => s
+            .trim()
+            .parse::<f64>()
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum MoodSimCondArg {
+    Text(String),
+    List(Vec<String>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoodSimCondition {
+    pub name: String,
+    #[serde(default)]
+    pub args: Vec<MoodSimCondArg>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoodSimSkill {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(deserialize_with = "deserialize_f64_or_str")]
+    pub value: f64,
+    #[serde(default)]
+    pub facility_types: Vec<String>,
+    #[serde(default)]
+    pub target_faction: Option<String>,
+    #[serde(default)]
+    pub condition: Option<MoodSimCondition>,
+    #[serde(default)]
+    pub exclusive: bool,
+    #[serde(default)]
+    pub pool: bool,
+    #[serde(default)]
+    pub untranslated: bool,
+    #[serde(default)]
+    pub count_faction: Option<String>,
+    #[serde(default)]
+    pub template_id: String,
+    #[serde(default)]
+    pub max_group: Option<String>,
+    #[serde(default)]
+    pub spread_whitelist: bool,
+    #[serde(default)]
+    pub var_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64_or_str")]
+    pub var_per: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64_or_str")]
+    pub var_min: Option<f64>,
+    #[serde(default)]
+    pub basis: Option<String>,
+    #[serde(default)]
+    pub self_only: bool,
+    #[serde(default)]
+    pub boost_provider: Option<String>,
+    #[serde(default)]
+    pub boost_group: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoodSimEquip {
+    #[serde(default)]
+    pub unlock_elite: u8,
+    #[serde(default = "default_unlock_level_one")]
+    pub unlock_level: u32,
+    #[serde(default)]
+    pub replaces: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoodSimProducerHolder {
+    pub name: String,
+    #[serde(default)]
+    pub elite: u8,
+    #[serde(default = "default_unlock_level_one")]
+    pub level: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoodSimProducer {
+    pub id: String,
+    pub var_name: String,
+    #[serde(deserialize_with = "deserialize_f64_or_str")]
+    pub value: f64,
+    #[serde(default)]
+    pub count: String,
+    #[serde(default)]
+    pub condition: String,
+    #[serde(default)]
+    pub skill: String,
+    #[serde(default)]
+    pub holders: Vec<MoodSimProducerHolder>,
+}
+
+/// Complete structured mood-simulation catalog loaded additively from `mood_model.json`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MoodSimulationCatalog {
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub known_operators: Vec<String>,
+    #[serde(default)]
+    pub factions: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub spread: Vec<String>,
+    #[serde(default)]
+    pub producers: Vec<MoodSimProducer>,
+    #[serde(default)]
+    pub skills: BTreeMap<String, MoodSimSkill>,
+    #[serde(default)]
+    pub operators: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub equips: BTreeMap<String, BTreeMap<String, MoodSimEquip>>,
 }
 
 impl MoodModel {
