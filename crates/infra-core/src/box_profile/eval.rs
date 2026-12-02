@@ -1,22 +1,24 @@
-//! 固定排班 eval + 从 `BaseAssignment` 提取分域指标（供用户排班 vs 公孙 baseline）。
+//! 固定排班 eval + 从已结算班次提取分域指标（供用户排班 vs 公孙 baseline）。
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::efficiency::Efficiency;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::export::maa::{assignment_from_maa_plan, load_maa_schedule};
 use crate::instances::OperatorInstances;
 use crate::layout::{
-    resolve_base, AssignmentPlan, BaseAssignment, BaseBlueprint, ResolvedBase, ResolvedManuRoom,
-    ResolvedTradeRoom,
+    AssignedOperator, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomProduct,
 };
-use crate::manufacture::input::ManuRoomInput;
-use crate::manufacture::solver::{solve_manufacture, ManuProdBreakdown, ManuStorageBreakdown};
+use crate::manufacture::solver::{ManuProdBreakdown, ManuStorageBreakdown};
 use crate::operbox::OperBox;
 use crate::pool::{build_manufacture_pool, build_trade_pool};
-use crate::schedule::{evaluate_base_assignment_efficiencies, DailyTotals, TeamRotationReport};
+use crate::schedule::{
+    evaluate_base_assignment_efficiencies, DailyTotals, RoomEfficiencyLine, ShiftEfficiencies,
+    TeamRotationReport, TeamShiftResult,
+};
 use crate::search::{
     ManuEfficiencyBreakdown, ManuSearchHit, ManuSearchReport, TradeEfficiencyBreakdown,
     TradeSearchHit, TradeSearchReport,
@@ -24,7 +26,6 @@ use crate::search::{
 use crate::skill_table::{data_path, SkillTable};
 use crate::tier::PromotionTier;
 use crate::trade::input::{TradeOrderKind, TradeSearchOrderMode};
-use crate::trade::solver::solve_trade_with_shift;
 use crate::types::RecipeKind;
 
 use super::probe::LayoutProbe;
@@ -43,7 +44,7 @@ pub fn default_schedule_export_path() -> Result<PathBuf> {
 
 /// Default ABC keeps the historical second-shift probe. Explicit profiles use
 /// their first declared main state rather than accidentally profiling backup.
-pub fn reference_shift_assignment(report: &TeamRotationReport) -> &BaseAssignment {
+pub fn reference_shift(report: &TeamRotationReport) -> &TeamShiftResult {
     let index = if matches!(
         report.profile,
         crate::schedule::TimedRotationProfile::Abc12_6_6
@@ -53,12 +54,17 @@ pub fn reference_shift_assignment(report: &TeamRotationReport) -> &BaseAssignmen
     } else {
         0
     };
-    &report
+    report
         .shifts
         .get(index)
         .or_else(|| report.shifts.first())
         .expect("rotation report has shifts")
-        .assignment
+}
+
+/// Default ABC keeps the historical second-shift probe. Explicit profiles use
+/// their first declared main state rather than accidentally profiling backup.
+pub fn reference_shift_assignment(report: &TeamRotationReport) -> &BaseAssignment {
+    &reference_shift(report).assignment
 }
 
 /// 公孙 `schedule_export` + 给定 operbox 练度 eval（baseline 侧，无 search）。
@@ -70,10 +76,15 @@ pub fn run_schedule_eval_probe(
     schedule_path: &Path,
 ) -> Result<LayoutProbe> {
     let schedule = load_maa_schedule(schedule_path)?;
+    if schedule.plans.is_empty() {
+        return Err(Error::msg("schedule_export: no plans"));
+    }
     let durin_plan = operbox.durin_dorm_planning_count(instances);
+    let ref_index = if schedule.plans.len() > 1 { 1 } else { 0 };
 
     let mut daily = DailyTotals::default();
-    for (plan, &hours) in schedule.plans.iter().zip(SHIFT_HOURS.iter()) {
+    let mut reference_state = None;
+    for (index, (plan, &hours)) in schedule.plans.iter().zip(SHIFT_HOURS.iter()).enumerate() {
         let assignment = assignment_from_maa_plan(plan, operbox);
         let scores = evaluate_base_assignment_efficiencies(
             blueprint,
@@ -86,62 +97,72 @@ pub fn run_schedule_eval_probe(
         daily.trade += scores.weighted_trade(hours);
         daily.manufacture += scores.weighted_manufacture(hours);
         daily.power += scores.weighted_power(hours);
+        if index == ref_index {
+            reference_state = Some((assignment, scores));
+        }
     }
 
-    let reference = schedule
-        .plans
-        .get(1)
-        .or_else(|| schedule.plans.first())
-        .ok_or_else(|| crate::error::Error::msg("schedule_export: no plans"))?;
-    let assignment = assignment_from_maa_plan(reference, operbox);
+    let (ref_assignment, ref_scores) =
+        reference_state.ok_or_else(|| Error::msg("schedule_export: no plans"))?;
     let trade_report =
-        trade_report_from_assignment(blueprint, &assignment, instances, table, durin_plan)?;
-    let manu_report =
-        manu_report_from_assignment(blueprint, &assignment, instances, table, durin_plan)?;
+        trade_report_from_shift_efficiencies(blueprint, &ref_assignment, &ref_scores)?;
+    let manu_report = manu_report_from_shift_efficiencies(blueprint, &ref_assignment, &ref_scores)?;
 
     probe_shell(operbox, instances, table, trade_report, manu_report, daily)
 }
 
-pub fn trade_report_from_assignment(
+pub fn trade_report_from_shift_efficiencies(
     blueprint: &BaseBlueprint,
     assignment: &BaseAssignment,
-    instances: &OperatorInstances,
-    table: &SkillTable,
-    durin_plan: u8,
+    efficiencies: &ShiftEfficiencies,
 ) -> Result<TradeSearchReport> {
-    let resolved = resolve_base(
-        blueprint,
-        assignment,
-        Some(instances),
-        Some(table),
-        24.0,
-        Some(durin_plan),
-    )?;
+    let line_by_room: HashMap<&str, &RoomEfficiencyLine> = efficiencies
+        .room_lines
+        .iter()
+        .map(|line| (line.room_id.as_str(), line))
+        .collect();
 
-    let mut gold_line = None;
-    let mut originium_line = None;
-    let mut best_hit: Option<TradeSearchHit> = None;
+    let mut gold_samples = Vec::new();
+    let mut originium_samples = Vec::new();
+    let mut best_sample: Option<(TradeOrderKind, TradeRoomSample<'_>)> = None;
 
-    for room in &resolved.trade_rooms {
-        if room.operators.is_empty() {
+    for room in &blueprint.rooms {
+        if room.kind != FacilityKind::TradePost {
             continue;
         }
-        let hit = eval_trade_room(&resolved, room, table, 24.0)?;
-        if best_hit
-            .as_ref()
-            .is_none_or(|b| hit.final_efficiency > b.final_efficiency)
-        {
-            best_hit = Some(hit.clone());
+        let Some(RoomProduct::Trade { order }) = room.product else {
+            continue;
+        };
+        let operators = assignment.operators_in(&room.id);
+        if operators.is_empty() {
+            continue;
         }
-        let names: Vec<_> = room.operators.iter().map(|o| o.name.clone()).collect();
-        if names.iter().any(|n| n == "巫恋") {
-            gold_line = Some(hit);
-        } else if originium_line.is_none() {
-            originium_line = Some(hit);
+        let line = line_by_room
+            .get(room.id.0.as_str())
+            .copied()
+            .ok_or_else(|| Error::msg(format!("missing room efficiency line for {}", room.id.0)))?;
+        let sample = TradeRoomSample {
+            room_id: &room.id.0,
+            operators,
+            line,
+        };
+        if best_sample
+            .as_ref()
+            .is_none_or(|(_, current)| compare_trade_representative(&sample, current).is_lt())
+        {
+            best_sample = Some((order, sample));
+        }
+        match order {
+            TradeOrderKind::Gold => gold_samples.push(sample),
+            TradeOrderKind::Originium => originium_samples.push(sample),
         }
     }
 
-    let best = best_hit.unwrap_or(empty_trade_hit());
+    let gold_line = aggregate_trade_hits(&gold_samples, TradeOrderKind::Gold);
+    let originium_line = aggregate_trade_hits(&originium_samples, TradeOrderKind::Originium);
+    let best = best_sample
+        .map(|(order, sample)| trade_hit_from_single_sample(&sample, order))
+        .unwrap_or_else(empty_trade_hit);
 
     Ok(TradeSearchReport {
         order_mode: TradeSearchOrderMode::default(),
@@ -155,32 +176,57 @@ pub fn trade_report_from_assignment(
     })
 }
 
-pub fn manu_report_from_assignment(
+pub fn trade_report_from_assignment(
     blueprint: &BaseBlueprint,
     assignment: &BaseAssignment,
     instances: &OperatorInstances,
     table: &SkillTable,
     durin_plan: u8,
-) -> Result<ManuSearchReport> {
-    let resolved = resolve_base(
+) -> Result<TradeSearchReport> {
+    let shift_hours = assignment.work_hours.unwrap_or(24.0);
+    let efficiencies = evaluate_base_assignment_efficiencies(
         blueprint,
         assignment,
-        Some(instances),
-        Some(table),
-        24.0,
+        instances,
+        table,
+        shift_hours,
         Some(durin_plan),
     )?;
+    trade_report_from_shift_efficiencies(blueprint, assignment, &efficiencies)
+}
+
+pub fn manu_report_from_shift_efficiencies(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    efficiencies: &ShiftEfficiencies,
+) -> Result<ManuSearchReport> {
+    let line_by_room: HashMap<&str, &RoomEfficiencyLine> = efficiencies
+        .room_lines
+        .iter()
+        .map(|line| (line.room_id.as_str(), line))
+        .collect();
 
     let scenario = blueprint.manu_line_scenario();
     let mut gold_hits = Vec::new();
     let mut br_hits = Vec::new();
 
-    for room in &resolved.manu_rooms {
-        if room.operators.is_empty() {
+    for room in &blueprint.rooms {
+        if room.kind != FacilityKind::Factory {
             continue;
         }
-        let hit = eval_manu_room(&resolved, room, table)?;
-        match room.recipe {
+        let Some(RoomProduct::Factory { recipe }) = room.product else {
+            continue;
+        };
+        let operators = assignment.operators_in(&room.id);
+        if operators.is_empty() {
+            continue;
+        }
+        let line = line_by_room
+            .get(room.id.0.as_str())
+            .copied()
+            .ok_or_else(|| Error::msg(format!("missing room efficiency line for {}", room.id.0)))?;
+        let hit = manu_hit_from_room_line(recipe, operators, line);
+        match recipe {
             RecipeKind::Gold => gold_hits.push(hit),
             RecipeKind::BattleRecord => br_hits.push(hit),
             _ => {}
@@ -269,6 +315,25 @@ pub fn manu_report_from_assignment(
     })
 }
 
+pub fn manu_report_from_assignment(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    durin_plan: u8,
+) -> Result<ManuSearchReport> {
+    let shift_hours = assignment.work_hours.unwrap_or(24.0);
+    let efficiencies = evaluate_base_assignment_efficiencies(
+        blueprint,
+        assignment,
+        instances,
+        table,
+        shift_hours,
+        Some(durin_plan),
+    )?;
+    manu_report_from_shift_efficiencies(blueprint, assignment, &efficiencies)
+}
+
 fn probe_shell(
     operbox: &OperBox,
     instances: &OperatorInstances,
@@ -324,125 +389,219 @@ fn empty_trade_hit() -> TradeSearchHit {
     }
 }
 
-fn eval_trade_room(
-    resolved: &ResolvedBase,
-    room: &ResolvedTradeRoom,
-    table: &SkillTable,
-    shift_hours: f64,
-) -> Result<TradeSearchHit> {
-    let input = crate::trade::input::TradeRoomInput {
-        level: room.level,
-        operators: room.operators.clone(),
-        order_count: None,
-        mood: 24.0,
-        gold_production_lines: Some(resolved.gold_manu_line_count()),
-        durin_virtual_lines: None,
-        human_fireworks: None,
-        layout: Arc::new(room.layout.clone()),
-        active_order_kind: room.order,
-    };
-    let result = solve_trade_with_shift(&input, table, shift_hours)?;
-    let names: Vec<_> = room.operators.iter().map(|o| o.name.clone()).collect();
-    let (gold_names, originium_names) = if room.order == TradeOrderKind::Gold {
+#[derive(Clone, Copy)]
+struct TradeRoomSample<'a> {
+    room_id: &'a str,
+    operators: &'a [AssignedOperator],
+    line: &'a RoomEfficiencyLine,
+}
+
+/// R1 效率优先平局全序：`a` 优于 `b` 时返回 `Ordering::Less`。
+fn compare_trade_representative(a: &TradeRoomSample<'_>, b: &TradeRoomSample<'_>) -> Ordering {
+    b.line
+        .trade_efficiency
+        .cmp(&a.line.trade_efficiency)
+        .then_with(|| {
+            b.line
+                .mechanic_equivalent_efficiency
+                .cmp(&a.line.mechanic_equivalent_efficiency)
+        })
+        .then_with(|| {
+            b.line
+                .trade_output_per_day
+                .total_cmp(&a.line.trade_output_per_day)
+        })
+        .then_with(|| b.operators.len().cmp(&a.operators.len()))
+        .then_with(|| a.room_id.cmp(b.room_id))
+}
+
+fn trade_breakdown_from_room_line(line: &RoomEfficiencyLine) -> TradeEfficiencyBreakdown {
+    TradeEfficiencyBreakdown {
+        base_efficiency: line.base_efficiency,
+        occupancy_efficiency: line.station_efficiency - line.global_efficiency,
+        skill_efficiency: line.trade_skill_efficiency,
+        control_efficiency: line.global_efficiency,
+        global_efficiency: line.global_efficiency,
+        paper_efficiency: line.total_efficiency,
+        total_efficiency: line.equivalent_efficiency + Efficiency::ONE + line.station_efficiency,
+        mechanic_equivalent_efficiency: line.mechanic_equivalent_efficiency,
+        unit_output_multiplier: line.order_multiplier,
+        final_efficiency: line.trade_efficiency,
+        equivalent_skill_efficiency: line.trade_equivalent_skill_efficiency,
+        trade_equivalent_efficiency: line.trade_equivalent_efficiency,
+        gold_equivalent_efficiency: line.gold_equivalent_efficiency,
+        combined_output_value: line.combined_output_value,
+        unit_trade_per_day: line.unit_trade_per_day,
+        unit_gold_per_day: line.unit_gold_per_day,
+        trade_output_per_day: line.trade_output_per_day,
+        gold_consumption_per_day: line.gold_consumption_per_day,
+        originium_shards_per_day: line.originium_shards_per_day,
+        rule_id: line.trade_rule_id.clone(),
+    }
+}
+
+fn trade_hit_from_single_sample(
+    sample: &TradeRoomSample<'_>,
+    order: TradeOrderKind,
+) -> TradeSearchHit {
+    let names: Vec<_> = sample.operators.iter().map(|o| o.name.clone()).collect();
+    let (gold_names, originium_names) = if order == TradeOrderKind::Gold {
         (names.clone(), vec![])
     } else {
         (vec![], names.clone())
     };
-    let unit = &result.production.unit;
-    let efficiency = &result.efficiency;
-    Ok(TradeSearchHit {
+    TradeSearchHit {
         names,
         gold_names,
         originium_names,
-        final_efficiency: efficiency.final_efficiency,
-        mechanic_equivalent_efficiency: result.order_mechanic.mechanic_equivalent_efficiency,
-        rule_id: result.rule_id.clone(),
-        unit_trade_per_day: unit.unit_trade_per_day,
-        unit_gold_per_day: unit.unit_gold_per_day,
-        unit_originium_per_day: unit.unit_originium_per_day,
-        breakdown: Some(TradeEfficiencyBreakdown {
-            base_efficiency: efficiency.paper.base_efficiency,
-            occupancy_efficiency: efficiency.paper.occupancy_efficiency,
-            skill_efficiency: efficiency.paper.skill_efficiency,
-            control_efficiency: efficiency.paper.control_efficiency,
-            paper_efficiency: efficiency.paper.paper_efficiency,
-            mechanic_equivalent_efficiency: result.order_mechanic.mechanic_equivalent_efficiency,
-            unit_output_multiplier: efficiency.production_basis.unit_output_multiplier,
-            final_efficiency: efficiency.final_efficiency,
-            equivalent_skill_efficiency: efficiency.equivalent_skill_efficiency,
-            unit_trade_per_day: unit.unit_trade_per_day,
-            unit_gold_per_day: unit.unit_gold_per_day,
-            rule_id: result.rule_id.clone(),
-            ..TradeEfficiencyBreakdown::default()
-        }),
+        final_efficiency: sample.line.trade_efficiency,
+        mechanic_equivalent_efficiency: sample.line.mechanic_equivalent_efficiency,
+        rule_id: sample.line.trade_rule_id.clone(),
+        unit_trade_per_day: sample.line.unit_trade_per_day,
+        unit_gold_per_day: sample.line.unit_gold_per_day,
+        unit_originium_per_day: sample.line.unit_originium_per_day,
+        breakdown: Some(trade_breakdown_from_room_line(sample.line)),
+    }
+}
+
+fn aggregate_trade_hits(
+    samples: &[TradeRoomSample<'_>],
+    order: TradeOrderKind,
+) -> Option<TradeSearchHit> {
+    let representative = samples
+        .iter()
+        .min_by(|a, b| compare_trade_representative(a, b))?;
+    let count = i64::try_from(samples.len()).expect("trade room count fits i64");
+    let count_f64 = samples.len() as f64;
+    let breakdowns: Vec<_> = samples
+        .iter()
+        .map(|sample| trade_breakdown_from_room_line(sample.line))
+        .collect();
+    let average_efficiency = |value: fn(&TradeEfficiencyBreakdown) -> Efficiency| {
+        breakdowns
+            .iter()
+            .map(value)
+            .sum::<Efficiency>()
+            .scale_ratio(1, count)
+    };
+    let average_f64 = |value: fn(&TradeEfficiencyBreakdown) -> f64| {
+        breakdowns.iter().map(value).sum::<f64>() / count_f64
+    };
+    let rule_id = representative.line.trade_rule_id.clone();
+    let breakdown = TradeEfficiencyBreakdown {
+        base_efficiency: average_efficiency(|b| b.base_efficiency),
+        occupancy_efficiency: average_efficiency(|b| b.occupancy_efficiency),
+        skill_efficiency: average_efficiency(|b| b.skill_efficiency),
+        control_efficiency: average_efficiency(|b| b.control_efficiency),
+        global_efficiency: average_efficiency(|b| b.global_efficiency),
+        paper_efficiency: average_efficiency(|b| b.paper_efficiency),
+        total_efficiency: average_efficiency(|b| b.total_efficiency),
+        mechanic_equivalent_efficiency: average_efficiency(|b| b.mechanic_equivalent_efficiency),
+        unit_output_multiplier: average_efficiency(|b| b.unit_output_multiplier),
+        final_efficiency: average_efficiency(|b| b.final_efficiency),
+        equivalent_skill_efficiency: average_efficiency(|b| b.equivalent_skill_efficiency),
+        trade_equivalent_efficiency: average_efficiency(|b| b.trade_equivalent_efficiency),
+        gold_equivalent_efficiency: average_efficiency(|b| b.gold_equivalent_efficiency),
+        combined_output_value: average_efficiency(|b| b.combined_output_value),
+        unit_trade_per_day: average_f64(|b| b.unit_trade_per_day),
+        unit_gold_per_day: average_f64(|b| b.unit_gold_per_day),
+        trade_output_per_day: average_f64(|b| b.trade_output_per_day),
+        gold_consumption_per_day: average_f64(|b| b.gold_consumption_per_day),
+        originium_shards_per_day: average_f64(|b| b.originium_shards_per_day),
+        rule_id: rule_id.clone(),
+    };
+    let unit_originium_per_day = samples
+        .iter()
+        .map(|sample| sample.line.unit_originium_per_day)
+        .sum::<f64>()
+        / count_f64;
+    let names: Vec<_> = representative
+        .operators
+        .iter()
+        .map(|o| o.name.clone())
+        .collect();
+    let (gold_names, originium_names) = if order == TradeOrderKind::Gold {
+        (names.clone(), vec![])
+    } else {
+        (vec![], names.clone())
+    };
+    Some(TradeSearchHit {
+        names,
+        gold_names,
+        originium_names,
+        final_efficiency: breakdown.final_efficiency,
+        mechanic_equivalent_efficiency: breakdown.mechanic_equivalent_efficiency,
+        rule_id,
+        unit_trade_per_day: breakdown.unit_trade_per_day,
+        unit_gold_per_day: breakdown.unit_gold_per_day,
+        unit_originium_per_day,
+        breakdown: Some(breakdown),
     })
 }
 
-fn eval_manu_room(
-    resolved: &ResolvedBase,
-    room: &ResolvedManuRoom,
-    table: &SkillTable,
-) -> Result<ManuSearchHit> {
-    let _ = resolved;
-    let input = ManuRoomInput {
-        level: room.level,
-        operators: room.operators.clone(),
-        active_recipe: room.recipe,
-        mood: 24.0,
-        layout: Arc::new(room.layout.clone()),
-    };
-    let result = solve_manufacture(&input, table)?;
-    let names: Vec<_> = room.operators.iter().map(|o| o.name.clone()).collect();
+fn manu_hit_from_room_line(
+    recipe: RecipeKind,
+    operators: &[AssignedOperator],
+    line: &RoomEfficiencyLine,
+) -> ManuSearchHit {
+    let names: Vec<_> = operators.iter().map(|o| o.name.clone()).collect();
+    let final_efficiency = line.manufacture_efficiency;
+    let base_efficiency = line.base_efficiency;
+    let skill_efficiency = line.manufacture_skill_efficiency;
+    // FiammettaOnly 续段整数舍入可能导致 0.001 误差，统一按恒等余项推算 global_efficiency，
+    // 确保 ManuEfficiencyBreakdown::aggregate_lines 保持精确闭合。
+    let global_efficiency = final_efficiency - base_efficiency - skill_efficiency;
+    let occupancy_efficiency = line.station_efficiency - line.global_efficiency;
     let mut per_station = ManuProdBreakdown::default();
     let mut storage = ManuStorageBreakdown::default();
-    match room.recipe {
+    match recipe {
         RecipeKind::Gold => {
-            per_station.gold = result.final_efficiency;
-            storage.gold = result.storage_limit;
+            per_station.gold = final_efficiency;
+            storage.gold = line.manufacture_storage_limit;
         }
         RecipeKind::BattleRecord => {
-            per_station.battle_record = result.final_efficiency;
-            storage.battle_record = result.storage_limit;
+            per_station.battle_record = final_efficiency;
+            storage.battle_record = line.manufacture_storage_limit;
         }
         RecipeKind::Originium => {
-            per_station.originium = result.final_efficiency;
-            storage.originium = result.storage_limit;
+            per_station.originium = final_efficiency;
+            storage.originium = line.manufacture_storage_limit;
         }
         RecipeKind::All => {}
     }
-    let recipe_str = match room.recipe {
+    let recipe_str = match recipe {
         RecipeKind::Gold => "gold",
         RecipeKind::BattleRecord => "battle_record",
         RecipeKind::Originium => "originium",
         RecipeKind::All => "all",
     };
-    Ok(ManuSearchHit {
+    ManuSearchHit {
         names: names.clone(),
-        gold_names: if room.recipe == RecipeKind::Gold {
+        gold_names: if recipe == RecipeKind::Gold {
             names.clone()
         } else {
             vec![]
         },
-        battle_record_names: if room.recipe == RecipeKind::BattleRecord {
+        battle_record_names: if recipe == RecipeKind::BattleRecord {
             names
         } else {
             vec![]
         },
-        final_efficiency: result.final_efficiency,
+        final_efficiency,
         per_station,
         storage,
         breakdown: ManuEfficiencyBreakdown {
-            base_efficiency: result.base_efficiency,
-            occupancy_efficiency: result.occupancy_efficiency,
-            skill_efficiency: result.skill_efficiency,
-            global_efficiency: result.global_efficiency,
-            final_efficiency: result.final_efficiency,
-            storage_limit: result.storage_limit,
+            base_efficiency,
+            occupancy_efficiency,
+            skill_efficiency,
+            global_efficiency,
+            final_efficiency,
+            storage_limit: line.manufacture_storage_limit,
             recipe: recipe_str.to_string(),
-            unit_output_per_day: result.unit_output_per_day,
-            output_per_day: result.output_per_day,
+            unit_output_per_day: line.manufacture_unit_output_per_day,
+            output_per_day: line.manufacture_output_per_day,
         },
-    })
+    }
 }
 
 fn average_manu_hit(hits: &[ManuSearchHit]) -> Option<ManuSearchHit> {

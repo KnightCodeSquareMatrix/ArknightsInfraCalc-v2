@@ -119,9 +119,6 @@ fn system_preferences_from_args(
 
 fn maa_export_options(args: &[String], blueprint: &BaseBlueprint) -> MaaExportOptions {
     let mut opts = MaaExportOptions::for_blueprint(blueprint);
-    if !args.iter().any(|arg| arg == "--no-fiammetta") {
-        opts.enable_fiammetta_priority_for_blueprint(blueprint);
-    }
     if let Some(title) = args
         .windows(2)
         .find(|w| w[0] == "--maa-title")
@@ -222,7 +219,13 @@ fn layout_team_rotation_cmd(args: &[String]) -> Result<(), Error> {
         let schedule = build_from_team_rotation(&blueprint, &report, &maa_opts)?;
         write_maa_schedule(maa_path, &schedule)?;
         if out.format != OutputFormat::Text {
-            print_team_rotation_text(layout_str.as_ref(), operbox_str.as_ref(), owned, &report)?;
+            print_team_rotation_text(
+                &blueprint,
+                layout_str.as_ref(),
+                operbox_str.as_ref(),
+                owned,
+                &report,
+            )?;
         }
         emit_maa_hint(maa_path, layout_str.as_ref(), operbox_str.as_ref(), owned);
     }
@@ -230,6 +233,7 @@ fn layout_team_rotation_cmd(args: &[String]) -> Result<(), Error> {
     if should_emit_primary_output(&out, maa_path.is_some()) {
         emit_team_rotation(
             &out,
+            &blueprint,
             layout_str.as_ref(),
             operbox_str.as_ref(),
             owned,

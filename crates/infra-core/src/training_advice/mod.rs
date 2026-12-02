@@ -15,11 +15,12 @@ pub use knowledge::{
     ProductBucket, StandaloneKnowledgeEntry, TargetKind, TrainingAdviceKnowledge,
 };
 pub use player::{
-    build_player_training_advice, CombinationMemberProgress, CombinationProgress,
-    CombinationProgressState, MemberProgress, NewbieProgress, PlayerAction, PlayerAdviceContext,
-    PlayerConditionEvaluation, PlayerConditionStatus, PlayerNewbieSectionStatus,
-    PlayerRecommendation, PlayerRecommendationPriority, PlayerRecommendationReason,
-    PlayerTrainingAdviceReport, MAX_PLAYER_RECOMMENDATIONS,
+    build_player_training_advice, build_player_training_advice_from_room_lines,
+    CombinationMemberProgress, CombinationProgress, CombinationProgressState, MemberProgress,
+    NewbieProgress, PlayerAction, PlayerAdviceContext, PlayerConditionEvaluation,
+    PlayerConditionStatus, PlayerNewbieSectionStatus, PlayerRecommendation,
+    PlayerRecommendationPriority, PlayerRecommendationReason, PlayerTrainingAdviceReport,
+    MAX_PLAYER_RECOMMENDATIONS,
 };
 pub use rag::{build_training_advice_rag_input, render_training_advice_answer};
 pub use rules::{default_training_recommendations_path, load_training_recommendation_rules};

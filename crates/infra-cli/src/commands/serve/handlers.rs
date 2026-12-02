@@ -4,9 +4,9 @@ use std::path::Path;
 use infra_core::box_profile::baseline_path_or_default;
 use infra_core::layout::BaseBlueprint;
 use infra_core::operbox::{default_layout_243_path, default_operbox_full_e2_path, OperBox};
-use infra_core::schedule::{RoomEfficiencyLine, TeamRotationReport, TimedRotationRequest};
+use infra_core::schedule::{TeamRotationReport, TimedRotationRequest};
 use infra_core::training_advice::{
-    build_player_training_advice, PlayerAdviceContext, PlayerTrainingAdviceReport,
+    build_player_training_advice_from_room_lines, PlayerTrainingAdviceReport,
     TrainingAdviceKnowledge,
 };
 use infra_core::Error;
@@ -183,7 +183,7 @@ pub(super) fn build_plan_compute_training_advice(
     knowledge: &TrainingAdviceKnowledge,
     rotation: Option<&TeamRotationReport>,
 ) -> PlayerTrainingAdviceReport {
-    build_training_advice_from_room_lines(
+    build_player_training_advice_from_room_lines(
         operbox,
         blueprint,
         knowledge,
@@ -192,39 +192,6 @@ pub(super) fn build_plan_compute_training_advice(
             .flat_map(|rotation| rotation.shifts.iter())
             .flat_map(|shift| shift.efficiencies.room_lines.iter()),
     )
-}
-
-pub(in crate::commands) fn build_training_advice_from_room_lines<'a>(
-    operbox: &OperBox,
-    blueprint: &BaseBlueprint,
-    knowledge: &TrainingAdviceKnowledge,
-    lines: impl Iterator<Item = &'a RoomEfficiencyLine>,
-) -> PlayerTrainingAdviceReport {
-    let lines: Vec<_> = lines.collect();
-    let mut context = PlayerAdviceContext::from_blueprint(blueprint);
-    context.trade_average_efficiency_percent = average_station_skill_efficiency_percent(
-        lines.iter().copied(),
-        |line| line.trade_efficiency,
-        |line| line.trade_skill_efficiency,
-    );
-    context.manufacturing_average_efficiency_percent = average_station_skill_efficiency_percent(
-        lines.iter().copied(),
-        |line| line.manufacture_efficiency,
-        |line| line.manufacture_skill_efficiency,
-    );
-    build_player_training_advice(operbox, knowledge, &context)
-}
-
-fn average_station_skill_efficiency_percent<'a>(
-    lines: impl Iterator<Item = &'a RoomEfficiencyLine>,
-    station_efficiency: impl Fn(&RoomEfficiencyLine) -> infra_core::Efficiency,
-    skill_efficiency: impl Fn(&RoomEfficiencyLine) -> infra_core::Efficiency,
-) -> Option<f64> {
-    let values = lines
-        .filter(|line| line.operator_count > 0 && !station_efficiency(line).is_zero())
-        .map(|line| skill_efficiency(line).as_f64() * 100.0 / line.operator_count as f64)
-        .collect::<Vec<_>>();
-    (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
 }
 
 fn validated_label(value: Option<String>, fallback: &str, field: &str) -> Result<String, Error> {

@@ -3,9 +3,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::efficiency::Efficiency;
 use crate::error::{Error, Result};
 use crate::layout::BaseBlueprint;
 use crate::operbox::OperBox;
+use crate::schedule::RoomEfficiencyLine;
 use crate::tier::PromotionTier;
 
 use super::knowledge::{
@@ -76,6 +78,23 @@ impl PlayerAdviceContext {
         self.meeting_room_max_level = Some(blueprint.meeting_max_level());
         self.dormitory_level_sum = Some(blueprint.dorm_level_sum());
         self.engineering_robot_count = Some(blueprint.facility_level_sum_excl_meeting().min(64));
+    }
+
+    pub fn apply_room_lines<'a>(
+        &mut self,
+        lines: impl IntoIterator<Item = &'a RoomEfficiencyLine>,
+    ) {
+        let lines: Vec<_> = lines.into_iter().collect();
+        self.trade_average_efficiency_percent = average_station_skill_efficiency_percent(
+            lines.iter().copied(),
+            |line| line.trade_efficiency,
+            |line| line.trade_skill_efficiency,
+        );
+        self.manufacturing_average_efficiency_percent = average_station_skill_efficiency_percent(
+            lines.iter().copied(),
+            |line| line.manufacture_efficiency,
+            |line| line.manufacture_skill_efficiency,
+        );
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -308,6 +327,29 @@ pub fn build_player_training_advice(
         combinations,
         recommendations,
     }
+}
+
+pub fn build_player_training_advice_from_room_lines<'a>(
+    operbox: &OperBox,
+    blueprint: &BaseBlueprint,
+    knowledge: &TrainingAdviceKnowledge,
+    lines: impl IntoIterator<Item = &'a RoomEfficiencyLine>,
+) -> PlayerTrainingAdviceReport {
+    let mut context = PlayerAdviceContext::from_blueprint(blueprint);
+    context.apply_room_lines(lines);
+    build_player_training_advice(operbox, knowledge, &context)
+}
+
+fn average_station_skill_efficiency_percent<'a>(
+    lines: impl Iterator<Item = &'a RoomEfficiencyLine>,
+    station_efficiency: impl Fn(&RoomEfficiencyLine) -> Efficiency,
+    skill_efficiency: impl Fn(&RoomEfficiencyLine) -> Efficiency,
+) -> Option<f64> {
+    let values = lines
+        .filter(|line| line.operator_count > 0 && !station_efficiency(line).is_zero())
+        .map(|line| skill_efficiency(line).as_f64() * 100.0 / line.operator_count as f64)
+        .collect::<Vec<_>>();
+    (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
 }
 
 fn build_incomplete_newbie(

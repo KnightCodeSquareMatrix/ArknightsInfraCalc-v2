@@ -495,6 +495,12 @@ pub(super) fn continuation_room_line(
         trade_output_per_day: total.trade_output_per_day,
         gold_consumption_per_day: total.gold_consumption_per_day,
         originium_shards_per_day: total.originium_shards_per_day,
+        unit_trade_per_day: total.unit_trade_per_day,
+        unit_gold_per_day: total.unit_gold_per_day,
+        unit_originium_per_day: total.unit_originium_per_day,
+        trade_rule_id: total.trade_rule_id.clone(),
+        trade_equivalent_skill_efficiency: total.trade_equivalent_skill_efficiency,
+        manufacture_storage_limit: total.manufacture_storage_limit,
         manufacture_unit_output_per_day: total.manufacture_unit_output_per_day,
         manufacture_output_per_day: total.manufacture_output_per_day,
         trade_equivalent_efficiency: continuation_efficiency(
@@ -514,6 +520,7 @@ pub(super) fn continuation_room_line(
             total.trade_skill_efficiency,
             first.trade_skill_efficiency,
         ),
+        mechanic_equivalent_efficiency: total.mechanic_equivalent_efficiency,
         manufacture_efficiency: continuation_efficiency(
             total.manufacture_efficiency,
             first.manufacture_efficiency,

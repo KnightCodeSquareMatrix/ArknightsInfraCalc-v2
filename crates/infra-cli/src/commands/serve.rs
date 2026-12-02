@@ -14,8 +14,6 @@ use infra_core::Error;
 use jsonschema::JSONSchema;
 use serde::Serialize;
 
-#[allow(unused_imports)]
-pub(super) use handlers::build_training_advice_from_room_lines;
 use handlers::{handle_plan, handle_plan_compute};
 #[allow(unused_imports)]
 pub(super) use protocol::PlanComputeResult;

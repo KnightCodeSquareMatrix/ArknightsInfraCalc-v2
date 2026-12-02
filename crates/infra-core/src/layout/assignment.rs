@@ -7,9 +7,15 @@ use crate::efficiency::Efficiency;
 use crate::error::{Error, Result};
 
 use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId};
+use crate::layout::context::LayoutContext;
+use crate::layout::resolve::{ResolvedManuRoom, ResolvedTradeRoom};
+use crate::manufacture::ManuOperator;
 use crate::notes::Note;
+use crate::power::PowerOperator;
 use crate::roster::OperatorProgress;
 use crate::tier::PromotionTier;
+use crate::trade::{TradeOperator, TradeOrderKind};
+use crate::types::RecipeKind;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssignedOperator {
@@ -83,7 +89,89 @@ fn is_zero_f64(v: &f64) -> bool {
     *v == 0.0
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedOperatorKey {
+    pub(crate) name: String,
+    pub(crate) elite: u8,
+    pub(crate) buff_ids: Vec<String>,
+    pub(crate) tags: Vec<String>,
+}
+
+impl ResolvedOperatorKey {
+    pub(crate) fn from_trade(op: &TradeOperator) -> Self {
+        Self {
+            name: op.name.clone(),
+            elite: op.elite,
+            buff_ids: op.buff_ids.clone(),
+            tags: op.tags.clone(),
+        }
+    }
+
+    pub(crate) fn from_manufacture(op: &ManuOperator) -> Self {
+        Self {
+            name: op.name.clone(),
+            elite: op.elite,
+            buff_ids: op.buff_ids.clone(),
+            tags: op.tags.clone(),
+        }
+    }
+
+    pub(crate) fn from_power(op: &PowerOperator) -> Self {
+        Self {
+            name: op.name.clone(),
+            elite: op.elite,
+            buff_ids: op.buff_ids.clone(),
+            tags: op.tags.clone(),
+        }
+    }
+
+    fn matches_trade(&self, op: &TradeOperator) -> bool {
+        self.name == op.name
+            && self.elite == op.elite
+            && self.buff_ids == op.buff_ids
+            && self.tags == op.tags
+    }
+
+    fn matches_manufacture(&self, op: &ManuOperator) -> bool {
+        self.name == op.name
+            && self.elite == op.elite
+            && self.buff_ids == op.buff_ids
+            && self.tags == op.tags
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SnapshotEvalDomain {
+    Trade {
+        level: u8,
+        order: TradeOrderKind,
+        gold_production_lines: u32,
+        operators: Vec<ResolvedOperatorKey>,
+    },
+    Manufacture {
+        level: u8,
+        recipe: RecipeKind,
+        operators: Vec<ResolvedOperatorKey>,
+    },
+    Power {
+        operator: ResolvedOperatorKey,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SnapshotEvalContext {
+    pub(crate) table_identity: u64,
+    pub(crate) room_id: RoomId,
+    pub(crate) assigned_operators: Vec<AssignedOperator>,
+    pub(crate) domain: SnapshotEvalDomain,
+    pub(crate) layout: LayoutContext,
+    pub(crate) effective_hours: f64,
+    pub(crate) mood: f64,
+    pub(crate) auto_rotation: bool,
+    pub(crate) durin_plan: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct RoomEfficiencySnapshot {
     /// 统一口径的基础效率：100% + 非 0 心情入驻人数 × 1%。
     #[serde(default, skip_serializing_if = "is_zero_efficiency")]
@@ -122,6 +210,12 @@ pub struct RoomEfficiencySnapshot {
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     #[serde(skip_serializing)]
     pub trade_originium_shards_per_day: f64,
+    #[serde(default, skip_serializing)]
+    pub trade_unit_trade_per_day: f64,
+    #[serde(default, skip_serializing)]
+    pub trade_unit_gold_per_day: f64,
+    #[serde(default, skip_serializing)]
+    pub trade_unit_originium_per_day: f64,
     /// 命中的社区规则或 shortcut ID，用于产出审计。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trade_rule_id: Option<String>,
@@ -151,6 +245,146 @@ pub struct RoomEfficiencySnapshot {
     #[serde(default, skip_serializing_if = "is_zero_efficiency")]
     #[serde(skip_serializing)]
     pub power_final_efficiency: Efficiency,
+    #[serde(skip)]
+    pub(crate) eval_context: Option<SnapshotEvalContext>,
+}
+
+impl PartialEq for RoomEfficiencySnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.trade_base_efficiency == other.trade_base_efficiency
+            && self.trade_paper_efficiency == other.trade_paper_efficiency
+            && self.trade_occupancy_efficiency == other.trade_occupancy_efficiency
+            && self.trade_control_efficiency == other.trade_control_efficiency
+            && self.trade_total_efficiency == other.trade_total_efficiency
+            && self.trade_unit_output_multiplier == other.trade_unit_output_multiplier
+            && self.trade_final_efficiency == other.trade_final_efficiency
+            && self.trade_equivalent_skill_efficiency == other.trade_equivalent_skill_efficiency
+            && self.trade_equivalent_trade_efficiency == other.trade_equivalent_trade_efficiency
+            && self.trade_equivalent_gold_efficiency == other.trade_equivalent_gold_efficiency
+            && self.trade_combined_output_value == other.trade_combined_output_value
+            && self.trade_output_per_day == other.trade_output_per_day
+            && self.gold_consumption_per_day == other.gold_consumption_per_day
+            && self.trade_originium_shards_per_day == other.trade_originium_shards_per_day
+            && self.trade_unit_trade_per_day == other.trade_unit_trade_per_day
+            && self.trade_unit_gold_per_day == other.trade_unit_gold_per_day
+            && self.trade_unit_originium_per_day == other.trade_unit_originium_per_day
+            && self.trade_rule_id == other.trade_rule_id
+            && self.trade_skill_efficiency == other.trade_skill_efficiency
+            && self.trade_mechanic_equivalent_efficiency
+                == other.trade_mechanic_equivalent_efficiency
+            && self.manufacture_final_efficiency == other.manufacture_final_efficiency
+            && self.manufacture_base_efficiency == other.manufacture_base_efficiency
+            && self.manufacture_occupancy_efficiency == other.manufacture_occupancy_efficiency
+            && self.manufacture_global_efficiency == other.manufacture_global_efficiency
+            && self.manufacture_skill_efficiency == other.manufacture_skill_efficiency
+            && self.manufacture_total_efficiency == other.manufacture_total_efficiency
+            && self.manufacture_unit_output_per_day == other.manufacture_unit_output_per_day
+            && self.manufacture_output_per_day == other.manufacture_output_per_day
+            && self.manufacture_storage_limit == other.manufacture_storage_limit
+            && self.power_final_efficiency == other.power_final_efficiency
+    }
+}
+
+impl Serialize for RoomEfficiencySnapshot {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        #[serde(rename = "RoomEfficiencySnapshot")]
+        struct RoomEfficiencySnapshotWire<'a> {
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            trade_base_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            trade_paper_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            trade_occupancy_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            trade_control_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            trade_total_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            trade_unit_output_multiplier: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            trade_equivalent_skill_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            trade_equivalent_trade_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            trade_equivalent_gold_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            trade_combined_output_value: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_f64")]
+            trade_output_per_day: f64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            trade_rule_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            trade_skill_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            trade_mechanic_equivalent_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            manufacture_base_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            manufacture_occupancy_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            manufacture_global_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            manufacture_skill_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_efficiency")]
+            manufacture_total_efficiency: Efficiency,
+            #[serde(skip_serializing_if = "is_zero_f64")]
+            manufacture_unit_output_per_day: f64,
+            #[serde(skip_serializing_if = "is_zero_f64")]
+            manufacture_output_per_day: f64,
+            #[serde(skip_serializing_if = "is_zero_i32")]
+            manufacture_storage_limit: i32,
+        }
+
+        let hide_timed_manufacture_fields = self
+            .eval_context
+            .as_ref()
+            .is_some_and(|ctx| !ctx.auto_rotation);
+        let wire = RoomEfficiencySnapshotWire {
+            trade_base_efficiency: self.trade_base_efficiency,
+            trade_paper_efficiency: self.trade_paper_efficiency,
+            trade_occupancy_efficiency: self.trade_occupancy_efficiency,
+            trade_control_efficiency: self.trade_control_efficiency,
+            trade_total_efficiency: self.trade_total_efficiency,
+            trade_unit_output_multiplier: self.trade_unit_output_multiplier,
+            trade_equivalent_skill_efficiency: self.trade_equivalent_skill_efficiency,
+            trade_equivalent_trade_efficiency: self.trade_equivalent_trade_efficiency,
+            trade_equivalent_gold_efficiency: self.trade_equivalent_gold_efficiency,
+            trade_combined_output_value: self.trade_combined_output_value,
+            trade_output_per_day: self.trade_output_per_day,
+            trade_rule_id: self.trade_rule_id.as_deref(),
+            trade_skill_efficiency: self.trade_skill_efficiency,
+            trade_mechanic_equivalent_efficiency: self.trade_mechanic_equivalent_efficiency,
+            manufacture_base_efficiency: if hide_timed_manufacture_fields {
+                Efficiency::ZERO
+            } else {
+                self.manufacture_base_efficiency
+            },
+            manufacture_occupancy_efficiency: self.manufacture_occupancy_efficiency,
+            manufacture_global_efficiency: self.manufacture_global_efficiency,
+            manufacture_skill_efficiency: self.manufacture_skill_efficiency,
+            manufacture_total_efficiency: if hide_timed_manufacture_fields {
+                Efficiency::ZERO
+            } else {
+                self.manufacture_total_efficiency
+            },
+            manufacture_unit_output_per_day: if hide_timed_manufacture_fields {
+                0.0
+            } else {
+                self.manufacture_unit_output_per_day
+            },
+            manufacture_output_per_day: if hide_timed_manufacture_fields {
+                0.0
+            } else {
+                self.manufacture_output_per_day
+            },
+            manufacture_storage_limit: self.manufacture_storage_limit,
+        };
+        wire.serialize(serializer)
+    }
 }
 
 impl RoomEfficiencySnapshot {
@@ -178,6 +412,93 @@ impl RoomEfficiencySnapshot {
     pub fn has_manufacture_breakdown(&self) -> bool {
         !self.manufacture_total_efficiency.is_zero()
             && !self.manufacture_occupancy_efficiency.is_zero()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matches_trade_context(
+        &self,
+        table: &crate::skill_table::SkillTable,
+        room: &ResolvedTradeRoom,
+        gold_production_lines: u32,
+        auto_rotation: bool,
+        mood: f64,
+        effective_hours: f64,
+        durin_plan: Option<u8>,
+        assigned_operators: &[AssignedOperator],
+    ) -> bool {
+        let Some(ctx) = &self.eval_context else {
+            return false;
+        };
+        if ctx.table_identity != table.identity()
+            || ctx.room_id != room.id
+            || ctx.auto_rotation != auto_rotation
+            || ctx.mood != mood
+            || ctx.effective_hours != effective_hours
+            || ctx.durin_plan != durin_plan
+            || ctx.assigned_operators.as_slice() != assigned_operators
+            || ctx.layout != room.layout
+        {
+            return false;
+        }
+        let SnapshotEvalDomain::Trade {
+            level,
+            order,
+            gold_production_lines: ctx_gold_lines,
+            operators,
+        } = &ctx.domain
+        else {
+            return false;
+        };
+        *level == room.level
+            && *order == room.order
+            && *ctx_gold_lines == gold_production_lines
+            && operators.len() == room.operators.len()
+            && operators
+                .iter()
+                .zip(&room.operators)
+                .all(|(lhs, rhs)| lhs.matches_trade(rhs))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matches_manufacture_context(
+        &self,
+        table: &crate::skill_table::SkillTable,
+        room: &ResolvedManuRoom,
+        auto_rotation: bool,
+        mood: f64,
+        effective_hours: f64,
+        durin_plan: Option<u8>,
+        assigned_operators: &[AssignedOperator],
+    ) -> bool {
+        let Some(ctx) = &self.eval_context else {
+            return false;
+        };
+        if ctx.table_identity != table.identity()
+            || ctx.room_id != room.id
+            || ctx.auto_rotation != auto_rotation
+            || ctx.mood != mood
+            || ctx.effective_hours != effective_hours
+            || ctx.durin_plan != durin_plan
+            || ctx.assigned_operators.as_slice() != assigned_operators
+            || ctx.layout != room.layout
+        {
+            return false;
+        }
+        let SnapshotEvalDomain::Manufacture {
+            level,
+            recipe,
+            operators,
+        } = &ctx.domain
+        else {
+            return false;
+        };
+        *level == room.level
+            && *recipe == room.recipe
+            && operators.len() == room.operators.len()
+            && operators
+                .iter()
+                .zip(&room.operators)
+                .all(|(lhs, rhs)| lhs.matches_manufacture(rhs))
     }
 }
 

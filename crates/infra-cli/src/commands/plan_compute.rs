@@ -362,9 +362,6 @@ fn compute_plan_inner(
         .maa
         .then(|| {
             let mut options = MaaExportOptions::for_blueprint(input.blueprint);
-            if input.fiammetta_enable {
-                options.enable_fiammetta_priority_for_blueprint(input.blueprint);
-            }
             if let Some(title) = input.maa_title {
                 options.title = title.to_string();
             }

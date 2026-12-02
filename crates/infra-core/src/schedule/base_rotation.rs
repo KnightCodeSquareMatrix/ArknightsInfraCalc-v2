@@ -49,42 +49,42 @@ pub fn evaluate_base_assignment_efficiencies(
             order_multiplier: Efficiency::ONE,
             ..RoomEfficiencyLine::default()
         };
-        if let Some(snapshot) = assignment
-            .efficiency_in(&room.id)
-            .filter(|s| s.has_trade_breakdown())
-        {
-            let final_efficiency = snapshot.trade_total_efficiency
-                * if snapshot.trade_unit_output_multiplier.is_zero() {
-                    Efficiency::ONE
-                } else {
-                    snapshot.trade_unit_output_multiplier
-                };
+        if let Some(snapshot) = assignment.efficiency_in(&room.id).filter(|s| {
+            s.matches_trade_context(
+                table,
+                room,
+                resolved.gold_manu_line_count(),
+                evaluation_assignment.auto_rotation,
+                24.0,
+                shift_hours,
+                durin_plan,
+                assignment.operators_in(&room.id),
+            )
+        }) {
+            let final_efficiency = snapshot.trade_final_efficiency;
             trade_efficiency += final_efficiency;
             line.trade_efficiency = final_efficiency;
             line.trade_skill_efficiency = snapshot.trade_skill_efficiency;
+            line.mechanic_equivalent_efficiency = snapshot.trade_mechanic_equivalent_efficiency;
             line.operator_efficiency = snapshot.trade_skill_efficiency;
             line.base_efficiency = snapshot.trade_base_efficiency;
             line.global_efficiency = snapshot.trade_control_efficiency;
-            line.order_multiplier = if snapshot.trade_unit_output_multiplier.is_zero() {
-                Efficiency::ONE
-            } else {
-                snapshot.trade_unit_output_multiplier
-            };
+            line.order_multiplier = snapshot.trade_unit_output_multiplier;
             line.total_efficiency = snapshot.trade_paper_efficiency;
             line.final_efficiency = final_efficiency;
             line.trade_output_per_day = snapshot.trade_output_per_day;
             line.gold_consumption_per_day = snapshot.gold_consumption_per_day;
             line.originium_shards_per_day = snapshot.trade_originium_shards_per_day;
+            line.unit_trade_per_day = snapshot.trade_unit_trade_per_day;
+            line.unit_gold_per_day = snapshot.trade_unit_gold_per_day;
+            line.unit_originium_per_day = snapshot.trade_unit_originium_per_day;
+            line.trade_rule_id = snapshot.trade_rule_id.clone();
+            line.trade_equivalent_skill_efficiency = snapshot.trade_equivalent_skill_efficiency;
             line.trade_equivalent_efficiency = snapshot.trade_equivalent_trade_efficiency;
             line.gold_equivalent_efficiency = snapshot.trade_equivalent_gold_efficiency;
             line.combined_output_value = snapshot.trade_combined_output_value;
-            line.station_efficiency = if snapshot.trade_occupancy_efficiency.is_zero()
-                && snapshot.trade_control_efficiency.is_zero()
-            {
-                line.total_efficiency - Efficiency::ONE - line.operator_efficiency
-            } else {
-                snapshot.trade_occupancy_efficiency + snapshot.trade_control_efficiency
-            };
+            line.station_efficiency =
+                snapshot.trade_occupancy_efficiency + snapshot.trade_control_efficiency;
             line.equivalent_efficiency =
                 snapshot.trade_total_efficiency - Efficiency::ONE - line.station_efficiency;
         } else if !room.operators.is_empty() {
@@ -103,6 +103,8 @@ pub fn evaluate_base_assignment_efficiencies(
             trade_efficiency += result.efficiency.final_efficiency;
             line.trade_efficiency = result.efficiency.final_efficiency;
             line.trade_skill_efficiency = result.efficiency.paper.skill_efficiency;
+            line.mechanic_equivalent_efficiency =
+                result.order_mechanic.mechanic_equivalent_efficiency;
             line.operator_efficiency = result.efficiency.paper.skill_efficiency;
             line.base_efficiency = result.efficiency.paper.base_efficiency;
             line.global_efficiency = result.efficiency.paper.control_efficiency;
@@ -116,6 +118,11 @@ pub fn evaluate_base_assignment_efficiencies(
             line.combined_output_value = result.efficiency.combined_output_value;
             line.originium_shards_per_day = result.production.unit.unit_originium_per_day
                 * result.efficiency.total_efficiency.as_f64();
+            line.unit_trade_per_day = result.production.unit.unit_trade_per_day;
+            line.unit_gold_per_day = result.production.unit.unit_gold_per_day;
+            line.unit_originium_per_day = result.production.unit.unit_originium_per_day;
+            line.trade_rule_id = result.rule_id.clone();
+            line.trade_equivalent_skill_efficiency = result.efficiency.equivalent_skill_efficiency;
             line.trade_equivalent_efficiency = result.efficiency.trade_equivalent_efficiency;
             line.gold_equivalent_efficiency = result.efficiency.gold_equivalent_efficiency;
             line.station_efficiency = result.efficiency.paper.occupancy_efficiency
@@ -134,28 +141,30 @@ pub fn evaluate_base_assignment_efficiencies(
             order_multiplier: Efficiency::ONE,
             ..RoomEfficiencyLine::default()
         };
-        if let Some(snapshot) = assignment
-            .efficiency_in(&room.id)
-            .filter(|s| s.has_manufacture_breakdown())
-        {
-            manufacture_efficiency += snapshot.manufacture_total_efficiency;
-            line.manufacture_efficiency = snapshot.manufacture_total_efficiency;
+        if let Some(snapshot) = assignment.efficiency_in(&room.id).filter(|s| {
+            s.matches_manufacture_context(
+                table,
+                room,
+                evaluation_assignment.auto_rotation,
+                24.0,
+                shift_hours,
+                durin_plan,
+                assignment.operators_in(&room.id),
+            )
+        }) {
+            manufacture_efficiency += snapshot.manufacture_final_efficiency;
+            line.manufacture_efficiency = snapshot.manufacture_final_efficiency;
             line.manufacture_skill_efficiency = snapshot.manufacture_skill_efficiency;
             line.operator_efficiency = snapshot.manufacture_skill_efficiency;
             line.base_efficiency = snapshot.manufacture_base_efficiency;
             line.global_efficiency = snapshot.manufacture_global_efficiency;
             line.manufacture_unit_output_per_day = snapshot.manufacture_unit_output_per_day;
             line.manufacture_output_per_day = snapshot.manufacture_output_per_day;
-            line.station_efficiency = if snapshot.manufacture_occupancy_efficiency.is_zero()
-                && snapshot.manufacture_global_efficiency.is_zero()
-            {
-                snapshot.manufacture_total_efficiency - Efficiency::ONE - line.operator_efficiency
-            } else {
-                snapshot.manufacture_occupancy_efficiency + snapshot.manufacture_global_efficiency
-            };
-            line.total_efficiency =
-                Efficiency::ONE + line.operator_efficiency + line.station_efficiency;
-            line.final_efficiency = snapshot.manufacture_total_efficiency;
+            line.manufacture_storage_limit = snapshot.manufacture_storage_limit;
+            line.station_efficiency =
+                snapshot.manufacture_occupancy_efficiency + snapshot.manufacture_global_efficiency;
+            line.total_efficiency = snapshot.manufacture_final_efficiency;
+            line.final_efficiency = snapshot.manufacture_final_efficiency;
             line.equivalent_efficiency =
                 line.manufacture_efficiency - Efficiency::ONE - line.station_efficiency;
         } else if !room.operators.is_empty() {
@@ -175,6 +184,7 @@ pub fn evaluate_base_assignment_efficiencies(
             line.global_efficiency = result.global_efficiency;
             line.manufacture_unit_output_per_day = result.unit_output_per_day;
             line.manufacture_output_per_day = result.output_per_day;
+            line.manufacture_storage_limit = result.storage_limit;
             line.station_efficiency = result.occupancy_efficiency + result.global_efficiency;
             line.total_efficiency = result.final_efficiency;
             line.final_efficiency = result.final_efficiency;

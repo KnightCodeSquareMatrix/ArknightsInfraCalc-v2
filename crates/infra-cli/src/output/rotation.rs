@@ -199,6 +199,7 @@ fn format_shift_station_line(
 
 pub fn emit_team_rotation(
     opts: &OutputOptions,
+    blueprint: &BaseBlueprint,
     layout: &str,
     operbox: &str,
     owned: usize,
@@ -212,17 +213,18 @@ pub fn emit_team_rotation(
         OutputFormat::Csv => {
             write_team_rotation_csv(opts.path.as_deref(), layout, operbox, owned, report)
         }
-        OutputFormat::Text => write_team_rotation_text(layout, operbox, owned, report),
+        OutputFormat::Text => write_team_rotation_text(blueprint, layout, operbox, owned, report),
     }
 }
 
 pub fn print_team_rotation_text(
+    blueprint: &BaseBlueprint,
     layout: &str,
     operbox: &str,
     owned: usize,
     report: &TeamRotationReport,
 ) -> Result<(), Error> {
-    write_team_rotation_text(layout, operbox, owned, report)
+    write_team_rotation_text(blueprint, layout, operbox, owned, report)
 }
 
 fn write_team_rotation_csv(
@@ -303,6 +305,7 @@ fn report_line(line: &str) {
 }
 
 fn write_team_rotation_text(
+    blueprint: &BaseBlueprint,
     layout: &str,
     operbox: &str,
     owned: usize,
@@ -334,11 +337,6 @@ fn write_team_rotation_text(
         } else {
             std::collections::HashMap::new()
         };
-    let fiammetta_blueprint = if fiammetta_targets.is_empty() {
-        None
-    } else {
-        Some(BaseBlueprint::load(Path::new(layout))?)
-    };
 
     report_line(&format!(
         "{}: layout={layout} operbox={operbox} owned={owned} elapsed={:.2?}",
@@ -458,15 +456,16 @@ fn write_team_rotation_text(
             .map(|team| team_label(report.profile, *team))
             .collect();
         let resting = team_by_label(&report.teams, shift.resting_team);
-        let working_fiammetta_targets: std::collections::HashSet<_> = fiammetta_blueprint
-            .as_ref()
-            .map_or_else(std::collections::HashSet::new, |blueprint| {
+        let working_fiammetta_targets: std::collections::HashSet<_> =
+            if fiammetta_targets.is_empty() {
+                std::collections::HashSet::new()
+            } else {
                 let working_names = shift.assignment.work_position_operator_names(blueprint);
                 fiammetta_targets
                     .intersection(&working_names)
                     .cloned()
                     .collect()
-            });
+            };
         let resting_operators: Vec<_> = resting
             .operators
             .iter()

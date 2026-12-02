@@ -22,7 +22,7 @@ use crate::tier::PromotionTier;
 use crate::trade::input::{TradeOrderKind, TradeSearchOrderMode};
 
 use super::eval::{
-    manu_report_from_assignment, reference_shift_assignment, trade_report_from_assignment,
+    manu_report_from_shift_efficiencies, reference_shift, trade_report_from_shift_efficiencies,
 };
 
 #[derive(Debug, Clone)]
@@ -130,18 +130,23 @@ pub fn run_user_rotation_probe_with_request_and_preferences(
         rotation_request,
     )?;
 
-    let durin_plan = operbox.durin_dorm_planning_count(instances);
-    let assignment = reference_shift_assignment(&rotation);
-    let trade_report =
-        match trade_report_from_assignment(blueprint, assignment, instances, table, durin_plan) {
-            Ok(report) => report,
-            Err(error) => return Err(crate::error::Error::with_rotation(&rotation, error)),
-        };
-    let manu_report =
-        match manu_report_from_assignment(blueprint, assignment, instances, table, durin_plan) {
-            Ok(report) => report,
-            Err(error) => return Err(crate::error::Error::with_rotation(&rotation, error)),
-        };
+    let shift = reference_shift(&rotation);
+    let trade_report = match trade_report_from_shift_efficiencies(
+        blueprint,
+        &shift.assignment,
+        &shift.efficiencies,
+    ) {
+        Ok(report) => report,
+        Err(error) => return Err(crate::error::Error::with_rotation(&rotation, error)),
+    };
+    let manu_report = match manu_report_from_shift_efficiencies(
+        blueprint,
+        &shift.assignment,
+        &shift.efficiencies,
+    ) {
+        Ok(report) => report,
+        Err(error) => return Err(crate::error::Error::with_rotation(&rotation, error)),
+    };
 
     let tier_up_owned = operbox
         .owned

@@ -9,8 +9,9 @@ pub use build::{
     ComboSnapshot, DomainMetric, GapSeverity, OperboxSummary, ProfileAction, RotationSnapshot,
 };
 pub use eval::{
-    default_schedule_export_path, manu_report_from_assignment, reference_shift_assignment,
-    run_schedule_eval_probe, trade_report_from_assignment,
+    default_schedule_export_path, manu_report_from_assignment, manu_report_from_shift_efficiencies,
+    reference_shift, reference_shift_assignment, run_schedule_eval_probe,
+    trade_report_from_assignment, trade_report_from_shift_efficiencies,
 };
 pub use narrative::render_box_profile_narrative;
 pub use probe::{

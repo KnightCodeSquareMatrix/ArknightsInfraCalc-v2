@@ -217,7 +217,7 @@ pub fn plan_cmd(args: &[String]) -> Result<(), Error> {
             println!("  {}", rotation.profile.display_name());
             println!("══════════════════════════════════════");
             println!();
-            print_team_rotation_text(&layout_label, &operbox_label, owned, rotation)?;
+            print_team_rotation_text(&blueprint, &layout_label, &operbox_label, owned, rotation)?;
         }
         Ok::<(), Error>(())
     })();

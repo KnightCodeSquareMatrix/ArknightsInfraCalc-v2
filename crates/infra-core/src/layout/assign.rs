@@ -521,6 +521,9 @@ pub(crate) fn refresh_standalone_efficiency(
                 continue;
             }
             let hours = room.layout.evaluation_hours(options.shift_hours)?;
+            let resolved_operator =
+                crate::layout::assignment::ResolvedOperatorKey::from_power(&room.operator);
+            let eval_layout = room.layout.clone();
             let solved = crate::power::solve_power(
                 &crate::power::PowerRoomInput {
                     operator: room.operator,
@@ -531,11 +534,25 @@ pub(crate) fn refresh_standalone_efficiency(
                 table,
             )?;
             let operators = assignment.operators_in(&room.id).to_vec();
+            let eval_context = crate::layout::assignment::SnapshotEvalContext {
+                table_identity: table.identity(),
+                room_id: room.id.clone(),
+                assigned_operators: operators.clone(),
+                domain: crate::layout::assignment::SnapshotEvalDomain::Power {
+                    operator: resolved_operator,
+                },
+                layout: eval_layout,
+                effective_hours: hours,
+                mood: options.mood,
+                auto_rotation: options.auto_rotation,
+                durin_plan: None,
+            };
             assignment.set_room_with_efficiency(
                 room.id,
                 operators,
                 Some(crate::layout::RoomEfficiencySnapshot {
                     power_final_efficiency: solved.final_efficiency,
+                    eval_context: Some(eval_context),
                     ..Default::default()
                 }),
             );
@@ -574,6 +591,7 @@ fn refresh_production_efficiency_snapshots(
         resolved.manu_rooms,
         table,
         options,
+        durin_dorm_planning,
     )?;
     trade_fill::refresh_resolved_trade_efficiencies(
         assignment,
@@ -581,6 +599,7 @@ fn refresh_production_efficiency_snapshots(
         gold_lines,
         table,
         options,
+        durin_dorm_planning,
     )
 }
 

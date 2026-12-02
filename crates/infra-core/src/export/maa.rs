@@ -1,18 +1,11 @@
-use std::collections::HashSet;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::layout::{
-    assignment_operator_names, AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind,
-    RoomProduct,
-};
+use crate::layout::{AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomProduct};
 use crate::operbox::OperBox;
-use crate::schedule::{
-    fiammetta_return_priority, DroneAction, TeamLabel, TeamRotationReport, TimedRotationProfile,
-    FIAMMETTA_RETURN_PRIORITY,
-};
+use crate::schedule::{DroneAction, TeamLabel, TeamRotationReport, TimedRotationProfile};
 use crate::trade::input::TradeOrderKind;
 use crate::types::RecipeKind;
 
@@ -28,11 +21,6 @@ pub struct MaaExportOptions {
     pub building_type: Option<u32>,
     /// 换班次数说明（如 `"3班"`），写入 `planTimes` 字段。
     pub plan_times: Option<String>,
-    /// 菲亚梅塔换班优先级清单（按优先级从高到低排列的干员名列表）。
-    ///
-    /// 每个 plan 生成时，从当班 assignment 中找清单里第一个在岗干员作为换班目标；
-    /// 找到则 `enable: true`，找不到或清单为空则 `enable: false`。
-    pub fiammetta_priority: Vec<String>,
 }
 
 impl MaaExportOptions {
@@ -49,23 +37,7 @@ impl MaaExportOptions {
             id: None,
             building_type: None,
             plan_times: None,
-            fiammetta_priority: Vec::new(),
         }
-    }
-
-    /// 启用公孙长乐确认的菲亚梅塔常规目标顺序。
-    pub fn enable_gongsun_fiammetta_priority(&mut self) {
-        self.fiammetta_priority = FIAMMETTA_RETURN_PRIORITY
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-    }
-
-    pub fn enable_fiammetta_priority_for_blueprint(&mut self, blueprint: &BaseBlueprint) {
-        self.fiammetta_priority = fiammetta_return_priority(blueprint)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
     }
 }
 
@@ -154,7 +126,6 @@ struct PlanInput<'a> {
     description: String,
     dorm_autofill: bool,
     fiammetta_target: Option<&'a str>,
-    fiammetta_priority: &'a [String],
     drone: Option<&'a crate::schedule::DroneAction>,
 }
 
@@ -224,8 +195,6 @@ pub fn build_from_team_rotation(
                     .fiammetta
                     .as_ref()
                     .map(|action| action.target.as_str()),
-                // ABC 主路径只执行 schedule 已确认的回岗动作；没有动作就保持关闭。
-                fiammetta_priority: &[],
                 drone: shift.drone.as_ref(),
             }
         })
@@ -253,7 +222,6 @@ pub fn build_from_auto_rotation(
             description: "逐站队列配置；不表示全基建同步换班。菲亚连续服务记录见 auto_rotation.fiammetta，MAA 单目标动作保持关闭。".into(),
             dorm_autofill: false,
             fiammetta_target: None,
-            fiammetta_priority: &[],
             drone: None,
         }))
         .collect();
@@ -294,10 +262,7 @@ fn build_plan(blueprint: &BaseBlueprint, input: &PlanInput) -> MaaPlan {
     MaaPlan {
         name: input.name.clone(),
         description: input.description.clone(),
-        fiammetta: input
-            .fiammetta_target
-            .map(resolve_scheduled_fiammetta)
-            .unwrap_or_else(|| resolve_fiammetta(input.fiammetta_priority, input.assignment)),
+        fiammetta: resolve_scheduled_fiammetta(input.fiammetta_target),
         drones: resolve_drones(blueprint, input.drone),
         rooms,
     }
@@ -331,11 +296,18 @@ fn resolve_drones(blueprint: &BaseBlueprint, drone: Option<&DroneAction>) -> Maa
     }
 }
 
-fn resolve_scheduled_fiammetta(target: &str) -> MaaFiammetta {
-    MaaFiammetta {
-        enable: true,
-        target: target.to_string(),
-        order: "pre",
+fn resolve_scheduled_fiammetta(target: Option<&str>) -> MaaFiammetta {
+    match target {
+        Some(target) => MaaFiammetta {
+            enable: true,
+            target: target.to_string(),
+            order: "pre",
+        },
+        None => MaaFiammetta {
+            enable: false,
+            target: String::new(),
+            order: "pre",
+        },
     }
 }
 
@@ -465,32 +437,6 @@ fn operator_names(assignment: &BaseAssignment, room_id: &str) -> Vec<String> {
         .iter()
         .map(|op| op.name.clone())
         .collect()
-}
-
-/// 菲亚梅塔换班目标解析。
-///
-/// 从 `priority`（公孙长乐提供的优先级清单，从高到低）里，找第一个
-/// 出现在当班 `assignment` 里的干员作为换班目标；找到则 `enable: true`。
-/// 优先级清单为空时退化为旧行为（`enable: false`，不换班）。
-fn resolve_fiammetta(priority: &[String], assignment: &BaseAssignment) -> MaaFiammetta {
-    if priority.is_empty() {
-        return MaaFiammetta {
-            enable: false,
-            target: String::new(),
-            order: "pre",
-        };
-    }
-    let assigned: HashSet<_> = assignment_operator_names(assignment);
-    let target = priority
-        .iter()
-        .find(|name| assigned.contains(name.as_str()))
-        .cloned()
-        .unwrap_or_default();
-    MaaFiammetta {
-        enable: !target.is_empty(),
-        target,
-        order: "pre",
-    }
 }
 
 fn maa_trade_product(order: TradeOrderKind) -> &'static str {

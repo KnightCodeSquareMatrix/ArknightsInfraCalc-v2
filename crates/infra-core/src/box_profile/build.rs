@@ -635,7 +635,7 @@ pub(super) fn build_narration_hints(
         baseline.trade_report.gold_order_line.as_ref(),
     ) {
         if g.names == bg.names {
-            hints.push("赤金贸易 meta 组合与公孙参考一致，差距主要在练度".to_string());
+            hints.push("赤金贸易代表站组合与公孙参考一致".to_string());
         }
     }
 

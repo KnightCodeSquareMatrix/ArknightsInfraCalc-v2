@@ -46,6 +46,18 @@ pub struct RoomEfficiencyLine {
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     #[serde(skip_serializing)]
     pub originium_shards_per_day: f64,
+    #[serde(default, skip_serializing)]
+    pub unit_trade_per_day: f64,
+    #[serde(default, skip_serializing)]
+    pub unit_gold_per_day: f64,
+    #[serde(default, skip_serializing)]
+    pub unit_originium_per_day: f64,
+    #[serde(default, skip_serializing)]
+    pub trade_rule_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub trade_equivalent_skill_efficiency: Efficiency,
+    #[serde(default, skip_serializing)]
+    pub manufacture_storage_limit: i32,
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub manufacture_unit_output_per_day: f64,
     #[serde(default, skip_serializing_if = "is_zero_f64")]
@@ -60,6 +72,8 @@ pub struct RoomEfficiencyLine {
     pub trade_efficiency: Efficiency,
     #[serde(default, skip_serializing_if = "is_zero_efficiency")]
     pub trade_skill_efficiency: Efficiency,
+    #[serde(default, skip_serializing)]
+    pub mechanic_equivalent_efficiency: Efficiency,
     #[serde(default, skip_serializing_if = "is_zero_efficiency")]
     pub manufacture_efficiency: Efficiency,
     #[serde(default, skip_serializing_if = "is_zero_efficiency")]

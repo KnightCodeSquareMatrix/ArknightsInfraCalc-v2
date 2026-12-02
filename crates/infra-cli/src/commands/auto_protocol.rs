@@ -1,8 +1,8 @@
 //! 自动轮换的 Worker 协议投影；不改变 core 的独立两态报告。
 
 use infra_core::box_profile::{
-    build_box_profile_from_metrics, manu_report_from_assignment, trade_report_from_assignment,
-    BoxProfileMetrics, BoxProfileOptions,
+    build_box_profile_from_metrics, manu_report_from_shift_efficiencies,
+    trade_report_from_shift_efficiencies, BoxProfileMetrics, BoxProfileOptions,
 };
 use infra_core::export::{build_from_auto_rotation, MaaExportOptions};
 use infra_core::layout::{
@@ -22,7 +22,7 @@ use infra_core::{Efficiency, Error};
 use serde::{Deserialize, Serialize};
 
 use super::plan_compute::{PlanComputeOptions, PlanResources};
-use super::serve::{build_training_advice_from_room_lines, PlanComputeResult};
+use super::serve::PlanComputeResult;
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -207,20 +207,10 @@ pub(super) fn compute_auto_result(
     } else {
         TimedRotationProfile::GenericMainBackup
     };
-    let trade_report = trade_report_from_assignment(
-        blueprint,
-        &report.main_assignment,
-        resources.instances,
-        resources.table,
-        durin,
-    )?;
-    let manu_report = manu_report_from_assignment(
-        blueprint,
-        &report.main_assignment,
-        resources.instances,
-        resources.table,
-        durin,
-    )?;
+    let trade_report =
+        trade_report_from_shift_efficiencies(blueprint, &report.main_assignment, &scores[0])?;
+    let manu_report =
+        manu_report_from_shift_efficiencies(blueprint, &report.main_assignment, &scores[0])?;
     let profile = build_box_profile_from_metrics(
         &BoxProfileMetrics {
             owned: operbox.owned_count(),
@@ -262,7 +252,7 @@ pub(super) fn compute_auto_result(
         maa_options.title = title.clone();
     }
     let maa = build_from_auto_rotation(blueprint, &report, &maa_options)?;
-    let training_advice = build_training_advice_from_room_lines(
+    let training_advice = infra_core::training_advice::build_player_training_advice_from_room_lines(
         operbox,
         blueprint,
         knowledge,

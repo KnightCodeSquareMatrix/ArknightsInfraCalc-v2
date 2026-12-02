@@ -295,7 +295,13 @@ pub(super) fn refresh_manufacture_efficiency_snapshots(
         options.mood,
         durin_dorm_planning,
     )?;
-    refresh_resolved_manufacture_efficiencies(assignment, final_resolved.manu_rooms, table, options)
+    refresh_resolved_manufacture_efficiencies(
+        assignment,
+        final_resolved.manu_rooms,
+        table,
+        options,
+        durin_dorm_planning,
+    )
 }
 
 /// Refresh only efficiency snapshots; room membership and mechanism inputs stay unchanged.
@@ -304,12 +310,18 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
     rooms: Vec<crate::layout::resolve::ResolvedManuRoom>,
     table: &SkillTable,
     options: &AssignBaseOptions,
+    durin_plan: Option<u8>,
 ) -> Result<()> {
     for room in rooms {
         if room.operators.is_empty() || assignment.operators_in(&room.id).is_empty() {
             assignment.clear_room_efficiency(&room.id);
             continue;
         }
+        let resolved_operators: Vec<crate::layout::assignment::ResolvedOperatorKey> = room
+            .operators
+            .iter()
+            .map(crate::layout::assignment::ResolvedOperatorKey::from_manufacture)
+            .collect();
         let input = ManuRoomInput {
             level: room.level,
             operators: room.operators,
@@ -326,35 +338,36 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
         let hours = input.layout.evaluation_hours(options.shift_hours)?;
         let solved = crate::manufacture::solve_manufacture_with_shift(&input, table, hours)?;
         let operators = assignment.operators_in(&room.id).to_vec();
+        let layout = Arc::try_unwrap(input.layout).unwrap_or_else(|arc| (*arc).clone());
+        let eval_context = crate::layout::assignment::SnapshotEvalContext {
+            table_identity: table.identity(),
+            room_id: room.id.clone(),
+            assigned_operators: operators.clone(),
+            domain: crate::layout::assignment::SnapshotEvalDomain::Manufacture {
+                level: room.level,
+                recipe: room.recipe,
+                operators: resolved_operators,
+            },
+            layout,
+            effective_hours: hours,
+            mood: options.mood,
+            auto_rotation: options.auto_rotation,
+            durin_plan,
+        };
         assignment.set_room_with_efficiency(
             room.id,
             operators,
             Some(crate::layout::RoomEfficiencySnapshot {
-                manufacture_base_efficiency: if options.auto_rotation {
-                    solved.base_efficiency
-                } else {
-                    crate::Efficiency::ZERO
-                },
-                manufacture_total_efficiency: if options.auto_rotation {
-                    solved.final_efficiency
-                } else {
-                    crate::Efficiency::ZERO
-                },
-                manufacture_unit_output_per_day: if options.auto_rotation {
-                    solved.unit_output_per_day
-                } else {
-                    0.0
-                },
-                manufacture_output_per_day: if options.auto_rotation {
-                    solved.output_per_day
-                } else {
-                    0.0
-                },
+                manufacture_base_efficiency: solved.base_efficiency,
+                manufacture_total_efficiency: solved.final_efficiency,
+                manufacture_unit_output_per_day: solved.unit_output_per_day,
+                manufacture_output_per_day: solved.output_per_day,
                 manufacture_final_efficiency: solved.final_efficiency,
                 manufacture_occupancy_efficiency: solved.occupancy_efficiency,
                 manufacture_global_efficiency: solved.global_efficiency,
                 manufacture_skill_efficiency: solved.skill_efficiency,
                 manufacture_storage_limit: solved.storage_limit,
+                eval_context: Some(eval_context),
                 ..Default::default()
             }),
         );

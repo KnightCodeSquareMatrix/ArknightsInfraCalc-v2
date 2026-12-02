@@ -546,6 +546,7 @@ pub(super) fn refresh_trade_efficiency_snapshots(
         gold_lines,
         table,
         options,
+        durin_dorm_planning,
     )
 }
 
@@ -555,12 +556,18 @@ pub(super) fn refresh_resolved_trade_efficiencies(
     gold_lines: u32,
     table: &SkillTable,
     options: &AssignBaseOptions,
+    durin_plan: Option<u8>,
 ) -> Result<()> {
     for room in rooms {
         if room.operators.is_empty() || assignment.operators_in(&room.id).is_empty() {
             assignment.clear_room_efficiency(&room.id);
             continue;
         }
+        let resolved_operators: Vec<crate::layout::assignment::ResolvedOperatorKey> = room
+            .operators
+            .iter()
+            .map(crate::layout::assignment::ResolvedOperatorKey::from_trade)
+            .collect();
         let input = crate::trade::TradeRoomInput {
             level: room.level,
             operators: room.operators,
@@ -575,6 +582,23 @@ pub(super) fn refresh_resolved_trade_efficiencies(
         let hours = input.layout.evaluation_hours(options.shift_hours)?;
         let solved = crate::trade::solve_trade_with_shift(&input, table, hours)?;
         let operators = assignment.operators_in(&room.id).to_vec();
+        let layout = Arc::try_unwrap(input.layout).unwrap_or_else(|arc| (*arc).clone());
+        let eval_context = crate::layout::assignment::SnapshotEvalContext {
+            table_identity: table.identity(),
+            room_id: room.id.clone(),
+            assigned_operators: operators.clone(),
+            domain: crate::layout::assignment::SnapshotEvalDomain::Trade {
+                level: room.level,
+                order: room.order,
+                gold_production_lines: gold_lines,
+                operators: resolved_operators,
+            },
+            layout,
+            effective_hours: hours,
+            mood: options.mood,
+            auto_rotation: options.auto_rotation,
+            durin_plan,
+        };
         assignment.set_room_with_efficiency(
             room.id,
             operators,
@@ -593,6 +617,9 @@ pub(super) fn refresh_resolved_trade_efficiencies(
                 trade_equivalent_trade_efficiency: solved.efficiency.trade_equivalent_efficiency,
                 trade_equivalent_gold_efficiency: solved.efficiency.gold_equivalent_efficiency,
                 trade_combined_output_value: solved.efficiency.combined_output_value,
+                trade_unit_trade_per_day: solved.production.unit.unit_trade_per_day,
+                trade_unit_gold_per_day: solved.production.unit.unit_gold_per_day,
+                trade_unit_originium_per_day: solved.production.unit.unit_originium_per_day,
                 trade_output_per_day: solved.production.unit.unit_trade_per_day
                     * solved.efficiency.total_efficiency.as_f64(),
                 gold_consumption_per_day: solved.production.unit.gold_consumption_per_day
@@ -605,6 +632,7 @@ pub(super) fn refresh_resolved_trade_efficiencies(
                 trade_mechanic_equivalent_efficiency: solved
                     .order_mechanic
                     .mechanic_equivalent_efficiency,
+                eval_context: Some(eval_context),
                 ..Default::default()
             }),
         );
