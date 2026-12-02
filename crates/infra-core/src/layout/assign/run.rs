@@ -1,7 +1,8 @@
 //! 单班填房内部运行上下文（ADR 0001 决策 A / `AssignmentRun` 不变式）。
 //!
-//! 收敛 `blueprint / instances / table / options / durin / assignment / used`，
-//! 提供 `resolve_snapshot` 等 helper，避免流水线参数列表继续膨胀。
+//! 收敛不可变上下文引用与完整可变候选状态 [`CandidateState`]，
+//! 提供 `resolve_snapshot`、`try_candidate`、`mark_production_dirty` 与
+//! `ensure_production_snapshots_fresh` 等 helper。
 //! 本结构只用于 `layout::assign` 内部，不对外暴露，也不承载机制公式。
 
 use std::collections::HashSet;
@@ -10,10 +11,11 @@ use std::time::{Duration, Instant};
 use crate::error::Result;
 use crate::instances::OperatorInstances;
 use crate::layout::assignment::BaseAssignment;
-use crate::layout::blueprint::BaseBlueprint;
+use crate::layout::blueprint::{BaseBlueprint, FacilityKind};
 use crate::layout::context::LayoutContext;
 use crate::layout::orchestrate::DeferredControlClaim;
 use crate::layout::resolve::resolve_layout_snapshot;
+use crate::layout::OccupancyState;
 use crate::operbox::OperBox;
 use crate::profile::{
     emit_resolve_stage, emit_solver_stage, solver_perf_snapshot, SolverPerfSnapshot,
@@ -22,7 +24,24 @@ use crate::skill_table::SkillTable;
 
 use super::AssignBaseOptions;
 
-/// 单班填房运行上下文。`assignment` / `used` 是流水线推进中的可变状态。
+/// 单班流水线内的完整可变候选试算单元（克隆/回滚/缓存恢复的最小边界）。
+#[derive(Clone)]
+pub(super) struct CandidateState {
+    pub assignment: BaseAssignment,
+    pub occupancy: OccupancyState,
+    pub resolved_deferred_control_claim: Option<DeferredControlClaim>,
+    pub deferred_monster_provider_active: bool,
+    /// `(required, excluded)` 动态中枢集合；与 `occupancy` 中
+    /// `BranchDisableScope::Facility(FacilityKind::ControlCenter)` 保持同步。
+    pub peak_control_dynamic_set: Option<(HashSet<String>, HashSet<String>)>,
+    pub peak_control_saileach_best_office_pct: Option<f64>,
+    /// 尚未落位的办公室提名（仅在终态落位或临时评分副本上落位）。
+    pub nomination: Option<super::office_control::Nomination>,
+    /// 生产域效率快照脏标记；任何影响结算输入的落位/撤岗/换房均置 `true`。
+    pub production_dirty: bool,
+}
+
+/// 单班填房运行上下文：`state` 是流水线推进中的完整可变候选状态。
 #[derive(Clone)]
 pub(super) struct AssignmentRun<'a> {
     pub blueprint: &'a BaseBlueprint,
@@ -31,14 +50,9 @@ pub(super) struct AssignmentRun<'a> {
     pub table: &'a SkillTable,
     pub options: &'a AssignBaseOptions,
     pub durin_plan: u8,
-    pub assignment: BaseAssignment,
-    pub used: HashSet<String>,
     /// Plan/seed members precede the temporary deferred provider and ordinary fill.
     pub control_prefix_names: HashSet<String>,
-    pub resolved_deferred_control_claim: Option<DeferredControlClaim>,
-    pub deferred_monster_provider_active: bool,
-    pub peak_control_dynamic_set: Option<(HashSet<String>, HashSet<String>)>,
-    pub peak_control_saileach_best_office_pct: Option<f64>,
+    pub state: CandidateState,
 }
 
 impl<'a> AssignmentRun<'a> {
@@ -49,7 +63,7 @@ impl<'a> AssignmentRun<'a> {
         table: &'a SkillTable,
         options: &'a AssignBaseOptions,
         assignment: BaseAssignment,
-        used: HashSet<String>,
+        occupancy: OccupancyState,
     ) -> Self {
         let durin_plan = operbox.durin_dorm_planning_count(instances);
         let control_prefix_names = assignment
@@ -64,14 +78,45 @@ impl<'a> AssignmentRun<'a> {
             table,
             options,
             durin_plan,
-            assignment,
-            used,
             control_prefix_names,
-            resolved_deferred_control_claim: None,
-            deferred_monster_provider_active: false,
-            peak_control_dynamic_set: None,
-            peak_control_saileach_best_office_pct: None,
+            state: CandidateState {
+                assignment,
+                occupancy,
+                resolved_deferred_control_claim: None,
+                deferred_monster_provider_active: false,
+                peak_control_dynamic_set: None,
+                peak_control_saileach_best_office_pct: None,
+                nomination: None,
+                production_dirty: true,
+            },
         }
+    }
+
+    /// 保守标脏全部生产相关（贸易/制造）效率快照，并清空残留在这些房间上的旧中间快照；
+    /// 保留发电站快照以免在非 `auto_rotation` 下丢失充能展示。
+    pub(super) fn mark_production_dirty(&mut self) {
+        self.state.production_dirty = true;
+        for room in &self.blueprint.rooms {
+            if matches!(room.kind, FacilityKind::TradePost | FacilityKind::Factory) {
+                self.state.assignment.clear_room_efficiency(&room.id);
+            }
+        }
+    }
+
+    /// 若生产快照处于脏态，则在当前完整编制上重算全部贸易/制造效率快照并清脏。
+    pub(super) fn ensure_production_snapshots_fresh(&mut self) -> Result<()> {
+        if self.state.production_dirty {
+            super::refresh_production_efficiency_snapshots(
+                self.blueprint,
+                &mut self.state.assignment,
+                self.instances,
+                self.table,
+                self.options,
+                Some(self.durin_plan),
+            )?;
+            self.state.production_dirty = false;
+        }
+        Ok(())
     }
 
     /// 取当前编制的 layout 快照。
@@ -82,7 +127,7 @@ impl<'a> AssignmentRun<'a> {
         let table = if with_table { Some(self.table) } else { None };
         resolve_layout_snapshot(
             self.blueprint,
-            &self.assignment,
+            &self.state.assignment,
             Some(self.instances),
             table,
             self.options.mood,
@@ -90,7 +135,7 @@ impl<'a> AssignmentRun<'a> {
         )
     }
 
-    /// Run a local selection attempt against a clone. `Ok(false)` rolls it back;
+    /// Run a local selection attempt against a clone of `CandidateState`. `Ok(false)` rolls it back;
     /// errors remain errors and never get converted into a rejected candidate.
     pub(super) fn try_candidate(
         &self,

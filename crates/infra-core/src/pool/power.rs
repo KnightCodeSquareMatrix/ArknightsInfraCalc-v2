@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::error::Result;
 use crate::instances::OperatorInstances;
 use crate::power::PowerOperator;
@@ -8,7 +10,7 @@ use crate::types::{Action, Phase, SkillDef};
 
 use crate::layout::tier::OperatorTier;
 
-use super::base::{build_roster_pool, HasName, HasProgress, PoolCore, TierTagged};
+use super::base::{build_roster_pool, filter_pool, HasName, HasProgress, PoolCore, TierTagged};
 pub use super::trade::PoolSkip;
 
 #[derive(Debug, Clone)]
@@ -100,6 +102,10 @@ pub fn build_power_pool_with_fillers(
         });
     }
     Ok(pool)
+}
+
+pub fn filter_power_pool(pool: &PowerPool, exclude: &HashSet<String>) -> PowerPool {
+    filter_pool(pool, exclude)
 }
 
 fn try_entry(

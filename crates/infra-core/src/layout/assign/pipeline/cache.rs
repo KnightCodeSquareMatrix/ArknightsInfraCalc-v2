@@ -6,6 +6,7 @@ use crate::layout::assignment::BaseAssignment;
 use crate::layout::blueprint::{BaseBlueprint, FacilityKind};
 use crate::layout::orchestrate::AssignmentPlan;
 use crate::layout::shift::AssignShiftMode;
+use crate::layout::{OccupancyState, RoomId, SeatOrigin};
 use crate::operbox::OperBox;
 use crate::pool::{
     build_control_pool_with_fillers, build_manufacture_pool, build_power_pool_with_fillers,
@@ -49,7 +50,8 @@ pub(super) struct PeakControlCacheKey {
     producer_layout_bytes: Vec<u8>,
     non_trade_rooms: Vec<(String, Vec<(String, u8, Option<u8>)>)>,
     trade_room_summaries: Vec<TradeRoomCacheSummary>,
-    used: Vec<String>,
+    blocking_all: Vec<String>,
+    control_branch_disabled: Vec<String>,
     control_exclusions: Vec<String>,
     deferred_monster_provider_active: bool,
 }
@@ -57,8 +59,8 @@ pub(super) struct PeakControlCacheKey {
 #[derive(Clone)]
 pub(super) struct CachedPreparedControl {
     pub(super) nomination: Option<super::super::office_control::Nomination>,
-    pub(super) control_rooms: Vec<(crate::layout::RoomId, Vec<crate::layout::AssignedOperator>)>,
-    pub(super) added_used: Vec<String>,
+    pub(super) control_rooms: Vec<(RoomId, Vec<crate::layout::AssignedOperator>)>,
+    pub(super) added_control_seats: Vec<String>,
     pub(super) control_skillless_fallback_names: Vec<String>,
     pub(super) peak_control_dynamic_set: Option<(HashSet<String>, HashSet<String>)>,
     pub(super) peak_control_saileach_best_office_pct: Option<f64>,
@@ -137,7 +139,7 @@ pub(super) fn build_peak_control_cache_key(
     assignment: &BaseAssignment,
     instances: &OperatorInstances,
     producer_layout: &crate::layout::LayoutContext,
-    used: &HashSet<String>,
+    occupancy: &OccupancyState,
     control_exclusions: &HashSet<String>,
     deferred_monster_provider_active: bool,
 ) -> Result<PeakControlCacheKey> {
@@ -187,15 +189,21 @@ pub(super) fn build_peak_control_cache_key(
         })
         .collect();
     trade_room_summaries.sort();
-    let mut used_sorted: Vec<_> = used.iter().cloned().collect();
-    used_sorted.sort();
+    let mut blocking_all: Vec<_> = occupancy.project_blocking_names(None).into_iter().collect();
+    blocking_all.sort();
+    let mut control_branch_disabled: Vec<_> = occupancy
+        .project_blocking_names(Some(FacilityKind::ControlCenter))
+        .into_iter()
+        .collect();
+    control_branch_disabled.sort();
     let mut exclusions_sorted: Vec<_> = control_exclusions.iter().cloned().collect();
     exclusions_sorted.sort();
     Ok(PeakControlCacheKey {
         producer_layout_bytes,
         non_trade_rooms,
         trade_room_summaries,
-        used: used_sorted,
+        blocking_all,
+        control_branch_disabled,
         control_exclusions: exclusions_sorted,
         deferred_monster_provider_active,
     })
@@ -203,6 +211,7 @@ pub(super) fn build_peak_control_cache_key(
 
 pub(super) fn restore_cached_peak_control_groups<'a>(
     run: &AssignmentRun<'a>,
+    control_exclusions: &HashSet<String>,
     cached_groups: &BTreeMap<usize, Vec<CachedPreparedControl>>,
 ) -> BTreeMap<usize, Vec<PreparedPeakControlCandidate<'a>>> {
     cached_groups
@@ -213,16 +222,53 @@ pub(super) fn restore_cached_peak_control_groups<'a>(
                 .map(|cached| {
                     let mut trial = run.clone();
                     for (room_id, ops) in &cached.control_rooms {
-                        trial.assignment.set_room(room_id.clone(), ops.clone());
+                        trial
+                            .state
+                            .assignment
+                            .set_room(room_id.clone(), ops.clone());
                     }
-                    trial.used.extend(cached.added_used.iter().cloned());
-                    trial.assignment.note_facts.control_skillless_fallback_names =
+                    for name in &cached.added_control_seats {
+                        if !trial.state.occupancy.is_real_seat(name) {
+                            let room_id = cached
+                                .control_rooms
+                                .iter()
+                                .find(|(_, ops)| ops.iter().any(|op| op.name == *name))
+                                .map(|(room_id, _)| room_id.clone())
+                                .unwrap_or_else(|| RoomId::from("control"));
+                            trial.state.occupancy.mark_seat(
+                                name.clone(),
+                                room_id,
+                                FacilityKind::ControlCenter,
+                                SeatOrigin::PipelineFill,
+                            );
+                        }
+                    }
+                    if let Some((_, dynamic_excluded)) = &cached.peak_control_dynamic_set {
+                        trial.state.occupancy.replace_facility_branch_disabled(
+                            FacilityKind::ControlCenter,
+                            control_exclusions
+                                .iter()
+                                .chain(dynamic_excluded.iter())
+                                .cloned(),
+                        );
+                    } else {
+                        trial.state.occupancy.replace_facility_branch_disabled(
+                            FacilityKind::ControlCenter,
+                            control_exclusions.iter().cloned(),
+                        );
+                    }
+                    trial
+                        .state
+                        .assignment
+                        .note_facts
+                        .control_skillless_fallback_names =
                         cached.control_skillless_fallback_names.clone();
-                    trial.peak_control_dynamic_set = cached.peak_control_dynamic_set.clone();
-                    trial.peak_control_saileach_best_office_pct =
+                    trial.state.peak_control_dynamic_set = cached.peak_control_dynamic_set.clone();
+                    trial.state.peak_control_saileach_best_office_pct =
                         cached.peak_control_saileach_best_office_pct;
+                    trial.state.nomination = cached.nomination.clone();
+                    trial.mark_production_dirty();
                     PreparedPeakControlCandidate {
-                        nomination: cached.nomination.clone(),
                         run: trial,
                         policy_upper_bound: cached.policy_upper_bound,
                         stable_order: cached.stable_order,
@@ -237,7 +283,7 @@ pub(super) fn restore_cached_peak_control_groups<'a>(
 
 pub(super) fn build_cached_peak_control_groups(
     blueprint: &BaseBlueprint,
-    base_used: &HashSet<String>,
+    base_occupancy: &OccupancyState,
     built_groups: &BTreeMap<usize, Vec<PreparedPeakControlCandidate<'_>>>,
 ) -> BTreeMap<usize, Vec<CachedPreparedControl>> {
     built_groups
@@ -246,30 +292,48 @@ pub(super) fn build_cached_peak_control_groups(
             let cached_items = items
                 .iter()
                 .map(|candidate| {
-                    let control_rooms = blueprint
-                        .rooms_of(FacilityKind::ControlCenter)
-                        .into_iter()
-                        .map(|room| {
-                            (
-                                room.id.clone(),
-                                candidate.run.assignment.operators_in(&room.id).to_vec(),
-                            )
-                        })
+                    let control_rooms: Vec<(RoomId, Vec<crate::layout::AssignedOperator>)> =
+                        blueprint
+                            .rooms_of(FacilityKind::ControlCenter)
+                            .into_iter()
+                            .map(|room| {
+                                (
+                                    room.id.clone(),
+                                    candidate
+                                        .run
+                                        .state
+                                        .assignment
+                                        .operators_in(&room.id)
+                                        .to_vec(),
+                                )
+                            })
+                            .collect();
+                    let mut added_control_seats: Vec<String> = control_rooms
+                        .iter()
+                        .flat_map(|(_, ops)| ops.iter().map(|op| op.name.clone()))
+                        .filter(|name| !base_occupancy.is_real_seat(name))
                         .collect();
-                    let added_used = candidate.run.used.difference(base_used).cloned().collect();
+                    added_control_seats.sort();
+                    added_control_seats.dedup();
                     CachedPreparedControl {
-                        nomination: candidate.nomination.clone(),
+                        nomination: candidate.run.state.nomination.clone(),
                         control_rooms,
-                        added_used,
+                        added_control_seats,
                         control_skillless_fallback_names: candidate
                             .run
+                            .state
                             .assignment
                             .note_facts
                             .control_skillless_fallback_names
                             .clone(),
-                        peak_control_dynamic_set: candidate.run.peak_control_dynamic_set.clone(),
+                        peak_control_dynamic_set: candidate
+                            .run
+                            .state
+                            .peak_control_dynamic_set
+                            .clone(),
                         peak_control_saileach_best_office_pct: candidate
                             .run
+                            .state
                             .peak_control_saileach_best_office_pct,
                         policy_upper_bound: candidate.policy_upper_bound,
                         stable_order: candidate.stable_order,

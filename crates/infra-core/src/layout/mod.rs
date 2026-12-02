@@ -2,6 +2,8 @@ pub(crate) mod assign;
 mod assignment;
 mod blueprint;
 mod context;
+mod occupancy;
+pub(crate) use occupancy::*;
 mod orchestrate;
 pub(crate) use orchestrate::{assert_auto_rotation_plan_policy, assert_support_combination_policy};
 mod resolve;
@@ -19,12 +21,15 @@ pub(crate) use assign::refill_trade_room_with_core;
 pub use assign::{
     assign_base_greedy, assign_power_rooms, assign_power_stations, assign_shift,
     assign_shift_with_plan, assign_shift_with_plan_skip, assign_team_gamma_half,
-    assign_team_producer_rooms, assignment_operator_names, blackkey_witch_same_trade_room,
-    explain_assignment_systems, pinned_assignment, pinned_assignment_excluding, rotating_workers,
-    AssignBaseOptions, AssignShiftResult, TradeRolePreference,
+    assign_team_producer_rooms, assignment_operator_names, explain_assignment_systems,
+    pinned_assignment, pinned_assignment_excluding, rotating_workers, AssignBaseOptions,
+    AssignShiftResult, TradeRolePreference,
 };
 pub(crate) use assign::{beta_tailor_names, refill_witch_room_with_tailor};
-pub use assignment::{AssignedOperator, BaseAssignment, RoomAssignment, RoomEfficiencySnapshot};
+pub use assignment::{
+    blackkey_witch_same_trade_room, AssignedOperator, BaseAssignment, RoomAssignment,
+    RoomEfficiencySnapshot,
+};
 pub use blueprint::{
     recycle_base_efficiency_millis, recycle_operator_capacity, BaseBlueprint, BlueprintScenario,
     FacilityKind, RoomBlueprint, RoomId, RoomProduct,

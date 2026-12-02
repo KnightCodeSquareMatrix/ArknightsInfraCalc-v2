@@ -2,12 +2,15 @@ use std::collections::HashSet;
 
 use crate::error::{Error, Result};
 use crate::layout::assignment::BaseAssignment;
-use crate::layout::blueprint::{BaseBlueprint, FacilityKind};
-use crate::layout::orchestrate::{apply_system_anchors, AssignmentPlan, DeferredControlClaim};
+use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId};
+use crate::layout::orchestrate::{
+    apply_system_anchors_with_origin, AssignmentPlan, DeferredControlClaim,
+};
+use crate::layout::SeatOrigin;
 use crate::pool::ControlPool;
 use crate::scoring::ScoringPolicyId;
 
-use super::super::control_fill::assign_control_matching_dynamic_set_with_saileach;
+use super::super::control_fill::assign_control_matching_dynamic_set_with_saileach_occupancy;
 use super::super::run::AssignmentRun;
 
 const MONHUN_CONTROL_PAIR: [&str; 2] = ["火龙S黑角", "麒麟R夜刀"];
@@ -33,28 +36,29 @@ pub(super) fn activate_deferred_monster_provider(
         .filter(|anchor| anchor.facility == FacilityKind::ControlCenter)
         .count();
     if required_control_slots != MONHUN_CONTROL_PAIR.len()
-        || run.assignment.control_operators().len() + required_control_slots > 5
+        || run.state.assignment.control_operators().len() + required_control_slots > 5
     {
         return Ok(());
     }
 
-    let mut trial = run.assignment.clone();
-    let mut trial_used = run.used.clone();
-    match apply_system_anchors(
-        run.blueprint,
-        run.operbox,
-        &claim.anchors,
-        &mut trial,
-        &mut trial_used,
-        true,
-    ) {
-        Ok(()) => {
-            run.assignment = trial;
-            run.used = trial_used;
-            run.deferred_monster_provider_active = true;
+    if let Some(mut trial) = run.try_candidate(|trial| {
+        match apply_system_anchors_with_origin(
+            trial.blueprint,
+            trial.operbox,
+            &claim.anchors,
+            &mut trial.state.assignment,
+            &mut trial.state.occupancy,
+            SeatOrigin::DeferredAnchor,
+            true,
+        ) {
+            Ok(()) => Ok(true),
+            Err(Error::ScheduleQuality(_)) => Ok(false),
+            Err(error) => Err(error),
         }
-        Err(Error::ScheduleQuality(_)) => {}
-        Err(error) => return Err(error),
+    })? {
+        trial.state.deferred_monster_provider_active = true;
+        trial.mark_production_dirty();
+        *run = trial;
     }
     Ok(())
 }
@@ -94,6 +98,7 @@ pub(super) fn preserves_deferred_monster_consumption(
     candidate: &BaseAssignment,
 ) -> bool {
     let resolved_three = run
+        .state
         .resolved_deferred_control_claim
         .as_ref()
         .is_some_and(|claim| MONHUN_CONTROL_SYSTEM_IDS.contains(&claim.system_id.as_str()));
@@ -108,7 +113,11 @@ fn try_commit_deferred_control_claim(
     claim: Option<&DeferredControlClaim>,
 ) -> Result<bool> {
     let mut trial = run.clone();
-    let (mut required, excluded) = run.peak_control_dynamic_set.clone().unwrap_or_default();
+    let (mut required, excluded) = run
+        .state
+        .peak_control_dynamic_set
+        .clone()
+        .unwrap_or_default();
     let mut protected = run.control_prefix_names.clone();
     protected.extend(required.iter().cloned());
     if let Some(claim) = claim {
@@ -130,7 +139,7 @@ fn try_commit_deferred_control_claim(
             .map(|operator| operator.name.clone())
             .collect();
         required.extend(claimed_names.iter().cloned());
-        let mut control = trial.assignment.control_operators();
+        let mut control = trial.state.assignment.control_operators();
         for operator in claimed {
             if !control
                 .iter()
@@ -175,12 +184,19 @@ fn try_commit_deferred_control_claim(
             })
             .map(|record| record.source_operator.clone())
             .collect();
+        let control_room_id = RoomId::from("control");
         trial
+            .state
             .assignment
             .remove_operators_where(|room_id, operator| {
-                room_id.0 == "control" && released.contains(&operator.name)
+                room_id == &control_room_id && released.contains(&operator.name)
             });
-        trial.used.retain(|name| !released.contains(name));
+        for name in &released {
+            trial
+                .state
+                .occupancy
+                .revoke_seat_in_room(name, &control_room_id);
+        }
         // Control members enter through the common search as required sources;
         // appending them after ordinary fill would bypass EffectKey admission.
         let non_control_anchors: Vec<_> = claim
@@ -189,12 +205,13 @@ fn try_commit_deferred_control_claim(
             .filter(|anchor| anchor.facility != FacilityKind::ControlCenter)
             .cloned()
             .collect();
-        match apply_system_anchors(
+        match apply_system_anchors_with_origin(
             run.blueprint,
             run.operbox,
             &non_control_anchors,
-            &mut trial.assignment,
-            &mut trial.used,
+            &mut trial.state.assignment,
+            &mut trial.state.occupancy,
+            SeatOrigin::DeferredAnchor,
             true,
         ) {
             Ok(()) => {}
@@ -204,7 +221,7 @@ fn try_commit_deferred_control_claim(
     }
     let producer_layout = crate::layout::resolve_control_input_layout(
         run.blueprint,
-        &trial.assignment,
+        &trial.state.assignment,
         run.instances,
         run.table,
         run.options.mood,
@@ -212,6 +229,7 @@ fn try_commit_deferred_control_claim(
     )?;
     let saileach_required = required.contains("琴柳")
         || trial
+            .state
             .assignment
             .control_operators()
             .iter()
@@ -224,8 +242,8 @@ fn try_commit_deferred_control_claim(
                     && requirement.candidates.len() == 1
                     && requirement.candidates.iter().any(|name| name == "琴柳")
             });
-    if !assign_control_matching_dynamic_set_with_saileach(
-        &mut trial.assignment,
+    if !assign_control_matching_dynamic_set_with_saileach_occupancy(
+        &mut trial.state.assignment,
         control_pool,
         run.table,
         &producer_layout,
@@ -234,14 +252,14 @@ fn try_commit_deferred_control_claim(
         &required,
         &excluded,
         control_exclusions,
-        run.peak_control_saileach_best_office_pct,
+        run.state.peak_control_saileach_best_office_pct,
         saileach_required,
         None,
-        &mut trial.used,
+        &mut trial.state.occupancy,
     )? {
         return Ok(false);
     }
-    let control = trial.assignment.control_operators();
+    let control = trial.state.assignment.control_operators();
     let capacity = run
         .blueprint
         .rooms
@@ -252,7 +270,8 @@ fn try_commit_deferred_control_claim(
     if control.len() != capacity {
         return Ok(false);
     }
-    trial.resolved_deferred_control_claim = claim.cloned();
+    trial.state.resolved_deferred_control_claim = claim.cloned();
+    trial.mark_production_dirty();
     *run = trial;
     Ok(true)
 }
@@ -263,7 +282,7 @@ pub(super) fn finalize_deferred_monster_claim(
     control_pool: &ControlPool,
     control_exclusions: &HashSet<String>,
 ) -> Result<()> {
-    if !run.deferred_monster_provider_active {
+    if !run.state.deferred_monster_provider_active {
         return Ok(());
     }
     let Some(monster) = plan
@@ -273,17 +292,23 @@ pub(super) fn finalize_deferred_monster_claim(
     else {
         return Ok(());
     };
-    if assignment_has_matatabi_consumption(run.blueprint, &run.assignment) {
-        run.resolved_deferred_control_claim = Some(monster.clone());
+    if assignment_has_matatabi_consumption(run.blueprint, &run.state.assignment) {
+        run.state.resolved_deferred_control_claim = Some(monster.clone());
         return Ok(());
     }
 
-    run.assignment.remove_operators_where(|room_id, operator| {
-        room_id.0 == "control" && MONHUN_CONTROL_PAIR.contains(&operator.name.as_str())
-    });
+    let control_room_id = RoomId::from("control");
+    run.state
+        .assignment
+        .remove_operators_where(|room_id, operator| {
+            room_id == &control_room_id && MONHUN_CONTROL_PAIR.contains(&operator.name.as_str())
+        });
     for name in MONHUN_CONTROL_PAIR {
-        run.used.remove(name);
+        run.state
+            .occupancy
+            .revoke_seat_in_room(name, &control_room_id);
     }
+    run.mark_production_dirty();
 
     let fallback = plan
         .deferred_control_claims
@@ -302,12 +327,12 @@ pub(super) fn finalize_deferred_monster_claim(
     }
 
     if try_commit_deferred_control_claim(run, plan, control_pool, control_exclusions, None)? {
-        let control = run.assignment.control_operators();
+        let control = run.state.assignment.control_operators();
         let pair_is_selected = MONHUN_CONTROL_PAIR
             .iter()
             .all(|name| control.iter().any(|operator| operator.name == *name));
         if pair_is_selected {
-            run.resolved_deferred_control_claim = Some(monster_pair_claim(monster));
+            run.state.resolved_deferred_control_claim = Some(monster_pair_claim(monster));
         }
         return Ok(());
     }
@@ -319,7 +344,8 @@ pub(super) fn finalize_deferred_monster_claim(
         control_exclusions,
         Some(&monster_pair_claim(monster)),
     )? {
-        run.assignment
+        run.state
+            .assignment
             .construction_warnings
             .push("control: no legal fill after deferred monster withdrawal".into());
     }

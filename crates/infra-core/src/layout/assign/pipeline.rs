@@ -99,7 +99,7 @@ fn run_shift_pipeline_with_producer_pruning(
         producer_pruning_enabled(enable_producer_pruning, options.dynamic_producer_policy);
     let mut timer = StageTimer::new("单班");
 
-    // 编排落位（execute_plan：fixed/anchor core → assignment + used）。
+    // 编排落位（execute_plan：fixed/anchor core → assignment + occupancy）。
     let executed = execute_plan(blueprint, operbox, table, plan, seed)?;
     let mut run = AssignmentRun::new(
         blueprint,
@@ -108,7 +108,7 @@ fn run_shift_pipeline_with_producer_pruning(
         table,
         options,
         executed.assignment,
-        executed.used,
+        executed.occupancy,
     );
     activate_deferred_monster_provider(&mut run, plan)?;
     timer.mark("plan_execute");
@@ -125,13 +125,17 @@ fn run_shift_pipeline_with_producer_pruning(
                 options,
                 mode,
                 plan,
-                &run.assignment.control_operators(),
+                &run.state.assignment.control_operators(),
             )?;
             shared_pools.insert(built)
         }
     };
     let control_exclusions =
-        super::office_control::control_exclusions(blueprint, &run.assignment, plan);
+        super::office_control::control_exclusions(blueprint, &run.state.assignment, plan);
+    run.state.occupancy.replace_facility_branch_disabled(
+        FacilityKind::ControlCenter,
+        control_exclusions.iter().cloned(),
+    );
     timer.mark("pool_build");
 
     let symmetric_prunable = match mode {
@@ -157,7 +161,8 @@ fn run_shift_pipeline_with_producer_pruning(
         let _ = writeln!(
             std::io::stderr().lock(),
             "[INFRA-CONTROL-OBSERVE] pipeline_result control={:?}",
-            run.assignment
+            run.state
+                .assignment
                 .control_operators()
                 .iter()
                 .map(|op| op.name.as_str())
@@ -165,8 +170,8 @@ fn run_shift_pipeline_with_producer_pruning(
         );
     }
     Ok((
-        run.assignment,
-        run.resolved_deferred_control_claim,
+        run.state.assignment,
+        run.state.resolved_deferred_control_claim,
         symmetric_prunable,
     ))
 }
@@ -247,13 +252,14 @@ fn run_peak_mode_stage<'a>(
     observe_control: bool,
 ) -> Result<bool> {
     let optional_precision;
-    let mut peak_office = None;
+    let offices;
     let winner_used_trade_joint;
     if run.options.auto_rotation {
         optional_precision = false;
+        offices = None;
         // Plan controls are already in the assignment; only fill missing slots before
         // entering the single production fill shared with the ordinary prefix path.
-        if run.assignment.control_operators().len() < 5 {
+        if run.state.assignment.control_operators().len() < 5 {
             let producer_layout = run.resolve_snapshot(false)?;
             // Ordinary fill already keeps vacancies and diagnostics on no hit.
             // Only dynamic presence masks can reject a trial.
@@ -280,7 +286,7 @@ fn run_peak_mode_stage<'a>(
         )?;
         fill_peak_manufacture(run, &pools.manu_pool, &pools.forbid_same_room)?;
     } else {
-        let (groups, offices) = prepare_peak_control_groups(
+        let (groups, peak_offices) = prepare_peak_control_groups(
             run,
             plan,
             pools,
@@ -297,12 +303,12 @@ fn run_peak_mode_stage<'a>(
             control_exclusions,
             enable_producer_pruning,
             groups,
-            &offices,
+            &peak_offices,
             observe_control,
         )?;
         optional_precision = best.optional_precision;
         winner_used_trade_joint = best.used_trade_joint;
-        peak_office = best.nomination.map(|n| (n, offices));
+        offices = Some(peak_offices);
         *run = best.run;
     }
 
@@ -313,7 +319,7 @@ fn run_peak_mode_stage<'a>(
         control_exclusions,
         optional_precision,
         winner_used_trade_joint,
-        peak_office,
+        offices.as_deref(),
     )?;
     timer.mark("peak_prefixes");
     Ok(symmetric_prunable)
@@ -327,10 +333,7 @@ fn apply_winner_shadow_and_nomination(
     control_exclusions: &HashSet<String>,
     optional_precision: bool,
     winner_used_trade_joint: bool,
-    peak_office: Option<(
-        super::office_control::Nomination,
-        Vec<crate::layout::AssignedOperator>,
-    )>,
+    offices: Option<&[crate::layout::AssignedOperator]>,
 ) -> Result<bool> {
     // 只对最终 winner 做一次夜烟 trade/manufacture 归属比较；候选循环内不再
     // 为每个中枢候选重算整套生产填充。候选循环使用含喀兰杰市场的 trade_pool，
@@ -346,7 +349,7 @@ fn apply_winner_shadow_and_nomination(
         );
     }
     let mut shadow_applied = false;
-    if let Some((assignment, used)) = apply_shadow_trade_manufacture_pair(
+    if let Some(candidate_state) = apply_shadow_trade_manufacture_pair(
         run,
         plan,
         &winner_trade_pool,
@@ -356,7 +359,8 @@ fn apply_winner_shadow_and_nomination(
     )? {
         let preserves_plan_anchors = plan.anchors.iter().all(|anchor| {
             anchor.room_id.as_ref().is_none_or(|room_id| {
-                assignment
+                candidate_state
+                    .assignment
                     .operators_in(room_id)
                     .iter()
                     .any(|operator| operator.name == anchor.operator)
@@ -366,32 +370,38 @@ fn apply_winner_shadow_and_nomination(
             && (!optional_precision
                 || !crate::response_dependency::karlan_precision_consumer_rooms(
                     run.blueprint,
-                    &assignment,
+                    &candidate_state.assignment,
                     run.instances,
                 )
                 .is_empty())
-            && preserves_deferred_monster_consumption(run, &assignment)
+            && preserves_deferred_monster_consumption(run, &candidate_state.assignment)
         {
-            run.assignment = assignment;
-            run.used = used;
+            run.state = candidate_state;
             shadow_applied = true;
         }
     }
     let symmetric_prunable =
         !run.options.auto_rotation && winner_used_trade_joint && !shadow_applied;
-    if let Some((mut nomination, offices)) = peak_office {
+    if run.state.nomination.is_some() {
+        let offices = offices.unwrap_or(&[]);
         reconcile_peak_nomination(
             run,
             plan,
             &pools.control_pool,
             control_exclusions,
-            &offices,
-            &mut nomination,
+            offices,
             false,
         )?;
-        nomination.place(run.blueprint, &mut run.assignment);
-        if let Some(op) = nomination.operator {
-            run.used.insert(op.name);
+        if let Some(nomination) = run.state.nomination.take() {
+            let placed_operator = nomination.operator.is_some();
+            nomination.place_with_occupancy(
+                run.blueprint,
+                &mut run.state.assignment,
+                &mut run.state.occupancy,
+            );
+            if placed_operator {
+                run.mark_production_dirty();
+            }
         }
     }
     Ok(symmetric_prunable)
@@ -408,21 +418,22 @@ fn finalize_pipeline_rooms(
 ) -> Result<()> {
     refresh_manufacture_efficiency_snapshots(
         blueprint,
-        &mut run.assignment,
+        &mut run.state.assignment,
         instances,
         table,
         options,
         Some(run.durin_plan),
     )?;
-    run.assignment.sort_room_operators_stably();
+    run.state.assignment.sort_room_operators_stably();
     refresh_trade_efficiency_snapshots(
         blueprint,
-        &mut run.assignment,
+        &mut run.state.assignment,
         instances,
         table,
         options,
         Some(run.durin_plan),
     )?;
+    run.state.production_dirty = false;
     timer.mark("final_snapshot_refresh");
 
     assign_meeting_rooms(
@@ -431,12 +442,12 @@ fn finalize_pipeline_rooms(
         instances,
         table,
         options,
-        &mut run.assignment,
-        &mut run.used,
+        &mut run.state.assignment,
+        &mut run.state.occupancy,
     )?;
     timer.mark("meeting_fill");
 
-    run.assignment.sort_room_operators_stably();
+    run.state.assignment.sort_room_operators_stably();
     timer.mark("stable_sort");
     Ok(())
 }

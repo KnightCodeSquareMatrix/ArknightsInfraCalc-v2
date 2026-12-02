@@ -2,16 +2,17 @@ use std::collections::HashSet;
 
 use crate::error::{Error, Result};
 use crate::layout::assignment::{AssignedOperator, BaseAssignment, RoomEfficiencySnapshot};
-use crate::layout::blueprint::RoomId;
+use crate::layout::blueprint::{FacilityKind, RoomId};
+use crate::layout::{OccupancyState, SeatOrigin};
 use crate::pool::{ManuPool, TradePool};
 use crate::search::{ManuSearchHit, TradeSearchHit};
 
-pub(super) fn commit_trade_room(
+pub(super) fn commit_trade_room_with_occupancy(
     assignment: &mut BaseAssignment,
     room_id: &RoomId,
     hit: &TradeSearchHit,
     pool: &TradePool,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) -> Result<()> {
     let anchors: HashSet<String> = assignment
         .operators_in(room_id)
@@ -23,7 +24,7 @@ pub(super) fn commit_trade_room(
     } else {
         Some(trade_efficiency_snapshot(hit))
     };
-    commit_operators_to_room(
+    commit_operators_to_room_with_occupancy(
         assignment,
         room_id,
         trade_hit_names(hit),
@@ -32,31 +33,45 @@ pub(super) fn commit_trade_room(
                 .map(|e| AssignedOperator::from_progress(name, e.progress))
                 .unwrap_or_else(|| AssignedOperator::new(name, 0))
         },
-        used,
+        occupancy,
         &anchors,
+        &HashSet::new(),
+        FacilityKind::TradePost,
         "trade",
         efficiency,
     )
 }
 
-pub(super) fn commit_manu_room(
+pub(super) fn commit_manu_room_with_occupancy(
     assignment: &mut BaseAssignment,
     room_id: &RoomId,
     hit: &ManuSearchHit,
     pool: &ManuPool,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
+) -> Result<()> {
+    commit_manu_room_with_occupancy_allowing(assignment, room_id, hit, pool, occupancy, &[])
+}
+
+pub(super) fn commit_manu_room_with_occupancy_allowing(
+    assignment: &mut BaseAssignment,
+    room_id: &RoomId,
+    hit: &ManuSearchHit,
+    pool: &ManuPool,
+    occupancy: &mut OccupancyState,
+    allow_anchor_names: &[String],
 ) -> Result<()> {
     let anchors: HashSet<String> = assignment
         .operators_in(room_id)
         .iter()
         .map(|op| op.name.clone())
         .collect();
+    let allowed: HashSet<String> = allow_anchor_names.iter().cloned().collect();
     let efficiency = if manu_hit_names(hit).is_empty() {
         None
     } else {
         Some(manu_efficiency_snapshot(hit))
     };
-    commit_operators_to_room(
+    commit_operators_to_room_with_occupancy(
         assignment,
         room_id,
         manu_hit_names(hit),
@@ -65,8 +80,10 @@ pub(super) fn commit_manu_room(
                 .map(|e| AssignedOperator::from_progress(name, e.progress))
                 .unwrap_or_else(|| AssignedOperator::new(name, 0))
         },
-        used,
+        occupancy,
         &anchors,
+        &allowed,
+        FacilityKind::Factory,
         "manufacture",
         efficiency,
     )
@@ -74,6 +91,17 @@ pub(super) fn commit_manu_room(
 
 pub(super) fn names_disjoint(names: &[String], used: &HashSet<String>) -> bool {
     names.iter().all(|n| !used.contains(n))
+}
+
+#[allow(dead_code)]
+pub(super) fn names_disjoint_in_occupancy(
+    names: &[String],
+    occupancy: &OccupancyState,
+    facility: FacilityKind,
+) -> bool {
+    names
+        .iter()
+        .all(|n| !occupancy.is_blocked(n, Some(facility), false))
 }
 
 pub(super) fn first_nonempty_names<'a>(
@@ -175,29 +203,48 @@ pub(super) fn pick_disjoint_from_report<T: Clone>(
     .ok_or_else(|| Error::no_candidate(err))
 }
 
-fn commit_operators_to_room(
+#[allow(clippy::too_many_arguments)]
+fn commit_operators_to_room_with_occupancy(
     assignment: &mut BaseAssignment,
     room_id: &RoomId,
     names: &[String],
     operator_of: impl Fn(&str) -> AssignedOperator,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
     anchors: &HashSet<String>,
-    facility: &str,
+    allow_anchor_names: &HashSet<String>,
+    facility: FacilityKind,
+    facility_label: &str,
     efficiency: Option<RoomEfficiencySnapshot>,
 ) -> Result<()> {
-    let mut trial_used = used.clone();
-    trial_used.extend(anchors.iter().cloned());
     let mut unique = HashSet::new();
     for name in names {
-        if !unique.insert(name) || (!anchors.contains(name) && !trial_used.insert(name.clone())) {
+        let allowed_non_seat_anchor =
+            allow_anchor_names.contains(name) && !occupancy.is_real_seat(name);
+        if !unique.insert(name)
+            || (!anchors.contains(name)
+                && !allowed_non_seat_anchor
+                && occupancy.is_blocked(name, Some(facility), false))
+        {
             assignment
                 .construction_warnings
-                .push(format!("{facility} duplicate {name}"));
+                .push(format!("{facility_label} duplicate {name}"));
             return Ok(());
         }
     }
     let ops = names.iter().map(|name| operator_of(name)).collect();
     assignment.set_room_with_efficiency(room_id.clone(), ops, efficiency);
-    *used = trial_used;
+    for name in names {
+        let already_seated_here = occupancy
+            .seat_of(name)
+            .is_some_and(|seat| &seat.room_id == room_id);
+        if !already_seated_here {
+            occupancy.mark_seat(
+                name.clone(),
+                room_id.clone(),
+                facility,
+                SeatOrigin::PipelineFill,
+            );
+        }
+    }
     Ok(())
 }

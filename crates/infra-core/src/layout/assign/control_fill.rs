@@ -3,8 +3,9 @@ use std::collections::HashSet;
 use crate::control::{solve_control, ControlRoomInput};
 use crate::error::{Error, Result};
 use crate::layout::assignment::{AssignedOperator, BaseAssignment};
-use crate::layout::blueprint::RoomId;
+use crate::layout::blueprint::{FacilityKind, RoomId};
 use crate::layout::context::LayoutContext;
+use crate::layout::{BranchDisableScope, OccupancyQuery, OccupancyState, SeatOrigin};
 use crate::mood::default_mood_model;
 use crate::pool::{try_filter_standalone, ControlPool};
 use crate::search::{
@@ -23,6 +24,37 @@ fn assignment_has_matatabi_consumer(assignment: &BaseAssignment) -> bool {
     })
 }
 
+fn occupancy_from_legacy_control_used(
+    assignment: &BaseAssignment,
+    used: &HashSet<String>,
+) -> OccupancyState {
+    let mut occupancy = OccupancyState::new();
+    for room in assignment.iter_rooms() {
+        let facility = if room.room_id.0 == "control" {
+            FacilityKind::ControlCenter
+        } else {
+            FacilityKind::Dormitory
+        };
+        for op in &room.operators {
+            if used.contains(&op.name) {
+                occupancy.mark_seat(
+                    op.name.clone(),
+                    room.room_id.clone(),
+                    facility,
+                    SeatOrigin::Seed,
+                );
+            }
+        }
+    }
+    for name in used {
+        if !occupancy.is_real_seat(name) {
+            occupancy.mark_branch_disabled(name.clone(), BranchDisableScope::BranchAll);
+        }
+    }
+    occupancy
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn assign_control_with_saileach(
     assignment: &mut BaseAssignment,
     pool: &ControlPool,
@@ -36,7 +68,39 @@ pub(crate) fn assign_control_with_saileach(
     eligibility: Option<&(dyn Fn(&[String]) -> bool + Sync)>,
     used: &mut HashSet<String>,
 ) -> Result<()> {
-    let result = assign_control_inner(
+    let mut occupancy = occupancy_from_legacy_control_used(assignment, used);
+    assign_control_with_saileach_occupancy(
+        assignment,
+        pool,
+        table,
+        layout,
+        options,
+        candidate_requirements,
+        excluded_control,
+        saileach_best_office_pct,
+        saileach_required,
+        eligibility,
+        &mut occupancy,
+    )?;
+    occupancy.sync_legacy_used(Some(FacilityKind::ControlCenter), used);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assign_control_with_saileach_occupancy(
+    assignment: &mut BaseAssignment,
+    pool: &ControlPool,
+    table: &SkillTable,
+    layout: &LayoutContext,
+    options: &AssignBaseOptions,
+    candidate_requirements: &[crate::layout::ControlCandidateRequirement],
+    excluded_control: &HashSet<String>,
+    saileach_best_office_pct: Option<f64>,
+    saileach_required: bool,
+    eligibility: Option<&(dyn Fn(&[String]) -> bool + Sync)>,
+    occupancy: &mut OccupancyState,
+) -> Result<()> {
+    let result = assign_control_room_with_occupancy(
         assignment,
         pool,
         table,
@@ -48,7 +112,7 @@ pub(crate) fn assign_control_with_saileach(
         saileach_best_office_pct,
         saileach_required,
         eligibility,
-        used,
+        occupancy,
     );
     match result {
         Ok(true) => Ok(()),
@@ -66,7 +130,8 @@ pub(crate) fn assign_control_with_saileach(
     }
 }
 
-pub(crate) fn assign_control_matching_dynamic_set_with_saileach(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assign_control_matching_dynamic_set_with_saileach_occupancy(
     assignment: &mut BaseAssignment,
     pool: &ControlPool,
     table: &SkillTable,
@@ -79,10 +144,10 @@ pub(crate) fn assign_control_matching_dynamic_set_with_saileach(
     saileach_best_office_pct: Option<f64>,
     saileach_required: bool,
     eligibility: Option<&(dyn Fn(&[String]) -> bool + Sync)>,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) -> Result<bool> {
     let excluded: HashSet<_> = dynamic_excluded.union(excluded_control).cloned().collect();
-    assign_control_inner(
+    assign_control_room_with_occupancy(
         assignment,
         pool,
         table,
@@ -94,12 +159,12 @@ pub(crate) fn assign_control_matching_dynamic_set_with_saileach(
         saileach_best_office_pct,
         saileach_required,
         eligibility,
-        used,
+        occupancy,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn assign_control_inner(
+pub(super) fn assign_control_room_with_occupancy(
     assignment: &mut BaseAssignment,
     pool: &ControlPool,
     table: &SkillTable,
@@ -111,7 +176,7 @@ fn assign_control_inner(
     saileach_best_office_pct: Option<f64>,
     saileach_required: bool,
     eligibility: Option<&(dyn Fn(&[String]) -> bool + Sync)>,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) -> Result<bool> {
     const MAX_CONTROL: usize = 5;
     let observe_control =
@@ -243,10 +308,12 @@ fn assign_control_inner(
             }
         };
     let empty_excluded = HashSet::new();
+    let mut query = occupancy.query_for_room(Some(FacilityKind::ControlCenter));
+    query.allow_names(pinned.iter().cloned());
     let filtered_pool = filter_control_pool_for_fill(
         &base_pool,
         table,
-        used,
+        &query,
         &pinned,
         &must_include,
         excluded.unwrap_or(&empty_excluded),
@@ -283,7 +350,8 @@ fn assign_control_inner(
         &control_opts,
         Some(&mode_eligibility),
     )?;
-    let Some(hit) = pick_control_extending_pins(combos, &must_include, used, &|h| &h.names) else {
+    let Some(hit) = pick_control_extending_pins(combos, &must_include, &query, &|h| &h.names)
+    else {
         observe!("control_fill no_hit_after_policy");
         if options.auto_rotation {
             // 候选耗尽允许留下缺位；既有钉选或必需角色仍不能静默放行。
@@ -323,7 +391,7 @@ fn assign_control_inner(
         .control_skillless_fallback_names
         .clear();
     let control_id = RoomId::from("control");
-    commit_control_combo(
+    commit_control_combo_with_occupancy(
         assignment,
         &control_id,
         &hit.names,
@@ -332,7 +400,7 @@ fn assign_control_inner(
                 .map(|e| AssignedOperator::from_progress(name, e.progress))
                 .unwrap_or_else(|| AssignedOperator::new(name, 0))
         },
-        used,
+        occupancy,
         &pinned,
     )?;
     observe!("control_fill trial_assignment={:?}", hit.names);
@@ -343,7 +411,7 @@ fn assign_control_inner(
 fn filter_control_pool_for_fill(
     pool: &ControlPool,
     table: &SkillTable,
-    used: &HashSet<String>,
+    query: &OccupancyQuery<'_>,
     pinned: &HashSet<String>,
     admitted: &HashSet<String>,
     excluded: &HashSet<String>,
@@ -370,7 +438,7 @@ fn filter_control_pool_for_fill(
                             || !automatically_excluded
                                 .iter()
                                 .any(|(name, excluded)| *excluded && *name == e.name))))
-                    && (!used.contains(&e.name) || pinned.contains(&e.name))
+                    && !query.is_blocked(&e.name)
             })
             .cloned()
             .collect(),
@@ -381,36 +449,48 @@ fn filter_control_pool_for_fill(
 /// Pick a hit that keeps every existing pin and uses no occupied optional member.
 fn pick_control_extending_pins<T: Clone>(
     hits: impl IntoIterator<Item = T>,
-    pinned: &HashSet<String>,
-    used: &HashSet<String>,
+    required_names: &HashSet<String>,
+    query: &OccupancyQuery<'_>,
     names_of: &impl Fn(&T) -> &[String],
 ) -> Option<T> {
     hits.into_iter().find(|h| {
         let names = names_of(h);
-        pinned.iter().all(|p| names.contains(p))
-            && names
-                .iter()
-                .all(|n| pinned.contains(n) || !used.contains(n))
+        required_names.iter().all(|p| names.contains(p))
+            && names.iter().all(|n| !query.is_blocked(n))
     })
 }
 
-fn commit_control_combo(
+fn commit_control_combo_with_occupancy(
     assignment: &mut BaseAssignment,
     room_id: &RoomId,
     names: &[String],
     operator_of: impl Fn(&str) -> AssignedOperator,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
     pinned: &HashSet<String>,
 ) -> Result<()> {
-    let ops = names
-        .iter()
-        .map(|name| {
-            if !pinned.contains(name) && !used.insert(name.clone()) {
-                return Err(Error::msg(format!("control duplicate {name}")));
-            }
-            Ok(operator_of(name))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut unique = HashSet::new();
+    for name in names {
+        if !unique.insert(name)
+            || (!pinned.contains(name)
+                && occupancy.is_blocked(name, Some(FacilityKind::ControlCenter), false))
+        {
+            return Err(Error::msg(format!("control duplicate {name}")));
+        }
+    }
+    let ops = names.iter().map(|name| operator_of(name)).collect();
     assignment.set_room(room_id.clone(), ops);
+    for name in names {
+        let already_seated_here = occupancy
+            .seat_of(name)
+            .is_some_and(|seat| &seat.room_id == room_id);
+        if !already_seated_here {
+            occupancy.mark_seat(
+                name.clone(),
+                room_id.clone(),
+                FacilityKind::ControlCenter,
+                SeatOrigin::PipelineFill,
+            );
+        }
+    }
     Ok(())
 }

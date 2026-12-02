@@ -7,7 +7,8 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::global_resource::TradeTaggedCountScope;
 use crate::layout::{
-    AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomId, SystemConstraint,
+    AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, OccupancyState, RoomId,
+    SystemConstraint,
 };
 use crate::pool::{filter_trade_pool, TradePool};
 use crate::search::trade_allocation::{
@@ -16,14 +17,14 @@ use crate::search::trade_allocation::{
 use crate::types::{Action, AtomScope, Condition, Selector};
 use crate::{OperatorInstances, SkillTable};
 
-use super::commit::commit_trade_room;
+use super::commit::commit_trade_room_with_occupancy;
 use super::trade_fill::{
     prune_auto_zero_marginal_trade_hit, trade_order_from_room, trade_room_options,
 };
 use super::AssignBaseOptions;
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn assign_trade_joint(
+pub(super) fn assign_trade_joint_with_occupancy(
     blueprint: &BaseBlueprint,
     pool: &TradePool,
     table: &SkillTable,
@@ -33,7 +34,7 @@ pub(super) fn assign_trade_joint(
     plan: Option<&crate::layout::orchestrate::AssignmentPlan>,
     room_ids: Option<&[RoomId]>,
     assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) -> Result<bool> {
     let mut stage = crate::profile::start_solver_stage("shift_pipeline", "trade_joint_fill");
     let mut rooms = blueprint.rooms_of(FacilityKind::TradePost);
@@ -57,13 +58,14 @@ pub(super) fn assign_trade_joint(
     for room in &rooms {
         fixed.remove_room(&room.id.0);
     }
-    let mut unavailable = used.clone();
-    unavailable.retain(|name| !required_names.contains(name));
+    let mut query = occupancy.query_for_room(Some(FacilityKind::TradePost));
+    query.allow_names(required_names.iter().cloned());
     // Blackkey's employment is decided by the upstream cross-facility Plan.
     // 自动轮换不硬编码姓名黑名单：失去跨站感知后黑键按真实效率自然落选。
     if !options.auto_rotation && !required_names.contains("黑键") {
-        unavailable.insert("黑键".into());
+        query.forbid_name("黑键");
     }
+    let unavailable = query.to_excluded_set();
     let pool = filter_trade_pool(pool, &unavailable);
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
@@ -343,7 +345,7 @@ pub(super) fn assign_trade_joint(
         } else {
             hit
         };
-        commit_trade_room(assignment, &room.id, &hit, &pool, used)?;
+        commit_trade_room_with_occupancy(assignment, &room.id, &hit, &pool, occupancy)?;
     }
     stage.finish();
     Ok(true)

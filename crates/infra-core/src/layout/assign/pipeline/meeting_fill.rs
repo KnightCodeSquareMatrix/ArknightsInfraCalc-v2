@@ -1,9 +1,8 @@
-use std::collections::HashSet;
-
 use crate::error::Result;
 use crate::instances::OperatorInstances;
 use crate::layout::assignment::BaseAssignment;
-use crate::layout::blueprint::BaseBlueprint;
+use crate::layout::blueprint::{BaseBlueprint, FacilityKind};
+use crate::layout::{OccupancyState, SeatOrigin};
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
@@ -26,7 +25,7 @@ pub(super) fn assign_meeting_rooms(
     table: &SkillTable,
     options: &AssignBaseOptions,
     assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) -> Result<()> {
     let registry = crate::support_facility::SupportRegistry::load_default_shared()?;
     let extra_recruit_slots = blueprint
@@ -58,7 +57,7 @@ pub(super) fn assign_meeting_rooms(
                 .iter()
                 .any(|operator| operator.name == "忍冬" && operator.elite >= 2)
                 || roster.names().any(|name| {
-                    !used.contains(name.as_str())
+                    !occupancy.is_blocked(name.as_str(), Some(FacilityKind::MeetingRoom), false)
                         && name == "忍冬"
                         && roster
                             .progress(name)
@@ -72,7 +71,9 @@ pub(super) fn assign_meeting_rooms(
                             .iter()
                             .any(|op| op.name == "忍冬" && op.elite >= 2)
                 })
-                .filter(|name| !used.contains(name.as_str()))
+                .filter(|name| {
+                    !occupancy.is_blocked(name.as_str(), Some(FacilityKind::MeetingRoom), false)
+                })
                 .filter_map(|name| roster.progress(name).map(|progress| (name, progress)))
                 .collect::<Vec<_>>();
 
@@ -116,7 +117,9 @@ pub(super) fn assign_meeting_rooms(
                             .map(|(name, progress)| (name.to_string(), *progress)),
                     );
                 }
-                if winter_available && !used.contains("铃兰") {
+                if winter_available
+                    && !occupancy.is_blocked("铃兰", Some(FacilityKind::MeetingRoom), false)
+                {
                     if let Some(progress) = roster.progress("铃兰") {
                         pair_candidates.push(("铃兰".to_string(), progress));
                     }
@@ -218,8 +221,18 @@ pub(super) fn assign_meeting_rooms(
                     best_pair
                 {
                     if !options.auto_rotation || pair_score > 0.0 {
-                        used.insert(left_name.clone());
-                        used.insert(right_name.clone());
+                        occupancy.mark_seat(
+                            left_name.clone(),
+                            room.id.clone(),
+                            FacilityKind::MeetingRoom,
+                            SeatOrigin::PipelineFill,
+                        );
+                        occupancy.mark_seat(
+                            right_name.clone(),
+                            room.id.clone(),
+                            FacilityKind::MeetingRoom,
+                            SeatOrigin::PipelineFill,
+                        );
                         operators.push(crate::layout::AssignedOperator::from_progress(
                             &left_name,
                             left_progress,
@@ -235,7 +248,7 @@ pub(super) fn assign_meeting_rooms(
 
             let mut best: Option<(f64, String, crate::roster::OperatorProgress)> = None;
             for (name, progress) in candidate_names {
-                if used.contains(name.as_str()) {
+                if occupancy.is_blocked(name.as_str(), Some(FacilityKind::MeetingRoom), false) {
                     continue;
                 }
                 if operators.iter().any(|op| op.name == *name) {
@@ -320,7 +333,12 @@ pub(super) fn assign_meeting_rooms(
             if options.auto_rotation && best_score <= 0.0 {
                 break;
             }
-            used.insert(name.clone());
+            occupancy.mark_seat(
+                name.clone(),
+                room.id.clone(),
+                FacilityKind::MeetingRoom,
+                SeatOrigin::PipelineFill,
+            );
             operators.push(crate::layout::AssignedOperator::from_progress(
                 &name, progress,
             ));

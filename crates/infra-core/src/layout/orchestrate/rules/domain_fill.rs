@@ -237,7 +237,7 @@ fn select_power_role(
     };
     let mut excluded = used.clone();
     excluded.remove(&required[0].name);
-    let pool = crate::layout::assign::filter_power_pool(&pool, &excluded);
+    let pool = crate::pool::filter_power_pool(&pool, &excluded);
     let mut search_assignment = assignment.clone();
     search_assignment.set_room(room.id.clone(), Vec::new());
     let Ok(layout) = crate::layout::resolve_layout_snapshot(
@@ -307,23 +307,24 @@ fn complete_trade_role(
     ) else {
         return false;
     };
-    let options = crate::layout::AssignBaseOptions {
-        auto_rotation: assignment.auto_rotation,
+    let options = crate::search::TradeMetaPickOptions {
+        trade_level: room.level,
+        operator_capacity: room.operator_capacity(),
         mood: ctx.mood,
         shift_hours: ctx.shift_hours,
-        ..Default::default()
+        top_k: 20,
+        gold_production_lines: ctx.blueprint.gold_manu_line_count(),
+        prefer_witch: false,
+        full_pool: optional_receiver,
     };
-    let Ok(hit) = crate::layout::assign::trade_fill::pick_trade_meta_then_plain(
+    let Ok(hit) = crate::search::query_trade_meta_then_plain(
         &pool,
         ctx.table,
         &layout,
-        ctx.blueprint.gold_manu_line_count(),
-        &options,
         order,
-        room.level,
-        &mut search_used,
+        options,
+        &search_used,
         if optional_receiver { &[] } else { &required },
-        optional_receiver,
     ) else {
         return false;
     };

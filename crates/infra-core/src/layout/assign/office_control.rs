@@ -7,7 +7,7 @@ use crate::control::{
 use crate::error::Result;
 use crate::layout::{
     AssignedOperator, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, LayoutContext,
-    RoomBlueprint, SlotFill,
+    OccupancyState, RoomBlueprint, SeatOrigin, SlotFill,
 };
 use crate::mood::default_mood_model;
 use crate::operbox::OperBox;
@@ -111,7 +111,7 @@ fn speed(
 pub(crate) type List = BTreeMap<Vec<String>, BTreeSet<String>>;
 struct Offer {
     assignment: BaseAssignment,
-    used: HashSet<String>,
+    occupancy: OccupancyState,
     offices: BTreeSet<String>,
     seats: usize,
 }
@@ -130,10 +130,34 @@ impl Nomination {
             }
         }
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn place_with_occupancy(
+        &self,
+        bp: &BaseBlueprint,
+        assignment: &mut BaseAssignment,
+        occupancy: &mut OccupancyState,
+    ) {
+        if let (Some(room), Some(op)) = (bp.rooms_of(FacilityKind::Office).first(), &self.operator)
+        {
+            if assignment.operators_in(&room.id).is_empty()
+                && !occupancy.is_blocked(&op.name, Some(FacilityKind::Office), false)
+            {
+                assignment.set_room(room.id.clone(), vec![op.clone()]);
+                occupancy.mark_seat(
+                    op.name.clone(),
+                    room.id.clone(),
+                    FacilityKind::Office,
+                    SeatOrigin::PipelineFill,
+                );
+            }
+        }
+    }
 }
 pub(crate) struct Choice {
     pub assignment: BaseAssignment,
-    pub used: HashSet<String>,
+    #[allow(dead_code)]
+    pub occupancy: OccupancyState,
     pub nomination: Nomination,
 }
 
@@ -199,7 +223,7 @@ fn scenarios(
     a: &BaseAssignment,
     bx: &OperBox,
     plan: &AssignmentPlan,
-    used: &HashSet<String>,
+    occupancy: &OccupancyState,
     fixed_trade: bool,
 ) -> Vec<Scenario> {
     let rooms = bp.rooms_of(FacilityKind::TradePost);
@@ -211,7 +235,7 @@ fn scenarios(
         {
             choices[i] = vec![Some(r)];
         } else if !fixed_trade
-            && !used.contains(*name)
+            && !occupancy.is_blocked(name, Some(FacilityKind::TradePost), false)
             && !plan.excluded_operators.iter().any(|n| n == name)
             && !plan
                 .rotation_reserves
@@ -268,7 +292,7 @@ fn paper(
     mood: f64,
     hours: f64,
     office_pool: &[AssignedOperator],
-    used: &HashSet<String>,
+    occupancy: &OccupancyState,
     required: &HashSet<String>,
     excluded: &HashSet<String>,
     fixed_trade: bool,
@@ -301,7 +325,11 @@ fn paper(
     } else {
         let mut os: Vec<_> = office_pool
             .iter()
-            .filter(|o| office_room.is_some() && !used.contains(&o.name) && !core.contains(&o.name))
+            .filter(|o| {
+                office_room.is_some()
+                    && !occupancy.is_blocked(&o.name, Some(FacilityKind::Office), false)
+                    && !core.contains(&o.name)
+            })
             .map(Some)
             .collect();
         if os.is_empty() {
@@ -342,7 +370,7 @@ fn paper(
         .filter(|&&n| {
             !core.contains(n)
                 && !excluded.contains(n)
-                && !used.contains(n)
+                && !occupancy.is_blocked(n, Some(FacilityKind::ControlCenter), false)
                 && (n != "琴柳" || source)
         })
         .filter_map(|n| pool.entry(n))
@@ -420,7 +448,7 @@ fn paper(
     }
     let tagged = bins.iter().any(|b| b.best.is_some() && b.bonus > 0);
     let mut keep = BTreeSet::new();
-    for scenario in scenarios(bp, a, bx, plan, used, fixed_trade || !tagged) {
+    for scenario in scenarios(bp, a, bx, plan, occupancy, fixed_trade || !tagged) {
         let valid: Vec<_> = bins
             .iter()
             .enumerate()
@@ -471,7 +499,7 @@ fn completions(
     layout: &LayoutContext,
     options: &super::AssignBaseOptions,
     offices: &[AssignedOperator],
-    used: &HashSet<String>,
+    occupancy: &OccupancyState,
     required: &HashSet<String>,
     excluded: &HashSet<String>,
     groups: &[crate::layout::ControlCandidateRequirement],
@@ -488,7 +516,7 @@ fn completions(
         options.mood,
         options.shift_hours,
         offices,
-        used,
+        occupancy,
         required,
         excluded,
         fixed_trade,
@@ -515,12 +543,12 @@ fn completions(
         let mut omit: Vec<Option<String>> = vec![None];
         while let Some(skip) = omit.pop() {
             let mut trial = a.clone();
-            let mut occupied = used.clone();
+            let mut occupied = occupancy.clone();
             let mut e = reject.clone();
             if let Some(n) = &skip {
                 e.insert(n.clone());
             }
-            if !super::control_fill::assign_control_matching_dynamic_set_with_saileach(
+            if !super::control_fill::assign_control_matching_dynamic_set_with_saileach_occupancy(
                 &mut trial,
                 pool,
                 table,
@@ -561,7 +589,7 @@ fn completions(
                     seen.insert(id, out.len());
                     out.push(Offer {
                         assignment: trial,
-                        used: occupied,
+                        occupancy: occupied,
                         offices: office.clone(),
                         seats,
                     });
@@ -594,6 +622,49 @@ pub(crate) fn choose(
     fixed_trade: bool,
     accepts: impl Fn(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> bool,
 ) -> Result<Option<Choice>> {
+    let occupancy = OccupancyState::from_legacy_used(bp, a, used);
+    choose_with_occupancy(
+        bp,
+        a,
+        plan,
+        bx,
+        pool,
+        instances,
+        table,
+        layout,
+        options,
+        offices,
+        &occupancy,
+        required,
+        excluded,
+        groups,
+        fixed_trade,
+        accepts,
+    )
+}
+
+/// Compare full control rosters using their effects on the known jobs, never by
+/// searching or settling production rooms. Unknown named receivers only enlarge
+/// the paper frontier; the caller's existing producer branches own real output.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn choose_with_occupancy(
+    bp: &BaseBlueprint,
+    a: &BaseAssignment,
+    plan: &AssignmentPlan,
+    bx: &OperBox,
+    pool: &ControlPool,
+    instances: &crate::instances::OperatorInstances,
+    table: &SkillTable,
+    layout: &LayoutContext,
+    options: &super::AssignBaseOptions,
+    offices: &[AssignedOperator],
+    occupancy: &OccupancyState,
+    required: &HashSet<String>,
+    excluded: &HashSet<String>,
+    groups: &[crate::layout::ControlCandidateRequirement],
+    fixed_trade: bool,
+    accepts: impl Fn(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> bool,
+) -> Result<Option<Choice>> {
     let mut stage = crate::profile::start_solver_stage("office_control", "paper_choice");
     let Some(room) = bp.rooms_of(FacilityKind::Office).into_iter().next() else {
         stage.finish();
@@ -612,7 +683,10 @@ pub(crate) fn choose(
         }
         let available: Vec<_> = offices
             .iter()
-            .filter(|o| !skip.contains(&o.name) && !used.contains(&o.name))
+            .filter(|o| {
+                !skip.contains(&o.name)
+                    && !occupancy.is_blocked(&o.name, Some(FacilityKind::Office), false)
+            })
             .cloned()
             .collect();
         for offer in completions(
@@ -625,7 +699,7 @@ pub(crate) fn choose(
             layout,
             options,
             &available,
-            used,
+            occupancy,
             required,
             excluded,
             groups,
@@ -653,7 +727,9 @@ pub(crate) fn choose(
             let names = &offer.offices;
             for op in fixed.into_iter().chain(available.iter().filter(|op| {
                 fixed.is_none()
-                    && !offer.used.contains(&op.name)
+                    && !offer
+                        .occupancy
+                        .is_blocked(&op.name, Some(FacilityKind::Office), false)
                     && (names.is_empty() || names.contains(&op.name))
             })) {
                 let own = speed(
@@ -715,7 +791,7 @@ pub(crate) fn choose(
                         key,
                         Choice {
                             assignment: offer.assignment,
-                            used: offer.used,
+                            occupancy: offer.occupancy,
                             nomination,
                         },
                     ));

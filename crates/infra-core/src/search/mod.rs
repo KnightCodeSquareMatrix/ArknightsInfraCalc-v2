@@ -7,6 +7,7 @@ mod power;
 mod role_pick;
 mod trade;
 pub(crate) mod trade_allocation;
+mod trade_pick;
 
 pub use memo::{ensure_search_memo_scope, SearchMemoScopeGuard};
 
@@ -41,3 +42,4 @@ pub use trade::{
     hit_witch_shortcut, search_trade_triples, search_trade_triples_filtered, SearchTripleFilter,
     TradeEfficiencyBreakdown, TradeSearchHit, TradeSearchOptions, TradeSearchReport,
 };
+pub(crate) use trade_pick::{query_trade_meta_then_plain, TradeMetaPickOptions};

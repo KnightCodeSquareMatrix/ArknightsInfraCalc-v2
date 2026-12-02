@@ -2,20 +2,23 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::{Error, Result};
 use crate::layout::assignment::BaseAssignment;
-use crate::layout::blueprint::{BaseBlueprint, RoomId, RoomProduct};
+use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId, RoomProduct};
 use crate::layout::context::LayoutContext;
 use crate::layout::orchestrate::AssignmentPlan;
+use crate::layout::{OccupancyState, SeatOrigin};
 use crate::pool::{ManuPool, PowerPool, TradePool};
 use crate::skill_table::SkillTable;
 
-use super::commit::{commit_manu_room, commit_trade_room};
+use super::commit::{commit_manu_room_with_occupancy, commit_trade_room_with_occupancy};
 use super::manufacture_fill::{
-    assign_manu_room_with_anchors, forbidden_teammates, manu_options,
+    assign_manu_room_with_anchors_with_occupancy, forbidden_teammates, manu_options,
     manufacture_candidate_pool_for_demand, pick_capacity_manu_hit, pick_manu_hit,
 };
 use super::pipeline::forbid_same_room_pairs;
 use super::power_fill::assign_power_rooms_with_instances as assign_power_rooms;
-use super::trade_fill::{pick_trade_meta_then_plain, trade_order_from_room};
+use super::trade_fill::{
+    pick_trade_meta_then_plain_readonly, take_next_trade_room_with_occupancy, trade_order_from_room,
+};
 use super::AssignBaseOptions;
 
 /// 为一支队伍填满指定的贸易/制造房间（站绑定），共享 `used` 实现跨队互斥。
@@ -36,36 +39,81 @@ pub fn assign_team_producer_rooms(
     assignment: &mut BaseAssignment,
     used: &mut HashSet<String>,
 ) -> Result<()> {
-    assign_team_trade_meta_rooms(
+    if trade_rooms.is_empty() && manu_rooms.is_empty() {
+        return Ok(());
+    }
+    let mut occupancy = OccupancyState::from_legacy_used(blueprint, assignment, used);
+    let result = assign_team_producer_rooms_with_occupancy(
         blueprint,
         instances,
         coexist_assignment,
         durin_dorm_planning,
         trade_pool,
-        table,
-        options,
-        trade_rooms,
-        assignment,
-        used,
-        None,
-    )?;
-    assign_team_manu_rooms(
-        blueprint,
-        instances,
-        coexist_assignment,
-        durin_dorm_planning,
         manu_pool,
         table,
         layout,
         options,
+        trade_rooms,
         manu_rooms,
-        &HashMap::new(),
-        &[],
         assignment,
-        used,
-    )?;
-    clear_team_trade_snapshots(assignment, trade_rooms);
-    Ok(())
+        &mut occupancy,
+    );
+    occupancy.sync_legacy_used(None, used);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assign_team_producer_rooms_with_occupancy(
+    blueprint: &BaseBlueprint,
+    instances: &crate::instances::OperatorInstances,
+    coexist_assignment: &BaseAssignment,
+    durin_dorm_planning: Option<u8>,
+    trade_pool: &TradePool,
+    manu_pool: &ManuPool,
+    table: &SkillTable,
+    layout: &LayoutContext,
+    options: &AssignBaseOptions,
+    trade_rooms: &[RoomId],
+    manu_rooms: &[RoomId],
+    assignment: &mut BaseAssignment,
+    occupancy: &mut OccupancyState,
+) -> Result<()> {
+    if trade_rooms.is_empty() && manu_rooms.is_empty() {
+        return Ok(());
+    }
+    let result = (|| -> Result<()> {
+        assign_team_trade_meta_rooms(
+            blueprint,
+            instances,
+            coexist_assignment,
+            durin_dorm_planning,
+            trade_pool,
+            table,
+            options,
+            trade_rooms,
+            assignment,
+            occupancy,
+            None,
+        )?;
+        assign_team_manu_rooms(
+            blueprint,
+            instances,
+            coexist_assignment,
+            durin_dorm_planning,
+            manu_pool,
+            table,
+            layout,
+            options,
+            manu_rooms,
+            &HashMap::new(),
+            &[],
+            assignment,
+            occupancy,
+        )?;
+        Ok(())
+    })();
+    assignment.clear_production_room_efficiencies(blueprint);
+    result
 }
 
 /// γ 替补半区：贸易沿用 meta 核心优先级，制造/发电仍站绑定搜索。
@@ -93,48 +141,114 @@ pub fn assign_team_gamma_half(
     assignment: &mut BaseAssignment,
     used: &mut HashSet<String>,
 ) -> Result<()> {
-    let forbid_same_room = forbid_same_room_pairs(plan);
-    assign_team_trade_meta_rooms(
+    if trade_rooms.is_empty() && manu_rooms.is_empty() && power_rooms.is_empty() {
+        return Ok(());
+    }
+    let mut occupancy = OccupancyState::from_legacy_used(blueprint, assignment, used);
+    let result = assign_team_gamma_half_with_occupancy(
         blueprint,
         instances,
         coexist_assignment,
         durin_dorm_planning,
         trade_pool,
-        table,
-        options,
-        trade_rooms,
-        assignment,
-        used,
-        Some(plan),
-    )?;
-    assign_team_manu_rooms(
-        blueprint,
-        instances,
-        coexist_assignment,
-        durin_dorm_planning,
         manu_pool,
-        table,
-        layout,
-        options,
-        manu_rooms,
-        required_manu_by_room,
-        &forbid_same_room,
-        assignment,
-        used,
-    )?;
-    assign_power_rooms(
-        blueprint,
         power_pool,
         table,
         layout,
         options,
+        trade_rooms,
+        manu_rooms,
         power_rooms,
+        required_manu_by_room,
+        plan,
         assignment,
-        used,
-        Some(instances),
-    )?;
-    clear_team_trade_snapshots(assignment, trade_rooms);
-    Ok(())
+        &mut occupancy,
+    );
+    occupancy.sync_legacy_used(None, used);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assign_team_gamma_half_with_occupancy(
+    blueprint: &BaseBlueprint,
+    instances: &crate::instances::OperatorInstances,
+    coexist_assignment: &BaseAssignment,
+    durin_dorm_planning: Option<u8>,
+    trade_pool: &TradePool,
+    manu_pool: &ManuPool,
+    power_pool: &PowerPool,
+    table: &SkillTable,
+    layout: &LayoutContext,
+    options: &AssignBaseOptions,
+    trade_rooms: &[RoomId],
+    manu_rooms: &[RoomId],
+    power_rooms: &[RoomId],
+    required_manu_by_room: &HashMap<RoomId, Vec<String>>,
+    plan: &AssignmentPlan,
+    assignment: &mut BaseAssignment,
+    occupancy: &mut OccupancyState,
+) -> Result<()> {
+    if trade_rooms.is_empty() && manu_rooms.is_empty() && power_rooms.is_empty() {
+        return Ok(());
+    }
+    let result = (|| -> Result<()> {
+        let forbid_same_room = forbid_same_room_pairs(plan);
+        assign_team_trade_meta_rooms(
+            blueprint,
+            instances,
+            coexist_assignment,
+            durin_dorm_planning,
+            trade_pool,
+            table,
+            options,
+            trade_rooms,
+            assignment,
+            occupancy,
+            Some(plan),
+        )?;
+        assign_team_manu_rooms(
+            blueprint,
+            instances,
+            coexist_assignment,
+            durin_dorm_planning,
+            manu_pool,
+            table,
+            layout,
+            options,
+            manu_rooms,
+            required_manu_by_room,
+            &forbid_same_room,
+            assignment,
+            occupancy,
+        )?;
+        let mut power_used = occupancy.project_blocking_names(Some(FacilityKind::PowerPlant));
+        assign_power_rooms(
+            blueprint,
+            power_pool,
+            table,
+            layout,
+            options,
+            power_rooms,
+            assignment,
+            &mut power_used,
+            Some(instances),
+        )?;
+        for room_id in power_rooms {
+            for op in assignment.operators_in(room_id) {
+                if !occupancy.is_real_seat(&op.name) {
+                    occupancy.mark_seat(
+                        op.name.clone(),
+                        room_id.clone(),
+                        FacilityKind::PowerPlant,
+                        SeatOrigin::PipelineFill,
+                    );
+                }
+            }
+        }
+        Ok(())
+    })();
+    assignment.clear_production_room_efficiencies(blueprint);
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -148,7 +262,7 @@ fn assign_team_trade_meta_rooms(
     options: &AssignBaseOptions,
     trade_rooms: &[RoomId],
     assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
     plan: Option<&AssignmentPlan>,
 ) -> Result<()> {
     if !options.auto_rotation {
@@ -156,8 +270,8 @@ fn assign_team_trade_meta_rooms(
         for room in assignment.iter_rooms() {
             current.set_room_assignment(room.clone());
         }
-        let mut joint_used = used.clone();
-        if super::trade_joint::assign_trade_joint(
+        let mut joint_occupancy = occupancy.clone();
+        if super::trade_joint::assign_trade_joint_with_occupancy(
             blueprint,
             trade_pool,
             table,
@@ -167,14 +281,14 @@ fn assign_team_trade_meta_rooms(
             plan,
             Some(trade_rooms),
             &mut current,
-            &mut joint_used,
+            &mut joint_occupancy,
         )? {
             for room in trade_rooms {
                 if let Some(result) = current.room_assignment(room) {
                     assignment.set_room_assignment(result.clone());
                 }
             }
-            *used = joint_used;
+            *occupancy = joint_occupancy;
             return Ok(());
         }
     }
@@ -187,17 +301,18 @@ fn assign_team_trade_meta_rooms(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let initial_used = occupancy.project_blocking_names(Some(FacilityKind::TradePost));
     eprintln!(
         "[rotation-debug] gamma trade input rooms={:?} used={:?} coexist={:?}",
         rooms
             .iter()
             .map(|room| room.id.0.as_str())
             .collect::<Vec<_>>(),
-        sorted_names(used),
+        sorted_names(&initial_used),
         sorted_names(&coexist_assignment.operator_names()),
     );
     while let Some(room) =
-        super::trade_fill::take_next_trade_room(&mut rooms, trade_pool, assignment, used)
+        take_next_trade_room_with_occupancy(&mut rooms, trade_pool, assignment, occupancy)
     {
         if !assignment.operators_in(&room.id).is_empty() {
             eprintln!(
@@ -211,11 +326,14 @@ fn assign_team_trade_meta_rooms(
             );
             continue;
         }
+        let room_used = occupancy
+            .query_for_room(Some(FacilityKind::TradePost))
+            .to_excluded_set();
         eprintln!(
             "[rotation-debug] gamma trade select room={} remaining_rooms={:?} used_before={:?} partial={:?}",
             room.id.0,
             rooms.iter().map(|candidate| candidate.id.0.as_str()).collect::<Vec<_>>(),
-            sorted_names(used),
+            sorted_names(&room_used),
             sorted_names(&assignment.operator_names()),
         );
         let mut current_assignment = coexist_assignment.clone();
@@ -231,7 +349,7 @@ fn assign_team_trade_meta_rooms(
             durin_dorm_planning,
         )?;
         let order = trade_order_from_room(room)?;
-        let hit = pick_trade_meta_then_plain(
+        let hit = pick_trade_meta_then_plain_readonly(
             trade_pool,
             table,
             &current_layout,
@@ -239,7 +357,7 @@ fn assign_team_trade_meta_rooms(
             options,
             order,
             room.level,
-            used,
+            &room_used,
             &[],
             false,
         );
@@ -259,9 +377,9 @@ fn assign_team_trade_meta_rooms(
             &hit.names,
             &hit.rule_id,
             hit.final_efficiency,
-            sorted_names(used),
+            sorted_names(&room_used),
         );
-        commit_trade_room(assignment, &room.id, &hit, trade_pool, used)?;
+        commit_trade_room_with_occupancy(assignment, &room.id, &hit, trade_pool, occupancy)?;
     }
     Ok(())
 }
@@ -270,18 +388,6 @@ fn sorted_names(names: &HashSet<String>) -> Vec<&str> {
     let mut names: Vec<_> = names.iter().map(String::as_str).collect();
     names.sort_unstable();
     names
-}
-
-/// 队伍 partial assignment 的最终结算必须使用完整班次（coexist + partial）。
-/// 清掉逐房搜索时的局部快照，让 schedule 最终合并后按完整上下文重算。
-fn clear_team_trade_snapshots(assignment: &mut BaseAssignment, trade_rooms: &[RoomId]) {
-    for room_id in trade_rooms {
-        if assignment.operators_in(room_id).is_empty() {
-            continue;
-        }
-        let operators = assignment.operators_in(room_id).to_vec();
-        assignment.set_room(room_id.clone(), operators);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -298,9 +404,10 @@ fn assign_team_manu_rooms(
     required_manu_by_room: &HashMap<RoomId, Vec<String>>,
     forbid_same_room: &[(String, String)],
     assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) -> Result<()> {
-    let candidate_pool = manufacture_candidate_pool_for_demand(manu_pool, used);
+    let initial_used = occupancy.project_blocking_names(Some(FacilityKind::Factory));
+    let candidate_pool = manufacture_candidate_pool_for_demand(manu_pool, &initial_used);
 
     for room_id in manu_rooms {
         if !assignment.operators_in(room_id).is_empty() {
@@ -343,20 +450,15 @@ fn assign_team_manu_rooms(
                 ));
                 continue;
             }
-            let mut room_used = used.clone();
-            for name in required {
-                room_used.remove(name);
-            }
-            // Plan forbid-same-room：anchor 的禁同房队友当作已占用，filler 搜索不会选中。
-            let mut injected_forbidden = Vec::new();
+            let mut forbidden = Vec::new();
             for name in required {
                 for teammate in forbidden_teammates(name, forbid_same_room) {
-                    if !required.contains(&teammate) && room_used.insert(teammate.clone()) {
-                        injected_forbidden.push(teammate);
+                    if !required.contains(&teammate) && !forbidden.contains(&teammate) {
+                        forbidden.push(teammate);
                     }
                 }
             }
-            assign_manu_room_with_anchors(
+            assign_manu_room_with_anchors_with_occupancy(
                 assignment,
                 room_id,
                 anchors,
@@ -366,27 +468,34 @@ fn assign_team_manu_rooms(
                 options,
                 recipe,
                 room.level,
-                &mut room_used,
+                occupancy,
                 &[],
+                required,
+                &forbidden,
             )?;
-            for teammate in &injected_forbidden {
-                room_used.remove(teammate);
-            }
-            *used = room_used;
         } else {
-            let hit = pick_manu_hit(&candidate_pool, table, opts.clone(), used, options.top_k)
-                .or_else(|_| pick_manu_hit(manu_pool, table, opts, used, options.top_k))
-                .or_else(|_| {
-                    pick_capacity_manu_hit(
-                        manu_pool,
-                        table,
-                        &current_layout,
-                        options,
-                        recipe,
-                        used,
-                        room.level,
-                    )
-                });
+            let room_used = occupancy
+                .query_for_room(Some(FacilityKind::Factory))
+                .to_excluded_set();
+            let hit = pick_manu_hit(
+                &candidate_pool,
+                table,
+                opts.clone(),
+                &room_used,
+                options.top_k,
+            )
+            .or_else(|_| pick_manu_hit(manu_pool, table, opts, &room_used, options.top_k))
+            .or_else(|_| {
+                pick_capacity_manu_hit(
+                    manu_pool,
+                    table,
+                    &current_layout,
+                    options,
+                    recipe,
+                    &room_used,
+                    room.level,
+                )
+            });
             let hit = match hit {
                 Ok(hit) => hit,
                 Err(Error::NoCandidate(message)) => {
@@ -397,7 +506,7 @@ fn assign_team_manu_rooms(
                 }
                 Err(error) => return Err(error),
             };
-            commit_manu_room(assignment, room_id, &hit, manu_pool, used)?;
+            commit_manu_room_with_occupancy(assignment, room_id, &hit, manu_pool, occupancy)?;
         }
     }
     Ok(())

@@ -8,50 +8,25 @@ use crate::layout::blueprint::{
     station_operator_capacity, BaseBlueprint, FacilityKind, RoomBlueprint, RoomId, RoomProduct,
 };
 use crate::layout::context::LayoutContext;
-use crate::pool::{filter_trade_pool, karlan_precision_active, try_filter_standalone, TradePool};
+use crate::layout::OccupancyState;
+use crate::pool::TradePool;
 use crate::search::{
-    pick_trade_role_hit_requiring, search_trade_triples_filtered, SearchTripleFilter,
+    pick_trade_role_hit_requiring, query_trade_meta_then_plain, TradeMetaPickOptions,
     TradeSearchHit, TradeSearchOptions,
 };
 use crate::skill_table::SkillTable;
 use crate::trade::input::{TradeOrderKind, TradeSearchOrderMode};
 use crate::types::Action;
 
-use super::commit::{commit_trade_room, pick_disjoint_from_report, trade_hit_names};
+use super::commit::{commit_trade_room_with_occupancy, trade_hit_names};
 use super::{AssignBaseOptions, TradeRolePreference};
 
 use crate::trade::legality::{
-    names_have_global_forbidden_pair, witch_core_station_ok, PLAIN_FORBIDDEN_TRADE_PAIRS,
-    TEQUILA_NAME as TEQUILA_TRADE_NAME, WITCH_NAME as WITCH_TRADE_NAME,
+    witch_core_station_ok, TEQUILA_NAME as TEQUILA_TRADE_NAME, WITCH_NAME as WITCH_TRADE_NAME,
 };
 
 const DOCUS_TRADE_NAME: &str = "但书";
 const CLOSURE_TRADE_NAME: &str = "可露希尔";
-const GOLD_ORDER_CORE_NAMES: [&str; 4] = [
-    DOCUS_TRADE_NAME,
-    CLOSURE_TRADE_NAME,
-    WITCH_TRADE_NAME,
-    TEQUILA_TRADE_NAME,
-];
-
-/// 黑键贸站不得与巫恋同房（含巫恋 shortcut 三人组）。
-pub fn blackkey_witch_same_trade_room(
-    assignment: &BaseAssignment,
-    blueprint: &BaseBlueprint,
-) -> bool {
-    blueprint
-        .rooms
-        .iter()
-        .filter(|r| r.kind == FacilityKind::TradePost)
-        .any(|r| {
-            names_have_global_forbidden_pair(
-                assignment
-                    .operators_in(&r.id)
-                    .iter()
-                    .map(|o| o.name.as_str()),
-            )
-        })
-}
 
 pub(super) fn trade_room_has_operator(
     assignment: &BaseAssignment,
@@ -65,7 +40,7 @@ pub(super) fn trade_room_has_operator(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn assign_trade_remainder_with_plan_anchors(
+pub(super) fn assign_trade_remainder_with_occupancy(
     blueprint: &BaseBlueprint,
     pool: &TradePool,
     table: &SkillTable,
@@ -75,9 +50,9 @@ pub(super) fn assign_trade_remainder_with_plan_anchors(
     durin_dorm_planning: Option<u8>,
     plan_anchors: &[crate::layout::orchestrate::SystemAnchor],
     assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) -> Result<()> {
-    assign_trade_remainder_with_plan_anchors_skipping(
+    assign_trade_remainder_with_occupancy_skipping(
         blueprint,
         pool,
         table,
@@ -88,12 +63,12 @@ pub(super) fn assign_trade_remainder_with_plan_anchors(
         plan_anchors,
         None,
         assignment,
-        used,
+        occupancy,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn assign_trade_remainder_with_plan_anchors_skipping(
+pub(super) fn assign_trade_remainder_with_occupancy_skipping(
     blueprint: &BaseBlueprint,
     pool: &TradePool,
     table: &SkillTable,
@@ -104,7 +79,7 @@ pub(super) fn assign_trade_remainder_with_plan_anchors_skipping(
     plan_anchors: &[crate::layout::orchestrate::SystemAnchor],
     skip_room: Option<&RoomId>,
     assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) -> Result<()> {
     let mut rooms: Vec<_> = blueprint
         .rooms
@@ -116,7 +91,9 @@ pub(super) fn assign_trade_remainder_with_plan_anchors_skipping(
         })
         .collect();
 
-    while let Some(room) = take_next_trade_room(&mut rooms, pool, assignment, used) {
+    while let Some(room) =
+        take_next_trade_room_with_occupancy(&mut rooms, pool, assignment, occupancy)
+    {
         let current_layout = crate::layout::resolve_layout_snapshot(
             blueprint,
             assignment,
@@ -128,10 +105,17 @@ pub(super) fn assign_trade_remainder_with_plan_anchors_skipping(
         let order = trade_order_from_room(room)?;
         let existing = assignment.operators_in(&room.id);
         let anchors: Vec<_> = existing.iter().map(|op| op.name.clone()).collect();
-        if anchors.is_empty() && pool.entries.iter().all(|entry| used.contains(&entry.name)) {
+        if anchors.is_empty()
+            && pool.entries.iter().all(|entry| {
+                occupancy.is_blocked(&entry.name, Some(FacilityKind::TradePost), false)
+            })
+        {
             continue;
         }
-        let hit = pick_trade_meta_then_plain(
+        let mut query = occupancy.query_for_room(Some(FacilityKind::TradePost));
+        query.allow_room_seats(assignment, &room.id);
+        let room_used = query.to_excluded_set();
+        let hit = pick_trade_meta_then_plain_readonly(
             pool,
             table,
             &current_layout,
@@ -139,7 +123,7 @@ pub(super) fn assign_trade_remainder_with_plan_anchors_skipping(
             options,
             order,
             room.level,
-            used,
+            &room_used,
             &anchors,
             false,
         );
@@ -202,7 +186,7 @@ pub(super) fn assign_trade_remainder_with_plan_anchors_skipping(
         } else {
             hit
         };
-        commit_trade_room(assignment, &room.id, &hit, pool, used)?;
+        commit_trade_room_with_occupancy(assignment, &room.id, &hit, pool, occupancy)?;
     }
     Ok(())
 }
@@ -337,8 +321,10 @@ pub(crate) fn refill_trade_room_with_core(
 
     assignment.remove_operators_where(|_, operator| operator.name == core);
     assignment.set_room(room_id.clone(), Vec::new());
-    let mut used = assignment.operator_names();
-    used.extend(forbidden_names.iter().cloned());
+    let occupancy = OccupancyState::from_seed(blueprint, assignment);
+    let mut query = occupancy.query_for_room(Some(FacilityKind::TradePost));
+    query.forbid_names(forbidden_names.iter().cloned());
+    let used = query.to_excluded_set();
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
@@ -382,6 +368,7 @@ pub(crate) fn refill_trade_room_with_core(
         })
         .collect::<Result<Vec<_>>>()?;
     assignment.set_room(room_id.clone(), operators);
+    assignment.clear_production_room_efficiencies(blueprint);
     Ok(())
 }
 
@@ -435,7 +422,10 @@ pub(crate) fn refill_witch_room_with_tailor(
         ) || operator.name == tailor
     });
     assignment.set_room(room_id.clone(), Vec::new());
-    let used = assignment.operator_names();
+    let occupancy = OccupancyState::from_seed(blueprint, assignment);
+    let used = occupancy
+        .query_for_room(Some(FacilityKind::TradePost))
+        .to_excluded_set();
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
@@ -475,16 +465,27 @@ pub(crate) fn refill_witch_room_with_tailor(
         })
         .collect::<Result<Vec<_>>>()?;
     assignment.set_room(room_id.clone(), operators);
+    assignment.clear_production_room_efficiencies(blueprint);
     Ok(hit.final_efficiency)
 }
 
-pub(super) fn take_next_trade_room<'a>(
+pub(super) fn take_next_trade_room_with_occupancy<'a>(
     rooms: &mut Vec<&'a RoomBlueprint>,
     pool: &TradePool,
     assignment: &BaseAssignment,
-    used: &HashSet<String>,
+    occupancy: &OccupancyState,
 ) -> Option<&'a RoomBlueprint> {
-    let docus_pending = !used.contains(DOCUS_TRADE_NAME) && pool.entry(DOCUS_TRADE_NAME).is_some();
+    let docus_pending =
+        !occupancy.is_blocked(DOCUS_TRADE_NAME, Some(FacilityKind::TradePost), false)
+            && pool.entry(DOCUS_TRADE_NAME).is_some();
+    take_next_trade_room_inner(rooms, assignment, docus_pending)
+}
+
+fn take_next_trade_room_inner<'a>(
+    rooms: &mut Vec<&'a RoomBlueprint>,
+    assignment: &BaseAssignment,
+    docus_pending: bool,
+) -> Option<&'a RoomBlueprint> {
     rooms.sort_by(|left, right| {
         let left_gold = trade_order_from_room(left).ok() == Some(TradeOrderKind::Gold);
         let right_gold = trade_order_from_room(right).ok() == Some(TradeOrderKind::Gold);
@@ -657,7 +658,8 @@ pub(super) fn trade_order_from_room(room: &RoomBlueprint) -> Result<TradeOrderKi
 /// 未被 plan 认领的金单贸易站：但书 -> 可露希尔 -> 完整龙巫 -> 巫恋兜底 -> 企鹅 -> 普通散件。
 ///
 /// Peak 的首个但书 / 一贸可露希尔通常已由 Plan 落位；同一入口也供 gamma fill 使用。
-pub(crate) fn pick_trade_meta_then_plain(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pick_trade_meta_then_plain_readonly(
     pool: &TradePool,
     table: &SkillTable,
     layout: &LayoutContext,
@@ -665,311 +667,28 @@ pub(crate) fn pick_trade_meta_then_plain(
     options: &AssignBaseOptions,
     order: TradeOrderKind,
     room_level: u8,
-    used: &mut HashSet<String>,
+    used: &HashSet<String>,
     required_names: &[String],
     full_pool: bool,
 ) -> Result<TradeSearchHit> {
-    if order == TradeOrderKind::Originium
-        && required_names
-            .iter()
-            .any(|name| GOLD_ORDER_CORE_NAMES.contains(&name.as_str()))
-    {
-        return Err(Error::no_candidate(
-            "originium trade room cannot contain a gold-order core operator",
-        ));
-    }
-
-    let mut role_used = used.clone();
-    for name in required_names {
-        role_used.remove(name);
-    }
-    let witch_preferred = order == TradeOrderKind::Gold
-        && options.trade_role_preference == Some(TradeRolePreference::Witch);
-    if witch_preferred && !role_used.contains(WITCH_TRADE_NAME) {
-        if let Ok(hit) = pick_trade_role_hit_requiring(
-            "witch",
-            pool,
-            table,
-            trade_room_options(
-                layout,
-                gold_lines,
-                options,
-                TradeOrderKind::Gold,
-                room_level,
-            ),
-            layout,
-            &role_used,
-            options.top_k,
-            required_names,
-        ) {
-            if hit.names.iter().any(|name| name == WITCH_TRADE_NAME) {
-                return Ok(hit);
-            }
-        }
-    }
-    if order == TradeOrderKind::Gold
-        && !role_used.contains(DOCUS_TRADE_NAME)
-        && pool.entry(DOCUS_TRADE_NAME).is_some()
-    {
-        match pick_trade_role_hit_requiring(
-            "docus",
-            pool,
-            table,
-            trade_room_options(
-                layout,
-                gold_lines,
-                options,
-                TradeOrderKind::Gold,
-                room_level,
-            ),
-            layout,
-            &role_used,
-            options.top_k,
-            required_names,
-        ) {
-            Ok(hit) => return Ok(hit),
-            Err(Error::NoCandidate(error))
-                if required_names.iter().any(|name| name == DOCUS_TRADE_NAME) =>
-            {
-                return Err(Error::no_candidate(format!(
-                    "required docus core has no legal teammate combination: {error}"
-                )));
-            }
-            Err(_) => {}
-        }
-    }
-    if order == TradeOrderKind::Gold
-        && !role_used.contains(CLOSURE_TRADE_NAME)
-        && pool
-            .entry(CLOSURE_TRADE_NAME)
-            .is_some_and(|entry| entry.elite >= 2)
-    {
-        if let Ok(hit) = pick_trade_role_hit_requiring(
-            "closure",
-            pool,
-            table,
-            trade_room_options(
-                layout,
-                gold_lines,
-                options,
-                TradeOrderKind::Gold,
-                room_level,
-            ),
-            layout,
-            &role_used,
-            options.top_k,
-            required_names,
-        ) {
-            return Ok(hit);
-        }
-    }
-    if order == TradeOrderKind::Gold && !role_used.contains(WITCH_TRADE_NAME) {
-        if let Ok(hit) = pick_trade_role_hit_requiring(
-            "witch",
-            pool,
-            table,
-            trade_room_options(
-                layout,
-                gold_lines,
-                options,
-                TradeOrderKind::Gold,
-                room_level,
-            ),
-            layout,
-            &role_used,
-            options.top_k,
-            required_names,
-        ) {
-            if hit.names.iter().any(|n| n == WITCH_TRADE_NAME) {
-                return Ok(hit);
-            }
-        }
-    }
-    if order == TradeOrderKind::Gold
-        && !role_used.contains(WITCH_TRADE_NAME)
-        && pool
-            .entry(TEQUILA_TRADE_NAME)
-            .is_none_or(|_| role_used.contains(TEQUILA_TRADE_NAME))
-    {
-        if let Ok(hit) = pick_trade_role_hit_requiring(
-            "witch_fallback",
-            pool,
-            table,
-            trade_room_options(
-                layout,
-                gold_lines,
-                options,
-                TradeOrderKind::Gold,
-                room_level,
-            ),
-            layout,
-            &role_used,
-            options.top_k,
-            required_names,
-        ) {
-            if hit.names.iter().any(|n| n == WITCH_TRADE_NAME) {
-                return Ok(hit);
-            }
-        }
-    }
-    if order == TradeOrderKind::Gold {
-        if let Ok(hit) = pick_trade_role_hit_requiring(
-            "penguin",
-            pool,
-            table,
-            trade_room_options(
-                layout,
-                gold_lines,
-                options,
-                TradeOrderKind::Gold,
-                room_level,
-            ),
-            layout,
-            &role_used,
-            options.top_k,
-            required_names,
-        ) {
-            return Ok(hit);
-        }
-    }
-    let plain_forbidden_pairs: Vec<(String, String)> = PLAIN_FORBIDDEN_TRADE_PAIRS
-        .iter()
-        .map(|&(a, b)| (a.to_string(), b.to_string()))
-        .collect();
-    let mut plain_used = used.clone();
-    if order == TradeOrderKind::Originium {
-        plain_used.extend(GOLD_ORDER_CORE_NAMES.map(str::to_string));
-    }
-    let mut search_options = trade_room_options(layout, gold_lines, options, order, room_level);
-    search_options.full_pool = full_pool;
-    pick_trade_hit(
+    query_trade_meta_then_plain(
         pool,
         table,
-        search_options,
-        SearchTripleFilter {
-            must_include_names: required_names.to_vec(),
-            forbidden_pairs: plain_forbidden_pairs,
-            ..SearchTripleFilter::default()
+        layout,
+        order,
+        TradeMetaPickOptions {
+            trade_level: room_level,
+            operator_capacity: station_operator_capacity(room_level),
+            mood: options.mood,
+            shift_hours: options.shift_hours,
+            top_k: options.top_k,
+            gold_production_lines: gold_lines,
+            prefer_witch: options.trade_role_preference == Some(TradeRolePreference::Witch),
+            full_pool,
         },
-        &plain_used,
-        options.top_k,
+        used,
+        required_names,
     )
-}
-
-pub(super) fn pick_trade_hit(
-    pool: &TradePool,
-    table: &SkillTable,
-    search_opts: TradeSearchOptions,
-    filter: SearchTripleFilter,
-    used: &HashSet<String>,
-    top_k: usize,
-) -> Result<TradeSearchHit> {
-    let mut used_for_filter = used.clone();
-    for anchor in filter.must_include_names() {
-        used_for_filter.remove(&anchor);
-    }
-    let base_sub = filter_trade_pool(pool, &used_for_filter);
-    // Search the reduced standalone pool first; expand only when it cannot
-    // provide a complete legal room.
-    let reduced_sub = if search_opts.full_pool || filter.has_must_include() {
-        base_sub.clone()
-    } else if karlan_precision_active(&search_opts.layout.global_inject) {
-        base_sub.clone()
-    } else {
-        try_filter_standalone(
-            &base_sub,
-            FacilityKind::TradePost,
-            search_opts.operator_capacity,
-        )
-    };
-    let full_pool = base_sub;
-    let sub = if reduced_sub.entries.len() < search_opts.operator_capacity {
-        full_pool.clone()
-    } else {
-        reduced_sub
-    };
-    if sub.entries.is_empty() {
-        if !filter.has_must_include() {
-            return Ok(TradeSearchHit {
-                names: Vec::new(),
-                gold_names: Vec::new(),
-                originium_names: Vec::new(),
-                final_efficiency: crate::Efficiency::ZERO,
-                mechanic_equivalent_efficiency: crate::Efficiency::ZERO,
-                rule_id: None,
-                unit_trade_per_day: 0.0,
-                unit_gold_per_day: 0.0,
-                unit_originium_per_day: 0.0,
-                breakdown: None,
-            });
-        }
-        return Err(Error::no_candidate(format!(
-            "trade pool has {} ready operators (need {})",
-            sub.entries.len(),
-            search_opts.operator_capacity
-        )));
-    }
-    let mut opts = search_opts;
-    opts.operator_capacity = opts.operator_capacity.min(sub.entries.len());
-    opts.top_k = top_k;
-    let ordinary = match search_trade_triples_filtered(&sub, table, &opts, filter.clone()) {
-        Ok(report) => Ok(report),
-        Err(_) if !filter.has_must_include() => {
-            let mut fallback_filter = filter.clone();
-            fallback_filter.hit_filter = None;
-            search_trade_triples_filtered(&full_pool, table, &opts, fallback_filter)
-        }
-        Err(error) => Err(error),
-    }
-    .and_then(|report| {
-        pick_disjoint_from_report(
-            report.best,
-            report.top,
-            trade_hit_names,
-            &used_for_filter,
-            "no disjoint trade triple",
-        )
-    });
-
-    // The standalone pool omits this two-line gold-flow pair. Compare its best
-    // legal third teammate against the ordinary winner without claiming the core Plan.
-    if opts.order_mode == TradeSearchOrderMode::Single(TradeOrderKind::Gold)
-        && opts.gold_production_lines == 2
-        && !filter.has_must_include()
-        && filter.hit_filter.is_none()
-        && full_pool.entry("鸿雪").is_some()
-        && full_pool.entry("图耶").is_some()
-        && opts.operator_capacity >= 2
-    {
-        let mut pair_filter = filter;
-        pair_filter.must_include_names = vec!["鸿雪".to_string(), "图耶".to_string()];
-        let mut pair_opts = opts;
-        pair_opts.full_pool = true;
-        if let Ok(report) =
-            search_trade_triples_filtered(&full_pool, table, &pair_opts, pair_filter)
-        {
-            if let Ok(pair) = pick_disjoint_from_report(
-                report.best,
-                report.top,
-                trade_hit_names,
-                &used_for_filter,
-                "no disjoint trade triple",
-            ) {
-                let score = |hit: &TradeSearchHit| {
-                    hit.breakdown
-                        .as_ref()
-                        .map_or(hit.final_efficiency, |value| value.final_efficiency)
-                };
-                if ordinary
-                    .as_ref()
-                    .map_or(true, |winner| score(&pair) > score(winner))
-                {
-                    return Ok(pair);
-                }
-            }
-        }
-    }
-    ordinary
 }
 
 pub(super) fn trade_room_options(

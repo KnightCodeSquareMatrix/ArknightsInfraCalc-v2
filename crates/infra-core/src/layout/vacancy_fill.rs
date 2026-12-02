@@ -10,7 +10,10 @@ use crate::roster::{OperatorProgress, Roster};
 use crate::skill_table::SkillTable;
 use crate::support_facility::{SupportFacility, SupportRegistry};
 
-use super::{AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomBlueprint, RoomId};
+use super::{
+    AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, OccupancyState, RoomBlueprint,
+    RoomId, SeatOrigin,
+};
 
 pub(crate) fn ordinary_workplace(kind: FacilityKind) -> bool {
     matches!(
@@ -579,7 +582,7 @@ pub(crate) fn fill_workplace_vacancies(
             })
             .collect(),
     );
-    let mut used = assignment.occupied_operator_names();
+    let mut occupancy = OccupancyState::from_seed(blueprint, assignment);
     let mut placed = Vec::new();
     if assignment.auto_rotation {
         let mood = crate::mood::default_mood_model()?.mood_cap;
@@ -608,7 +611,7 @@ pub(crate) fn fill_workplace_vacancies(
                 )?;
                 let mut best: Option<(f64, f64, &AssignedOperator, BaseAssignment)> = None;
                 for candidate in candidates {
-                    if used.contains(&candidate.name)
+                    if occupancy.is_blocked(&candidate.name, Some(room.kind), true)
                         || instances.get(&candidate.name, candidate.tier()).is_none()
                         || candidate_is_skillless(room.kind, candidate, instances, &registry)
                         || !modeled.contains(&candidate.name)
@@ -666,7 +669,12 @@ pub(crate) fn fill_workplace_vacancies(
                     break;
                 };
                 *assignment = trial;
-                used.insert(winner.name.clone());
+                occupancy.mark_seat(
+                    winner.name.clone(),
+                    room.id.clone(),
+                    room.kind,
+                    SeatOrigin::PipelineFill,
+                );
                 placed.push((room.id.clone(), winner.clone()));
             }
         }
@@ -674,7 +682,7 @@ pub(crate) fn fill_workplace_vacancies(
         let random_order = std::collections::hash_map::RandomState::new();
         let mut remaining: Vec<_> = candidates
             .iter()
-            .filter(|operator| !used.contains(&operator.name))
+            .filter(|operator| !occupancy.is_blocked(&operator.name, None, true))
             .collect();
         remaining.sort_by_key(|operator| {
             std::hash::BuildHasher::hash_one(&random_order, &operator.name)
@@ -700,7 +708,12 @@ pub(crate) fn fill_workplace_vacancies(
                 };
                 let candidate = remaining.remove(chosen_idx);
                 let mut operators = assignment.operators_in(&room.id).to_vec();
-                used.insert(candidate.name.clone());
+                occupancy.mark_seat(
+                    candidate.name.clone(),
+                    room.id.clone(),
+                    room.kind,
+                    SeatOrigin::PipelineFill,
+                );
                 operators.push(candidate.clone());
                 assignment.set_room(room.id.clone(), operators);
                 assignment.fallback_operators.push(candidate.name.clone());
@@ -739,7 +752,7 @@ pub(crate) fn fill_workplace_vacancies(
                 if assignment.operators_in(&room.id).len() >= room.operator_capacity() {
                     break;
                 }
-                if used.contains(&candidate.name)
+                if occupancy.is_blocked(&candidate.name, Some(room.kind), true)
                     || instances.get(&candidate.name, candidate.tier()).is_none()
                     || candidate_is_skillless(room.kind, candidate, instances, &registry)
                         != skillless
@@ -768,7 +781,12 @@ pub(crate) fn fill_workplace_vacancies(
                     continue;
                 }
                 *assignment = trial;
-                used.insert(candidate.name.clone());
+                occupancy.mark_seat(
+                    candidate.name.clone(),
+                    room.id.clone(),
+                    room.kind,
+                    SeatOrigin::PipelineFill,
+                );
                 placed.push((room.id.clone(), (*candidate).clone()));
             }
         }

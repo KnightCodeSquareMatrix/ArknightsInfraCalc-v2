@@ -666,6 +666,21 @@ impl BaseAssignment {
         }
     }
 
+    /// 清空全部生产相关设施（贸易站、制造站、发电站）缓存的效率快照，成员不变。
+    #[allow(dead_code)]
+    pub(crate) fn clear_production_room_efficiencies(&mut self, blueprint: &BaseBlueprint) {
+        for room in &mut self.rooms {
+            if blueprint.room(&room.room_id).is_some_and(|spec| {
+                matches!(
+                    spec.kind,
+                    FacilityKind::TradePost | FacilityKind::Factory | FacilityKind::PowerPlant
+                )
+            }) {
+                room.efficiency = None;
+            }
+        }
+    }
+
     /// 清空全部房间的备注；备注只用于展示，不参与任何排班判断。
     pub fn clear_room_notes(&mut self) {
         for room in &mut self.rooms {
@@ -700,7 +715,8 @@ impl BaseAssignment {
         removed
     }
 
-    /// 交换两个房间的成员与效率快照，房间条目顺序不变；任一房间不存在返回 false。
+    /// 交换两个房间的成员，并清空双方的效率快照（避免复用错位快照），
+    /// 房间条目顺序不变；任一房间不存在返回 false。
     pub fn swap_room_contents(&mut self, a: &RoomId, b: &RoomId) -> bool {
         let Some(ai) = self.rooms.iter().position(|room| &room.room_id == a) else {
             return false;
@@ -715,7 +731,8 @@ impl BaseAssignment {
         let (head, tail) = self.rooms.split_at_mut(high);
         let (left, right) = (&mut head[low], &mut tail[0]);
         std::mem::swap(&mut left.operators, &mut right.operators);
-        std::mem::swap(&mut left.efficiency, &mut right.efficiency);
+        left.efficiency = None;
+        right.efficiency = None;
         true
     }
 
@@ -880,4 +897,23 @@ impl BaseAssignment {
         self.work_position_operators(blueprint)
             .any(|operator| operator.name == name)
     }
+}
+
+/// 黑键贸站不得与巫恋同房（含巫恋 shortcut 三人组）。
+pub fn blackkey_witch_same_trade_room(
+    assignment: &BaseAssignment,
+    blueprint: &BaseBlueprint,
+) -> bool {
+    blueprint
+        .rooms
+        .iter()
+        .filter(|r| r.kind == FacilityKind::TradePost)
+        .any(|r| {
+            crate::trade::legality::names_have_global_forbidden_pair(
+                assignment
+                    .operators_in(&r.id)
+                    .iter()
+                    .map(|o| o.name.as_str()),
+            )
+        })
 }

@@ -1,9 +1,8 @@
-use std::collections::HashSet;
-
 use crate::error::Result;
 use crate::instances::OperatorInstances;
 use crate::layout::assignment::{AssignedOperator, BaseAssignment};
 use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId};
+use crate::layout::{OccupancyState, SeatOrigin};
 use crate::mood::default_mood_model;
 use crate::operbox::OperBox;
 
@@ -16,17 +15,20 @@ const URRBIAN_NAME: &str = "乌尔比安";
 /// 兼容旧 registry producer slot（仅在拥有且达练度时
 /// 出现），本函数按设施落位：中枢补位（满 5 跳过）、办公室/宿舍取首个空房。用真实 progress
 /// 落位以保持效率不变；不在此重复 owns/elite 判定（已由体系层 gate）。
-pub(super) fn place_system_producers(
+#[allow(dead_code)]
+pub(super) fn place_system_producers_with_occupancy(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     producers: &[crate::layout::orchestrate::ProducerSlot],
     assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) -> Result<()> {
     let mood_model = default_mood_model()?;
     for producer in producers {
         let name = producer.operator.as_str();
-        if used.contains(name) || !operbox.admits_facility(name, producer.facility) {
+        if occupancy.is_blocked(name, Some(producer.facility), false)
+            || !operbox.admits_facility(name, producer.facility)
+        {
             continue;
         }
         match producer.facility {
@@ -55,8 +57,14 @@ pub(super) fn place_system_producers(
                     ));
                     continue;
                 }
-                used.insert(name.into());
-                assignment.set_room(RoomId::from("control"), ops);
+                let control_room_id = RoomId::from("control");
+                occupancy.mark_seat(
+                    name,
+                    control_room_id.clone(),
+                    FacilityKind::ControlCenter,
+                    SeatOrigin::PipelineFill,
+                );
+                assignment.set_room(control_room_id, ops);
             }
             facility => {
                 let Some(room) = blueprint
@@ -70,7 +78,7 @@ pub(super) fn place_system_producers(
                     .progress_of(name)
                     .map(|p| AssignedOperator::from_progress(name, p))
                     .unwrap_or_else(|| AssignedOperator::new(name, producer.elite));
-                used.insert(name.into());
+                occupancy.mark_seat(name, room.id.clone(), facility, SeatOrigin::PipelineFill);
                 assignment.set_room(room.id.clone(), vec![op]);
             }
         }
@@ -78,21 +86,28 @@ pub(super) fn place_system_producers(
     Ok(())
 }
 
-pub(super) fn assign_dorm_producers(
+#[allow(dead_code)]
+pub(super) fn assign_dorm_producers_with_occupancy(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     instances: &OperatorInstances,
     assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) -> Result<()> {
     for room in blueprint.rooms_of(FacilityKind::Dormitory) {
         if !assignment.operators_in(&room.id).is_empty() {
             continue;
         }
-        let Some((name, progress)) = best_dorm_producer(operbox, instances, used) else {
+        let Some((name, progress)) = best_dorm_producer_in_occupancy(operbox, instances, occupancy)
+        else {
             continue;
         };
-        used.insert(name.clone());
+        occupancy.mark_seat(
+            name.clone(),
+            room.id.clone(),
+            FacilityKind::Dormitory,
+            SeatOrigin::PipelineFill,
+        );
         assignment.set_room(
             room.id.clone(),
             vec![AssignedOperator::from_progress(name, progress)],
@@ -101,10 +116,11 @@ pub(super) fn assign_dorm_producers(
     Ok(())
 }
 
-pub(crate) fn cleanup_unused_sphinx_urrbian_dorm_anchor(
+#[allow(dead_code)]
+pub(crate) fn cleanup_unused_sphinx_urrbian_dorm_anchor_with_occupancy(
     blueprint: &BaseBlueprint,
     assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) {
     if assignment.auto_rotation {
         return;
@@ -131,19 +147,19 @@ pub(crate) fn cleanup_unused_sphinx_urrbian_dorm_anchor(
         let ops = assignment.operators_in(&room.id);
         if ops.len() == 1 && ops[0].name == URRBIAN_NAME {
             assignment.set_room(room.id.clone(), Vec::new());
-            used.remove(URRBIAN_NAME);
+            occupancy.revoke_seat_in_room(URRBIAN_NAME, &room.id);
         }
     }
 }
 
-fn best_dorm_producer(
+fn best_dorm_producer_in_occupancy(
     operbox: &OperBox,
     instances: &OperatorInstances,
-    used: &HashSet<String>,
+    occupancy: &OccupancyState,
 ) -> Option<(String, crate::roster::OperatorProgress)> {
     let mut best: Option<(String, crate::roster::OperatorProgress)> = None;
     for (name, progress) in &operbox.owned {
-        if used.contains(name) || progress.elite < 2 {
+        if occupancy.is_blocked(name, Some(FacilityKind::Dormitory), false) || progress.elite < 2 {
             continue;
         }
         let tier = crate::tier::PromotionTier::from_progress(*progress);

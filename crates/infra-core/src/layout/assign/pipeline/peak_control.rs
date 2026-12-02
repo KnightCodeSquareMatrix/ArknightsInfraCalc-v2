@@ -10,7 +10,8 @@ use crate::search::{
 use crate::skill_table::SkillTable;
 
 use super::super::control_fill::{
-    assign_control_matching_dynamic_set_with_saileach, assign_control_with_saileach,
+    assign_control_matching_dynamic_set_with_saileach_occupancy,
+    assign_control_with_saileach_occupancy,
 };
 use super::super::run::AssignmentRun;
 use super::cache::{
@@ -19,7 +20,6 @@ use super::cache::{
 };
 
 pub(super) struct PreparedPeakControlCandidate<'a> {
-    pub(super) nomination: Option<super::super::office_control::Nomination>,
     pub(super) run: AssignmentRun<'a>,
     pub(super) policy_upper_bound: f64,
     pub(super) stable_order: usize,
@@ -65,7 +65,7 @@ pub(super) fn prepare_peak_control_groups<'a>(
     let producer_layout = if joint {
         crate::layout::resolve_control_input_layout(
             blueprint,
-            &run.assignment,
+            &run.state.assignment,
             instances,
             table,
             options.mood,
@@ -75,6 +75,7 @@ pub(super) fn prepare_peak_control_groups<'a>(
         run.resolve_snapshot(false)?
     };
     let initial_control_names: HashSet<_> = run
+        .state
         .assignment
         .control_operators()
         .into_iter()
@@ -91,19 +92,19 @@ pub(super) fn prepare_peak_control_groups<'a>(
         .map_or(0, |i| 1usize << i);
     let cache_key = build_peak_control_cache_key(
         blueprint,
-        &run.assignment,
+        &run.state.assignment,
         instances,
         &producer_layout,
-        &run.used,
+        &run.state.occupancy,
         control_exclusions,
-        run.deferred_monster_provider_active,
+        run.state.deferred_monster_provider_active,
     )?;
     let groups = if let Some((_, cached_groups)) = peak_control_cache
         .entries
         .iter()
         .find(|(key, _)| *key == cache_key)
     {
-        restore_cached_peak_control_groups(run, cached_groups)
+        restore_cached_peak_control_groups(run, control_exclusions, cached_groups)
     } else {
         // Only the original dynamic-producer masks may reach production.
         let mut built_groups = BTreeMap::<usize, Vec<PreparedPeakControlCandidate<'_>>>::new();
@@ -135,10 +136,11 @@ pub(super) fn prepare_peak_control_groups<'a>(
                 continue;
             }
             let candidate = if joint {
-                let all_excluded = excluded.union(control_exclusions).cloned().collect();
-                super::super::office_control::choose(
+                let all_excluded: HashSet<String> =
+                    excluded.union(control_exclusions).cloned().collect();
+                super::super::office_control::choose_with_occupancy(
                     blueprint,
-                    &run.assignment,
+                    &run.state.assignment,
                     plan,
                     operbox,
                     control_pool,
@@ -147,7 +149,7 @@ pub(super) fn prepare_peak_control_groups<'a>(
                     &producer_layout,
                     options,
                     &offices,
-                    &run.used,
+                    &run.state.occupancy,
                     &required,
                     &all_excluded,
                     &plan.control_candidate_requirements,
@@ -158,13 +160,16 @@ pub(super) fn prepare_peak_control_groups<'a>(
                 )?
                 .map(|choice| {
                     let mut trial = run.clone();
-                    trial.assignment = choice.assignment;
-                    trial.used = choice.used;
-                    trial.peak_control_dynamic_set = Some((required, excluded));
-                    let mut candidate =
-                        prepared_control(trial, &producer_layout, &initial_control_names, mask);
-                    candidate.nomination = Some(choice.nomination);
-                    candidate
+                    trial.state.assignment = choice.assignment;
+                    trial.state.occupancy = choice.occupancy;
+                    trial.state.occupancy.replace_facility_branch_disabled(
+                        FacilityKind::ControlCenter,
+                        all_excluded,
+                    );
+                    trial.state.peak_control_dynamic_set = Some((required, excluded));
+                    trial.state.nomination = Some(choice.nomination);
+                    trial.mark_production_dirty();
+                    prepared_control(trial, &producer_layout, &initial_control_names, mask)
                 })
             } else {
                 prepare_peak_control_candidate(
@@ -186,7 +191,8 @@ pub(super) fn prepare_peak_control_groups<'a>(
                     .push(candidate);
             }
         }
-        let cached_groups = build_cached_peak_control_groups(blueprint, &run.used, &built_groups);
+        let cached_groups =
+            build_cached_peak_control_groups(blueprint, &run.state.occupancy, &built_groups);
         peak_control_cache.entries.push((cache_key, cached_groups));
         built_groups
     };
@@ -194,7 +200,7 @@ pub(super) fn prepare_peak_control_groups<'a>(
 }
 
 /// 从同一个 execute/producer seed 运行完整生产候选前缀。
-/// control 的选择会改变 `used`、producer/dorm、power、贸易与制造上下文，因此这些阶段
+/// control 的选择会改变 `occupancy`、producer/dorm、power、贸易与制造上下文，因此这些阶段
 /// 必须作为一个候选整体推进；轮换与导出只消费最终胜者。
 
 fn control_layout_for_upper_bound(
@@ -202,6 +208,7 @@ fn control_layout_for_upper_bound(
     producer_layout: &crate::layout::LayoutContext,
 ) -> crate::layout::LayoutContext {
     let operators: Vec<_> = run
+        .state
         .assignment
         .control_operators()
         .into_iter()
@@ -266,7 +273,7 @@ fn has_optional_precision(
     run: &AssignmentRun<'_>,
     initial_control_names: &HashSet<String>,
 ) -> bool {
-    run.assignment.control_operators().iter().any(|op| {
+    run.state.assignment.control_operators().iter().any(|op| {
         !initial_control_names.contains(&op.name)
             && crate::response_dependency::control_buffs_have_karlan_precision(
                 run.table,
@@ -287,7 +294,6 @@ fn prepared_control<'a>(
     let optional_precision = has_optional_precision(&run, initial_control_names);
     let control_layout = control_layout_for_upper_bound(&run, producer_layout);
     PreparedPeakControlCandidate {
-        nomination: None,
         policy_upper_bound: control_inject_policy_sort_key_upper_bound(
             &control_layout,
             run.blueprint,
@@ -310,13 +316,24 @@ pub(super) fn fill_peak_control(
     saileach_best_office_pct: Option<f64>,
     stable_order: usize,
 ) -> Result<bool> {
-    run.peak_control_dynamic_set = dynamic_set.map(|(required, excluded)| {
+    run.state.peak_control_dynamic_set = dynamic_set.map(|(required, excluded)| {
         (
             required.iter().cloned().collect(),
             excluded.iter().cloned().collect(),
         )
     });
-    run.peak_control_saileach_best_office_pct = saileach_best_office_pct;
+    run.state.peak_control_saileach_best_office_pct = saileach_best_office_pct;
+    if let Some((_, excluded)) = dynamic_set {
+        run.state.occupancy.replace_facility_branch_disabled(
+            FacilityKind::ControlCenter,
+            control_exclusions.iter().chain(excluded.iter()).cloned(),
+        );
+    } else {
+        run.state.occupancy.replace_facility_branch_disabled(
+            FacilityKind::ControlCenter,
+            control_exclusions.iter().cloned(),
+        );
+    }
     let observe_control =
         std::env::var_os("ARKNIGHTS_INFRA_OBSERVE_CONTROL").is_some_and(|value| value == "1");
     macro_rules! observe {
@@ -332,6 +349,7 @@ pub(super) fn fill_peak_control(
         };
     }
     let control_names: HashSet<String> = run
+        .state
         .assignment
         .control_operators()
         .into_iter()
@@ -347,10 +365,10 @@ pub(super) fn fill_peak_control(
                     && requirement.candidates.len() == 1
                     && requirement.candidates.iter().any(|name| name == "琴柳")
             });
-    if run.assignment.control_operators().len() < 5 {
+    if run.state.assignment.control_operators().len() < 5 {
         if let Some((required, excluded)) = dynamic_set {
-            if !assign_control_matching_dynamic_set_with_saileach(
-                &mut run.assignment,
+            if !assign_control_matching_dynamic_set_with_saileach_occupancy(
+                &mut run.state.assignment,
                 control_pool,
                 run.table,
                 producer_layout,
@@ -362,7 +380,7 @@ pub(super) fn fill_peak_control(
                 saileach_best_office_pct,
                 saileach_required,
                 None,
-                &mut run.used,
+                &mut run.state.occupancy,
             )? {
                 observe!(
                     "prepare_return_none mask={stable_order} reason=dynamic_control_no_legal_fill"
@@ -370,8 +388,8 @@ pub(super) fn fill_peak_control(
                 return Ok(false);
             }
         } else {
-            assign_control_with_saileach(
-                &mut run.assignment,
+            assign_control_with_saileach_occupancy(
+                &mut run.state.assignment,
                 control_pool,
                 run.table,
                 producer_layout,
@@ -381,12 +399,14 @@ pub(super) fn fill_peak_control(
                 saileach_best_office_pct,
                 saileach_required,
                 None,
-                &mut run.used,
+                &mut run.state.occupancy,
             )?;
         }
+        run.mark_production_dirty();
     }
     if let Some((required, excluded)) = dynamic_set {
         let control_names: HashSet<String> = run
+            .state
             .assignment
             .control_operators()
             .into_iter()
@@ -394,6 +414,7 @@ pub(super) fn fill_peak_control(
             .collect();
         if !required.is_subset(&control_names) || !control_names.is_disjoint(excluded) {
             let selected_names: Vec<_> = run
+                .state
                 .assignment
                 .control_operators()
                 .into_iter()

@@ -7,6 +7,7 @@ use crate::layout::blueprint::{
     station_operator_capacity, BaseBlueprint, FacilityKind, RoomId, RoomProduct,
 };
 use crate::layout::context::LayoutContext;
+use crate::layout::OccupancyState;
 use crate::manufacture::input::ManuRoomInput;
 use crate::manufacture::input::ManuSearchRecipeMode;
 use crate::operbox::OperBox;
@@ -17,7 +18,10 @@ use crate::search::{search_manufacture_triples, ManuSearchHit, ManuSearchOptions
 use crate::skill_table::SkillTable;
 use crate::types::RecipeKind;
 
-use super::commit::{commit_manu_room, manu_hit_names, pick_disjoint_from_report};
+use super::commit::{
+    commit_manu_room_with_occupancy, commit_manu_room_with_occupancy_allowing, manu_hit_names,
+    pick_disjoint_from_report,
+};
 use super::AssignBaseOptions;
 
 fn manu_recipe_fill_priority(recipe: RecipeKind) -> u8 {
@@ -30,7 +34,7 @@ fn manu_recipe_fill_priority(recipe: RecipeKind) -> u8 {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn assign_manufacture_lines(
+pub(super) fn assign_manufacture_lines_with_occupancy(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     instances: &crate::instances::OperatorInstances,
@@ -39,9 +43,9 @@ pub(super) fn assign_manufacture_lines(
     options: &AssignBaseOptions,
     forbid_same_room: &[(String, String)],
     assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) -> Result<()> {
-    assign_manufacture_lines_skipping(
+    assign_manufacture_lines_skipping_with_occupancy(
         blueprint,
         operbox,
         instances,
@@ -51,12 +55,12 @@ pub(super) fn assign_manufacture_lines(
         forbid_same_room,
         None,
         assignment,
-        used,
+        occupancy,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn assign_manufacture_lines_skipping(
+pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     instances: &crate::instances::OperatorInstances,
@@ -66,7 +70,7 @@ pub(super) fn assign_manufacture_lines_skipping(
     forbid_same_room: &[(String, String)],
     skip_room: Option<&RoomId>,
     assignment: &mut BaseAssignment,
-    used: &mut HashSet<String>,
+    occupancy: &mut OccupancyState,
 ) -> Result<()> {
     let mut rooms: Vec<_> = blueprint
         .rooms
@@ -78,10 +82,11 @@ pub(super) fn assign_manufacture_lines_skipping(
         _ => 99,
     });
 
+    let initial_used = occupancy.project_blocking_names(Some(FacilityKind::Factory));
     let candidate_pool = if options.auto_rotation {
-        filter_manufacture_pool(pool, used)
+        filter_manufacture_pool(pool, &initial_used)
     } else {
-        manufacture_candidate_pool_for_demand(pool, used)
+        manufacture_candidate_pool_for_demand(pool, &initial_used)
     };
 
     for room in rooms {
@@ -114,10 +119,7 @@ pub(super) fn assign_manufacture_lines_skipping(
                 ));
                 continue;
             }
-            for anchor in &anchors {
-                used.remove(&anchor.name);
-            }
-            assign_manu_room_with_anchors(
+            assign_manu_room_with_anchors_with_occupancy(
                 assignment,
                 &room.id,
                 anchors,
@@ -127,30 +129,53 @@ pub(super) fn assign_manufacture_lines_skipping(
                 options,
                 recipe,
                 room.level,
-                used,
+                occupancy,
+                &[],
+                &[],
                 &[],
             )?;
             continue;
         }
         let hit = if existing.is_empty() {
-            pick_manu_hit(&candidate_pool, table, opts.clone(), used, options.top_k)
-                .or_else(|_| pick_manu_hit(pool, table, opts, used, options.top_k))
-                .or_else(|_| {
-                    pick_capacity_manu_hit(
-                        pool,
-                        table,
-                        &current_layout,
-                        options,
-                        recipe,
-                        used,
-                        room.level,
-                    )
-                })
+            let room_used = occupancy
+                .query_for_room(Some(FacilityKind::Factory))
+                .to_excluded_set();
+            pick_manu_hit(
+                &candidate_pool,
+                table,
+                opts.clone(),
+                &room_used,
+                options.top_k,
+            )
+            .or_else(|_| pick_manu_hit(pool, table, opts, &room_used, options.top_k))
+            .or_else(|_| {
+                pick_capacity_manu_hit(
+                    pool,
+                    table,
+                    &current_layout,
+                    options,
+                    recipe,
+                    &room_used,
+                    room.level,
+                )
+            })
         } else {
             let anchor = existing[0].name.clone();
             // forbid-same-room：anchor 房禁止纳入指定干员（迷迭香 ≠ 清流/温蒂同房）。
             let forbidden = forbidden_teammates(&anchor, forbid_same_room);
-            pick_manu_hit_with_anchor(pool, table, opts, used, options.top_k, &anchor, &forbidden)
+            let mut query = occupancy.query_for_room(Some(FacilityKind::Factory));
+            query.allow_room_seats(assignment, &room.id);
+            query.forbid_names(forbidden.iter().cloned());
+            let room_used = query.to_excluded_set();
+            pick_manu_hit_with_anchor(
+                pool,
+                table,
+                opts,
+                &room_used,
+                options.top_k,
+                &anchor,
+                &forbidden,
+            )
         };
         let hit = match hit {
             Ok(hit) => hit,
@@ -182,7 +207,7 @@ pub(super) fn assign_manufacture_lines_skipping(
         } else {
             hit
         };
-        commit_manu_room(assignment, &room.id, &hit, pool, used)?;
+        commit_manu_room_with_occupancy(assignment, &room.id, &hit, pool, occupancy)?;
     }
     Ok(())
 }
@@ -462,7 +487,11 @@ pub(crate) fn refill_manu_room_with_core(
     };
     assignment.remove_operators_where(|_, operator| operator.name == core);
     assignment.set_room(room_id.clone(), Vec::new());
-    let used = assignment.operator_names();
+    let occupancy = OccupancyState::from_seed(blueprint, assignment);
+    let forbidden: HashSet<String> = forbidden_names.iter().cloned().collect();
+    let mut query = occupancy.query_for_room(Some(FacilityKind::Factory));
+    query.forbid_names(forbidden.iter().cloned());
+    let used = query.to_excluded_set();
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
@@ -488,7 +517,7 @@ pub(crate) fn refill_manu_room_with_core(
         &used,
         options.top_k,
         core,
-        &forbidden_names.iter().cloned().collect(),
+        &forbidden,
     )?;
     let operators = hit
         .names
@@ -500,9 +529,11 @@ pub(crate) fn refill_manu_room_with_core(
         })
         .collect::<Result<Vec<_>>>()?;
     assignment.set_room(room_id.clone(), operators);
+    assignment.clear_production_room_efficiencies(blueprint);
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn assign_manu_room_with_anchors(
     assignment: &mut BaseAssignment,
     room_id: &RoomId,
@@ -516,14 +547,48 @@ pub(crate) fn assign_manu_room_with_anchors(
     used: &mut HashSet<String>,
     forbidden_filler_buff_ids: &[&str],
 ) -> Result<()> {
-    let restore_committed_used = |assignment: &BaseAssignment, used: &mut HashSet<String>| {
-        used.extend(
-            assignment
-                .operators_in(room_id)
-                .iter()
-                .map(|op| op.name.clone()),
-        );
+    let empty_blueprint = BaseBlueprint {
+        template: None,
+        drone_cap: 0,
+        scenario: Default::default(),
+        rooms: Vec::new(),
     };
+    let mut occupancy = OccupancyState::from_legacy_used(&empty_blueprint, assignment, used);
+    assign_manu_room_with_anchors_with_occupancy(
+        assignment,
+        room_id,
+        anchors,
+        pool,
+        table,
+        layout,
+        options,
+        recipe,
+        room_level,
+        &mut occupancy,
+        forbidden_filler_buff_ids,
+        &[],
+        &[],
+    )?;
+    occupancy.sync_legacy_used(None, used);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assign_manu_room_with_anchors_with_occupancy(
+    assignment: &mut BaseAssignment,
+    room_id: &RoomId,
+    anchors: Vec<ManuPoolEntry>,
+    pool: &ManuPool,
+    table: &SkillTable,
+    layout: &LayoutContext,
+    options: &AssignBaseOptions,
+    recipe: RecipeKind,
+    room_level: u8,
+    occupancy: &mut OccupancyState,
+    forbidden_filler_buff_ids: &[&str],
+    allow_anchor_names: &[String],
+    forbidden_filler_names: &[String],
+) -> Result<()> {
     let capacity = station_operator_capacity(room_level);
     if anchors.is_empty() || anchors.len() > capacity {
         assignment.construction_warnings.push(format!(
@@ -531,9 +596,17 @@ pub(crate) fn assign_manu_room_with_anchors(
             room_id.0,
             anchors.len()
         ));
-        restore_committed_used(assignment, used);
         return Ok(());
     }
+    let mut query = occupancy.query_for_room(Some(FacilityKind::Factory));
+    query.allow_room_seats(assignment, room_id);
+    query.allow_names(
+        allow_anchor_names
+            .iter()
+            .filter(|name| !occupancy.is_real_seat(name))
+            .cloned(),
+    );
+    query.forbid_names(forbidden_filler_names.iter().cloned());
     let mut seen = HashSet::new();
     for anchor in &anchors {
         if !seen.insert(anchor.name.clone()) {
@@ -541,15 +614,13 @@ pub(crate) fn assign_manu_room_with_anchors(
                 "manufacture {} duplicate anchor {}",
                 room_id.0, anchor.name
             ));
-            restore_committed_used(assignment, used);
             return Ok(());
         }
-        if used.contains(&anchor.name) {
+        if query.is_blocked(&anchor.name) {
             assignment.construction_warnings.push(format!(
                 "manufacture {} anchor {} already used",
                 room_id.0, anchor.name
             ));
-            restore_committed_used(assignment, used);
             return Ok(());
         }
     }
@@ -559,7 +630,7 @@ pub(crate) fn assign_manu_room_with_anchors(
     let fillers: Vec<ManuPoolEntry> = general_pool
         .entries
         .iter()
-        .filter(|entry| !seen.contains(&entry.name) && !used.contains(&entry.name))
+        .filter(|entry| !seen.contains(&entry.name) && !query.is_blocked(&entry.name))
         .filter(|entry| {
             !entry
                 .buff_ids
@@ -618,7 +689,6 @@ pub(crate) fn assign_manu_room_with_anchors(
                 "manufacture {} produced no anchored hit",
                 room_id.0
             ));
-            restore_committed_used(assignment, used);
             return Ok(());
         });
     };
@@ -642,14 +712,20 @@ pub(crate) fn assign_manu_room_with_anchors(
             options,
         )?
         else {
-            restore_committed_used(assignment, used);
             return Ok(());
         };
         pruned
     } else {
         hit
     };
-    commit_manu_room(assignment, room_id, &hit, &commit_pool, used)
+    commit_manu_room_with_occupancy_allowing(
+        assignment,
+        room_id,
+        &hit,
+        &commit_pool,
+        occupancy,
+        allow_anchor_names,
+    )
 }
 
 fn visit_manu_filler_combos<'a>(

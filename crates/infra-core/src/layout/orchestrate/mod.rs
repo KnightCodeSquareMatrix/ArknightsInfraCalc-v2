@@ -17,7 +17,7 @@ pub use rules::{
     SystemSlotExplain,
 };
 
-pub(crate) use execute::apply_system_anchors;
+pub(crate) use execute::apply_system_anchors_with_origin;
 pub use execute::{execute_plan, ExecuteResult};
 pub(crate) use plan::pack_production_components;
 pub use plan::{
