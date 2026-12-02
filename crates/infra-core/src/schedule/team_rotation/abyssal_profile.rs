@@ -257,7 +257,11 @@ pub(super) fn solve_abyssal_profile_main(
                 instances,
                 table,
             )?;
-            if !profile_anchors_present(blueprint, &result.assignment, &result.plan) {
+            if !super::profiles::profile_anchors_present(
+                blueprint,
+                &result.assignment,
+                &result.plan,
+            ) {
                 continue;
             }
             let mut scored = result.assignment.clone();

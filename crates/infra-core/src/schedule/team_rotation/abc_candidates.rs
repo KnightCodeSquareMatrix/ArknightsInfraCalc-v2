@@ -506,9 +506,9 @@ pub(super) fn write_candidate_report(
     let _ = std::fs::write(directory.join(format!("{name}.json")), json);
 }
 
-/// 对固定目标各写一次菲亚换心情动作，不改 assignment、不 refill。
-/// 用 `fiammetta_ready_events` 校验（菲亚按自律速率攒满 + 目标当班在岗才 ready），ready 即每班
-/// 在岗保证由 L1 shortcut 自然选中 + `validate_fiammetta_continuous_targets` 兜底。
+/// 按顺序尝试，每个目标至多写入一次，不改 assignment、不 refill。
+/// 通过 `fiammetta_events::try_accept_action`（按菲亚自律速率复演 `Timeline` 并校验目标当班在岗）
+/// 在可用动作槽位上逐个确认动作，最后由 `validate_fiammetta_continuous_targets` 兜底目标全班在岗。
 pub(super) fn attach_fiammetta_target_actions(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,

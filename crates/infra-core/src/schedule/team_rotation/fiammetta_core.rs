@@ -7,36 +7,16 @@ use crate::layout::{
     refill_witch_room_with_tailor, AssignBaseOptions, BaseAssignment, BaseBlueprint, FacilityKind,
     RoomId,
 };
-use crate::mood::{default_mood_model, MoodModel};
+use crate::mood::default_mood_model;
 use crate::operbox::OperBox;
 use crate::pool::{build_manufacture_pool, build_trade_pool};
 use crate::skill_table::SkillTable;
-use crate::trade::legality::witch_core_station_ok;
 
 use super::super::fiammetta_events;
 use super::super::rotation_types::{
     RuntimeShiftBind, TeamAssignment, TeamShiftResult, TimedRotationProfile,
 };
 use super::*;
-
-/// 兼容入口：事件、物理菲亚预算与 ready 判定统一由 `fiammetta_events` 重放。
-pub(super) fn fiammetta_ready_events(
-    shifts: &[TeamShiftResult],
-    target: &str,
-    candidate_indices: &[usize],
-    model: &MoodModel,
-    blueprint: &BaseBlueprint,
-    instances: &OperatorInstances,
-) -> Vec<usize> {
-    fiammetta_events::ready_events(
-        shifts,
-        target,
-        candidate_indices,
-        model,
-        blueprint,
-        instances,
-    )
-}
 
 pub(super) fn validate_fiammetta_continuous_targets(
     blueprint: &BaseBlueprint,
@@ -217,216 +197,6 @@ pub(super) fn has_multi_member_shift_bind(name: &str, shift_binds: &[RuntimeShif
     shift_binds.iter().any(|bind| {
         bind.operators.len() > 1 && bind.operators.iter().any(|operator| operator == name)
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
-pub(super) fn apply_single_core_fiammetta_rotation_legacy(
-    blueprint: &BaseBlueprint,
-    operbox: &OperBox,
-    instances: &OperatorInstances,
-    table: &SkillTable,
-    options: &AssignBaseOptions,
-    profile: TimedRotationProfile,
-    teams: &[TeamAssignment],
-    continuous_roles: &[crate::layout::ContinuousRole],
-    shift_binds: &[RuntimeShiftBind],
-    shifts: &mut [TeamShiftResult],
-) -> Result<bool> {
-    if !operbox.owns("菲亚梅塔") || shifts.is_empty() {
-        return Ok(false);
-    }
-    if !matches!(
-        profile,
-        TimedRotationProfile::Abc12_6_6 | TimedRotationProfile::Abc12_12_12
-    ) {
-        return Ok(false);
-    }
-    let model = default_mood_model()?;
-    let trade_pool = build_trade_pool(&operbox.trade_roster(instances), instances, table)?;
-    let manu_pool =
-        build_manufacture_pool(&operbox.manufacture_roster(instances), instances, table)?;
-    let durin_plan = operbox.durin_dorm_planning_count(instances);
-
-    for target in fiammetta_return_priority(blueprint) {
-        if target == "巫恋" {
-            let witch_room_exists = shifts.iter().any(|shift| {
-                shift.assignment.iter_rooms().any(|room| {
-                    blueprint.room(&room.room_id).is_some_and(|blueprint_room| {
-                        blueprint_room.kind == FacilityKind::TradePost
-                            && witch_core_station_ok(blueprint_room)
-                            && room
-                                .operators
-                                .iter()
-                                .any(|operator| operator.name == "巫恋")
-                            && room
-                                .operators
-                                .iter()
-                                .any(|operator| operator.name == "龙舌兰")
-                    })
-                })
-            });
-            if witch_room_exists && beta_tailor_names(&trade_pool, table).len() >= 2 {
-                return Ok(false);
-            }
-            continue;
-        }
-        if !matches!(target, "但书" | "可露希尔" | "清流") {
-            continue;
-        }
-        if target == "清流" && operbox.elite_of(target).is_some_and(|elite| elite == 0) {
-            continue;
-        }
-        let room_id = continuous_roles
-            .iter()
-            .find(|role| role.operator == target)
-            .map(|role| role.room_id.clone())
-            .or_else(|| {
-                shifts.iter().find_map(|shift| {
-                    shift
-                        .assignment
-                        .room_of_operator(target)
-                        .map(|room| room.room_id.clone())
-                })
-            });
-        let Some(room_id) = room_id else {
-            continue;
-        };
-        let Some(room_kind) = blueprint.room(&room_id).map(|room| room.kind) else {
-            continue;
-        };
-        let mut candidate_shifts = shifts.to_vec();
-        let mut refill_failed = false;
-        for shift in &mut candidate_shifts {
-            if shift.assignment.operator_names().contains(target) {
-                continue;
-            }
-            if shift
-                .assignment
-                .operators_in(&room_id)
-                .iter()
-                .any(|operator| {
-                    operator.name != target
-                        && has_multi_member_shift_bind(&operator.name, shift_binds)
-                })
-            {
-                refill_failed = true;
-                break;
-            }
-            let mut shift_options = options.clone();
-            shift_options.shift_hours = shift.duration_hours;
-            let mut active_names = active_team_names(teams, &shift.active_teams);
-            active_names.insert(target.to_string());
-            let forbidden_names: Vec<String> = match room_kind {
-                FacilityKind::TradePost => trade_pool
-                    .entries
-                    .iter()
-                    .filter(|entry| !active_names.contains(&entry.name))
-                    .map(|entry| entry.name.clone())
-                    .collect(),
-                FacilityKind::Factory => manu_pool
-                    .entries
-                    .iter()
-                    .filter(|entry| !active_names.contains(&entry.name))
-                    .map(|entry| entry.name.clone())
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let refill = match room_kind {
-                FacilityKind::TradePost => refill_trade_room_with_core(
-                    blueprint,
-                    &room_id,
-                    target,
-                    &trade_pool,
-                    table,
-                    instances,
-                    &shift_options,
-                    Some(durin_plan),
-                    &forbidden_names,
-                    &mut shift.assignment,
-                ),
-                FacilityKind::Factory if target == "清流" => refill_manu_room_with_core(
-                    blueprint,
-                    &room_id,
-                    target,
-                    &manu_pool,
-                    table,
-                    instances,
-                    &shift_options,
-                    Some(durin_plan),
-                    &forbidden_names,
-                    &mut shift.assignment,
-                ),
-                _ => Err(Error::msg("unsupported Fiammetta continuous core facility")),
-            };
-            if refill.is_err() {
-                refill_failed = true;
-                break;
-            }
-        }
-        if refill_failed {
-            continue;
-        }
-
-        let target_team = teams
-            .iter()
-            .find(|team| team.operators.iter().any(|operator| operator == target))
-            .map(|team| team.label);
-        let action_candidates: Vec<_> = if target_team.is_some() {
-            candidate_shifts
-                .iter()
-                .enumerate()
-                .filter_map(|(index, shift)| {
-                    (Some(shift.resting_team) == target_team).then_some(index)
-                })
-                .chain(0..candidate_shifts.len())
-                .collect()
-        } else {
-            (0..candidate_shifts.len()).collect()
-        };
-        let action_indices = fiammetta_ready_events(
-            &candidate_shifts,
-            target,
-            &action_candidates,
-            &model,
-            blueprint,
-            instances,
-        );
-        if action_indices.is_empty() {
-            continue;
-        }
-        for index in action_indices {
-            let action_room_id = candidate_shifts[index]
-                .assignment
-                .room_of_operator(target)
-                .map(|room| room.room_id.clone())
-                .ok_or_else(|| {
-                    Error::msg(format!(
-                        "Fiammetta target {target} missing after continuous refill"
-                    ))
-                })?;
-            if !fiammetta_events::try_accept_action(
-                &mut candidate_shifts,
-                index,
-                target,
-                &action_room_id,
-                &model,
-                blueprint,
-                instances,
-            ) {
-                continue;
-            }
-        }
-
-        if validate_final_rotation_invariants(blueprint, &candidate_shifts, shift_binds, &[])
-            .is_err()
-        {
-            continue;
-        }
-        shifts.clone_from_slice(&candidate_shifts);
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -721,7 +491,7 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
             return Ok(false);
         }
     }
-    if validate_final_rotation_invariants(blueprint, &candidate_shifts, shift_binds, &[]).is_err() {
+    if validate_rotation_shift_structure(blueprint, &candidate_shifts, shift_binds, &[]).is_err() {
         return Ok(false);
     }
     shifts.clone_from_slice(&candidate_shifts);

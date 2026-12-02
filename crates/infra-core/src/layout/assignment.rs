@@ -897,6 +897,35 @@ impl BaseAssignment {
         self.work_position_operators(blueprint)
             .any(|operator| operator.name == name)
     }
+
+    /// 判断干员是否在正常基建内工作或休息：
+    /// - 计入所有存在于 `blueprint` 中且非 `FacilityKind::MeetingRoom` 的房间成员（包含 `Dormitory`）；
+    /// - 忽略 `blueprint` 中不存在的未知房间；
+    /// - 若独立训练副手 `training_assist` 为该干员，则全局否决返回 `false`。
+    pub fn is_in_normal_base(&self, blueprint: &BaseBlueprint, name: &str) -> bool {
+        self.rooms.iter().any(|room| {
+            blueprint.room(&room.room_id).is_some_and(|spec| {
+                spec.kind != FacilityKind::MeetingRoom
+                    && room.operators.iter().any(|operator| operator.name == name)
+            })
+        }) && self
+            .training_assist
+            .as_ref()
+            .is_none_or(|assist| assist.name != name)
+    }
+
+    /// 判断干员是否在指定设施类型 `kind` 的房间内工作：
+    /// - 仅计入 `blueprint` 中存在且设施类型为 `kind` 的房间成员；
+    /// - 不包含独立的 `training_assist` 训练副手。
+    pub fn works_in_facility(
+        &self,
+        blueprint: &BaseBlueprint,
+        kind: FacilityKind,
+        name: &str,
+    ) -> bool {
+        self.rooms_of_kind(blueprint, kind)
+            .any(|room| room.operators.iter().any(|operator| operator.name == name))
+    }
 }
 
 /// 黑键贸站不得与巫恋同房（含巫恋 shortcut 三人组）。

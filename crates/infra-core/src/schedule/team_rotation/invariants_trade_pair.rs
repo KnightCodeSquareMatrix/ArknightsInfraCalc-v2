@@ -19,6 +19,7 @@ use super::super::rotation_types::{
     ShiftTransition, TeamLabel, TeamRotationReport, TeamShiftResult,
 };
 use super::super::shift_bind::team_of_operator;
+use super::invariants::FinalInvariantFacts;
 use super::*;
 
 /// Recompute the final Trade efficiency from each final assignment without using
@@ -30,6 +31,7 @@ pub(super) fn assert_rotation_trade_final_efficiency(
     instances: &OperatorInstances,
     table: &SkillTable,
     report: &TeamRotationReport,
+    facts: &FinalInvariantFacts<'_>,
 ) -> Result<()> {
     for shift in &report.shifts {
         let expected = if shift.transition == ShiftTransition::FiammettaOnly {
@@ -106,9 +108,7 @@ pub(super) fn assert_rotation_trade_final_efficiency(
                 }
             }
         }
-        if actual.len() != expected.len()
-            || actual.len() != blueprint.rooms_of(FacilityKind::TradePost).len()
-        {
+        if actual.len() != expected.len() || actual.len() != facts.trade_rooms.len() {
             return Err(Error::msg(format!(
                 "assert-invariants rotation_trade_final_efficiency: incomplete roomset in shift {}",
                 shift.index + 1
@@ -243,6 +243,7 @@ pub(super) fn gold_flow_core_rooms_for_shift(
     blueprint: &BaseBlueprint,
     report: &TeamRotationReport,
     shift: &TeamShiftResult,
+    facts: &FinalInvariantFacts<'_>,
 ) -> Result<Option<[RoomId; 3]>> {
     let core_names = ["绮良", "鸿雪", "图耶"];
     let working = core_names.map(|name| operator_has_non_dorm_assignment(blueprint, shift, name));
@@ -298,9 +299,10 @@ pub(super) fn gold_flow_core_rooms_for_shift(
     }
 
     let [Some(kirara), Some(pozyomka), Some(tuye)] = core_names.map(|name| {
-        blueprint
-            .rooms_of(FacilityKind::TradePost)
-            .into_iter()
+        facts
+            .trade_rooms
+            .iter()
+            .copied()
             .filter(|room| {
                 matches!(
                     room.product,
@@ -673,6 +675,7 @@ pub(super) fn assert_gold_flow_final_state(
     shift: &TeamShiftResult,
     instances: &OperatorInstances,
     table: &SkillTable,
+    facts: &FinalInvariantFacts<'_>,
 ) -> Result<u8> {
     let assignment = &shift.assignment;
     let shift_index = shift.index;
@@ -696,7 +699,7 @@ pub(super) fn assert_gold_flow_final_state(
     }
 
     let mut expected_sources = Vec::new();
-    for room in blueprint.rooms_of(FacilityKind::TradePost) {
+    for room in &facts.trade_rooms {
         let operators = assignment.operators_in(&room.id);
         if matches!(
             room.product,

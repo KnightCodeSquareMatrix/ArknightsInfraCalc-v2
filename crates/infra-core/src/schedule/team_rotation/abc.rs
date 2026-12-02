@@ -468,7 +468,7 @@ fn split_and_build_gamma_halves(
     )?);
     let mut gamma_h1_coexist = gamma_h1_context.assignment.clone();
     merge_rooms(&mut gamma_h1_coexist, &gamma_h1);
-    if !operator_is_in_normal_base(blueprint, &gamma_h1_coexist, ULPIANUS_NAME) {
+    if !gamma_h1_coexist.is_in_normal_base(blueprint, ULPIANUS_NAME) {
         // Deepcolor's trade bonus has a final-state ULPianus presence requirement.
         // This gamma branch does not own a ULPianus placement, so it may only use
         // Deepcolor when the shared/coexisting assignment already proves presence.
@@ -506,7 +506,7 @@ fn split_and_build_gamma_halves(
 
     let mut gamma_h2_coexist = gamma_h2_context.assignment.clone();
     merge_rooms(&mut gamma_h2_coexist, &gamma_h2);
-    if !operator_is_in_normal_base(blueprint, &gamma_h2_coexist, ULPIANUS_NAME) {
+    if !gamma_h2_coexist.is_in_normal_base(blueprint, ULPIANUS_NAME) {
         used_g2.insert(SPHINX_NAME.to_string());
     }
 

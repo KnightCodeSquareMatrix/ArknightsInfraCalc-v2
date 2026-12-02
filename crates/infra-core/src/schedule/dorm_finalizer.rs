@@ -4,7 +4,13 @@ use crate::error::{Error, Result};
 use crate::layout::{AssignedOperator, BaseBlueprint, FacilityKind, RoomId};
 use crate::operbox::OperBox;
 
+use super::fiammetta_events::FIAMMETTA_NAME;
 use super::rotation_types::{DormRestPlan, TeamShiftResult};
+
+type PlannedShiftDorm = (
+    Vec<(RoomId, Vec<AssignedOperator>)>,
+    Option<DormFinalizerWarning>,
+);
 
 /// 普通轮换休息不足时保留给报告层的确定性信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,30 +45,12 @@ pub(crate) fn finalize_dorms(
         return Ok(Vec::new());
     }
 
-    let work_by_shift: Vec<Vec<AssignedOperator>> = shifts
-        .iter()
-        .map(|shift| working_operators(blueprint, &shift.assignment))
-        .collect();
+    let work_by_shift = working_operators_by_shift(blueprint, shifts);
     let mut warnings = Vec::new();
 
     for index in 0..shifts.len() {
-        let previous_index = if index == 0 {
-            shifts.len() - 1
-        } else {
-            index - 1
-        };
-        let current_work_names: HashSet<String> = work_by_shift[index]
-            .iter()
-            .map(|operator| operator.name.clone())
-            .collect();
-        let ordinary_rest: Vec<AssignedOperator> = work_by_shift[previous_index]
-            .iter()
-            .filter(|operator| !current_work_names.contains(&operator.name))
-            .cloned()
-            .collect();
-
         let (rooms, warning) =
-            match plan_shift_dorm(blueprint, operbox, &ordinary_rest, &shifts[index]) {
+            match plan_shift_dorm_at(blueprint, operbox, &work_by_shift, shifts, index) {
                 Ok(plan) => plan,
                 Err(Error::ScheduleQuality(message)) => {
                     shifts[index].assignment.construction_warnings.push(message);
@@ -87,24 +75,80 @@ pub(crate) fn warnings(
     operbox: &OperBox,
     shifts: &[TeamShiftResult],
 ) -> Result<Vec<DormFinalizerWarning>> {
-    let work: Vec<_> = shifts
-        .iter()
-        .map(|shift| working_operators(blueprint, &shift.assignment))
+    if shifts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let work_by_shift = working_operators_by_shift(blueprint, shifts);
+    let ordinary_rest_by_shift: Vec<Vec<AssignedOperator>> = (0..shifts.len())
+        .map(|index| ordinary_rest_for_shift(&work_by_shift, index))
         .collect();
+    warnings_with_ordinary_rest(blueprint, operbox, shifts, &ordinary_rest_by_shift)
+}
+
+pub(crate) fn warnings_with_ordinary_rest(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    shifts: &[TeamShiftResult],
+    ordinary_rest_by_shift: &[Vec<AssignedOperator>],
+) -> Result<Vec<DormFinalizerWarning>> {
+    if ordinary_rest_by_shift.len() != shifts.len() {
+        return Err(Error::msg(format!(
+            "ordinary_rest_by_shift length {} does not match shifts length {}",
+            ordinary_rest_by_shift.len(),
+            shifts.len()
+        )));
+    }
+    if shifts.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let mut warnings = Vec::new();
-    for (index, shift) in shifts.iter().enumerate() {
-        let previous = (index + shifts.len() - 1) % shifts.len();
-        let current: HashSet<_> = work[index].iter().map(|op| op.name.as_str()).collect();
-        let ordinary: Vec<_> = work[previous]
-            .iter()
-            .filter(|op| !current.contains(op.name.as_str()))
-            .cloned()
-            .collect();
-        if let (_, Some(warning)) = plan_shift_dorm(blueprint, operbox, &ordinary, shift)? {
+    for (shift, ordinary_rest) in shifts.iter().zip(ordinary_rest_by_shift) {
+        if let (_, Some(warning)) = plan_shift_dorm(blueprint, operbox, ordinary_rest, shift)? {
             warnings.push(warning);
         }
     }
+
     Ok(warnings)
+}
+
+fn working_operators_by_shift(
+    blueprint: &BaseBlueprint,
+    shifts: &[TeamShiftResult],
+) -> Vec<Vec<AssignedOperator>> {
+    shifts
+        .iter()
+        .map(|shift| working_operators(blueprint, &shift.assignment))
+        .collect()
+}
+
+fn ordinary_rest_for_shift(
+    work_by_shift: &[Vec<AssignedOperator>],
+    index: usize,
+) -> Vec<AssignedOperator> {
+    let len = work_by_shift.len();
+    let previous_index = (index + len - 1) % len;
+    let current_names: HashSet<&str> = work_by_shift[index]
+        .iter()
+        .map(|operator| operator.name.as_str())
+        .collect();
+    work_by_shift[previous_index]
+        .iter()
+        .filter(|operator| !current_names.contains(operator.name.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn plan_shift_dorm_at(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    work_by_shift: &[Vec<AssignedOperator>],
+    shifts: &[TeamShiftResult],
+    index: usize,
+) -> Result<PlannedShiftDorm> {
+    let ordinary_rest = ordinary_rest_for_shift(work_by_shift, index);
+    plan_shift_dorm(blueprint, operbox, &ordinary_rest, &shifts[index])
 }
 
 fn working_operators(
@@ -164,6 +208,22 @@ fn plan_shift_dorm(
         })
         .unwrap_or_default();
     resting.retain(|operator| !special_names.contains(&operator.name));
+    let fiammetta_room_index =
+        if shift.fiammetta.is_some() && !special_names.contains(FIAMMETTA_NAME) {
+            existing.iter().position(|(_, operators)| {
+                operators
+                    .iter()
+                    .any(|operator| operator.name == FIAMMETTA_NAME)
+            })
+        } else {
+            None
+        };
+    let fiammetta_operator = fiammetta_room_index.and_then(|_| {
+        resting
+            .iter()
+            .position(|operator| operator.name == FIAMMETTA_NAME)
+            .map(|position| resting.remove(position))
+    });
 
     let capacities: Vec<usize> = dorms
         .iter()
@@ -187,7 +247,9 @@ fn plan_shift_dorm(
         })
         .transpose()?;
     if let (Some(index), Some(special)) = (special_room_index, special.as_ref()) {
-        if special.len() > capacities[index] {
+        let fiammetta_reserved =
+            usize::from(fiammetta_room_index == Some(index) && fiammetta_operator.is_some());
+        if fiammetta_reserved + special.len() > capacities[index] {
             return Err(Error::schedule_quality(format!(
                 "shift {} dorm recovery group exceeds room {} capacity",
                 shift.index + 1,
@@ -236,9 +298,16 @@ fn plan_shift_dorm(
     let mut placements = Vec::new();
     for (index, room) in dorms.iter().enumerate() {
         let mut occupants = Vec::new();
-        if Some(index) == special_room_index {
-            for operator in special.as_ref().expect("special room has special group") {
+        if Some(index) == fiammetta_room_index {
+            if let Some(operator) = fiammetta_operator.as_ref() {
                 occupants.push(operator.clone());
+            }
+        }
+        if Some(index) == special_room_index {
+            if let Some(special) = special.as_ref() {
+                for operator in special {
+                    occupants.push(operator.clone());
+                }
             }
         }
         while occupants.len() < capacities[index] {

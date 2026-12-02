@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{
-    ordinary_workplace, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind,
+    ordinary_workplace, AssignedOperator, AssignmentPlan, BaseAssignment, BaseBlueprint,
+    FacilityKind, RoomBlueprint,
 };
 use crate::mood::default_mood_model;
 use crate::operbox::OperBox;
@@ -13,11 +14,169 @@ use super::super::control_rotation::assert_final_control_rotation;
 use super::super::cycle_mood::validate_cycle_mood;
 use super::super::fiammetta_events;
 use super::super::rotation_types::{
-    validate_rotation_duration_hours, DailyTotals, TeamLabel, TeamRotationReport,
+    validate_rotation_duration_hours, DailyTotals, TeamLabel, TeamRotationReport, TeamShiftResult,
     TimedRotationProfile,
 };
 use super::super::shift_bind::validate_final_bind_cycle;
+use super::invariants_profile::*;
+use super::invariants_trade_pair::*;
 use super::*;
+
+pub(super) struct ShiftInvariantFacts<'a> {
+    pub(super) structural_violations: Vec<String>,
+    pub(super) first_duplicate_room_operator: Option<&'a str>,
+    pub(super) office_production_conflicts: Vec<String>,
+    pub(super) operator_names: HashSet<&'a str>,
+    pub(super) work_operators: Vec<AssignedOperator>,
+    pub(super) work_names: HashSet<&'a str>,
+    pub(super) dorm_names: HashSet<&'a str>,
+}
+
+impl<'a> ShiftInvariantFacts<'a> {
+    fn new(blueprint: &'a BaseBlueprint, shift: &'a TeamShiftResult) -> Self {
+        let structural_violations = shift.assignment.structural_violations(blueprint);
+        let mut first_duplicate_room_operator = None;
+        let mut operator_names = HashSet::new();
+        let mut dorm_names = HashSet::new();
+        for room in shift.assignment.iter_rooms() {
+            let is_dorm = blueprint
+                .room(&room.room_id)
+                .is_some_and(|spec| spec.kind == FacilityKind::Dormitory);
+            for operator in &room.operators {
+                if !operator_names.insert(operator.name.as_str())
+                    && first_duplicate_room_operator.is_none()
+                {
+                    first_duplicate_room_operator = Some(operator.name.as_str());
+                }
+                if is_dorm {
+                    dorm_names.insert(operator.name.as_str());
+                }
+            }
+        }
+        let office_production_conflicts = office_assignment_conflicts(blueprint, &shift.assignment);
+        let mut work_names = HashSet::new();
+        let mut work_operators = Vec::new();
+        for operator in shift.assignment.work_position_operators(blueprint) {
+            if work_names.insert(operator.name.as_str()) {
+                work_operators.push(operator.clone());
+            }
+        }
+        Self {
+            structural_violations,
+            first_duplicate_room_operator,
+            office_production_conflicts,
+            operator_names,
+            work_operators,
+            work_names,
+            dorm_names,
+        }
+    }
+}
+
+pub(super) struct FinalInvariantFacts<'a> {
+    pub(super) cycle_hours: std::result::Result<f64, String>,
+    pub(super) fiammetta_targets: HashSet<&'a str>,
+    pub(super) main_backup_24_24_fiammetta_targets: HashSet<&'a str>,
+    pub(super) dorm_rooms: Vec<&'a RoomBlueprint>,
+    pub(super) factory_rooms: Vec<&'a RoomBlueprint>,
+    pub(super) trade_rooms: Vec<&'a RoomBlueprint>,
+    pub(super) office_rooms: Vec<&'a RoomBlueprint>,
+    pub(super) meeting_rooms: Vec<&'a RoomBlueprint>,
+    pub(super) control_capacity: usize,
+    pub(super) all_operator_names: HashSet<&'a str>,
+    pub(super) shifts: Vec<ShiftInvariantFacts<'a>>,
+    pub(super) ordinary_rest_by_shift: Vec<Vec<AssignedOperator>>,
+    pub(super) cycle_rest_warnings: Vec<String>,
+}
+
+impl<'a> FinalInvariantFacts<'a> {
+    fn new(blueprint: &'a BaseBlueprint, report: &'a TeamRotationReport) -> Self {
+        let cycle_hours = validate_rotation_duration_hours(
+            report.shifts.iter().map(|shift| shift.duration_hours),
+        )
+        .map_err(|error| error.to_string());
+        let mut dorm_rooms = Vec::new();
+        let mut factory_rooms = Vec::new();
+        let mut trade_rooms = Vec::new();
+        let mut office_rooms = Vec::new();
+        let mut meeting_rooms = Vec::new();
+        let mut control_capacity = None;
+        for room in &blueprint.rooms {
+            match room.kind {
+                FacilityKind::Dormitory => dorm_rooms.push(room),
+                FacilityKind::Factory => factory_rooms.push(room),
+                FacilityKind::TradePost => trade_rooms.push(room),
+                FacilityKind::Office => office_rooms.push(room),
+                FacilityKind::MeetingRoom => meeting_rooms.push(room),
+                FacilityKind::ControlCenter => {
+                    if control_capacity.is_none() {
+                        control_capacity = Some(room.operator_capacity());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let control_capacity = control_capacity.unwrap_or(0);
+        let fiammetta_targets: HashSet<&'a str> = report
+            .shifts
+            .iter()
+            .filter_map(|shift| {
+                shift
+                    .fiammetta
+                    .as_ref()
+                    .map(|action| action.target.as_str())
+            })
+            .collect();
+        let main_backup_24_24_fiammetta_targets =
+            if report.profile == TimedRotationProfile::MainBackup24_24 {
+                fiammetta_targets.clone()
+            } else {
+                HashSet::new()
+            };
+        let shifts: Vec<_> = report
+            .shifts
+            .iter()
+            .map(|shift| ShiftInvariantFacts::new(blueprint, shift))
+            .collect();
+        let all_operator_names: HashSet<&'a str> = shifts
+            .iter()
+            .flat_map(|shift| shift.operator_names.iter().copied())
+            .collect();
+        let ordinary_rest_by_shift = if shifts.is_empty() {
+            Vec::new()
+        } else {
+            (0..shifts.len())
+                .map(|index| {
+                    let previous = (index + shifts.len() - 1) % shifts.len();
+                    shifts[previous]
+                        .work_operators
+                        .iter()
+                        .filter(|operator| {
+                            !shifts[index].work_names.contains(operator.name.as_str())
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .collect()
+        };
+        let cycle_rest_warnings = rotation_cycle_rest_warnings(blueprint, report);
+        Self {
+            cycle_hours,
+            fiammetta_targets,
+            main_backup_24_24_fiammetta_targets,
+            dorm_rooms,
+            factory_rooms,
+            trade_rooms,
+            office_rooms,
+            meeting_rooms,
+            control_capacity,
+            all_operator_names,
+            shifts,
+            ordinary_rest_by_shift,
+            cycle_rest_warnings,
+        }
+    }
+}
 
 pub fn assert_final_rotation_invariants(
     blueprint: &BaseBlueprint,
@@ -78,6 +237,7 @@ pub fn collect_final_rotation_issues(
     fiammetta_enable: Option<bool>,
 ) -> Vec<RotationIssue> {
     let mut issues = Vec::new();
+    let facts = FinalInvariantFacts::new(blueprint, report);
     macro_rules! check {
         ($name:literal, $body:block) => {
             if let Err(error) = (|| -> Result<()> {
@@ -92,34 +252,37 @@ pub fn collect_final_rotation_issues(
         };
     }
     check!("rotation_duration_input", {
-        validate_rotation_duration_hours(report.shifts.iter().map(|shift| shift.duration_hours))?;
+        facts
+            .cycle_hours
+            .as_ref()
+            .map_err(|msg| Error::msg(msg.clone()))?;
     });
     check!("structure", {
         if report.profile.is_ordinary_abc()
             || report.profile == TimedRotationProfile::Fiammetta8_8_4_4
         {
-            validate_final_rotation_invariants(blueprint, &report.shifts, &[], &[])?;
+            validate_rotation_shift_structure_from_facts(&facts, &report.shifts)?;
         } else {
-            validate_profile_structure(blueprint, report)?;
+            validate_profile_structure(blueprint, report, &facts)?;
         }
     });
     check!("profile_team_membership", {
-        validate_profile_team_membership(blueprint, report)?;
+        validate_profile_team_membership(report, &facts)?;
     });
     check!("profile_work_disjoint", {
-        validate_profile_work_disjoint(blueprint, report)?;
+        validate_profile_work_disjoint(report, &facts)?;
     });
     check!("abyssal_structure", {
         validate_abyssal_profile_structure(blueprint, instances, report)?;
     });
-    for shift in &report.shifts {
+    for (pos, shift) in report.shifts.iter().enumerate() {
+        let shift_facts = &facts.shifts[pos];
         check!("assignment_structure", {
-            let violations = shift.assignment.structural_violations(blueprint);
-            if !violations.is_empty() {
+            if !shift_facts.structural_violations.is_empty() {
                 return Err(Error::msg(format!(
                     "shift {}: {}",
                     shift.index + 1,
-                    violations.join("; ")
+                    shift_facts.structural_violations.join("; ")
                 )));
             }
         });
@@ -159,16 +322,13 @@ pub fn collect_final_rotation_issues(
                         .any(|team| team.operators.contains(&anchor.operator));
                 if active
                     && !if anchor.facility == FacilityKind::Dormitory {
-                        blueprint
-                            .rooms_of(FacilityKind::Dormitory)
-                            .iter()
-                            .any(|room| {
-                                shift
-                                    .assignment
-                                    .operators_in(&room.id)
-                                    .iter()
-                                    .any(|op| op.name == anchor.operator)
-                            })
+                        facts.dorm_rooms.iter().any(|room| {
+                            shift
+                                .assignment
+                                .operators_in(&room.id)
+                                .iter()
+                                .any(|op| op.name == anchor.operator)
+                        })
                     } else {
                         shift
                             .assignment
@@ -202,12 +362,7 @@ pub fn collect_final_rotation_issues(
             }
         }
         for (name, teams) in owners {
-            let action_target = report.shifts.iter().any(|shift| {
-                shift
-                    .fiammetta
-                    .as_ref()
-                    .is_some_and(|action| action.target == name)
-            });
+            let action_target = facts.fiammetta_targets.contains(name);
             if teams.len() > 1 && !action_target {
                 return Err(Error::msg(format!(
                     "operator {name} belongs to multiple teams without an accepted recovery action"
@@ -215,15 +370,11 @@ pub fn collect_final_rotation_issues(
             }
         }
         if report.profile.is_two_team() {
-            let present: HashSet<_> = report
-                .shifts
-                .iter()
-                .flat_map(|shift| shift.assignment.operator_names())
-                .collect();
+            let present = &facts.all_operator_names;
             for team in &report.teams {
                 let mut names = HashSet::new();
                 for name in &team.operators {
-                    if !names.insert(name) || !present.contains(name) {
+                    if !names.insert(name) || !present.contains(name.as_str()) {
                         return Err(Error::msg(format!(
                             "team {:?} has duplicate or absent member {name}",
                             team.label
@@ -277,11 +428,13 @@ pub fn collect_final_rotation_issues(
     );
     check!("main_24", {
         if report.profile == TimedRotationProfile::MainBackup24_24 {
-            assert_main_backup_24_24_final_state(blueprint, instances, report)?;
+            assert_main_backup_24_24_final_state(blueprint, instances, report, &facts)?;
         }
     });
     check!("trade", {
-        assert_rotation_trade_final_efficiency(blueprint, operbox, instances, table, report)?;
+        assert_rotation_trade_final_efficiency(
+            blueprint, operbox, instances, table, report, &facts,
+        )?;
     });
     check!("support", {
         crate::layout::assert_support_combination_policy(&report.assignment_plans, &report.shifts)?;
@@ -290,7 +443,7 @@ pub fn collect_final_rotation_issues(
         blueprint, operbox, instances, table, report,
     ));
     check!("auxiliary_shift_budget", {
-        assert_auxiliary_shift_budgets(blueprint, operbox, instances, report)?;
+        assert_auxiliary_shift_budgets(blueprint, operbox, instances, report, &facts)?;
     });
     check!("ordinary_admission", {
         for shift in &report.shifts {
@@ -325,7 +478,7 @@ pub fn collect_final_rotation_issues(
             let mut names = HashSet::new();
             for room in shift.assignment.iter_rooms() {
                 for operator in &room.operators {
-                    if !names.insert(operator.name.clone()) {
+                    if !names.insert(operator.name.as_str()) {
                         return Err(Error::msg(format!(
                         "assert-invariants ordinary_fallback_admission failed: duplicate {} in shift {}",
                         operator.name, shift.index + 1,
@@ -366,7 +519,7 @@ pub fn collect_final_rotation_issues(
         }
     });
     check!("diagnostics", {
-        let expected_rest_warnings = rotation_cycle_rest_warnings(blueprint, report);
+        let expected_rest_warnings = &facts.cycle_rest_warnings;
         let actual_rest_warnings: Vec<_> = report
             .warnings
             .iter()
@@ -380,19 +533,10 @@ pub fn collect_final_rotation_issues(
     });
     check!("dorm_autofill", {
         for (index, shift) in report.shifts.iter().enumerate() {
-            let previous = (index + report.shifts.len() - 1) % report.shifts.len();
-            let previous_work = report.shifts[previous]
-                .assignment
-                .work_position_operator_names(blueprint);
-            let current_work = shift.assignment.work_position_operator_names(blueprint);
-            let dorm_names: HashSet<_> = shift
-                .assignment
-                .rooms_of_kind(blueprint, FacilityKind::Dormitory)
-                .flat_map(|room| room.operators.iter().map(|operator| operator.name.as_str()))
-                .collect();
-            let expected = previous_work
-                .difference(&current_work)
-                .any(|name| !dorm_names.contains(name.as_str()));
+            let shift_facts = &facts.shifts[index];
+            let expected = facts.ordinary_rest_by_shift[index]
+                .iter()
+                .any(|operator| !shift_facts.dorm_names.contains(operator.name.as_str()));
             if shift.assignment.dorm_autofill != expected {
                 return Err(Error::msg(format!(
                     "assert-invariants dorm_autofill failed in shift {}: report={} expected={expected}",
@@ -402,11 +546,15 @@ pub fn collect_final_rotation_issues(
         }
     });
     check!("warning_completeness", {
-        let expected_rest_warnings = rotation_cycle_rest_warnings(blueprint, report);
-        let expected_dorm_warnings = rotation_dorm_warnings(blueprint, operbox, &report.shifts)?;
+        let expected_dorm_warnings = rotation_dorm_warnings_with_ordinary_rest(
+            blueprint,
+            operbox,
+            &report.shifts,
+            &facts.ordinary_rest_by_shift,
+        )?;
         let mut expected_warnings = rotation_shortfall_warnings(blueprint, &report.shifts);
         expected_warnings.extend(expected_dorm_warnings);
-        expected_warnings.extend(expected_rest_warnings);
+        expected_warnings.extend(facts.cycle_rest_warnings.iter().cloned());
         let actual_warnings: Vec<_> = report
             .warnings
             .iter()
@@ -422,9 +570,10 @@ pub fn collect_final_rotation_issues(
         }
     });
     check!("weighting", {
-        let cycle_hours = validate_rotation_duration_hours(
-            report.shifts.iter().map(|shift| shift.duration_hours),
-        )?;
+        let cycle_hours = *facts
+            .cycle_hours
+            .as_ref()
+            .map_err(|msg| Error::msg(msg.clone()))?;
         let mut expected = DailyTotals::default();
         for shift in &report.shifts {
             let scores = &shift.efficiencies;
@@ -476,6 +625,7 @@ pub fn collect_final_rotation_issues(
             instances,
             table,
             report,
+            &facts,
             &mut issues,
         )?;
     });
@@ -540,17 +690,6 @@ pub(super) fn assert_final_rotation_invariants_with_mood(
                 .join("\n"),
         ))
     }
-}
-
-/// 干员 → 所属队伍 的查表（输出层给每个设施打队伍标签用）。
-pub fn operator_team_map(report: &TeamRotationReport) -> HashMap<String, TeamLabel> {
-    let mut map = HashMap::new();
-    for team in &report.teams {
-        for op in &team.operators {
-            map.entry(op.clone()).or_insert(team.label);
-        }
-    }
-    map
 }
 
 pub(crate) fn assert_assignment_identity(

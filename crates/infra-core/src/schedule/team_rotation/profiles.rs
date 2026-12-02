@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crate::error::{Error, Result};
@@ -13,8 +13,8 @@ use crate::pool::build_trade_pool;
 use crate::skill_table::SkillTable;
 
 use super::super::rotation_types::{
-    DormRestPlan, FiammettaShiftAction, ShiftTransition, TeamAssignment, TeamLabel,
-    TimedRotationProfile,
+    DormRestPlan, FiammettaShiftAction, RuntimeShiftBind, ShiftTransition, TeamAssignment,
+    TeamLabel, TeamRotationReport, TeamShiftResult, TimedRotationProfile,
 };
 use super::*;
 
@@ -917,4 +917,194 @@ pub(super) fn schedule_fiammetta_8_8_4_4(
         }
     }
     Ok(report)
+}
+
+pub(super) fn office_assignment_conflicts(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+) -> Vec<String> {
+    let mut production_names = HashSet::new();
+    let mut office_names = HashSet::new();
+    for room in assignment.iter_rooms() {
+        let Some(spec) = blueprint.room(&room.room_id) else {
+            continue;
+        };
+        for operator in &room.operators {
+            match spec.kind {
+                FacilityKind::TradePost | FacilityKind::Factory | FacilityKind::PowerPlant => {
+                    production_names.insert(operator.name.as_str());
+                }
+                FacilityKind::Office => {
+                    office_names.insert(operator.name.as_str());
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut conflicts: Vec<String> = office_names
+        .intersection(&production_names)
+        .map(|name| (*name).to_string())
+        .collect();
+    if let Some(assistant) = &assignment.training_assist {
+        if office_names.contains(assistant.name.as_str()) {
+            conflicts.push(assistant.name.clone());
+        }
+    }
+    conflicts.sort();
+    conflicts.dedup();
+    conflicts
+}
+
+pub(super) fn validate_office_assignment_disjoint(
+    blueprint: &BaseBlueprint,
+    shift: &TeamShiftResult,
+) -> Result<()> {
+    let conflicts = office_assignment_conflicts(blueprint, &shift.assignment);
+    if !conflicts.is_empty() {
+        return Err(Error::msg(format!(
+            "office_current_assignment_disjoint failed in shift {}: {:?}",
+            shift.index + 1,
+            conflicts
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_rotation_shift_structure(
+    blueprint: &BaseBlueprint,
+    shifts: &[TeamShiftResult],
+    binds: &[RuntimeShiftBind],
+    active_dependencies: &[crate::layout::ActiveDependency],
+) -> Result<()> {
+    for shift in shifts {
+        validate_office_assignment_disjoint(blueprint, shift)?;
+        let mut seen = HashSet::new();
+        for room in shift.assignment.iter_rooms() {
+            for operator in &room.operators {
+                if !seen.insert(operator.name.as_str()) {
+                    return Err(Error::msg(format!(
+                        "shift {} operator {} appears in multiple room slots",
+                        shift.index + 1,
+                        operator.name
+                    )));
+                }
+            }
+        }
+        let control = shift.assignment.control_operators();
+        let control_capacity = blueprint
+            .rooms_of(FacilityKind::ControlCenter)
+            .first()
+            .map(|room| room.operator_capacity())
+            .unwrap_or(0);
+        if control.len() > control_capacity {
+            return Err(Error::msg(format!(
+                "shift {} control center has {} operators, exceeds capacity {}",
+                shift.index + 1,
+                control.len(),
+                control_capacity
+            )));
+        }
+
+        let present = shift.assignment.operator_names();
+        for bind in binds {
+            let flags: Vec<_> = bind
+                .operators
+                .iter()
+                .map(|name| present.contains(name))
+                .collect();
+            if flags
+                .first()
+                .is_some_and(|first| flags.iter().any(|flag| flag != first))
+            {
+                let active: Vec<_> = bind
+                    .operators
+                    .iter()
+                    .zip(&flags)
+                    .filter(|(_, present)| **present)
+                    .map(|(name, _)| name)
+                    .collect();
+                return Err(Error::msg(format!(
+                    "shift {} bind {:?} does not move together; active={active:?}",
+                    shift.index + 1,
+                    bind.operators
+                )));
+            }
+        }
+        for dependency in active_dependencies {
+            let consumer_active = dependency
+                .consumers
+                .iter()
+                .any(|name| present.contains(name));
+            if consumer_active {
+                let missing: Vec<_> = dependency
+                    .required
+                    .iter()
+                    .filter(|name| !present.contains(*name))
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(Error::msg(format!(
+                        "shift {} active dependency {:?} missing required {:?}",
+                        shift.index + 1,
+                        dependency.consumers,
+                        missing
+                    )));
+                }
+            }
+        }
+    }
+
+    for bind in binds {
+        if shifts.len() != 3 {
+            continue;
+        }
+        let active = shifts
+            .iter()
+            .filter(|shift| {
+                let present = shift.assignment.operator_names();
+                bind.operators.iter().all(|name| present.contains(name))
+            })
+            .count();
+        let inactive = shifts.len().saturating_sub(active);
+        if active != usize::from(bind.on_shifts) || inactive != usize::from(bind.off_shifts) {
+            return Err(Error::msg(format!(
+                "bind {:?} expected {} active/{} resting shifts, got {active}/{inactive}",
+                bind.operators, bind.on_shifts, bind.off_shifts
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+pub(super) fn profile_anchors_present(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    plan: &AssignmentPlan,
+) -> bool {
+    plan.anchors
+        .iter()
+        .filter(|anchor| anchor.system_id.starts_with("timed_rotation_"))
+        .all(|anchor| {
+            let Some(room_id) = &anchor.room_id else {
+                return false;
+            };
+            blueprint
+                .room(room_id)
+                .is_some_and(|room| room.kind == anchor.facility)
+                && assignment
+                    .operators_in(room_id)
+                    .iter()
+                    .any(|operator| operator.name == anchor.operator)
+        })
+}
+
+/// 干员 → 所属队伍 的查表（输出层给每个设施打队伍标签用）。
+pub fn operator_team_map(report: &TeamRotationReport) -> HashMap<String, TeamLabel> {
+    let mut map = HashMap::new();
+    for team in &report.teams {
+        for op in &team.operators {
+            map.entry(op.clone()).or_insert(team.label);
+        }
+    }
+    map
 }

@@ -4,7 +4,9 @@ use std::time::Instant;
 use crate::efficiency::Efficiency;
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
-use crate::layout::{AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomId};
+use crate::layout::{
+    AssignedOperator, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
+};
 use crate::mood::{default_mood_model, shift_eta_with_instances};
 use crate::notes::annotate_assignment;
 use crate::operbox::OperBox;
@@ -315,6 +317,23 @@ pub(super) fn rotation_dorm_warnings(
         .into_iter()
         .map(dorm_finalizer::render_warning)
         .collect())
+}
+
+pub(super) fn rotation_dorm_warnings_with_ordinary_rest(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    shifts: &[TeamShiftResult],
+    ordinary_rest_by_shift: &[Vec<AssignedOperator>],
+) -> Result<Vec<String>> {
+    Ok(dorm_finalizer::warnings_with_ordinary_rest(
+        blueprint,
+        operbox,
+        shifts,
+        ordinary_rest_by_shift,
+    )?
+    .into_iter()
+    .map(dorm_finalizer::render_warning)
+    .collect())
 }
 
 pub(super) fn finalize_timed_rotation(

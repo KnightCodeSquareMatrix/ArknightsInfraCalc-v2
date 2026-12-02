@@ -165,83 +165,6 @@ pub(super) fn auxiliary_bound_names(report: &TeamRotationReport) -> HashSet<Stri
         .collect()
 }
 
-pub(super) fn assert_auxiliary_shift_budgets(
-    blueprint: &BaseBlueprint,
-    operbox: &OperBox,
-    instances: &OperatorInstances,
-    report: &TeamRotationReport,
-) -> Result<()> {
-    if !report.profile.is_ordinary_abc() && report.profile != TimedRotationProfile::Fiammetta8_8_4_4
-    {
-        return Ok(());
-    }
-    let model = default_mood_model()?;
-    let bound = auxiliary_bound_names(report);
-    let mut mood = initial_rotation_mood(&model, operbox, report.auxiliary_initial_mood);
-    let mut always_working = report
-        .shifts
-        .first()
-        .map(|shift| shift.assignment.work_position_operator_names(blueprint))
-        .unwrap_or_default();
-    for shift in report.shifts.iter().skip(1) {
-        let working = shift.assignment.work_position_operator_names(blueprint);
-        always_working.retain(|name| working.contains(name));
-    }
-    for (index, shift) in report.shifts.iter().enumerate() {
-        // Validate the committed timeline independently of candidate admission.
-        // In particular, never assign a missing dorm occupant during replay.
-        let eta = shift_eta_with_instances(&model, blueprint, &shift.assignment, instances);
-        for room in blueprint
-            .rooms
-            .iter()
-            .filter(|room| matches!(room.kind, FacilityKind::Office | FacilityKind::MeetingRoom))
-        {
-            for operator in shift.assignment.operators_in(&room.id) {
-                if bound.contains(&operator.name) {
-                    continue;
-                }
-                let operator_eta = eta
-                    .operator_in_room(&operator.name, &room.id.0)
-                    .ok_or_else(|| {
-                        Error::msg(format!(
-                            "assert-invariants auxiliary_shift_budget missing drain in shift {} room {} for {}",
-                            index + 1, room.id.0, operator.name,
-                        ))
-                    })?;
-                let available = mood.get(&operator.name).copied().unwrap_or(model.mood_cap);
-                if !crate::mood::fits_work_budget(
-                    &model,
-                    available,
-                    operator_eta.drain_per_hour,
-                    shift.duration_hours,
-                ) || (index + 1 == report.shifts.len()
-                    && always_working.contains(&operator.name))
-                {
-                    return Err(Error::msg(format!(
-                        "assert-invariants auxiliary_shift_budget failed in shift {} room {} for {}: mood {:.3}, drain {:.3}/h, hours {:.3}, worked_every_shift {}",
-                        index + 1,
-                        room.id.0,
-                        operator.name,
-                        available,
-                        operator_eta.drain_per_hour,
-                        shift.duration_hours,
-                        always_working.contains(&operator.name),
-                    )));
-                }
-            }
-        }
-        advance_rotation_mood(
-            &model,
-            blueprint,
-            instances,
-            &shift.assignment,
-            shift.duration_hours,
-            &mut mood,
-        );
-    }
-    Ok(())
-}
-
 pub(super) fn dorm_rest_members(rest: &DormRestPlan) -> [&str; 3] {
     [
         rest.single_manager.as_str(),
@@ -339,8 +262,10 @@ pub(super) fn finalize_shift_dorms(
         }
     }
 
-    if shift_works_in_trade(blueprint, &shift.assignment, SPHINX_NAME)
-        && !operator_is_in_normal_base(blueprint, &shift.assignment, ULPIANUS_NAME)
+    if shift
+        .assignment
+        .works_in_facility(blueprint, FacilityKind::TradePost, SPHINX_NAME)
+        && !shift.assignment.is_in_normal_base(blueprint, ULPIANUS_NAME)
         && !preserved_by_room
             .values()
             .flatten()
@@ -365,19 +290,6 @@ pub(super) fn finalize_shift_dorms(
             .get_mut(&room.id)
             .expect("dorm was collected")
             .push(AssignedOperator::from_progress(ULPIANUS_NAME, progress));
-    }
-
-    if shift_works_in_trade(blueprint, &shift.assignment, SPHINX_NAME)
-        && !operator_is_in_normal_base(blueprint, &shift.assignment, ULPIANUS_NAME)
-        && !preserved_by_room
-            .values()
-            .flatten()
-            .any(|operator| operator.name == ULPIANUS_NAME)
-    {
-        return Err(Error::schedule_quality(format!(
-            "shift {} sphinx_ulpianus_presence failed: Ulpianus is absent while Sphinx works in trade",
-            shift.index + 1
-        )));
     }
 
     for room in &dorms {
@@ -446,7 +358,10 @@ pub(super) fn rotation_vacancy_commit(
         if let Some(rest) = &shift.dorm_rest {
             excluded.extend(dorm_rest_members(rest).map(str::to_string));
         }
-        if shift_works_in_trade(blueprint, &shift.assignment, SPHINX_NAME) {
+        if shift
+            .assignment
+            .works_in_facility(blueprint, FacilityKind::TradePost, SPHINX_NAME)
+        {
             excluded.insert(ULPIANUS_NAME.to_string());
         }
     }

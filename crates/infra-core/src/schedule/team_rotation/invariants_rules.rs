@@ -16,6 +16,8 @@ use crate::trade::input::{TradeOperator, TradeOrderKind};
 use crate::trade::shortcut::match_witch_group_shortcut;
 
 use super::super::rotation_types::TeamRotationReport;
+use super::invariants::{FinalInvariantFacts, RotationIssue};
+use super::invariants_trade_pair::*;
 use super::*;
 
 pub(super) fn collect_mechanism_issues(
@@ -24,7 +26,8 @@ pub(super) fn collect_mechanism_issues(
     instances: &OperatorInstances,
     table: &SkillTable,
     report: &TeamRotationReport,
-    issues: &mut Vec<super::invariants::RotationIssue>,
+    facts: &FinalInvariantFacts<'_>,
+    issues: &mut Vec<RotationIssue>,
 ) -> Result<()> {
     macro_rules! check {
         ($name:literal, $body:block) => {
@@ -32,7 +35,7 @@ pub(super) fn collect_mechanism_issues(
                 $body;
                 Ok(())
             })() {
-                issues.push(super::invariants::RotationIssue {
+                issues.push(RotationIssue {
                     rule: $name,
                     message: error.to_string(),
                 });
@@ -53,7 +56,7 @@ pub(super) fn collect_mechanism_issues(
         )
     });
     let mut split_witness = false;
-    for shift in &report.shifts {
+    for (shift_facts, shift) in facts.shifts.iter().zip(&report.shifts) {
         let plan = report.assignment_plans.get(shift.plan_index);
         let gold_flow_selected = plan.and_then(|plan| {
             plan.selected_rules
@@ -78,7 +81,7 @@ pub(super) fn collect_mechanism_issues(
         )));
             }
         });
-        for room in blueprint.rooms_of(FacilityKind::Factory) {
+        for room in &facts.factory_rooms {
             check!("manufacture_capacity", {
                 let members = shift.assignment.operators_in(&room.id);
                 if room.level == 3 && members.len() > room.operator_capacity() {
@@ -120,8 +123,13 @@ pub(super) fn collect_mechanism_issues(
             });
         }
         check!("office", {
-            validate_office_assignment_disjoint(blueprint, shift)
-                .map_err(|error| Error::msg(format!("assert-invariants {error}")))?;
+            if !shift_facts.office_production_conflicts.is_empty() {
+                return Err(Error::msg(format!(
+                    "assert-invariants office_current_assignment_disjoint failed in shift {}: {:?}",
+                    shift.index + 1,
+                    shift_facts.office_production_conflicts
+                )));
+            }
         });
         check!("notes", {
             let mut expected_notes = shift.assignment.clone();
@@ -145,23 +153,22 @@ pub(super) fn collect_mechanism_issues(
             }
         });
         check!("structure", {
-            let violations = shift.assignment.structural_violations(blueprint);
-            if !violations.is_empty() {
+            if !shift_facts.structural_violations.is_empty() {
                 return Err(Error::msg(format!(
                     "assert-invariants structural failed in shift {}: {}",
                     shift.index + 1,
-                    violations.join("; ")
+                    shift_facts.structural_violations.join("; ")
                 )));
             }
         });
         check!("gold_flow", {
-            assert_gold_flow_final_state(blueprint, shift, instances, table)?;
+            assert_gold_flow_final_state(blueprint, shift, instances, table, facts)?;
         });
         check!("gold_flow_geometry", {
             let durin_count = gold_flow_durin_count(blueprint, &shift.assignment, instances);
             if let Some(room_count) = gold_flow_split {
                 if let Some([kirara_room, pozyomka_room, tuye_room]) =
-                    gold_flow_core_rooms_for_shift(blueprint, report, shift)?
+                    gold_flow_core_rooms_for_shift(blueprint, report, shift, facts)?
                 {
                     for (name, room) in [
                         ("绮良", &kirara_room),
@@ -217,8 +224,10 @@ pub(super) fn collect_mechanism_issues(
             }
         });
         check!("sphinx", {
-            if shift_works_in_trade(blueprint, &shift.assignment, SPHINX_NAME)
-                && !operator_is_in_normal_base(blueprint, &shift.assignment, ULPIANUS_NAME)
+            if shift
+                .assignment
+                .works_in_facility(blueprint, FacilityKind::TradePost, SPHINX_NAME)
+                && !shift.assignment.is_in_normal_base(blueprint, ULPIANUS_NAME)
             {
                 return Err(Error::msg(format!(
                     "assert-invariants sphinx_ulpianus_presence failed in shift {}",
@@ -267,9 +276,10 @@ pub(super) fn collect_mechanism_issues(
         });
         check!("action_placement", {
             if shift.fiammetta.is_some() {
-                let fiammetta_dorms: Vec<_> = blueprint
-                    .rooms_of(FacilityKind::Dormitory)
-                    .into_iter()
+                let fiammetta_dorms: Vec<_> = facts
+                    .dorm_rooms
+                    .iter()
+                    .copied()
                     .filter(|room| {
                         shift
                             .assignment
@@ -327,7 +337,7 @@ pub(super) fn collect_mechanism_issues(
     });
     for shift in &report.shifts {
         check!("meeting", {
-            for room in blueprint.rooms_of(FacilityKind::MeetingRoom) {
+            for room in &facts.meeting_rooms {
                 let members = shift.assignment.operators_in(&room.id);
                 let suzuran = members.iter().any(|member| member.name == "铃兰");
                 let winter = members
@@ -367,11 +377,7 @@ pub(super) fn collect_mechanism_issues(
                 }
             }
         });
-        let control_capacity = blueprint
-            .rooms_of(FacilityKind::ControlCenter)
-            .first()
-            .map(|room| room.operator_capacity())
-            .unwrap_or(0);
+        let control_capacity = facts.control_capacity;
         check!("control_capacity", {
             if control.len() > control_capacity {
                 return Err(Error::msg(format!(
@@ -749,7 +755,7 @@ pub(super) fn collect_mechanism_issues(
                     })?;
                 let resting: HashSet<&str> =
                     resting_team.operators.iter().map(String::as_str).collect();
-                for room in blueprint.rooms_of(FacilityKind::Office) {
+                for room in &facts.office_rooms {
                     if let Some(operator) = shift
                         .assignment
                         .operators_in(&room.id)

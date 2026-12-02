@@ -34,8 +34,9 @@ pub use fiammetta_core::{fiammetta_return_priority, FIAMMETTA_RETURN_PRIORITY};
 pub(crate) use invariants::assert_assignment_identity;
 pub use invariants::{
     assert_final_rotation_invariants, assert_final_rotation_invariants_for_request,
-    collect_final_rotation_issues, operator_team_map, RotationIssue,
+    collect_final_rotation_issues, RotationIssue,
 };
+pub use profiles::operator_team_map;
 #[allow(unused_imports)]
 pub(crate) use profiles::solve_policy_disjoint_backup;
 pub(crate) use profiles::{solve_owned_peak_seed, solve_policy_backup_with_continuous_targets};
@@ -63,10 +64,6 @@ use fiammetta_core::*;
 use finalize::*;
 #[allow(unused_imports)]
 use halves::*;
-#[allow(unused_imports)]
-use invariants_profile::*;
-#[allow(unused_imports)]
-use invariants_trade_pair::*;
 #[allow(unused_imports)]
 use originium_pair::*;
 #[allow(unused_imports)]

@@ -228,7 +228,7 @@ impl Timeline {
         }
     }
 
-    fn new(model: &MoodModel, shifts: &[TeamShiftResult], extra_target: Option<&str>) -> Self {
+    fn new(model: &MoodModel, shifts: &[TeamShiftResult]) -> Self {
         let mut target_moods = HashMap::new();
         for shift in shifts {
             if let Some(action) = &shift.fiammetta {
@@ -236,11 +236,6 @@ impl Timeline {
                     .entry(action.target.clone())
                     .or_insert(model.mood_cap);
             }
-        }
-        if let Some(target) = extra_target {
-            target_moods
-                .entry(target.to_string())
-                .or_insert(model.mood_cap);
         }
         Self {
             cap: model.mood_cap,
@@ -326,7 +321,7 @@ pub(super) fn validate_actions(
     if shifts.iter().all(|shift| shift.fiammetta.is_none()) {
         return Ok(());
     }
-    let mut timeline = Timeline::new(model, shifts, None);
+    let mut timeline = Timeline::new(model, shifts);
     for (index, shift) in shifts.iter().enumerate() {
         let eta = shift_eta_with_instances(model, blueprint, &shift.assignment, instances);
         if let Some(action) = &shift.fiammetta {
@@ -343,7 +338,7 @@ pub(super) fn retain_ready_actions(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
 ) -> Vec<String> {
-    let mut timeline = Timeline::new(model, shifts, None);
+    let mut timeline = Timeline::new(model, shifts);
     let mut warnings = Vec::new();
     for (index, shift) in shifts.iter_mut().enumerate() {
         let eta = shift_eta_with_instances(model, blueprint, &shift.assignment, instances);
@@ -356,34 +351,6 @@ pub(super) fn retain_ready_actions(
         timeline.advance(shift, &eta);
     }
     warnings
-}
-
-pub(super) fn ready_events(
-    shifts: &[TeamShiftResult],
-    target: &str,
-    candidate_indices: &[usize],
-    model: &MoodModel,
-    blueprint: &BaseBlueprint,
-    instances: &OperatorInstances,
-) -> Vec<usize> {
-    let mut timeline = Timeline::new(model, shifts, Some(target));
-    let mut events = Vec::new();
-    for (index, shift) in shifts.iter().enumerate() {
-        let eta = shift_eta_with_instances(model, blueprint, &shift.assignment, instances);
-        if let Some(action) = &shift.fiammetta {
-            if timeline.swap(&action.target, &eta, index).is_err() {
-                return Vec::new();
-            }
-        } else if candidate_indices.contains(&index)
-            && timeline.fiammetta_mood + READY_EPSILON >= timeline.cap
-            && eta.per_op.iter().any(|operator| operator.name == target)
-            && timeline.swap(target, &eta, index).is_ok()
-        {
-            events.push(index);
-        }
-        timeline.advance(shift, &eta);
-    }
-    events
 }
 
 fn try_accept(

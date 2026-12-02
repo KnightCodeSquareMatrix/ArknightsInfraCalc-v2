@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::error::{Error, Result};
-use crate::layout::assignment::BaseAssignment;
-use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId};
+use crate::layout::blueprint::{FacilityKind, RoomId};
 use crate::layout::orchestrate::AssignmentPlan;
 use crate::layout::BranchDisableScope;
 use crate::pool::{
@@ -299,7 +298,10 @@ pub(super) fn finish_peak_trade_prefix(
         run.mark_production_dirty();
     }
     if !run.options.auto_rotation
-        && !operator_is_in_normal_base(run.blueprint, &run.state.assignment, ULPIANUS_NAME)
+        && !run
+            .state
+            .assignment
+            .is_in_normal_base(run.blueprint, ULPIANUS_NAME)
     {
         // Deepcolor's trade bonus requires Ulpianus to remain in the normal base.
         // This pipeline does not place Ulpianus beyond the producer anchor, so
@@ -555,22 +557,6 @@ fn karlan_precision_trade_gain_pct(
         gain += actual.efficiency.final_efficiency - without.efficiency.final_efficiency;
     }
     Ok(gain.as_f64() * 100.0)
-}
-
-fn operator_is_in_normal_base(
-    blueprint: &BaseBlueprint,
-    assignment: &BaseAssignment,
-    name: &str,
-) -> bool {
-    assignment.iter_rooms().any(|room| {
-        blueprint.room(&room.room_id).is_some_and(|spec| {
-            spec.kind != FacilityKind::MeetingRoom
-                && room.operators.iter().any(|operator| operator.name == name)
-        })
-    }) && assignment
-        .training_assist
-        .as_ref()
-        .is_none_or(|assist| assist.name != name)
 }
 
 /// 从统一 plan 的 constraints 提取 forbid-same-room 名对，供制造 anchor 房搜索排除。
