@@ -256,10 +256,11 @@ fn assemble_abc_s2_abyssal_shift(
         mutable_manu_rooms: &halves.h1.manu,
         required_manu_by_room: &halves.required_manu_by_room,
         admitted_control_producer: dirs.branch_producer.as_deref(),
-    });
+    })?;
     let mut best_abyssal: Option<(AbyssalCandidate, ShiftEfficiencies, HashMap<String, RoomId>)> =
         None;
     for mut candidate in abyssal_candidates {
+        options.cancel.check()?;
         assign_rotating_anchors(
             &mut candidate.assignment,
             &scaffold.peak,

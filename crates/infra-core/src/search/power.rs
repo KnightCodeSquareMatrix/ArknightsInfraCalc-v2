@@ -121,8 +121,12 @@ pub fn search_power_assignment(
     perf.mark_live_started();
 
     for station in 0..options.station_count as usize {
+        options.cancel.check()?;
         let mut best: Option<PowerSearchHit> = None;
-        for entry in &pool.entries {
+        for (idx, entry) in pool.entries.iter().enumerate() {
+            if (idx & 63) == 0 {
+                options.cancel.check()?;
+            }
             if used.contains(&entry.name) {
                 continue;
             }
@@ -195,13 +199,15 @@ pub fn search_power_top(
     options: &PowerSearchOptions,
     top_k: usize,
 ) -> Result<Vec<PowerSearchHit>> {
+    options.cancel.check()?;
     let mut flags = crate::power::PowerRoomFlags::from_layout(&options.layout);
     flags.drone_cap = flags.drone_cap.max(135);
 
     let mut hits: Vec<PowerSearchHit> = pool
         .entries
         .par_iter()
-        .filter_map(|entry| {
+        .map(|entry| -> Result<PowerSearchHit> {
+            options.cancel.check()?;
             let op = entry.to_power_operator();
             let result = crate::power::solve_power_with_layout_and_flags(
                 &op,
@@ -210,9 +216,8 @@ pub fn search_power_top(
                 &options.layout,
                 flags,
                 table,
-            )
-            .ok()?;
-            Some(PowerSearchHit {
+            )?;
+            Ok(PowerSearchHit {
                 name: entry.name.clone(),
                 final_efficiency: result.final_efficiency,
                 mood_drain_delta: result.mood_drain_delta,
@@ -227,7 +232,15 @@ pub fn search_power_top(
                 },
             })
         })
-        .collect();
+        .try_fold(Vec::new, |mut acc, item| -> Result<Vec<PowerSearchHit>> {
+            acc.push(item?);
+            Ok(acc)
+        })
+        .try_reduce(Vec::new, |mut left, mut right| {
+            options.cancel.check()?;
+            left.append(&mut right);
+            Ok(left)
+        })?;
 
     hits.sort_by(|a, b| {
         power_efficiency_sort_key(b)

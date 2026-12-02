@@ -51,6 +51,7 @@ pub(super) fn assign_meeting_rooms(
         .iter()
         .filter(|room| room.kind == crate::layout::FacilityKind::MeetingRoom)
     {
+        options.cancel.check()?;
         let mut operators = assignment.operators_in(&room.id).to_vec();
         while operators.len() < room.operator_capacity() {
             let winter_available = operators

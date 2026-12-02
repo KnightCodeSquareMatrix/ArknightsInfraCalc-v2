@@ -99,8 +99,10 @@ pub(super) fn select_peak_prefix_winner<'a>(
             .total_cmp(&upper(a))
             .then_with(|| a[0].stable_order.cmp(&b[0].stable_order))
     });
+    let cancel = run.options.cancel.clone();
     let mut best: Option<PeakPrefixCandidate<'_>> = None;
     for group in groups {
+        cancel.check()?;
         if should_prune_peak_candidate(
             enable_producer_pruning,
             best.as_ref().map(|c| c.policy_sort_key),
@@ -111,6 +113,7 @@ pub(super) fn select_peak_prefix_winner<'a>(
         let compare_actual = group.len() > 1;
         let mut group_best: Option<([i64; 4], PeakPrefixCandidate<'_>)> = None;
         for prepared in group {
+            cancel.check()?;
             let Some(candidate) = finish_peak_prefix_candidate(
                 prepared.run,
                 plan,

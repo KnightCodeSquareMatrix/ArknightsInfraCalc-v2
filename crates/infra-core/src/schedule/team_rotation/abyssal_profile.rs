@@ -247,8 +247,10 @@ pub(super) fn solve_abyssal_profile_main(
                     )
                 },
             );
-            let Ok(mut result) = result else {
-                continue;
+            let mut result = match result {
+                Ok(result) => result,
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(_) => continue,
             };
             result.plan.resolve_actual_producer_dependencies(
                 blueprint,

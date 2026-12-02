@@ -101,6 +101,7 @@ pub(super) fn apply_shadow_trade_manufacture_pair(
                 manu
             }
         }
+        (Err(Error::Cancelled), _) | (_, Err(Error::Cancelled)) => return Err(Error::Cancelled),
         (Ok(trade), Err(Error::NoCandidate(_))) => trade,
         (Err(Error::NoCandidate(_)), Ok(manu)) => manu,
         (Ok(_), Err(error)) | (Err(error), Ok(_)) => return Err(error),
@@ -486,10 +487,13 @@ fn pick_shadow_manufacture(
     } else {
         manufacture_candidate_pool_for_demand(pool, used)
     };
-    pick_manu_hit(&candidate_pool, run.table, options.clone(), used, top_k)
-        .or_else(|_| pick_manu_hit(pool, run.table, options, used, top_k))
-        .or_else(|_| {
-            pick_capacity_manu_hit(
+    match pick_manu_hit(&candidate_pool, run.table, options.clone(), used, top_k) {
+        Ok(hit) => Ok(hit),
+        Err(Error::Cancelled) => Err(Error::Cancelled),
+        Err(_) => match pick_manu_hit(pool, run.table, options, used, top_k) {
+            Ok(hit) => Ok(hit),
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Err(_) => pick_capacity_manu_hit(
                 pool,
                 run.table,
                 layout,
@@ -497,8 +501,9 @@ fn pick_shadow_manufacture(
                 recipe,
                 used,
                 room_level,
-            )
-        })
+            ),
+        },
+    }
 }
 
 fn settle_shadow_branch(mut branch_run: AssignmentRun<'_>) -> Result<ShadowBranch> {

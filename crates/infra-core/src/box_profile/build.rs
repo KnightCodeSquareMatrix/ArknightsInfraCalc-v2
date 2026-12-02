@@ -170,6 +170,7 @@ pub fn build_box_profile(
     operbox_label: &str,
     options: &BoxProfileOptions,
 ) -> Result<BoxProfile> {
+    options.cancel.check()?;
     // current：用户练度 → solver 排班；baseline：公孙固定编制 + 顶配练度 eval。
     let rotation_request = options
         .rotation_request
@@ -230,6 +231,7 @@ pub fn build_box_profile_from_metrics(
     operbox_label: &str,
     options: &BoxProfileOptions,
 ) -> Result<BoxProfile> {
+    options.cancel.check()?;
     let schedule_path = options
         .baseline_schedule
         .clone()

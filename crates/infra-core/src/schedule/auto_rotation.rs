@@ -336,6 +336,7 @@ pub fn schedule_auto_rotation(
                 .assignment
                 .set_room(dorm.id.clone(), dorm_members);
             for target in super::fiammetta_return_priority(blueprint) {
+                options.cancel.check()?;
                 let Some(room) = super::team_rotation::fiammetta_assignment_target_room(
                     blueprint,
                     &main.assignment,

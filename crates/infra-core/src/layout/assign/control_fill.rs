@@ -293,6 +293,7 @@ pub(super) fn assign_control_room_with_occupancy(
         fill_policy: ControlFillPolicy::LayeredFill,
         saileach_best_office_pct,
         saileach_required,
+        cancel: options.cancel.clone(),
         ..ControlSearchOptions::default()
     };
 

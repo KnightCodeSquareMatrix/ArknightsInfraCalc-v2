@@ -193,6 +193,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
     profile: TimedRotationProfile,
     input_order_offset: Option<usize>,
 ) -> Result<TeamRotationReport> {
+    options.cancel.check()?;
     let _memo_scope = crate::search::ensure_search_memo_scope();
     let a_eligible = fiammetta_a_eligible(blueprint, operbox);
     let b_eligible = fiammetta_b_eligible(blueprint, operbox, instances, table)?;
@@ -274,6 +275,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
     let mut winner_targets = Vec::<String>::new();
 
     if a_eligible {
+        options.cancel.check()?;
         let mut a_options = options.clone();
         if let Some((system, alternative)) = fiammetta_a_core_preference(blueprint, operbox) {
             a_options

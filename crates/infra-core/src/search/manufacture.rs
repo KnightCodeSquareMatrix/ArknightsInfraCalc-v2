@@ -145,6 +145,7 @@ pub fn search_manufacture_triples(
     table: &SkillTable,
     options: &ManuSearchOptions,
 ) -> Result<ManuSearchReport> {
+    options.cancel.check()?;
     let _memo_scope = super::ensure_search_memo_scope();
     let mut general_pool = if options.layout.auto_rotation {
         // 自动轮换不硬编码姓名过滤：温蒂/冬时凭物理发电站数同房竞争，迷迭香失去跨站感知后效率为 0 自然落选。
@@ -238,6 +239,7 @@ fn search_manufacture_single_recipe(
     table: &SkillTable,
     options: &ManuSearchOptions,
 ) -> Result<ManuSearchReport> {
+    options.cancel.check()?;
     let leaf_started = Instant::now();
     let mut perf = crate::profile::start_search_perf(crate::profile::SearchOperation::Manufacture);
     let ManuSearchRecipeMode::Single(recipe) = options.recipe_mode else {
@@ -293,7 +295,7 @@ fn search_manufacture_single_recipe(
         )));
     }
     let operator_capacity = options.operator_capacity.clamp(1, 3);
-    let flat = flat_combinations(n, operator_capacity, must_idx.as_slice());
+    let flat = flat_combinations(n, operator_capacity, must_idx.as_slice(), &options.cancel)?;
     let combinations = (flat.len() / operator_capacity) as u64;
     let prepare_elapsed = prepare_started.elapsed();
     perf.set_progress(
@@ -342,6 +344,7 @@ fn search_manufacture_single_recipe(
     let mut hits: Vec<Light> = evaluate_flat_combinations(
         &flat,
         k,
+        &options.cancel,
         &batch_counters,
         |ci, combo| {
             if !manufacture_peer_traits_compatible(
@@ -414,7 +417,7 @@ fn search_manufacture_single_recipe(
             })
         },
         |_| true,
-    );
+    )?;
     let evaluate_elapsed = evaluate_started.elapsed();
 
     let accepted_hits = hits.len() as u64;
@@ -453,6 +456,7 @@ fn search_manufacture_single_recipe(
     hits.sort_unstable_by(compare);
     let mut full: Vec<ManuSearchHit> = Vec::with_capacity(materialize);
     for light in hits.iter().take(materialize) {
+        options.cancel.check()?;
         let combo = &flat[light.idx * k..light.idx * k + k];
         let ops: SmallVec<[_; 5]> = combo
             .iter()

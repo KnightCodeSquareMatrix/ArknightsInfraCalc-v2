@@ -42,4 +42,6 @@ pub use trade::{
     hit_witch_shortcut, search_trade_triples, search_trade_triples_filtered, SearchTripleFilter,
     TradeEfficiencyBreakdown, TradeSearchHit, TradeSearchOptions, TradeSearchReport,
 };
-pub(crate) use trade_pick::{query_trade_meta_then_plain, TradeMetaPickOptions};
+pub(crate) use trade_pick::{
+    query_trade_meta_then_plain, query_trade_meta_then_plain_with_cancel, TradeMetaPickOptions,
+};

@@ -454,7 +454,9 @@ pub(super) fn resolve_24_24_fiammetta_backup(
             let disjoint_backup_targets =
                 main_backup_24_24_fiammetta_targets(blueprint, &disjoint_backup);
             'disjoint_targets: for first_target in &selected_main_targets {
+                options.cancel.check()?;
                 for second_target in &disjoint_backup_targets {
+                    options.cancel.check()?;
                     if first_target == second_target {
                         continue;
                     }

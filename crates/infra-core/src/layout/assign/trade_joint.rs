@@ -274,9 +274,11 @@ pub(super) fn assign_trade_joint_with_occupancy(
         states,
         varying,
         forbidden_pairs,
+        cancel: options.cancel.clone(),
     };
     let winner = match search_trade_allocation(&pool, table, &request) {
         Ok(winner) => winner,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
         Err(Error::NoCandidate(_)) if options.auto_rotation => {
             stage.finish();
             return Ok(false);

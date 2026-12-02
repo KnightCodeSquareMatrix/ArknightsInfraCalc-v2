@@ -50,6 +50,30 @@ pub(crate) fn query_trade_meta_then_plain<U: BlockedNameLookup + ?Sized>(
     used: &U,
     required_names: &[String],
 ) -> Result<TradeSearchHit> {
+    query_trade_meta_then_plain_with_cancel(
+        pool,
+        table,
+        layout,
+        order,
+        options,
+        used,
+        required_names,
+        &crate::cancel::CancelToken::none(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn query_trade_meta_then_plain_with_cancel<U: BlockedNameLookup + ?Sized>(
+    pool: &TradePool,
+    table: &SkillTable,
+    layout: &LayoutContext,
+    order: TradeOrderKind,
+    options: TradeMetaPickOptions,
+    used: &U,
+    required_names: &[String],
+    cancel: &crate::cancel::CancelToken,
+) -> Result<TradeSearchHit> {
+    cancel.check()?;
     if order == TradeOrderKind::Originium
         && required_names
             .iter()
@@ -76,19 +100,23 @@ pub(crate) fn query_trade_meta_then_plain<U: BlockedNameLookup + ?Sized>(
     let witch_preferred = order == TradeOrderKind::Gold && options.prefer_witch;
     if witch_preferred && !role_is_blocked(WITCH_TRADE_NAME) {
         let role_used = role_used_cache.get_or_insert_with(build_role_used);
-        if let Ok(hit) = pick_trade_role_hit_requiring(
+        match pick_trade_role_hit_requiring(
             "witch",
             pool,
             table,
-            trade_room_options(&shared_layout, options, TradeOrderKind::Gold),
+            trade_room_options(&shared_layout, &options, TradeOrderKind::Gold, cancel),
             layout,
             role_used,
             options.top_k,
             required_names,
         ) {
-            if hit.names.iter().any(|name| name == WITCH_TRADE_NAME) {
-                return Ok(hit);
+            Ok(hit) => {
+                if hit.names.iter().any(|name| name == WITCH_TRADE_NAME) {
+                    return Ok(hit);
+                }
             }
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => {}
         }
     }
     if order == TradeOrderKind::Gold
@@ -100,13 +128,14 @@ pub(crate) fn query_trade_meta_then_plain<U: BlockedNameLookup + ?Sized>(
             "docus",
             pool,
             table,
-            trade_room_options(&shared_layout, options, TradeOrderKind::Gold),
+            trade_room_options(&shared_layout, &options, TradeOrderKind::Gold, cancel),
             layout,
             role_used,
             options.top_k,
             required_names,
         ) {
             Ok(hit) => return Ok(hit),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(Error::NoCandidate(error))
                 if required_names.iter().any(|name| name == DOCUS_TRADE_NAME) =>
             {
@@ -124,34 +153,40 @@ pub(crate) fn query_trade_meta_then_plain<U: BlockedNameLookup + ?Sized>(
             .is_some_and(|entry| entry.elite >= 2)
     {
         let role_used = role_used_cache.get_or_insert_with(build_role_used);
-        if let Ok(hit) = pick_trade_role_hit_requiring(
+        match pick_trade_role_hit_requiring(
             "closure",
             pool,
             table,
-            trade_room_options(&shared_layout, options, TradeOrderKind::Gold),
+            trade_room_options(&shared_layout, &options, TradeOrderKind::Gold, cancel),
             layout,
             role_used,
             options.top_k,
             required_names,
         ) {
-            return Ok(hit);
+            Ok(hit) => return Ok(hit),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => {}
         }
     }
     if order == TradeOrderKind::Gold && !role_is_blocked(WITCH_TRADE_NAME) {
         let role_used = role_used_cache.get_or_insert_with(build_role_used);
-        if let Ok(hit) = pick_trade_role_hit_requiring(
+        match pick_trade_role_hit_requiring(
             "witch",
             pool,
             table,
-            trade_room_options(&shared_layout, options, TradeOrderKind::Gold),
+            trade_room_options(&shared_layout, &options, TradeOrderKind::Gold, cancel),
             layout,
             role_used,
             options.top_k,
             required_names,
         ) {
-            if hit.names.iter().any(|n| n == WITCH_TRADE_NAME) {
-                return Ok(hit);
+            Ok(hit) => {
+                if hit.names.iter().any(|n| n == WITCH_TRADE_NAME) {
+                    return Ok(hit);
+                }
             }
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => {}
         }
     }
     if order == TradeOrderKind::Gold
@@ -161,34 +196,40 @@ pub(crate) fn query_trade_meta_then_plain<U: BlockedNameLookup + ?Sized>(
             .is_none_or(|_| role_is_blocked(TEQUILA_TRADE_NAME))
     {
         let role_used = role_used_cache.get_or_insert_with(build_role_used);
-        if let Ok(hit) = pick_trade_role_hit_requiring(
+        match pick_trade_role_hit_requiring(
             "witch_fallback",
             pool,
             table,
-            trade_room_options(&shared_layout, options, TradeOrderKind::Gold),
+            trade_room_options(&shared_layout, &options, TradeOrderKind::Gold, cancel),
             layout,
             role_used,
             options.top_k,
             required_names,
         ) {
-            if hit.names.iter().any(|n| n == WITCH_TRADE_NAME) {
-                return Ok(hit);
+            Ok(hit) => {
+                if hit.names.iter().any(|n| n == WITCH_TRADE_NAME) {
+                    return Ok(hit);
+                }
             }
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => {}
         }
     }
     if order == TradeOrderKind::Gold {
         let role_used = role_used_cache.get_or_insert_with(build_role_used);
-        if let Ok(hit) = pick_trade_role_hit_requiring(
+        match pick_trade_role_hit_requiring(
             "penguin",
             pool,
             table,
-            trade_room_options(&shared_layout, options, TradeOrderKind::Gold),
+            trade_room_options(&shared_layout, &options, TradeOrderKind::Gold, cancel),
             layout,
             role_used,
             options.top_k,
             required_names,
         ) {
-            return Ok(hit);
+            Ok(hit) => return Ok(hit),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => {}
         }
     }
     let plain_forbidden_pairs: Vec<(String, String)> = PLAIN_FORBIDDEN_TRADE_PAIRS
@@ -200,7 +241,7 @@ pub(crate) fn query_trade_meta_then_plain<U: BlockedNameLookup + ?Sized>(
         forbid_gold_core: order == TradeOrderKind::Originium,
         allow_names: required_names,
     };
-    let mut search_options = trade_room_options(&shared_layout, options, order);
+    let mut search_options = trade_room_options(&shared_layout, &options, order, cancel);
     search_options.full_pool = options.full_pool;
     pick_trade_plain_hit(
         pool,
@@ -294,6 +335,7 @@ fn pick_trade_plain_hit<U: BlockedNameLookup + ?Sized>(
     opts.top_k = top_k;
     let ordinary = match search_trade_triples_filtered(&sub, table, &opts, filter.clone()) {
         Ok(report) => Ok(report),
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
         Err(_) if !filter.has_must_include() => {
             let mut fallback_filter = filter.clone();
             fallback_filter.hit_filter = None;
@@ -302,6 +344,9 @@ fn pick_trade_plain_hit<U: BlockedNameLookup + ?Sized>(
         Err(error) => Err(error),
     }
     .and_then(|report| pick_first_disjoint_trade_hit(report.best, report.top, blocked));
+    if let Err(Error::Cancelled) = ordinary {
+        return Err(Error::Cancelled);
+    }
 
     // The standalone pool omits this two-line gold-flow pair. Compare its best
     // legal third teammate against the ordinary winner without claiming the core Plan.
@@ -317,22 +362,24 @@ fn pick_trade_plain_hit<U: BlockedNameLookup + ?Sized>(
         pair_filter.must_include_names = vec!["鸿雪".to_string(), "图耶".to_string()];
         let mut pair_opts = opts;
         pair_opts.full_pool = true;
-        if let Ok(report) =
-            search_trade_triples_filtered(&full_pool, table, &pair_opts, pair_filter)
-        {
-            if let Ok(pair) = pick_first_disjoint_trade_hit(report.best, report.top, blocked) {
-                let score = |hit: &TradeSearchHit| {
-                    hit.breakdown
+        match search_trade_triples_filtered(&full_pool, table, &pair_opts, pair_filter) {
+            Ok(report) => {
+                if let Ok(pair) = pick_first_disjoint_trade_hit(report.best, report.top, blocked) {
+                    let score = |hit: &TradeSearchHit| {
+                        hit.breakdown
+                            .as_ref()
+                            .map_or(hit.final_efficiency, |value| value.final_efficiency)
+                    };
+                    if ordinary
                         .as_ref()
-                        .map_or(hit.final_efficiency, |value| value.final_efficiency)
-                };
-                if ordinary
-                    .as_ref()
-                    .map_or(true, |winner| score(&pair) > score(winner))
-                {
-                    return Ok(pair);
+                        .map_or(true, |winner| score(&pair) > score(winner))
+                    {
+                        return Ok(pair);
+                    }
                 }
             }
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => {}
         }
     }
     ordinary
@@ -361,8 +408,9 @@ fn pick_first_disjoint_trade_hit<U: BlockedNameLookup + ?Sized>(
 
 fn trade_room_options(
     layout: &SharedLayout,
-    options: TradeMetaPickOptions,
+    options: &TradeMetaPickOptions,
     order: TradeOrderKind,
+    cancel: &crate::cancel::CancelToken,
 ) -> TradeSearchOptions {
     TradeSearchOptions {
         trade_level: options.trade_level,
@@ -373,6 +421,7 @@ fn trade_room_options(
         layout: Arc::clone(layout),
         gold_production_lines: options.gold_production_lines,
         order_mode: TradeSearchOrderMode::Single(order),
+        cancel: cancel.clone(),
         ..TradeSearchOptions::default()
     }
 }

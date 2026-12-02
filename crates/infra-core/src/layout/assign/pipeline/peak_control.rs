@@ -109,6 +109,7 @@ pub(super) fn prepare_peak_control_groups<'a>(
         // Only the original dynamic-producer masks may reach production.
         let mut built_groups = BTreeMap::<usize, Vec<PreparedPeakControlCandidate<'_>>>::new();
         for mask in 0..(1usize << dynamic_producers.len()) {
+            options.cancel.check()?;
             let required: HashSet<_> = dynamic_producers
                 .iter()
                 .enumerate()

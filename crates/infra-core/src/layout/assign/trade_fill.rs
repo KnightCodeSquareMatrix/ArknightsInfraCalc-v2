@@ -11,7 +11,7 @@ use crate::layout::context::LayoutContext;
 use crate::layout::{BlockedNameLookup, OccupancyState};
 use crate::pool::TradePool;
 use crate::search::{
-    pick_trade_role_hit_requiring, query_trade_meta_then_plain, TradeMetaPickOptions,
+    pick_trade_role_hit_requiring, query_trade_meta_then_plain_with_cancel, TradeMetaPickOptions,
     TradeSearchHit, TradeSearchOptions,
 };
 use crate::skill_table::SkillTable;
@@ -128,6 +128,7 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
         );
         let hit = match hit {
             Ok(hit) => hit,
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(error) => {
                 if let Some(anchor) = plan_anchors.iter().find(|anchor| {
                     anchor.optional_trade_role.is_some()
@@ -664,7 +665,7 @@ pub(super) fn pick_trade_meta_then_plain_readonly<U: BlockedNameLookup + ?Sized>
     required_names: &[String],
     full_pool: bool,
 ) -> Result<TradeSearchHit> {
-    query_trade_meta_then_plain(
+    query_trade_meta_then_plain_with_cancel(
         pool,
         table,
         layout,
@@ -681,6 +682,7 @@ pub(super) fn pick_trade_meta_then_plain_readonly<U: BlockedNameLookup + ?Sized>
         },
         used,
         required_names,
+        &options.cancel,
     )
 }
 
@@ -700,6 +702,7 @@ pub(super) fn trade_room_options(
         layout: Arc::new(layout.clone()),
         gold_production_lines: gold_lines,
         order_mode: TradeSearchOrderMode::Single(order),
+        cancel: options.cancel.clone(),
         ..TradeSearchOptions::default()
     }
 }

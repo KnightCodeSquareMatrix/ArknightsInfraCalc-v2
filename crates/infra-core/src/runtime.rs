@@ -1,12 +1,30 @@
 //! Shared read-only runtime state and startup OnceLock warmup.
 
-use crate::error::Result;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use crate::error::{Error, Result};
 use crate::instances::{default_instances_path, OperatorInstances};
 use crate::mood::{default_mood_model, MoodModel};
-use crate::skill_table::{default_skill_table_path, SkillTable};
+use crate::skill_table::{data_path, default_skill_table_path, SkillTable};
 use crate::training_advice::{
     default_training_advice_knowledge_path, load_training_advice_knowledge, TrainingAdviceKnowledge,
 };
+
+const DATA_FINGERPRINT_SCOPE: &str = "arkinfra_runtime_data_v1";
+const RUNTIME_CATALOG_FILES: &[&str] = &[
+    "mood_model.json",
+    "operator_instances.json",
+    "orchestration_rules.json",
+    "producer_rules.json",
+    "skill_table.json",
+    "standalone_roster.json",
+    "support_skill_registry.json",
+    "trade_segments.json",
+    "trade_shortcuts.json",
+    "training_advice_knowledge.json",
+];
 
 /// Shared read-only runtime datasets required by automatic solve, manual evaluation, and mood simulation.
 #[derive(Debug, Clone)]
@@ -15,21 +33,58 @@ pub struct SolverCoreData {
     pub table: SkillTable,
     pub mood_model: MoodModel,
     pub training_advice_knowledge: TrainingAdviceKnowledge,
+    pub data_fingerprint: String,
 }
 
 impl SolverCoreData {
     /// Load all required runtime datasets fail-fast from the configured data directory and warm up OnceLocks.
     pub fn load_default() -> Result<Self> {
+        let skill_table_path = default_skill_table_path()?;
+        if let Some(data_dir) = skill_table_path.parent().filter(|dir| {
+            dir.join("operator_instances.json").is_file()
+                && dir.join("mood_model.json").is_file()
+                && dir.join("training_advice_knowledge.json").is_file()
+        }) {
+            return Self::load_from_data_dir(data_dir);
+        }
+
         let instances = OperatorInstances::load(&default_instances_path()?)?;
-        let table = SkillTable::load(&default_skill_table_path()?)?;
+        let table = SkillTable::load(&skill_table_path)?;
         let mood_model = default_mood_model()?.clone();
         let training_advice_knowledge =
             load_training_advice_knowledge(&default_training_advice_knowledge_path()?)?;
+        let data_fingerprint = compute_default_data_fingerprint()?;
         let core = Self {
             instances,
             table,
             mood_model,
             training_advice_knowledge,
+            data_fingerprint,
+        };
+        core.warmup_once_locks()?;
+        Ok(core)
+    }
+
+    /// Load all required runtime datasets fail-fast from an explicit `data_dir` and warm up OnceLocks.
+    pub fn load_from_data_dir(data_dir: &Path) -> Result<Self> {
+        if !data_dir.is_dir() {
+            return Err(Error::msg(format!(
+                "data directory {} does not exist or is not a directory",
+                data_dir.display()
+            )));
+        }
+        let instances = OperatorInstances::load(&data_dir.join("operator_instances.json"))?;
+        let table = SkillTable::load(&data_dir.join("skill_table.json"))?;
+        let mood_model = MoodModel::load(&data_dir.join("mood_model.json"))?;
+        let training_advice_knowledge =
+            load_training_advice_knowledge(&data_dir.join("training_advice_knowledge.json"))?;
+        let data_fingerprint = compute_data_dir_fingerprint(data_dir)?;
+        let core = Self {
+            instances,
+            table,
+            mood_model,
+            training_advice_knowledge,
+            data_fingerprint,
         };
         core.warmup_once_locks()?;
         Ok(core)
@@ -42,11 +97,14 @@ impl SolverCoreData {
         mood_model: MoodModel,
         training_advice_knowledge: TrainingAdviceKnowledge,
     ) -> Self {
+        let data_fingerprint =
+            compute_default_data_fingerprint().unwrap_or_else(|_| sha256_hex(b"custom_parts_v1"));
         Self {
             instances,
             table,
             mood_model,
             training_advice_knowledge,
+            data_fingerprint,
         }
     }
 
@@ -60,5 +118,259 @@ impl SolverCoreData {
         crate::layout::warmup_rule_catalogs()?;
         crate::pool::ensure_standalone_roster_loaded()?;
         Ok(())
+    }
+}
+
+/// Physically isolated Rayon CPU pool for one request lane (slow or fast).
+pub struct IsolatedLanePool {
+    lane_name: &'static str,
+    threads: usize,
+    pool: rayon::ThreadPool,
+}
+
+impl IsolatedLanePool {
+    pub fn new(lane_name: &'static str, threads: usize) -> Result<Self> {
+        let threads = threads.max(1);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(move |index| format!("infra-{lane_name}-{index}"))
+            .build()
+            .map_err(|err| Error::msg(format!("build {lane_name} rayon pool: {err}")))?;
+        Ok(Self {
+            lane_name,
+            threads,
+            pool,
+        })
+    }
+
+    pub fn lane_name(&self) -> &'static str {
+        self.lane_name
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Execute `f` inside this dedicated Rayon pool with an active `SearchMemoScopeGuard`
+    /// and a `catch_unwind` barrier so TLS memo caches are cleaned on both normal return and panic.
+    pub fn install_isolated<R: Send>(
+        &self,
+        f: impl FnOnce() -> R + Send,
+    ) -> std::thread::Result<R> {
+        self.pool.install(|| {
+            let _memo_scope = crate::search::ensure_search_memo_scope();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        })
+    }
+}
+
+fn compute_data_dir_fingerprint(data_dir: &Path) -> Result<String> {
+    let mut files = BTreeMap::<String, Vec<u8>>::new();
+    collect_data_files_in_dir(data_dir, data_dir, &mut files)?;
+    for required in RUNTIME_CATALOG_FILES {
+        if !files.contains_key(*required) {
+            return Err(Error::msg(format!(
+                "data directory {} missing required catalog {required}",
+                data_dir.display()
+            )));
+        }
+    }
+    Ok(hash_catalog_entries(&files))
+}
+
+fn collect_data_files_in_dir(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| Error::msg(format!("read data dir {}: {err}", dir.display())))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|err| Error::msg(format!("read data entry in {}: {err}", dir.display())))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_data_files_in_dir(root, &path, out)?;
+            continue;
+        }
+        let is_catalog = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("csv"));
+        if !is_catalog {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let bytes = fs::read(&path)
+            .map_err(|err| Error::msg(format!("read catalog {}: {err}", path.display())))?;
+        out.insert(rel, bytes);
+    }
+    Ok(())
+}
+
+fn compute_default_data_fingerprint() -> Result<String> {
+    let mut files = BTreeMap::<String, Vec<u8>>::new();
+    for name in RUNTIME_CATALOG_FILES {
+        let path = data_path(name)?;
+        let bytes = fs::read(&path)
+            .map_err(|err| Error::msg(format!("read catalog {}: {err}", path.display())))?;
+        files.insert((*name).to_string(), bytes);
+    }
+    Ok(hash_catalog_entries(&files))
+}
+
+fn hash_catalog_entries(files: &BTreeMap<String, Vec<u8>>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(DATA_FINGERPRINT_SCOPE.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(crate::contracts::HTTP_API_VERSION.as_bytes());
+    hasher.update(b"\0");
+    for (name, bytes) in files {
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(b"\0");
+        hasher.update(bytes);
+        hasher.update(b"\0");
+    }
+    hasher.finalize_hex()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize_hex()
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    bit_len: u64,
+    buffer: [u8; 64],
+    buffer_len: usize,
+}
+
+impl Sha256 {
+    const H_INIT: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: Self::H_INIT,
+            bit_len: 0,
+            buffer: [0u8; 64],
+            buffer_len: 0,
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        let mut offset = 0;
+        self.bit_len = self.bit_len.wrapping_add((data.len() as u64) * 8);
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+            self.buffer_len += take;
+            offset += take;
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                self.compress(&block);
+                self.buffer_len = 0;
+            }
+        }
+        while offset + 64 <= data.len() {
+            let block: &[u8; 64] = data[offset..offset + 64]
+                .try_into()
+                .expect("64-byte SHA-256 block");
+            self.compress(block);
+            offset += 64;
+        }
+        if offset < data.len() {
+            let rem = data.len() - offset;
+            self.buffer[..rem].copy_from_slice(&data[offset..]);
+            self.buffer_len = rem;
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..(i + 1) * 4].try_into().expect("u32 chunk"));
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        let add = [a, b, c, d, e, f, g, h];
+        for (slot, delta) in self.state.iter_mut().zip(add) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        self.buffer[self.buffer_len] = 0x80;
+        self.buffer_len += 1;
+        if self.buffer_len > 56 {
+            self.buffer[self.buffer_len..64].fill(0);
+            let block = self.buffer;
+            self.compress(&block);
+            self.buffer_len = 0;
+        }
+        self.buffer[self.buffer_len..56].fill(0);
+        self.buffer[56..64].copy_from_slice(&self.bit_len.to_be_bytes());
+        let block = self.buffer;
+        self.compress(&block);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{word:08x}");
+        }
+        out
     }
 }

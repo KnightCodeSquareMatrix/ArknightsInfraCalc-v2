@@ -461,25 +461,29 @@ fn assign_team_manu_rooms(
             )?;
         } else {
             let room_query = occupancy.query_for_room(Some(FacilityKind::Factory));
-            let hit = pick_manu_hit(
+            let hit = match pick_manu_hit(
                 &candidate_pool,
                 table,
                 opts.clone(),
                 &room_query,
                 options.top_k,
-            )
-            .or_else(|_| pick_manu_hit(manu_pool, table, opts, &room_query, options.top_k))
-            .or_else(|_| {
-                pick_capacity_manu_hit(
-                    manu_pool,
-                    table,
-                    &current_layout,
-                    options,
-                    recipe,
-                    &room_query,
-                    room.level,
-                )
-            });
+            ) {
+                Ok(hit) => Ok(hit),
+                Err(Error::Cancelled) => Err(Error::Cancelled),
+                Err(_) => match pick_manu_hit(manu_pool, table, opts, &room_query, options.top_k) {
+                    Ok(hit) => Ok(hit),
+                    Err(Error::Cancelled) => Err(Error::Cancelled),
+                    Err(_) => pick_capacity_manu_hit(
+                        manu_pool,
+                        table,
+                        &current_layout,
+                        options,
+                        recipe,
+                        &room_query,
+                        room.level,
+                    ),
+                },
+            };
             let hit = match hit {
                 Ok(hit) => hit,
                 Err(Error::NoCandidate(message)) => {

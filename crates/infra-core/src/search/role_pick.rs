@@ -53,6 +53,7 @@ pub fn pick_trade_role_hit_requiring(
     top_k: usize,
     additional_required: &[String],
 ) -> Result<TradeSearchHit> {
+    search_opts.cancel.check()?;
     let sub = filter_trade_pool(pool, used);
     let operator_capacity = search_opts.operator_capacity.clamp(1, 3);
     if sub.entries.len() < operator_capacity {
@@ -71,6 +72,7 @@ pub fn pick_trade_role_hit_requiring(
         .ok_or_else(|| crate::error::Error::msg(format!("unknown trade role {role_id}")))?;
 
     for step in &role.pick_steps {
+        opts.cancel.check()?;
         match step.kind.as_str() {
             "segment" => {
                 let Some(seg_id) = step.segment_id.as_deref() else {
@@ -87,7 +89,7 @@ pub fn pick_trade_role_hit_requiring(
                 let Some(hit_filter) = shortcut_hit_filter(&seg.shortcut_id) else {
                     continue;
                 };
-                if let Ok(hit) = pick_with_step_filter(
+                match pick_with_step_filter(
                     &sub,
                     table,
                     &opts,
@@ -95,7 +97,11 @@ pub fn pick_trade_role_hit_requiring(
                     step_must_include_names(step, additional_required),
                     used,
                 ) {
-                    return Ok(hit);
+                    Ok(hit) => return Ok(hit),
+                    Err(crate::error::Error::Cancelled) => {
+                        return Err(crate::error::Error::Cancelled)
+                    }
+                    Err(_) => {}
                 }
             }
             "shortcut" => {
@@ -105,7 +111,7 @@ pub fn pick_trade_role_hit_requiring(
                 let Some(hit_filter) = shortcut_hit_filter(sid) else {
                     continue;
                 };
-                if let Ok(hit) = pick_with_step_filter(
+                match pick_with_step_filter(
                     &sub,
                     table,
                     &opts,
@@ -113,7 +119,11 @@ pub fn pick_trade_role_hit_requiring(
                     step_must_include_names(step, additional_required),
                     used,
                 ) {
-                    return Ok(hit);
+                    Ok(hit) => return Ok(hit),
+                    Err(crate::error::Error::Cancelled) => {
+                        return Err(crate::error::Error::Cancelled)
+                    }
+                    Err(_) => {}
                 }
             }
             "filtered" => {
@@ -123,7 +133,7 @@ pub fn pick_trade_role_hit_requiring(
                 let Some(hit_filter) = named_hit_filter(filter_id) else {
                     continue;
                 };
-                if let Ok(hit) = pick_with_step_filter(
+                match pick_with_step_filter(
                     &sub,
                     table,
                     &opts,
@@ -131,11 +141,15 @@ pub fn pick_trade_role_hit_requiring(
                     step_must_include_names(step, additional_required),
                     used,
                 ) {
-                    return Ok(hit);
+                    Ok(hit) => return Ok(hit),
+                    Err(crate::error::Error::Cancelled) => {
+                        return Err(crate::error::Error::Cancelled)
+                    }
+                    Err(_) => {}
                 }
             }
             "unfiltered" => {
-                if let Ok(hit) = pick_with_step_filter(
+                match pick_with_step_filter(
                     &sub,
                     table,
                     &opts,
@@ -143,7 +157,11 @@ pub fn pick_trade_role_hit_requiring(
                     step_must_include_names(step, additional_required),
                     used,
                 ) {
-                    return Ok(hit);
+                    Ok(hit) => return Ok(hit),
+                    Err(crate::error::Error::Cancelled) => {
+                        return Err(crate::error::Error::Cancelled)
+                    }
+                    Err(_) => {}
                 }
             }
             _ => {}

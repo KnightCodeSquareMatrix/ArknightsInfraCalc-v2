@@ -290,14 +290,17 @@ pub(super) fn abyssal_manu_entry(
     })
 }
 
-pub(super) fn build_abyssal_s2_candidates(ctx: &AbyssalBuildCtx<'_>) -> Vec<AbyssalCandidate> {
+pub(super) fn build_abyssal_s2_candidates(
+    ctx: &AbyssalBuildCtx<'_>,
+) -> Result<Vec<AbyssalCandidate>> {
+    ctx.options.cancel.check()?;
     let Some(control_producer) = ctx.admitted_control_producer.map(str::to_string) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
 
     let hunters = owned_abyssal_hunters(ctx.operbox, ctx.instances, ctx.used_ab);
     if hunters.len() < 3 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // The originium pair is a cross-shift hard anchor.  Its first-shift room
@@ -309,7 +312,7 @@ pub(super) fn build_abyssal_s2_candidates(ctx: &AbyssalBuildCtx<'_>) -> Vec<Abys
         .cloned()
         .collect();
     if mutable_manu_rooms.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut base = ctx.shared.clone();
@@ -321,7 +324,7 @@ pub(super) fn build_abyssal_s2_candidates(ctx: &AbyssalBuildCtx<'_>) -> Vec<Abys
         .filter_map(|name| abyssal_manu_entry(name, ctx.operbox, ctx.instances, ctx.table))
         .collect();
     if hunter_entries.len() != hunters.len() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut count_vectors = Vec::new();
@@ -334,6 +337,7 @@ pub(super) fn build_abyssal_s2_candidates(ctx: &AbyssalBuildCtx<'_>) -> Vec<Abys
 
     let mut out = Vec::new();
     for counts in count_vectors {
+        ctx.options.cancel.check()?;
         let mut candidate = base.clone();
         for room_id in &mutable_manu_rooms {
             clear_room(&mut candidate, room_id.0.as_str());
@@ -370,7 +374,7 @@ pub(super) fn build_abyssal_s2_candidates(ctx: &AbyssalBuildCtx<'_>) -> Vec<Abys
                     .cloned(),
             );
             next_hunter += count;
-            if assign_manu_room_with_anchors(
+            match assign_manu_room_with_anchors(
                 &mut candidate,
                 room_id,
                 anchors,
@@ -382,11 +386,13 @@ pub(super) fn build_abyssal_s2_candidates(ctx: &AbyssalBuildCtx<'_>) -> Vec<Abys
                 room.level,
                 &mut used,
                 &ABYSSAL_FORBID_SAME_ROOM_MANU_BUFFS,
-            )
-            .is_err()
-            {
-                ok = false;
-                break;
+            ) {
+                Ok(_) => {}
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
             }
         }
         if !ok {
@@ -408,7 +414,7 @@ pub(super) fn build_abyssal_s2_candidates(ctx: &AbyssalBuildCtx<'_>) -> Vec<Abys
         });
     }
 
-    out
+    Ok(out)
 }
 
 pub(super) fn enumerate_abyssal_counts(

@@ -190,6 +190,7 @@ pub fn search_trade_triples_filtered(
     options: &TradeSearchOptions,
     filter: SearchTripleFilter,
 ) -> Result<TradeSearchReport> {
+    options.cancel.check()?;
     let _memo_scope = super::ensure_search_memo_scope();
     match options.order_mode {
         TradeSearchOrderMode::Stations(scenario) => {
@@ -269,6 +270,7 @@ fn search_trade_single_order(
     order_kind: TradeOrderKind,
     mut filter: SearchTripleFilter,
 ) -> Result<TradeSearchReport> {
+    options.cancel.check()?;
     let leaf_started = Instant::now();
     let mut perf = crate::profile::start_search_perf(crate::profile::SearchOperation::Trade);
     let memo_key_started = Instant::now();
@@ -368,7 +370,7 @@ fn search_trade_single_order(
     let hit_filter = filter.hit_filter;
     let forbidden_pairs = &filter.forbidden_pairs;
 
-    let flat = flat_combinations(n, operator_capacity, &must_indices);
+    let flat = flat_combinations(n, operator_capacity, &must_indices, &options.cancel)?;
     let prepare_elapsed = setup_elapsed + prepare_started.elapsed();
     perf.set_progress(
         combo_count,
@@ -386,6 +388,7 @@ fn search_trade_single_order(
     let mut hits: Vec<TradeSearchHit> = evaluate_flat_combinations(
         &flat,
         operator_capacity,
+        &options.cancel,
         &batch_counters,
         |_, combo| {
             eval_combo_hit_with_masks(
@@ -406,7 +409,7 @@ fn search_trade_single_order(
                         && hit.names.iter().any(|name| name == b))
                 })
         },
-    );
+    )?;
     let evaluate_elapsed = evaluate_started.elapsed();
 
     let candidate_attempts = (flat.len() / operator_capacity) as u64;

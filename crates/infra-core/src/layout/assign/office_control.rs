@@ -834,6 +834,7 @@ pub(super) fn choose_with_occupancy(
     let mut tried = BTreeSet::new();
     let mut pending = vec![BTreeSet::<String>::new()];
     while let Some(skip) = pending.pop() {
+        options.cancel.check()?;
         if !tried.insert(skip.clone()) {
             continue;
         }
@@ -862,6 +863,7 @@ pub(super) fn choose_with_occupancy(
             &registry,
             &mut completion_cache,
         )? {
+            options.cancel.check()?;
             let ops: Vec<_> = offer
                 .assignment
                 .control_operators()

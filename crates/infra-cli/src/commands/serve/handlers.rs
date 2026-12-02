@@ -4,11 +4,11 @@ use std::path::Path;
 use infra_core::box_profile::baseline_path_or_default;
 use infra_core::layout::BaseBlueprint;
 use infra_core::operbox::{default_layout_243_path, default_operbox_full_e2_path, OperBox};
-use infra_core::schedule::{TeamRotationReport, TimedRotationRequest};
-use infra_core::training_advice::{
-    build_player_training_advice_from_room_lines, PlayerTrainingAdviceReport,
-    TrainingAdviceKnowledge,
+use infra_core::plan_app::{
+    build_timed_training_advice, validated_label as validate_app_label, MAX_LAYOUT_ROOMS, MAX_TOP_K,
 };
+use infra_core::schedule::{TeamRotationReport, TimedRotationRequest};
+use infra_core::training_advice::{PlayerTrainingAdviceReport, TrainingAdviceKnowledge};
 use infra_core::Error;
 use serde::Serialize;
 
@@ -21,10 +21,6 @@ use super::protocol::{
 };
 use super::schema::{validate_plan_compute_params, PLAN_SCHEMA_VERSION};
 use super::ServeState;
-
-const MAX_LAYOUT_ROOMS: usize = 64;
-const MAX_LABEL_BYTES: usize = 200;
-const MAX_TOP_K: usize = 100;
 
 pub(super) fn handle_plan_compute(
     state: &ServeState,
@@ -183,29 +179,19 @@ pub(super) fn build_plan_compute_training_advice(
     knowledge: &TrainingAdviceKnowledge,
     rotation: Option<&TeamRotationReport>,
 ) -> PlayerTrainingAdviceReport {
-    build_player_training_advice_from_room_lines(
-        operbox,
-        blueprint,
-        knowledge,
-        rotation
-            .into_iter()
-            .flat_map(|rotation| rotation.shifts.iter())
-            .flat_map(|shift| shift.efficiencies.room_lines.iter()),
-    )
+    match rotation {
+        Some(rotation) => build_timed_training_advice(operbox, blueprint, knowledge, rotation),
+        None => infra_core::training_advice::build_player_training_advice_from_room_lines(
+            operbox,
+            blueprint,
+            knowledge,
+            std::iter::empty(),
+        ),
+    }
 }
 
 fn validated_label(value: Option<String>, fallback: &str, field: &str) -> Result<String, Error> {
-    let value = value.unwrap_or_else(|| fallback.to_string());
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(Error::msg(format!("{field} must not be empty")));
-    }
-    if value.len() > MAX_LABEL_BYTES {
-        return Err(Error::msg(format!(
-            "{field} must not exceed {MAX_LABEL_BYTES} bytes"
-        )));
-    }
-    Ok(value.to_string())
+    validate_app_label(value.as_deref(), fallback, field)
 }
 
 pub(super) fn handle_plan(

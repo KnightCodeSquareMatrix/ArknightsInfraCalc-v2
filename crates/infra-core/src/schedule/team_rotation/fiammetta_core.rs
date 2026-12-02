@@ -328,9 +328,13 @@ pub(super) fn apply_profile_fiammetta_rotation(
                     ),
                     _ => Err(Error::msg("unsupported Fiammetta continuous core facility")),
                 };
-                if refill.is_err() {
-                    failed = true;
-                    break;
+                match refill {
+                    Ok(_) => {}
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
                 }
             }
             if failed
@@ -429,10 +433,11 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
     let mood_model = default_mood_model()?;
     let mut ranked_tailors = Vec::new();
     for tailor in tailors {
+        options.cancel.check()?;
         let mut assignment = shifts[0].assignment.clone();
         let mut shift_options = options.clone();
         shift_options.shift_hours = shifts[0].duration_hours;
-        if let Ok(score) = refill_witch_room_with_tailor(
+        match refill_witch_room_with_tailor(
             blueprint,
             &room_id,
             &tailor,
@@ -443,7 +448,9 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
             Some(durin_plan),
             &mut assignment,
         ) {
-            ranked_tailors.push((tailor, score));
+            Ok(score) => ranked_tailors.push((tailor, score)),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => {}
         }
     }
     ranked_tailors.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
