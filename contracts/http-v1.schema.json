@@ -538,6 +538,33 @@
         }
       }
     },
+    "ContractMaaOperatorEntry": {
+      "description": "Polymorphic MAA operator slot entry (`string` name or `{ name, skill? }`).",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "required": [
+            "name"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "skill": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint8",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
     "ContractMaaPlan": {
       "description": "MAA single shift plan DTO.",
       "type": "object",
@@ -619,7 +646,14 @@
         "operators": {
           "type": "array",
           "items": {
-            "type": "string"
+            "anyOf": [
+              {
+                "$ref": "#/definitions/ContractMaaOperatorEntry"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "skip": {
@@ -678,7 +712,14 @@
         "operators": {
           "type": "array",
           "items": {
-            "type": "string"
+            "anyOf": [
+              {
+                "$ref": "#/definitions/ContractMaaOperatorEntry"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "product": {
@@ -706,55 +747,82 @@
       "type": "object",
       "properties": {
         "control": {
-          "type": "array",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "$ref": "#/definitions/ContractMaaRoomSlot"
           }
         },
         "dormitory": {
-          "type": "array",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "$ref": "#/definitions/ContractMaaRoomSlot"
           }
         },
         "hire": {
-          "type": "array",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "$ref": "#/definitions/ContractMaaRoomSlot"
           }
         },
         "manufacture": {
-          "type": "array",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "$ref": "#/definitions/ContractMaaRoomSlot"
           }
         },
         "meeting": {
-          "type": "array",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "$ref": "#/definitions/ContractMaaRoomSlot"
           }
         },
         "power": {
-          "type": "array",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "$ref": "#/definitions/ContractMaaRoomSlot"
           }
         },
         "processing": {
-          "type": "array",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "$ref": "#/definitions/ContractMaaRoomSlot"
           }
         },
         "recycle": {
-          "type": "array",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "$ref": "#/definitions/ContractMaaRecycleSlot"
           }
         },
         "trading": {
-          "type": "array",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "$ref": "#/definitions/ContractMaaRoomSlot"
           }

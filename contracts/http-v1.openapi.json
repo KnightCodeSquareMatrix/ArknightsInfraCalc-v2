@@ -128,17 +128,19 @@
           "constant_dorm_support": {
             "description": "Ordered `[room_id, operators]` pairs matching `auto_protocol.rs` serialization order.",
             "items": {
-              "items": [
-                {
-                  "type": "string"
-                },
-                {
-                  "items": {
+              "items": {
+                "anyOf": [
+                  {
                     "type": "string"
                   },
-                  "type": "array"
-                }
-              ],
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                ]
+              },
               "maxItems": 2,
               "minItems": 2,
               "type": "array"
@@ -457,6 +459,31 @@
         ],
         "type": "object"
       },
+      "ContractMaaOperatorEntry": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "skill": {
+                "format": "uint8",
+                "minimum": 0.0,
+                "nullable": true,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Polymorphic MAA operator slot entry (`string` name or `{ name, skill? }`)."
+      },
       "ContractMaaPlan": {
         "description": "MAA single shift plan DTO.",
         "properties": {
@@ -524,7 +551,12 @@
           },
           "operators": {
             "items": {
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/ContractMaaOperatorEntry"
+                }
+              ],
+              "nullable": true
             },
             "type": "array"
           },
@@ -571,7 +603,12 @@
           },
           "operators": {
             "items": {
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/ContractMaaOperatorEntry"
+                }
+              ],
+              "nullable": true
             },
             "type": "array"
           },
@@ -605,54 +642,63 @@
             "items": {
               "$ref": "#/components/schemas/ContractMaaRoomSlot"
             },
+            "nullable": true,
             "type": "array"
           },
           "dormitory": {
             "items": {
               "$ref": "#/components/schemas/ContractMaaRoomSlot"
             },
+            "nullable": true,
             "type": "array"
           },
           "hire": {
             "items": {
               "$ref": "#/components/schemas/ContractMaaRoomSlot"
             },
+            "nullable": true,
             "type": "array"
           },
           "manufacture": {
             "items": {
               "$ref": "#/components/schemas/ContractMaaRoomSlot"
             },
+            "nullable": true,
             "type": "array"
           },
           "meeting": {
             "items": {
               "$ref": "#/components/schemas/ContractMaaRoomSlot"
             },
+            "nullable": true,
             "type": "array"
           },
           "power": {
             "items": {
               "$ref": "#/components/schemas/ContractMaaRoomSlot"
             },
+            "nullable": true,
             "type": "array"
           },
           "processing": {
             "items": {
               "$ref": "#/components/schemas/ContractMaaRoomSlot"
             },
+            "nullable": true,
             "type": "array"
           },
           "recycle": {
             "items": {
               "$ref": "#/components/schemas/ContractMaaRecycleSlot"
             },
+            "nullable": true,
             "type": "array"
           },
           "trading": {
             "items": {
               "$ref": "#/components/schemas/ContractMaaRoomSlot"
             },
+            "nullable": true,
             "type": "array"
           },
           "training": {

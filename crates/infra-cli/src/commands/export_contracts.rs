@@ -1,8 +1,8 @@
 //! Deterministic contract exporter (`infra-cli export-contracts`).
 //!
 //! Generates:
-//! - `http-v1.schema.json` (schemars RootSchema)
-//! - `http-v1.openapi.json` (OpenAPI 3.1.0 specification)
+//! - `http-v1.schema.json` (schemars Draft-07 RootSchema)
+//! - `http-v1.openapi.json` (OpenAPI 3.0.3 specification)
 //! - `solver-http.ts` (TypeScript contract types derived from the same RootSchema)
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,13 +102,13 @@ fn build_openapi_document() -> Value {
     for (name, schema) in &root.definitions {
         schemas.insert(
             name.clone(),
-            serde_json::to_value(schema).unwrap_or(Value::Null),
+            sanitize_openapi3_schema(serde_json::to_value(schema).unwrap_or(Value::Null)),
         );
     }
     if let Some(title) = root.schema.metadata.as_ref().and_then(|m| m.title.clone()) {
         schemas.insert(
             title,
-            serde_json::to_value(&root.schema).unwrap_or(Value::Null),
+            sanitize_openapi3_schema(serde_json::to_value(&root.schema).unwrap_or(Value::Null)),
         );
     }
 
@@ -293,6 +293,249 @@ fn json_response(description: &str, schema_name: &str) -> Value {
             }
         }
     })
+}
+
+fn is_oas3_schema_keyword(key: &str) -> bool {
+    key.starts_with("x-")
+        || matches!(
+            key,
+            "title"
+                | "multipleOf"
+                | "maximum"
+                | "exclusiveMaximum"
+                | "minimum"
+                | "exclusiveMinimum"
+                | "maxLength"
+                | "minLength"
+                | "pattern"
+                | "maxItems"
+                | "minItems"
+                | "uniqueItems"
+                | "maxProperties"
+                | "minProperties"
+                | "required"
+                | "enum"
+                | "type"
+                | "not"
+                | "allOf"
+                | "oneOf"
+                | "anyOf"
+                | "items"
+                | "properties"
+                | "additionalProperties"
+                | "description"
+                | "format"
+                | "default"
+                | "nullable"
+                | "discriminator"
+                | "readOnly"
+                | "writeOnly"
+                | "example"
+                | "externalDocs"
+                | "deprecated"
+                | "xml"
+        )
+}
+
+fn is_null_only_schema(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.get("type").and_then(Value::as_str) == Some("null") {
+        return true;
+    }
+    if obj.get("enum").and_then(Value::as_array) == Some(&vec![Value::Null]) {
+        return true;
+    }
+    false
+}
+
+fn sanitize_openapi3_schema(schema: Value) -> Value {
+    match schema {
+        Value::Bool(true) => json!({}),
+        Value::Bool(false) => json!({ "not": {} }),
+        Value::Object(mut map) => {
+            // In OpenAPI 3.0.3, a Reference Object may only contain `$ref`.
+            if let Some(ref_val) = map.remove("$ref") {
+                if map.is_empty() {
+                    let mut out = serde_json::Map::new();
+                    out.insert("$ref".to_string(), ref_val);
+                    return Value::Object(out);
+                }
+                let mut ref_obj = serde_json::Map::new();
+                ref_obj.insert("$ref".to_string(), ref_val);
+                let mut all_of = match map.remove("allOf") {
+                    Some(Value::Array(arr)) => arr,
+                    _ => Vec::new(),
+                };
+                all_of.insert(0, Value::Object(ref_obj));
+                map.insert("allOf".to_string(), Value::Array(all_of));
+            }
+
+            // Convert JSON Schema `const` to OAS 3.0.3 single-value `enum`.
+            if let Some(const_val) = map.remove("const") {
+                map.entry("enum".to_string())
+                    .or_insert_with(|| Value::Array(vec![const_val]));
+            }
+
+            // Strip JSON Schema keywords unsupported by OpenAPI 3.0.3 Schema Object.
+            map.retain(|k, _| is_oas3_schema_keyword(k));
+
+            // OAS 3.0.3 forbids empty `required: []`.
+            if map
+                .get("required")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                map.remove("required");
+            }
+
+            // Normalize `type` (forbids `"null"` and type arrays in OAS 3.0.3).
+            match map.get("type").cloned() {
+                Some(Value::String(ty)) if ty == "null" => {
+                    map.remove("type");
+                    map.insert("nullable".to_string(), Value::Bool(true));
+                }
+                Some(Value::Array(types)) => {
+                    let mut non_null = Vec::new();
+                    let mut saw_null = false;
+                    for ty in types {
+                        if let Some(s) = ty.as_str() {
+                            if s == "null" {
+                                saw_null = true;
+                            } else {
+                                non_null.push(s.to_string());
+                            }
+                        }
+                    }
+                    if saw_null {
+                        map.insert("nullable".to_string(), Value::Bool(true));
+                    }
+                    match non_null.len() {
+                        0 => {
+                            map.remove("type");
+                        }
+                        1 => {
+                            map.insert(
+                                "type".to_string(),
+                                Value::String(non_null.into_iter().next().expect("checked len")),
+                            );
+                        }
+                        _ => {
+                            map.remove("type");
+                            let branches: Vec<Value> =
+                                non_null.into_iter().map(|t| json!({ "type": t })).collect();
+                            if map.contains_key("anyOf") {
+                                let mut all_of = match map.remove("allOf") {
+                                    Some(Value::Array(arr)) => arr,
+                                    _ => Vec::new(),
+                                };
+                                all_of.push(json!({ "anyOf": branches }));
+                                map.insert("allOf".to_string(), Value::Array(all_of));
+                            } else {
+                                map.insert("anyOf".to_string(), Value::Array(branches));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            if let Some(not_val) = map.remove("not") {
+                map.insert("not".to_string(), sanitize_openapi3_schema(not_val));
+            }
+
+            if let Some(Value::Object(props)) = map.remove("properties") {
+                let sanitized_props = props
+                    .into_iter()
+                    .map(|(k, v)| (k, sanitize_openapi3_schema(v)))
+                    .collect();
+                map.insert("properties".to_string(), Value::Object(sanitized_props));
+            }
+
+            if let Some(add_props) = map.remove("additionalProperties") {
+                let sanitized = match add_props {
+                    Value::Bool(b) => Value::Bool(b),
+                    other => sanitize_openapi3_schema(other),
+                };
+                map.insert("additionalProperties".to_string(), sanitized);
+            }
+
+            if let Some(items_val) = map.remove("items") {
+                let sanitized_items = match items_val {
+                    Value::Array(tuple_items) => {
+                        let mut unique = Vec::<Value>::new();
+                        for elem in tuple_items {
+                            let s = sanitize_openapi3_schema(elem);
+                            if !unique.contains(&s) {
+                                unique.push(s);
+                            }
+                        }
+                        match unique.len() {
+                            0 => json!({}),
+                            1 => unique.into_iter().next().expect("checked len"),
+                            _ => json!({ "anyOf": unique }),
+                        }
+                    }
+                    other => sanitize_openapi3_schema(other),
+                };
+                map.insert("items".to_string(), sanitized_items);
+            }
+
+            if let Some(Value::Array(all_of)) = map.remove("allOf") {
+                let sanitized: Vec<Value> =
+                    all_of.into_iter().map(sanitize_openapi3_schema).collect();
+                map.insert("allOf".to_string(), Value::Array(sanitized));
+            }
+
+            for key in ["anyOf", "oneOf"] {
+                if let Some(Value::Array(variants)) = map.remove(key) {
+                    let mut saw_null = false;
+                    let mut kept = Vec::new();
+                    for variant in variants {
+                        if is_null_only_schema(&variant) {
+                            saw_null = true;
+                        } else {
+                            kept.push(sanitize_openapi3_schema(variant));
+                        }
+                    }
+                    if saw_null {
+                        map.insert("nullable".to_string(), Value::Bool(true));
+                    }
+                    match kept.len() {
+                        0 => {}
+                        1 if saw_null => {
+                            let single = kept.into_iter().next().expect("checked len");
+                            let can_merge = single.as_object().is_some_and(|obj| {
+                                !obj.contains_key("$ref")
+                                    && obj.keys().all(|k| !map.contains_key(k))
+                            });
+                            if can_merge {
+                                if let Value::Object(obj) = single {
+                                    for (k, v) in obj {
+                                        map.insert(k, v);
+                                    }
+                                }
+                            } else {
+                                let mut all_of = match map.remove("allOf") {
+                                    Some(Value::Array(arr)) => arr,
+                                    _ => Vec::new(),
+                                };
+                                all_of.push(single);
+                                map.insert("allOf".to_string(), Value::Array(all_of));
+                            }
+                        }
+                        _ => {
+                            map.insert(key.to_string(), Value::Array(kept));
+                        }
+                    }
+                }
+            }
+
+            Value::Object(map)
+        }
+        other => other,
+    }
 }
 
 fn render_typescript_contracts(root: &RootSchema) -> String {

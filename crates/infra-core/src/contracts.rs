@@ -727,13 +727,25 @@ pub struct ContractMaaDrones {
     pub order: String,
 }
 
+/// Polymorphic MAA operator slot entry (`string` name or `{ name, skill? }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ContractMaaOperatorEntry {
+    Name(String),
+    Detailed {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill: Option<u8>,
+    },
+}
+
 /// MAA room slot DTO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ContractMaaRoomSlot {
     pub skip: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product: Option<String>,
-    pub operators: Vec<String>,
+    pub operators: Vec<Option<ContractMaaOperatorEntry>>,
     pub sort: bool,
     pub autofill: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -747,7 +759,7 @@ pub struct ContractMaaRoomSlot {
 /// MAA recycle room slot DTO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ContractMaaRecycleSlot {
-    pub operators: Vec<String>,
+    pub operators: Vec<Option<ContractMaaOperatorEntry>>,
     pub autofill: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip: Option<bool>,
@@ -781,24 +793,24 @@ pub struct ContractMaaTrainingSlot {
 /// MAA room collections DTO.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ContractMaaRooms {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub trading: Vec<ContractMaaRoomSlot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub manufacture: Vec<ContractMaaRoomSlot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub power: Vec<ContractMaaRoomSlot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dormitory: Vec<ContractMaaRoomSlot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub control: Vec<ContractMaaRoomSlot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub meeting: Vec<ContractMaaRoomSlot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hire: Vec<ContractMaaRoomSlot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub processing: Vec<ContractMaaRoomSlot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recycle: Vec<ContractMaaRecycleSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trading: Option<Vec<ContractMaaRoomSlot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacture: Option<Vec<ContractMaaRoomSlot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power: Option<Vec<ContractMaaRoomSlot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dormitory: Option<Vec<ContractMaaRoomSlot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<Vec<ContractMaaRoomSlot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting: Option<Vec<ContractMaaRoomSlot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hire: Option<Vec<ContractMaaRoomSlot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processing: Option<Vec<ContractMaaRoomSlot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recycle: Option<Vec<ContractMaaRecycleSlot>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub training: Option<Vec<ContractMaaTrainingSlot>>,
 }
