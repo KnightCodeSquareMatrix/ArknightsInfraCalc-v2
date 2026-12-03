@@ -1401,14 +1401,25 @@ fn build_manual_maa_rooms(
                 || explicit_skip.is_some()
                 || imported_training.and_then(|t| t.skip) == Some(true)
             {
-                let merge_candidates =
+                let mut filtered_training_locked: Vec<String> = Vec::new();
+                let mut merge_candidates =
                     |primary: Option<String>, orig: Option<&[String]>| match primary {
                         Some(p) => {
                             let mut list = vec![p.clone()];
                             if let Some(orig_list) = orig {
-                                for name in orig_list.iter().skip(1) {
-                                    if name != &p {
-                                        list.push(name.clone());
+                                for raw_name in orig_list.iter().skip(1) {
+                                    let name = raw_name.trim();
+                                    if name.is_empty() || name == p {
+                                        continue;
+                                    }
+                                    if locked_in_shift.contains(name) {
+                                        if !filtered_training_locked.iter().any(|x| x == name) {
+                                            filtered_training_locked.push(name.to_string());
+                                        }
+                                        continue;
+                                    }
+                                    if !list.iter().any(|x| x == name) {
+                                        list.push(name.to_string());
                                     }
                                 }
                             }
@@ -1416,15 +1427,25 @@ fn build_manual_maa_rooms(
                         }
                         None => Some(Vec::new()),
                     };
+                let operators_a = merge_candidates(
+                    resolved.trainer,
+                    imported_training.and_then(|t| t.operators_a.as_deref()),
+                );
+                let operators_b = merge_candidates(
+                    resolved.trainee,
+                    imported_training.and_then(|t| t.operators_b.as_deref()),
+                );
+                if !filtered_training_locked.is_empty() {
+                    lossy_notes.push(format!(
+                        "班次 {} {} 的候补名单（operatorsA/operatorsB）包含当班宿舍锁定干员（{}），已从导出候补名单中移除以防冲突。",
+                        shift_index + 1,
+                        room.id.0,
+                        filtered_training_locked.join("、")
+                    ));
+                }
                 rooms.training = Some(vec![ContractMaaTrainingSlot {
-                    operators_a: merge_candidates(
-                        resolved.trainer,
-                        imported_training.and_then(|t| t.operators_a.as_deref()),
-                    ),
-                    operators_b: merge_candidates(
-                        resolved.trainee,
-                        imported_training.and_then(|t| t.operators_b.as_deref()),
-                    ),
+                    operators_a,
+                    operators_b,
                     skip: effective_skip,
                 }]);
             } else if imported_plan.is_some_and(|p| p.rooms.training.is_some()) {
@@ -1824,9 +1845,18 @@ fn build_standard_room_slot(
 
     let product = effective_maa_product(room, assignment.and_then(|a| a.product.as_ref()));
     let use_operator_groups = preserve_group_refs.then_some(true);
-    let candidates = assignment
+    let raw_candidates = assignment
         .and_then(|a| a.candidates.clone())
         .or_else(|| imported_slot.and_then(|s| s.candidates.clone()));
+    let candidates = filter_non_group_candidates(
+        raw_candidates,
+        &room.id.0,
+        is_dorm,
+        shift_index,
+        locked_in_shift,
+        locked_dorm_by_op,
+        lossy_notes,
+    );
     let skip = assignment
         .and_then(|a| a.skip)
         .or_else(|| imported_slot.and_then(|s| s.skip))
@@ -1951,6 +1981,20 @@ fn build_recycle_slot(
         a.autofill == Some(true) || a.autofill_slots.as_ref().is_some_and(|s| !s.is_empty())
     });
 
+    let raw_candidates = assignment
+        .and_then(|a| a.candidates.clone())
+        .or_else(|| imported_slot.and_then(|s| s.candidates.clone()));
+    let empty_dorm_map = HashMap::new();
+    let candidates = filter_non_group_candidates(
+        raw_candidates,
+        room_id,
+        false,
+        shift_index,
+        locked_in_shift,
+        &empty_dorm_map,
+        lossy_notes,
+    );
+
     Ok(ContractMaaRecycleSlot {
         operators,
         autofill,
@@ -1958,11 +2002,53 @@ fn build_recycle_slot(
             .and_then(|a| a.skip)
             .or_else(|| imported_slot.and_then(|s| s.skip)),
         sort: Some(true),
-        candidates: assignment
-            .and_then(|a| a.candidates.clone())
-            .or_else(|| imported_slot.and_then(|s| s.candidates.clone())),
+        candidates,
         use_operator_groups: preserve_group_refs.then_some(true),
     })
+}
+
+fn filter_non_group_candidates(
+    raw_candidates: Option<Vec<String>>,
+    room_id: &str,
+    is_dorm: bool,
+    shift_index: usize,
+    locked_in_shift: &BTreeSet<String>,
+    locked_dorm_by_op: &HashMap<String, String>,
+    lossy_notes: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    let list = raw_candidates?;
+    if locked_in_shift.is_empty() {
+        return Some(list);
+    }
+    let was_empty = list.is_empty();
+    let mut kept = Vec::with_capacity(list.len());
+    let mut removed_locked: Vec<String> = Vec::new();
+    for raw_name in list {
+        let trimmed = raw_name.trim();
+        let is_locked_conflict = !trimmed.is_empty()
+            && locked_in_shift.contains(trimmed)
+            && (!is_dorm || locked_dorm_by_op.get(trimmed).map(String::as_str) != Some(room_id));
+        if is_locked_conflict {
+            if !removed_locked.iter().any(|x| x == trimmed) {
+                removed_locked.push(trimmed.to_string());
+            }
+            continue;
+        }
+        kept.push(raw_name);
+    }
+    if !removed_locked.is_empty() {
+        lossy_notes.push(format!(
+            "班次 {} {} 的候补名单（candidates）包含锁定在其他宿舍的干员（{}），已从导出候补名单中移除以防冲突。",
+            shift_index + 1,
+            room_id,
+            removed_locked.join("、")
+        ));
+    }
+    if !was_empty && kept.is_empty() {
+        None
+    } else {
+        Some(kept)
+    }
 }
 
 fn entry_name(entry: &ContractMaaOperatorEntry) -> &str {
