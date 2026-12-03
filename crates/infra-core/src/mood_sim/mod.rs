@@ -12,6 +12,7 @@ use crate::runtime::SolverCoreData;
 
 pub(crate) mod catalog;
 mod engine;
+pub(crate) mod expansion;
 
 use catalog::{
     compute_ledger_with_mode, compute_variables, contract_room_product_to_recipe, EvalBoundaryMode,
@@ -102,7 +103,7 @@ pub fn evaluate_mood_rates_snapshot(
                     "Invalid mood for {name}: must be finite"
                 )));
             }
-            sim_op.mood = mood.clamp(0.0, 24.0);
+            sim_op.set_mood_f64(mood.clamp(0.0, 24.0));
             ops.push(sim_op);
             occupied_ids.push((idx, id));
         }

@@ -1573,6 +1573,40 @@ pub(crate) fn normalize_occupied_slots<T>(
     }
 }
 
+fn resolve_positioned_entries(
+    occupied_entries: &[(usize, String)],
+    imported_slot_ops: Option<&[Option<ContractMaaOperatorEntry>]>,
+    room_id: &str,
+    shift_index: usize,
+) -> Result<Vec<(usize, ContractMaaOperatorEntry)>> {
+    occupied_entries
+        .iter()
+        .map(|(idx, expected_name)| {
+            let entry = match imported_slot_ops {
+                Some(ops) => ops
+                    .get(*idx)
+                    .and_then(|opt| opt.as_ref())
+                    .filter(|e| {
+                        let name = entry_name(e).trim();
+                        !name.is_empty() && name == expected_name
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::msg(format!(
+                            "shift {} room {} imported operator slot {} mismatch for '{}'",
+                            shift_index + 1,
+                            room_id,
+                            idx,
+                            expected_name
+                        ))
+                    })?,
+                None => ContractMaaOperatorEntry::Name(expected_name.clone()),
+            };
+            Ok((*idx, entry))
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_standard_room_slot(
     room: &crate::layout::RoomBlueprint,
@@ -1758,31 +1792,18 @@ fn build_standard_room_slot(
         let remap = (0..capacity).map(Some).collect();
         (ops_vec, phys_vec, remap)
     } else {
-        let detailed_entries: Vec<ContractMaaOperatorEntry> =
-            if imported_matches && !imp_uses_groups {
-                imported_slot
-                    .expect("checked imported_matches")
-                    .operators
-                    .iter()
-                    .flatten()
-                    .cloned()
-                    .collect()
-            } else {
-                primary_names
-                    .iter()
-                    .map(|name| ContractMaaOperatorEntry::Name(name.clone()))
-                    .collect()
-            };
-
         // Preserve positional coordinates whenever all occupied entries fit within `0..capacity`.
         // Only compact leading empty slots when an occupied operator sits at index >= capacity
         // (e.g., 1-bed dorm receiving `[null, "芬"]`), and remap requested `autofill_slots`
         // before unrelated empty positions so explicit autofill targets are never dropped.
-        let positioned_entries: Vec<(usize, ContractMaaOperatorEntry)> = occupied_entries
-            .iter()
-            .zip(detailed_entries)
-            .map(|((idx, _), entry)| (*idx, entry))
-            .collect();
+        let imported_ops = (imported_matches && !imp_uses_groups).then(|| {
+            imported_slot
+                .expect("checked imported_matches")
+                .operators
+                .as_slice()
+        });
+        let positioned_entries =
+            resolve_positioned_entries(&occupied_entries, imported_ops, &room.id.0, shift_index)?;
         let (ops_vec, fits_positionally) = normalize_occupied_slots(positioned_entries, capacity);
         if fits_positionally {
             let remap = (0..capacity).map(Some).collect();
@@ -1906,18 +1927,23 @@ fn build_recycle_slot(
     lossy_notes: &mut Vec<String>,
 ) -> Result<ContractMaaRecycleSlot> {
     let raw_slots = assignment.map(|a| a.operators.as_slice()).unwrap_or(&[]);
-    let primary_names: Vec<String> = raw_slots
+    let occupied_entries: Vec<(usize, String)> = raw_slots
         .iter()
-        .filter_map(|opt| opt.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-        .map(str::to_string)
+        .enumerate()
+        .filter_map(|(idx, opt)| {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| (idx, s.to_string()))
+        })
         .collect();
-    if primary_names.len() > capacity {
+    if occupied_entries.len() > capacity {
         return Err(Error::msg(format!(
             "shift {} room {} capacity {} exceeded: got {}",
             shift_index + 1,
             room_id,
             capacity,
-            primary_names.len()
+            occupied_entries.len()
         )));
     }
 
@@ -1981,16 +2007,22 @@ fn build_recycle_slot(
         }
     }
 
-    let operators = if preserve_group_refs || (imported_matches && !imp_uses_groups) {
+    let operators = if preserve_group_refs {
         imported_slot
             .expect("checked imported_matches")
             .operators
             .clone()
     } else {
-        primary_names
-            .iter()
-            .map(|name| Some(ContractMaaOperatorEntry::Name(name.clone())))
-            .collect()
+        let imported_ops = (imported_matches && !imp_uses_groups).then(|| {
+            imported_slot
+                .expect("checked imported_matches")
+                .operators
+                .as_slice()
+        });
+        let positioned_entries =
+            resolve_positioned_entries(&occupied_entries, imported_ops, room_id, shift_index)?;
+        let (ops_vec, _) = normalize_occupied_slots(positioned_entries, capacity);
+        ops_vec
     };
 
     let autofill = assignment.is_some_and(|a| {

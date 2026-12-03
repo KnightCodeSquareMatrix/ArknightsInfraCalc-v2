@@ -1,6 +1,9 @@
 //! Mood simulation rule catalog, variable producers, condition evaluator, and rate ledger.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+use super::expansion::ExpansionAccumulator;
 
 use crate::contracts::{
     ContractFacilityKind, ContractFactoryRecipeKind, ContractRoomProduct, MoodOperatorRateLedger,
@@ -35,74 +38,64 @@ pub(crate) enum EvalBoundaryMode<'a> {
 #[inline]
 pub(crate) fn is_op_active(op: &SimOp, mode: EvalBoundaryMode<'_>) -> bool {
     match mode {
-        EvalBoundaryMode::ExactPoint => op.mood > 0.0,
+        EvalBoundaryMode::ExactPoint => op.mood_acc.cmp_f64(0.0) == Ordering::Greater,
         EvalBoundaryMode::RightLimit { dirs } => {
-            op.mood > 0.0 || (op.mood >= 0.0 && dirs.get(op.id).copied().unwrap_or(0) > 0)
+            op.mood_acc.cmp_f64(0.0) == Ordering::Greater
+                || (op.mood_acc.cmp_f64(0.0) != Ordering::Less
+                    && dirs.get(op.id).copied().unwrap_or(0) > 0)
         }
     }
 }
 
 #[inline]
 pub(crate) fn mood_lt(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
+    let cmp = op.mood_acc.cmp_f64(thresh);
     match mode {
-        EvalBoundaryMode::ExactPoint => op.mood < thresh,
-        EvalBoundaryMode::RightLimit { dirs } => {
-            if op.mood < thresh {
-                true
-            } else if op.mood > thresh {
-                false
-            } else {
-                dirs.get(op.id).copied().unwrap_or(0) < 0
-            }
-        }
+        EvalBoundaryMode::ExactPoint => cmp == Ordering::Less,
+        EvalBoundaryMode::RightLimit { dirs } => match cmp {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => dirs.get(op.id).copied().unwrap_or(0) < 0,
+        },
     }
 }
 
 #[inline]
 pub(crate) fn mood_le(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
+    let cmp = op.mood_acc.cmp_f64(thresh);
     match mode {
-        EvalBoundaryMode::ExactPoint => op.mood <= thresh,
-        EvalBoundaryMode::RightLimit { dirs } => {
-            if op.mood < thresh {
-                true
-            } else if op.mood > thresh {
-                false
-            } else {
-                dirs.get(op.id).copied().unwrap_or(0) <= 0
-            }
-        }
+        EvalBoundaryMode::ExactPoint => cmp != Ordering::Greater,
+        EvalBoundaryMode::RightLimit { dirs } => match cmp {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => dirs.get(op.id).copied().unwrap_or(0) <= 0,
+        },
     }
 }
 
 #[inline]
 pub(crate) fn mood_gt(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
+    let cmp = op.mood_acc.cmp_f64(thresh);
     match mode {
-        EvalBoundaryMode::ExactPoint => op.mood > thresh,
-        EvalBoundaryMode::RightLimit { dirs } => {
-            if op.mood > thresh {
-                true
-            } else if op.mood < thresh {
-                false
-            } else {
-                dirs.get(op.id).copied().unwrap_or(0) > 0
-            }
-        }
+        EvalBoundaryMode::ExactPoint => cmp == Ordering::Greater,
+        EvalBoundaryMode::RightLimit { dirs } => match cmp {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => dirs.get(op.id).copied().unwrap_or(0) > 0,
+        },
     }
 }
 
 #[inline]
 pub(crate) fn mood_ge(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
+    let cmp = op.mood_acc.cmp_f64(thresh);
     match mode {
-        EvalBoundaryMode::ExactPoint => op.mood >= thresh,
-        EvalBoundaryMode::RightLimit { dirs } => {
-            if op.mood > thresh {
-                true
-            } else if op.mood < thresh {
-                false
-            } else {
-                dirs.get(op.id).copied().unwrap_or(0) >= 0
-            }
-        }
+        EvalBoundaryMode::ExactPoint => cmp != Ordering::Less,
+        EvalBoundaryMode::RightLimit { dirs } => match cmp {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => dirs.get(op.id).copied().unwrap_or(0) >= 0,
+        },
     }
 }
 
@@ -151,7 +144,22 @@ pub(crate) struct SimOp {
     pub(crate) elite: u8,
     pub(crate) level: u32,
     pub(crate) mood: f64,
+    pub(crate) mood_acc: ExpansionAccumulator,
     pub(crate) skills: Vec<MoodSimSkill>,
+}
+
+impl SimOp {
+    #[inline]
+    pub(crate) fn set_mood_f64(&mut self, value: f64) {
+        self.mood_acc = ExpansionAccumulator::from_f64(value);
+        self.mood = self.mood_acc.to_f64();
+    }
+
+    #[inline]
+    pub(crate) fn set_mood_exact(&mut self, acc: ExpansionAccumulator) {
+        self.mood = acc.to_f64();
+        self.mood_acc = acc;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1733,6 +1741,7 @@ impl ResolvedCatalog {
             elite,
             level,
             mood: 24.0,
+            mood_acc: ExpansionAccumulator::from_f64(24.0),
             skills: active_skills,
         })
     }
@@ -2583,9 +2592,7 @@ pub(crate) fn select_dorm_single_beneficiary(
                 && mood_lt(&ops[oid], 24.0, mode)
         })
         .min_by(|&a, &b| {
-            let da = ops[a].mood;
-            let db = ops[b].mood;
-            da.total_cmp(&db).then_with(|| {
+            ops[a].mood_acc.cmp(&ops[b].mood_acc).then_with(|| {
                 let net_a =
                     compute_ledger_inner(catalog, world, ops, a, vars, mode, None, true).net;
                 let net_b =
