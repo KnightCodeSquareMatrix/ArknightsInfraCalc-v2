@@ -323,7 +323,7 @@ pub(crate) fn search_trade_allocation(
     for group in &mut groups {
         request.cancel.check()?;
         group.lex_order = (0..group.combinations.len()).collect();
-        cancellable_merge_sort_by(&mut group.lex_order, &request.cancel, &|&a, &b| {
+        super::cancellable_merge_sort_by(&mut group.lex_order, &request.cancel, &|&a, &b| {
             group.combinations[a].cmp(&group.combinations[b])
         })?;
         group.other_capacity = vec![0; group.combinations.len()];
@@ -469,7 +469,7 @@ pub(crate) fn search_trade_allocation(
                 }
                 // The rank makes every key unique, including equal scores.
                 // Preserving the exact traversal order while remaining cancellable.
-                cancellable_merge_sort_by(&mut sorted, &request.cancel, &|a, b| a.cmp(b))?;
+                super::cancellable_merge_sort_by(&mut sorted, &request.cancel, &|a, b| a.cmp(b))?;
                 Ok(sorted)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -549,74 +549,4 @@ pub(crate) fn search_trade_allocation(
     }
     stage.record_result(&result);
     result
-}
-
-fn cancellable_merge_sort_by<T: Copy, F>(
-    slice: &mut [T],
-    cancel: &crate::cancel::CancelToken,
-    cmp: &F,
-) -> Result<()>
-where
-    F: Fn(&T, &T) -> std::cmp::Ordering,
-{
-    cancel.check()?;
-    let len = slice.len();
-    if len <= 1 {
-        return Ok(());
-    }
-    let mut scratch = slice.to_vec();
-    cancellable_merge_sort_impl(slice, &mut scratch, cancel, cmp)
-}
-
-fn cancellable_merge_sort_impl<T: Copy, F>(
-    slice: &mut [T],
-    scratch: &mut [T],
-    cancel: &crate::cancel::CancelToken,
-    cmp: &F,
-) -> Result<()>
-where
-    F: Fn(&T, &T) -> std::cmp::Ordering,
-{
-    cancel.check()?;
-    let len = slice.len();
-    if len <= 32 {
-        for i in 1..len {
-            let val = slice[i];
-            let mut j = i;
-            while j > 0 && cmp(&slice[j - 1], &val).is_gt() {
-                slice[j] = slice[j - 1];
-                j -= 1;
-            }
-            slice[j] = val;
-        }
-        return Ok(());
-    }
-    let mid = len / 2;
-    let (left_scratch, right_scratch) = scratch.split_at_mut(mid);
-    cancellable_merge_sort_impl(&mut slice[..mid], left_scratch, cancel, cmp)?;
-    cancellable_merge_sort_impl(&mut slice[mid..], right_scratch, cancel, cmp)?;
-    let (left, right) = slice.split_at(mid);
-    let mut i = 0;
-    let mut j = 0;
-    let mut k = 0;
-    while i < left.len() && j < right.len() {
-        if k & 255 == 0 {
-            cancel.check()?;
-        }
-        if cmp(&left[i], &right[j]).is_le() {
-            scratch[k] = left[i];
-            i += 1;
-        } else {
-            scratch[k] = right[j];
-            j += 1;
-        }
-        k += 1;
-    }
-    if i < left.len() {
-        scratch[k..len].copy_from_slice(&left[i..]);
-    } else if j < right.len() {
-        scratch[k..len].copy_from_slice(&right[j..]);
-    }
-    slice.copy_from_slice(&scratch[..len]);
-    Ok(())
 }

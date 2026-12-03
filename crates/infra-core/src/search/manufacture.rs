@@ -186,6 +186,7 @@ fn search_manufacture_split_lines(
     let mut br_opts = options.clone();
     br_opts.recipe_mode = ManuSearchRecipeMode::Single(RecipeKind::BattleRecord);
     let br_report = search_manufacture_single_recipe(pool, table, &br_opts)?;
+    options.cancel.check()?;
 
     let final_efficiency = gold_report
         .best
@@ -321,6 +322,7 @@ fn search_manufacture_single_recipe(
     let evaluate_started = Instant::now();
     perf.mark_live_started();
     let batch_counters = perf.hot_path_batch_counters();
+    #[derive(Clone, Copy)]
     struct Light {
         idx: usize,
         eff: Efficiency,
@@ -450,10 +452,11 @@ fn search_manufacture_single_recipe(
             .then_with(|| a.idx.cmp(&b.idx))
     };
     if materialize < hits.len() {
-        hits.select_nth_unstable_by(materialize, &compare);
+        super::cancellable_select_nth_by(&mut hits, materialize, &options.cancel, &compare)?;
         hits.truncate(materialize);
     }
-    hits.sort_unstable_by(compare);
+    super::cancellable_merge_sort_by(&mut hits, &options.cancel, &compare)?;
+    options.cancel.check()?;
     let mut full: Vec<ManuSearchHit> = Vec::with_capacity(materialize);
     for light in hits.iter().take(materialize) {
         options.cancel.check()?;
@@ -502,6 +505,7 @@ fn search_manufacture_single_recipe(
         gold_line: None,
         battle_record_line: None,
     };
+    options.cancel.check()?;
     if let Some(key) = memo_key {
         super::memo::manu_insert(key, &report);
     }

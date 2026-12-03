@@ -107,7 +107,7 @@ impl TradeSegmentCache {
     }
 }
 
-static TRADE_SEGMENT_CACHE: OnceLock<Option<TradeSegmentCache>> = OnceLock::new();
+static TRADE_SEGMENT_CACHE: OnceLock<TradeSegmentCache> = OnceLock::new();
 
 pub fn load_trade_segments(path: &Path) -> Result<TradeSegmentFile> {
     let raw = std::fs::read_to_string(path)?;
@@ -118,31 +118,45 @@ pub fn default_segments_path() -> Result<std::path::PathBuf> {
     data_path("trade_segments.json")
 }
 
-pub(crate) fn trade_segment_cache() -> Option<&'static TradeSegmentCache> {
+pub(crate) fn parse_trade_segments_cache_from_bytes(bytes: &[u8]) -> Result<TradeSegmentCache> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|err| Error::msg(format!("trade_segments utf8: {err}")))?;
+    let file: TradeSegmentFile = serde_json::from_str(raw)?;
+    Ok(TradeSegmentCache::build(file))
+}
+
+pub(crate) fn is_trade_segment_cache_initialized() -> bool {
+    TRADE_SEGMENT_CACHE.get().is_some()
+}
+
+pub(crate) fn publish_trade_segments_cache_locked(cache: TradeSegmentCache) -> Result<()> {
     TRADE_SEGMENT_CACHE
-        .get_or_init(|| {
-            let path = default_segments_path().ok()?;
-            let file = load_trade_segments(&path).ok()?;
-            Some(TradeSegmentCache::build(file))
-        })
-        .as_ref()
+        .set(cache)
+        .map_err(|_| Error::msg("trade segment cache already initialized"))
+}
+
+fn try_trade_segment_cache() -> Result<&'static TradeSegmentCache> {
+    if let Some(cache) = TRADE_SEGMENT_CACHE.get() {
+        return Ok(cache);
+    }
+    let _guard = crate::runtime::lock_registry_init();
+    if let Some(cache) = TRADE_SEGMENT_CACHE.get() {
+        return Ok(cache);
+    }
+    let path = default_segments_path()?;
+    let file = load_trade_segments(&path)?;
+    let _ = TRADE_SEGMENT_CACHE.set(TradeSegmentCache::build(file));
+    Ok(TRADE_SEGMENT_CACHE
+        .get()
+        .expect("trade segment cache initialized under registry lock"))
+}
+
+pub(crate) fn trade_segment_cache() -> Option<&'static TradeSegmentCache> {
+    try_trade_segment_cache().ok()
 }
 
 pub(crate) fn ensure_trade_segments_loaded() -> Result<()> {
-    if trade_segment_cache().is_none() {
-        return Err(Error::msg("failed to load trade_segments.json"));
-    }
-    Ok(())
-}
-
-pub(crate) fn warmup_trade_segments_from_bytes(bytes: &[u8]) -> Result<()> {
-    if TRADE_SEGMENT_CACHE.get().is_none() {
-        let raw = std::str::from_utf8(bytes)
-            .map_err(|err| Error::msg(format!("trade_segments utf8: {err}")))?;
-        let file: TradeSegmentFile = serde_json::from_str(raw)?;
-        let _ = TRADE_SEGMENT_CACHE.set(Some(TradeSegmentCache::build(file)));
-    }
-    ensure_trade_segments_loaded()
+    try_trade_segment_cache().map(|_| ())
 }
 
 pub fn segment_producer_active(

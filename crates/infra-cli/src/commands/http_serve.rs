@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::rejection::{BytesRejection, JsonRejection};
+use axum::extract::rejection::{BytesRejection, JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -59,6 +59,7 @@ struct HttpServeConfig {
     fast_wait_limit: usize,
     solve_timeout_ms: u64,
     fast_timeout_ms: u64,
+    body_read_timeout_ms: u64,
     perf_enabled: bool,
 }
 
@@ -80,6 +81,7 @@ impl HttpServeConfig {
             fast_wait_limit: env_parse("INFRA_FAST_WAIT_LIMIT")?.unwrap_or(32),
             solve_timeout_ms: env_parse("INFRA_SOLVE_TIMEOUT_MS")?.unwrap_or(30_000),
             fast_timeout_ms: env_parse("INFRA_FAST_TIMEOUT_MS")?.unwrap_or(10_000),
+            body_read_timeout_ms: env_parse("INFRA_HTTP_BODY_TIMEOUT_MS")?.unwrap_or(10_000),
             perf_enabled: false,
         };
 
@@ -143,9 +145,9 @@ impl HttpServeConfig {
                 "--fast-concurrency and --fast-threads must be >= 1",
             ));
         }
-        if cfg.solve_timeout_ms == 0 || cfg.fast_timeout_ms == 0 {
+        if cfg.solve_timeout_ms == 0 || cfg.fast_timeout_ms == 0 || cfg.body_read_timeout_ms == 0 {
             return Err(Error::msg(
-                "--solve-timeout-ms and --fast-timeout-ms must be >= 1",
+                "--solve-timeout-ms, --fast-timeout-ms, and INFRA_HTTP_BODY_TIMEOUT_MS must be >= 1",
             ));
         }
         Ok(cfg)
@@ -246,6 +248,7 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
         fast: LaneCoordinator::new(fast_pool, config.fast_concurrency, config.fast_wait_limit),
         solve_timeout: Duration::from_millis(config.solve_timeout_ms),
         fast_timeout: Duration::from_millis(config.fast_timeout_ms),
+        body_read_timeout: Duration::from_millis(config.body_read_timeout_ms),
         solver_executable_sha256: executable_sha256,
         solver_git_commit: git_commit,
         header_executable_sha256,
@@ -257,6 +260,7 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
         next_sync_seq: AtomicU64::new(1),
         next_job_seq: AtomicU64::new(1),
         shutting_down: AtomicBool::new(false),
+        shutdown_notify: Notify::new(),
         inflight: InflightTracker::default(),
         lifecycle_log,
     });
@@ -316,6 +320,7 @@ async fn wait_shutdown_trigger() {
 async fn shutdown_signal(state: Arc<HttpAppState>) {
     wait_shutdown_trigger().await;
     state.shutting_down.store(true, Ordering::Release);
+    state.shutdown_notify.notify_waiters();
     {
         let active_sync = lock_unpoison(&state.active_sync_cancels);
         for token in active_sync.values() {
@@ -469,6 +474,7 @@ struct HttpAppState {
     fast: LaneCoordinator,
     solve_timeout: Duration,
     fast_timeout: Duration,
+    body_read_timeout: Duration,
     solver_executable_sha256: String,
     solver_git_commit: String,
     header_executable_sha256: HeaderValue,
@@ -480,6 +486,7 @@ struct HttpAppState {
     next_sync_seq: AtomicU64,
     next_job_seq: AtomicU64,
     shutting_down: AtomicBool,
+    shutdown_notify: Notify,
     inflight: InflightTracker,
     lifecycle_log: bool,
 }
@@ -828,28 +835,29 @@ fn api_error(
     }
 }
 
-fn is_length_limit_rejection(rejection: &BytesRejection) -> bool {
-    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        return true;
-    }
-    let mut current: Option<&dyn std::error::Error> = Some(rejection);
-    while let Some(err) = current {
-        if err.to_string().contains("length limit exceeded") {
+fn is_length_limit_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&dyn std::error::Error> = Some(err);
+    while let Some(item) = current {
+        if item.to_string().contains("length limit exceeded") {
             return true;
         }
-        current = err.source();
+        current = item.source();
     }
     false
 }
 
+fn payload_too_large_failure() -> ApiFailure {
+    api_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "PAYLOAD_TOO_LARGE",
+        format!("request body exceeded the {MAX_HTTP_BODY_BYTES} byte limit"),
+        false,
+    )
+}
+
 fn map_bytes_rejection(rejection: BytesRejection) -> ApiFailure {
-    if is_length_limit_rejection(&rejection) {
-        api_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "PAYLOAD_TOO_LARGE",
-            format!("request body exceeded the {MAX_HTTP_BODY_BYTES} byte limit"),
-            false,
-        )
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE || is_length_limit_error(&rejection) {
+        payload_too_large_failure()
     } else {
         api_error(
             StatusCode::BAD_REQUEST,
@@ -858,6 +866,111 @@ fn map_bytes_rejection(rejection: BytesRejection) -> ApiFailure {
             false,
         )
     }
+}
+
+fn map_axum_body_error(err: axum::Error) -> ApiFailure {
+    if is_length_limit_error(&err) {
+        payload_too_large_failure()
+    } else {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_BODY",
+            "failed to read request body",
+            false,
+        )
+    }
+}
+
+fn map_query_rejection(rejection: QueryRejection) -> ApiFailure {
+    api_error(
+        StatusCode::BAD_REQUEST,
+        "INVALID_QUERY",
+        rejection.body_text(),
+        false,
+    )
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(axum::http::header::CONTENT_TYPE) else {
+        return false;
+    };
+    let Ok(raw) = value.to_str() else {
+        return false;
+    };
+    let mime = raw.split(';').next().unwrap_or("").trim();
+    let lower = mime.to_ascii_lowercase();
+    lower == "application/json" || (lower.starts_with("application/") && lower.ends_with("+json"))
+}
+
+async fn read_request_body_bounded(
+    state: &HttpAppState,
+    body: axum::body::Body,
+) -> std::result::Result<axum::body::Bytes, ApiFailure> {
+    let notified = state.shutdown_notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if state.shutting_down.load(Ordering::Acquire) {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "server is shutting down",
+            true,
+        ));
+    }
+    tokio::select! {
+        biased;
+        _ = &mut notified => {
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "request cancelled during server shutdown",
+                true,
+            ))
+        }
+        res = tokio::time::timeout(
+            state.body_read_timeout,
+            axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES),
+        ) => {
+            match res {
+                Ok(Ok(bytes)) => Ok(bytes),
+                Ok(Err(err)) => Err(map_axum_body_error(err)),
+                Err(_elapsed) => Err(api_error(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "BODY_READ_TIMEOUT",
+                    format!(
+                        "request body read timed out after {} ms",
+                        state.body_read_timeout.as_millis()
+                    ),
+                    true,
+                )),
+            }
+        }
+    }
+}
+
+async fn read_json_body_bounded<T: serde::de::DeserializeOwned>(
+    state: &HttpAppState,
+    request: Request,
+) -> std::result::Result<T, ApiFailure> {
+    if state.shutting_down.load(Ordering::Acquire) {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "server is shutting down",
+            true,
+        ));
+    }
+    if !is_json_content_type(request.headers()) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_JSON",
+            "Expected request with `Content-Type: application/json`",
+            false,
+        ));
+    }
+    let bytes = read_request_body_bounded(state, request.into_body()).await?;
+    let Json(value) = Json::<T>::from_bytes(&bytes).map_err(map_json_rejection)?;
+    Ok(value)
 }
 
 fn map_json_rejection(rejection: JsonRejection) -> ApiFailure {
@@ -1017,9 +1130,9 @@ where
 
 async fn solve_handler(
     State(state): State<Arc<HttpAppState>>,
-    payload: std::result::Result<Json<SolveRequest>, JsonRejection>,
+    request: Request,
 ) -> std::result::Result<Json<SolveResponse>, ApiFailure> {
-    let Json(request) = payload.map_err(map_json_rejection)?;
+    let request: SolveRequest = read_json_body_bounded(&state, request).await?;
     if state.shutting_down.load(Ordering::Acquire) {
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1303,9 +1416,9 @@ fn finalize_job_snapshot(
 
 async fn submit_job_handler(
     State(state): State<Arc<HttpAppState>>,
-    payload: std::result::Result<Json<JobSubmitRequest>, JsonRejection>,
+    request: Request,
 ) -> std::result::Result<(StatusCode, Json<JobSubmitResponse>), ApiFailure> {
-    let Json(submit) = payload.map_err(map_json_rejection)?;
+    let submit: JobSubmitRequest = read_json_body_bounded(&state, request).await?;
     if state.shutting_down.load(Ordering::Acquire) {
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1623,11 +1736,12 @@ struct DeleteJobQuery {
 async fn delete_job_handler(
     State(state): State<Arc<HttpAppState>>,
     Path(id): Path<String>,
-    Query(query): Query<DeleteJobQuery>,
+    query: std::result::Result<Query<DeleteJobQuery>, QueryRejection>,
     headers: HeaderMap,
-    body: std::result::Result<axum::body::Bytes, BytesRejection>,
+    request: Request,
 ) -> std::result::Result<Json<JobStatusResponse>, ApiFailure> {
-    let _ = body.map_err(map_bytes_rejection)?;
+    let Query(query) = query.map_err(map_query_rejection)?;
+    let _ = read_request_body_bounded(&state, request.into_body()).await?;
     let header_key = match headers.get("x-expected-client-job-key") {
         Some(raw) => {
             let s = raw.to_str().map_err(|_| {
@@ -1718,9 +1832,9 @@ async fn delete_job_handler(
 
 async fn manual_evaluate_handler(
     State(state): State<Arc<HttpAppState>>,
-    payload: std::result::Result<Json<ManualEvaluateRequest>, JsonRejection>,
+    request: Request,
 ) -> std::result::Result<Json<infra_core::contracts::ManualEvaluateResponse>, ApiFailure> {
-    let Json(request) = payload.map_err(map_json_rejection)?;
+    let request: ManualEvaluateRequest = read_json_body_bounded(&state, request).await?;
     if state.shutting_down.load(Ordering::Acquire) {
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1806,9 +1920,9 @@ async fn manual_evaluate_handler(
 
 async fn mood_simulate_handler(
     State(state): State<Arc<HttpAppState>>,
-    payload: std::result::Result<Json<MoodSimulateRequest>, JsonRejection>,
+    request: Request,
 ) -> std::result::Result<Json<infra_core::contracts::MoodSimulateResponse>, ApiFailure> {
-    let Json(request) = payload.map_err(map_json_rejection)?;
+    let request: MoodSimulateRequest = read_json_body_bounded(&state, request).await?;
     if state.shutting_down.load(Ordering::Acquire) {
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,

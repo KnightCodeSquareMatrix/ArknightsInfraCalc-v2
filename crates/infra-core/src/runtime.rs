@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::box_profile::BaselineSnapshot;
 use crate::error::{Error, Result};
@@ -31,6 +31,15 @@ const RUNTIME_CATALOG_FILES: &[&str] = &[
     "trade_shortcuts.json",
     "training_advice_knowledge.json",
 ];
+
+static REGISTRY_INIT_LOCK: Mutex<()> = Mutex::new(());
+static PUBLISHED_RUNTIME_FINGERPRINT: OnceLock<String> = OnceLock::new();
+
+pub(crate) fn lock_registry_init() -> MutexGuard<'static, ()> {
+    REGISTRY_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Shared read-only runtime datasets required by automatic solve, manual evaluation, and mood simulation.
 #[derive(Debug, Clone)]
@@ -63,6 +72,8 @@ impl SolverCoreData {
     }
 
     fn from_catalog_files(catalog: &LoadedCatalogFiles) -> Result<Self> {
+        // Parse and validate every catalog file and registry in memory before
+        // publishing any global OnceLock state.
         let (data_fingerprint, baseline_snapshot) =
             build_fingerprint_and_baseline(&catalog.files, catalog.schedule_display_path.clone())?;
         let instances =
@@ -75,28 +86,64 @@ impl SolverCoreData {
             &table,
             catalog.label("training_advice_knowledge.json"),
         )?;
-
-        crate::mood::warmup_default_mood_model(&mood_model)?;
-        crate::response_dependency::warmup_producer_rule_catalog_from_bytes(
-            catalog.bytes("producer_rules.json")?,
-            &table,
-            catalog.label("producer_rules.json"),
-        )?;
-        crate::support_facility::ensure_default_registry_loaded()?;
-        crate::trade::shortcut::warmup_trade_shortcuts_from_bytes(
+        let producer_rules =
+            crate::response_dependency::parse_and_validate_producer_rule_catalog_from_bytes(
+                catalog.bytes("producer_rules.json")?,
+                &table,
+                catalog.label("producer_rules.json"),
+            )?;
+        let support_registry =
+            crate::support_facility::SupportRegistry::parse_and_validate_from_bytes(
+                catalog.bytes("support_skill_registry.json")?,
+            )?;
+        let trade_shortcuts = crate::trade::shortcut::parse_trade_shortcuts_cache_from_bytes(
             catalog.bytes("trade_shortcuts.json")?,
         )?;
-        crate::trade::segment::warmup_trade_segments_from_bytes(
+        let trade_segments = crate::trade::segment::parse_trade_segments_cache_from_bytes(
             catalog.bytes("trade_segments.json")?,
         )?;
-        crate::layout::warmup_rule_catalogs_from_bytes(
+        let rule_catalogs = crate::layout::parse_orchestration_rule_catalogs_from_bytes(
             catalog.bytes("orchestration_rules.json")?,
             catalog.label("orchestration_rules.json"),
         )?;
-        crate::pool::warmup_standalone_roster_from_bytes(
+        let standalone_roster = crate::pool::parse_standalone_roster_from_bytes(
             catalog.bytes("standalone_roster.json")?,
             catalog.label("standalone_roster.json"),
         )?;
+
+        {
+            let _guard = lock_registry_init();
+            if let Some(published_fp) = PUBLISHED_RUNTIME_FINGERPRINT.get() {
+                if published_fp != &data_fingerprint {
+                    return Err(Error::msg(format!(
+                        "runtime datasets already published with fingerprint {published_fp}; refusing to load conflicting dataset {data_fingerprint}"
+                    )));
+                }
+            } else {
+                if crate::mood::is_default_mood_model_initialized()
+                    || crate::response_dependency::is_producer_rule_catalog_initialized()
+                    || crate::trade::shortcut::is_trade_shortcut_cache_initialized()
+                    || crate::trade::segment::is_trade_segment_cache_initialized()
+                    || crate::layout::is_orchestration_rule_catalogs_initialized()
+                    || crate::pool::is_standalone_roster_initialized()
+                {
+                    return Err(Error::msg(format!(
+                        "global runtime registries were already initialized lazily before SolverCoreData publish; refusing mixed dataset {data_fingerprint}"
+                    )));
+                }
+                crate::mood::publish_default_mood_model_locked(mood_model.clone())?;
+                crate::response_dependency::publish_producer_rule_catalog_locked(producer_rules)?;
+                crate::support_facility::publish_default_registry_locked(support_registry)?;
+                crate::trade::shortcut::publish_trade_shortcuts_cache_locked(trade_shortcuts)?;
+                crate::trade::segment::publish_trade_segments_cache_locked(trade_segments)?;
+                crate::layout::publish_orchestration_rule_catalogs_locked(rule_catalogs)?;
+                crate::pool::publish_standalone_roster_locked(
+                    standalone_roster,
+                    catalog.label("standalone_roster.json"),
+                )?;
+                let _ = PUBLISHED_RUNTIME_FINGERPRINT.set(data_fingerprint.clone());
+            }
+        }
 
         let core = Self {
             instances,

@@ -81,7 +81,8 @@ struct StandaloneEntry {
 
 /// 工具人表运行时缓存：按设施类型索引的干员名集合。
 #[derive(Debug, Clone)]
-struct StandaloneRoster {
+pub(crate) struct StandaloneRoster {
+    version: u32,
     trade_post: std::collections::HashMap<String, StandaloneEntry>,
     factory: std::collections::HashMap<String, StandaloneEntry>,
     power_plant: std::collections::HashMap<String, StandaloneEntry>,
@@ -154,12 +155,19 @@ fn facility_label(facility: FacilityKind) -> &'static str {
     }
 }
 
-static ROSTER_CACHE: OnceLock<Option<StandaloneRoster>> = OnceLock::new();
+static ROSTER_CACHE: OnceLock<StandaloneRoster> = OnceLock::new();
 
-fn parse_standalone_roster_str(raw: &str, label: &str) -> Option<StandaloneRoster> {
-    let file: StandaloneRosterFile = serde_json::from_str(raw).ok()?;
+pub(crate) fn parse_standalone_roster_from_bytes(
+    bytes: &[u8],
+    label: &str,
+) -> Result<StandaloneRoster> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|err| Error::msg(format!("standalone_roster utf8 {label}: {err}")))?;
+    let file: StandaloneRosterFile = serde_json::from_str(raw)
+        .map_err(|err| Error::msg(format!("standalone_roster parse {label}: {err}")))?;
     let ops = file.operators;
     let roster = StandaloneRoster {
+        version: file.version,
         trade_post: entry_map(ops.trade_post),
         factory: entry_map(ops.factory),
         power_plant: entry_map(ops.power_plant),
@@ -170,48 +178,68 @@ fn parse_standalone_roster_str(raw: &str, label: &str) -> Option<StandaloneRoste
         + roster.power_plant.len()
         + roster.control_center.len();
     if total == 0 {
-        eprintln!("[工具人表] 已加载 {} 但所有设施列表为空", label);
-        return None;
+        return Err(Error::msg(format!(
+            "[工具人表] 已加载 {label} 但所有设施列表为空"
+        )));
     }
+    Ok(roster)
+}
+
+fn log_roster_loaded(roster: &StandaloneRoster, label: &str) {
     eprintln!(
         "[工具人表] 已加载 (v{}) {}: 贸易{}人, 制造{}人, 发电{}人, 中枢{}人",
-        file.version,
+        roster.version,
         label,
         roster.trade_post.len(),
         roster.factory.len(),
         roster.power_plant.len(),
         roster.control_center.len(),
     );
-    Some(roster)
+}
+
+pub(crate) fn is_standalone_roster_initialized() -> bool {
+    ROSTER_CACHE.get().is_some()
+}
+
+pub(crate) fn publish_standalone_roster_locked(
+    roster: StandaloneRoster,
+    label: &str,
+) -> Result<()> {
+    if ROSTER_CACHE.get().is_some() {
+        return Err(Error::msg("standalone roster already initialized"));
+    }
+    log_roster_loaded(&roster, label);
+    ROSTER_CACHE
+        .set(roster)
+        .map_err(|_| Error::msg("standalone roster already initialized"))
+}
+
+fn try_load_standalone_roster() -> Result<&'static StandaloneRoster> {
+    if let Some(roster) = ROSTER_CACHE.get() {
+        return Ok(roster);
+    }
+    let _guard = crate::runtime::lock_registry_init();
+    if let Some(roster) = ROSTER_CACHE.get() {
+        return Ok(roster);
+    }
+    let path = data_path("standalone_roster.json")?;
+    let label = path.display().to_string();
+    let bytes = std::fs::read(&path)?;
+    let roster = parse_standalone_roster_from_bytes(&bytes, &label)?;
+    log_roster_loaded(&roster, &label);
+    let _ = ROSTER_CACHE.set(roster);
+    Ok(ROSTER_CACHE
+        .get()
+        .expect("standalone roster initialized under registry lock"))
 }
 
 /// 加载并缓存工具人表（惰性，首次调用后常驻）。
 fn load_standalone_roster() -> Option<&'static StandaloneRoster> {
-    ROSTER_CACHE
-        .get_or_init(|| {
-            let path = data_path("standalone_roster.json").ok()?;
-            let raw = std::fs::read_to_string(&path).ok()?;
-            parse_standalone_roster_str(&raw, &path.display().to_string())
-        })
-        .as_ref()
-}
-
-pub(crate) fn warmup_standalone_roster_from_bytes(bytes: &[u8], label: &str) -> Result<()> {
-    if ROSTER_CACHE.get().is_none() {
-        let raw = std::str::from_utf8(bytes)
-            .map_err(|err| Error::msg(format!("standalone_roster utf8 {label}: {err}")))?;
-        let roster = parse_standalone_roster_str(raw, label)
-            .ok_or_else(|| Error::msg(format!("failed to parse {label}")))?;
-        let _ = ROSTER_CACHE.set(Some(roster));
-    }
-    ensure_standalone_roster_loaded()
+    try_load_standalone_roster().ok()
 }
 
 pub(crate) fn ensure_standalone_roster_loaded() -> Result<()> {
-    if load_standalone_roster().is_none() {
-        return Err(Error::msg("failed to load standalone_roster.json"));
-    }
-    Ok(())
+    try_load_standalone_roster().map(|_| ())
 }
 
 #[derive(Debug, Clone, Copy, Default)]

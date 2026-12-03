@@ -128,35 +128,43 @@ pub(crate) fn required_community_unit_trade_per_day_by_id(
         .ok_or_else(|| crate::error::Error::msg(format!("{id} has no community unit_output")))
 }
 
-static TRADE_SHORTCUT_CACHE: OnceLock<std::result::Result<TradeShortcutCache, String>> =
-    OnceLock::new();
+static TRADE_SHORTCUT_CACHE: OnceLock<TradeShortcutCache> = OnceLock::new();
+
+pub(crate) fn parse_trade_shortcuts_cache_from_bytes(bytes: &[u8]) -> Result<TradeShortcutCache> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|err| crate::error::Error::msg(format!("trade_shortcuts utf8: {err}")))?;
+    let entries = parse_trade_shortcuts_str(raw)?;
+    Ok(TradeShortcutCache::build(entries))
+}
+
+pub(crate) fn is_trade_shortcut_cache_initialized() -> bool {
+    TRADE_SHORTCUT_CACHE.get().is_some()
+}
+
+pub(crate) fn publish_trade_shortcuts_cache_locked(cache: TradeShortcutCache) -> Result<()> {
+    TRADE_SHORTCUT_CACHE
+        .set(cache)
+        .map_err(|_| crate::error::Error::msg("trade shortcut cache already initialized"))
+}
 
 fn trade_shortcut_cache_result() -> Result<&'static TradeShortcutCache> {
-    TRADE_SHORTCUT_CACHE
-        .get_or_init(|| {
-            let path = default_shortcuts_path().map_err(|err| err.to_string())?;
-            let entries = load_trade_shortcuts(&path).map_err(|err| err.to_string())?;
-            Ok(TradeShortcutCache::build(entries))
-        })
-        .as_ref()
-        .map_err(|message| crate::error::Error::msg(message.clone()))
+    if let Some(cache) = TRADE_SHORTCUT_CACHE.get() {
+        return Ok(cache);
+    }
+    let _guard = crate::runtime::lock_registry_init();
+    if let Some(cache) = TRADE_SHORTCUT_CACHE.get() {
+        return Ok(cache);
+    }
+    let path = default_shortcuts_path()?;
+    let entries = load_trade_shortcuts(&path)?;
+    let _ = TRADE_SHORTCUT_CACHE.set(TradeShortcutCache::build(entries));
+    Ok(TRADE_SHORTCUT_CACHE
+        .get()
+        .expect("trade shortcut cache initialized under registry lock"))
 }
 
 pub(crate) fn ensure_trade_shortcuts_loaded() -> Result<()> {
     trade_shortcut_cache_result().map(|_| ())
-}
-
-pub(crate) fn warmup_trade_shortcuts_from_bytes(bytes: &[u8]) -> Result<()> {
-    TRADE_SHORTCUT_CACHE
-        .get_or_init(|| {
-            let raw =
-                std::str::from_utf8(bytes).map_err(|err| format!("trade_shortcuts utf8: {err}"))?;
-            let entries = parse_trade_shortcuts_str(raw).map_err(|err| err.to_string())?;
-            Ok(TradeShortcutCache::build(entries))
-        })
-        .as_ref()
-        .map(|_| ())
-        .map_err(|message| crate::error::Error::msg(message.clone()))
 }
 
 pub(crate) fn trade_shortcut_cache() -> Option<&'static TradeShortcutCache> {

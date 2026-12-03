@@ -650,22 +650,31 @@ pub(crate) fn control_global_recovery_value_refs(
     entry.value + if bonus_active { entry.bonus_value } else { 0.0 }
 }
 
-static DEFAULT_MOOD_MODEL: OnceLock<std::result::Result<MoodModel, String>> = OnceLock::new();
+static DEFAULT_MOOD_MODEL: OnceLock<MoodModel> = OnceLock::new();
 
-pub(crate) fn warmup_default_mood_model(model: &MoodModel) -> Result<()> {
-    match DEFAULT_MOOD_MODEL.get_or_init(|| Ok(model.clone())) {
-        Ok(_) => Ok(()),
-        Err(error) => Err(Error::msg(error.clone())),
-    }
+pub(crate) fn is_default_mood_model_initialized() -> bool {
+    DEFAULT_MOOD_MODEL.get().is_some()
+}
+
+pub(crate) fn publish_default_mood_model_locked(model: MoodModel) -> Result<()> {
+    DEFAULT_MOOD_MODEL
+        .set(model)
+        .map_err(|_| Error::msg("default mood model already initialized"))
 }
 
 pub fn default_mood_model() -> Result<&'static MoodModel> {
-    match DEFAULT_MOOD_MODEL
-        .get_or_init(|| MoodModel::load_default().map_err(|error| error.to_string()))
-    {
-        Ok(model) => Ok(model),
-        Err(error) => Err(Error::msg(error.clone())),
+    if let Some(model) = DEFAULT_MOOD_MODEL.get() {
+        return Ok(model);
     }
+    let _guard = crate::runtime::lock_registry_init();
+    if let Some(model) = DEFAULT_MOOD_MODEL.get() {
+        return Ok(model);
+    }
+    let model = MoodModel::load_default()?;
+    let _ = DEFAULT_MOOD_MODEL.set(model);
+    Ok(DEFAULT_MOOD_MODEL
+        .get()
+        .expect("default mood model initialized under registry lock"))
 }
 
 /// Fixed roster admission: full control occupancy and the operator's own

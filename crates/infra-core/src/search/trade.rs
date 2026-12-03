@@ -385,7 +385,7 @@ fn search_trade_single_order(
     perf.mark_live_started();
     let entry_masks = compute_trade_pool_static_predicates(&sub, table);
     let batch_counters = perf.hot_path_batch_counters();
-    let mut hits: Vec<TradeSearchHit> = evaluate_flat_combinations(
+    let hits: Vec<TradeSearchHit> = evaluate_flat_combinations(
         &flat,
         operator_capacity,
         &options.cancel,
@@ -425,8 +425,18 @@ fn search_trade_single_order(
         },
     );
     let sort_started = Instant::now();
-    hits.sort_by(|a, b| trade_efficiency_sort_key(b).cmp(&trade_efficiency_sort_key(a)));
-    let best = hits.first().cloned().ok_or_else(|| {
+    let mut order: Vec<(Efficiency, usize)> = Vec::with_capacity(hits.len());
+    for (idx, hit) in hits.iter().enumerate() {
+        if (idx & 255) == 0 {
+            options.cancel.check()?;
+        }
+        order.push((trade_efficiency_sort_key(hit), idx));
+    }
+    super::cancellable_merge_sort_by(&mut order, &options.cancel, &|a, b| {
+        b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+    })?;
+    options.cancel.check()?;
+    let best_idx = order.first().map(|&(_, idx)| idx).ok_or_else(|| {
         crate::error::Error::no_candidate(
             if filter.hit_filter.is_some()
                 || filter.has_must_include()
@@ -439,7 +449,29 @@ fn search_trade_single_order(
             .to_string(),
         )
     })?;
-    let top = hits.into_iter().take(options.top_k).collect();
+    let mut hit_slots: Vec<Option<TradeSearchHit>> = Vec::with_capacity(hits.len());
+    for (pos, hit) in hits.into_iter().enumerate() {
+        if (pos & 255) == 0 {
+            options.cancel.check()?;
+        }
+        hit_slots.push(Some(hit));
+    }
+    let mut top = Vec::with_capacity(options.top_k.min(order.len()));
+    for (pos, &(_, idx)) in order.iter().take(options.top_k).enumerate() {
+        if (pos & 255) == 0 {
+            options.cancel.check()?;
+        }
+        if let Some(hit) = hit_slots[idx].take() {
+            top.push(hit);
+        }
+    }
+    let best = if let Some(first) = top.first() {
+        first.clone()
+    } else {
+        hit_slots[best_idx]
+            .take()
+            .expect("best trade hit must be present")
+    };
     let sort_topk_elapsed = sort_started.elapsed();
 
     let report = TradeSearchReport {
@@ -452,6 +484,7 @@ fn search_trade_single_order(
         gold_order_line: None,
         originium_order_line: None,
     };
+    options.cancel.check()?;
     if let Some(key) = memo_key {
         super::memo::trade_insert(key, &report);
     }

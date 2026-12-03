@@ -27,10 +27,49 @@ fn default_rule_catalog_path() -> Result<std::path::PathBuf> {
     crate::skill_table::data_path("orchestration_rules.json")
 }
 
+pub(crate) struct PreparedRuleCatalogs {
+    default_catalog: RuleCatalog,
+    auto_catalog: RuleCatalog,
+}
+
 static DEFAULT_RULE_CATALOG: OnceLock<RuleCatalog> = OnceLock::new();
 static AUTO_ROTATION_RULE_CATALOG: OnceLock<RuleCatalog> = OnceLock::new();
 
-pub(in crate::layout::orchestrate) fn default_rule_catalog() -> Result<&'static RuleCatalog> {
+pub(super) fn parse_rule_catalogs_from_bytes(
+    bytes: &[u8],
+    label: &str,
+) -> Result<PreparedRuleCatalogs> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|error| Error::msg(format!("orchestration rules utf8 {label}: {error}")))?;
+    let default_catalog = parse_rule_catalog_str(raw, label)?;
+    let mut auto_catalog = default_catalog.clone();
+    restrict_auto_rotation_catalog(&mut auto_catalog);
+    Ok(PreparedRuleCatalogs {
+        default_catalog,
+        auto_catalog,
+    })
+}
+
+pub(super) fn is_rule_catalogs_initialized() -> bool {
+    DEFAULT_RULE_CATALOG.get().is_some() || AUTO_ROTATION_RULE_CATALOG.get().is_some()
+}
+
+pub(super) fn publish_rule_catalogs_locked(prepared: PreparedRuleCatalogs) -> Result<()> {
+    if DEFAULT_RULE_CATALOG.get().is_some() || AUTO_ROTATION_RULE_CATALOG.get().is_some() {
+        return Err(Error::msg(
+            "orchestration rule catalogs already initialized",
+        ));
+    }
+    DEFAULT_RULE_CATALOG
+        .set(prepared.default_catalog)
+        .map_err(|_| Error::msg("default rule catalog already initialized"))?;
+    AUTO_ROTATION_RULE_CATALOG
+        .set(prepared.auto_catalog)
+        .map_err(|_| Error::msg("auto rotation rule catalog already initialized"))?;
+    Ok(())
+}
+
+fn default_rule_catalog_locked() -> Result<&'static RuleCatalog> {
     if let Some(catalog) = DEFAULT_RULE_CATALOG.get() {
         return Ok(catalog);
     }
@@ -42,21 +81,23 @@ pub(in crate::layout::orchestrate) fn default_rule_catalog() -> Result<&'static 
         .expect("rule catalog OnceLock initialized"))
 }
 
-pub(super) fn init_default_rule_catalog_from_bytes(bytes: &[u8], label: &str) -> Result<()> {
-    if DEFAULT_RULE_CATALOG.get().is_none() {
-        let raw = std::str::from_utf8(bytes)
-            .map_err(|error| Error::msg(format!("orchestration rules utf8 {label}: {error}")))?;
-        let catalog = parse_rule_catalog_str(raw, label)?;
-        let _ = DEFAULT_RULE_CATALOG.set(catalog);
+pub(in crate::layout::orchestrate) fn default_rule_catalog() -> Result<&'static RuleCatalog> {
+    if let Some(catalog) = DEFAULT_RULE_CATALOG.get() {
+        return Ok(catalog);
     }
-    Ok(())
+    let _guard = crate::runtime::lock_registry_init();
+    default_rule_catalog_locked()
 }
 
 pub(super) fn auto_rotation_rule_catalog() -> Result<&'static RuleCatalog> {
     if let Some(catalog) = AUTO_ROTATION_RULE_CATALOG.get() {
         return Ok(catalog);
     }
-    let mut catalog = default_rule_catalog()?.clone();
+    let _guard = crate::runtime::lock_registry_init();
+    if let Some(catalog) = AUTO_ROTATION_RULE_CATALOG.get() {
+        return Ok(catalog);
+    }
+    let mut catalog = default_rule_catalog_locked()?.clone();
     restrict_auto_rotation_catalog(&mut catalog);
     let _ = AUTO_ROTATION_RULE_CATALOG.set(catalog);
     Ok(AUTO_ROTATION_RULE_CATALOG
