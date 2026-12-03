@@ -353,6 +353,8 @@ pub struct MoodSimProducer {
     #[serde(default)]
     pub skill: String,
     #[serde(default)]
+    pub facility_types: Vec<String>,
+    #[serde(default)]
     pub holders: Vec<MoodSimProducerHolder>,
 }
 
@@ -601,6 +603,37 @@ impl MoodModel {
                         "mood_model.simulation_catalog.producers.{} contains non-finite value",
                         producer.id
                     )));
+                }
+            }
+            let skill_bases: HashSet<&str> = sim
+                .skills
+                .keys()
+                .map(|id| id.split('#').next().unwrap_or(id.as_str()))
+                .collect();
+            for (op_name, skill_ids) in &sim.operators {
+                for sid in skill_ids {
+                    if !sim.skills.contains_key(sid) {
+                        return Err(Error::msg(format!(
+                            "mood_model.simulation_catalog.operators.{op_name} references missing skill '{sid}'"
+                        )));
+                    }
+                }
+            }
+            for (op_name, eq_map) in &sim.equips {
+                for (sid, eq) in eq_map {
+                    if !sim.skills.contains_key(sid) {
+                        return Err(Error::msg(format!(
+                            "mood_model.simulation_catalog.equips.{op_name} references missing skill '{sid}'"
+                        )));
+                    }
+                    if let Some(rep) = &eq.replaces {
+                        let rep_base = rep.split('#').next().unwrap_or(rep.as_str());
+                        if !sim.skills.contains_key(rep) && !skill_bases.contains(rep_base) {
+                            return Err(Error::msg(format!(
+                                "mood_model.simulation_catalog.equips.{op_name}.{sid} replaces missing skill '{rep}'"
+                            )));
+                        }
+                    }
                 }
             }
         }

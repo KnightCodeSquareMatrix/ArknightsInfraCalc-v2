@@ -14,7 +14,8 @@ pub(crate) mod catalog;
 mod engine;
 
 use catalog::{
-    compute_ledger, compute_variables, ResolvedCatalog, SimOp, SimRoom, SimWorld, MONSTER_CUISINE,
+    compute_ledger, compute_variables, contract_room_product_to_recipe, ResolvedCatalog, SimOp,
+    SimRoom, SimWorld, MONSTER_CUISINE,
 };
 
 /// Simulate full multi-cycle mood trajectory with deterministic event ordering and rate ledgers.
@@ -99,11 +100,13 @@ pub fn evaluate_mood_rates_snapshot(
             op_ids.push(id);
         }
 
+        let recipe = contract_room_product_to_recipe(r.kind, r.product.as_ref())?;
         rooms.push(SimRoom {
             id: r.id.clone(),
             room_type: engine::contract_facility_to_sim_type(r.kind).to_string(),
             level: r.level,
             capacity,
+            recipe,
             op_ids,
         });
     }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,10 @@ use crate::contracts::{
 };
 use crate::error::{Error, Result};
 use crate::layout::{AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomProduct};
-use crate::manual_eval::{resolve_training_room_slots, MAX_SHIFT_DURATION_HOURS};
+use crate::manual_eval::{
+    resolve_training_room_slots, validate_training_assist_presence, MAX_SHIFT_DURATION_HOURS,
+    MIN_SHIFT_DURATION_HOURS,
+};
 use crate::operbox::OperBox;
 use crate::schedule::{DroneAction, TeamLabel, TeamRotationReport, TimedRotationProfile};
 use crate::trade::input::TradeOrderKind;
@@ -626,6 +629,14 @@ pub fn build_manual_maa_schedule(
             shift_count
         )));
     }
+    validate_training_assist_presence(
+        &request.shifts,
+        shift_blueprints.iter().any(|bp| {
+            bp.rooms
+                .iter()
+                .any(|r| r.kind == FacilityKind::TrainingRoom)
+        }),
+    )?;
 
     let imported_schedule = match request
         .maa_import
@@ -645,9 +656,10 @@ pub fn build_manual_maa_schedule(
         if !shift.duration_hours.is_finite()
             || shift.duration_hours <= 0.0
             || shift.duration_hours > MAX_SHIFT_DURATION_HOURS
+            || shift.duration_hours < MIN_SHIFT_DURATION_HOURS - 1e-9
         {
             return Err(Error::msg(format!(
-                "shift {} duration_hours out of valid bounds: {}",
+                "shift {} duration_hours must be finite, >= 1 minute and <= {MAX_SHIFT_DURATION_HOURS}: {}",
                 idx + 1,
                 shift.duration_hours
             )));
@@ -657,11 +669,13 @@ pub fn build_manual_maa_schedule(
         if !next_min_f.is_finite() || next_min_f > f64::from(u32::MAX / 2) {
             return Err(Error::msg("total shift duration exceeds minute range"));
         }
-        let mut next_min = next_min_f as u32;
+        let next_min = next_min_f as u32;
         if next_min <= prev_min {
-            next_min = prev_min
-                .checked_add(1)
-                .ok_or_else(|| Error::msg("shift minute sum overflow"))?;
+            return Err(Error::msg(format!(
+                "shift {} duration_hours {} rounds to less than 1 minute",
+                idx + 1,
+                shift.duration_hours
+            )));
         }
         shift_minutes.push(next_min - prev_min);
         prev_min = next_min;
@@ -758,6 +772,7 @@ pub fn build_manual_maa_schedule(
             cycle,
             effective_locks,
             imported_plan,
+            &mut lossy_notes,
         )?;
         if shift_had_lock {
             any_locked_in_cycle = true;
@@ -915,6 +930,61 @@ fn resolve_manual_drones(
     }))
 }
 
+fn extract_imported_groups(
+    imported_plan: Option<&ImportedMaaPlan>,
+) -> HashMap<String, Vec<String>> {
+    let mut map = HashMap::new();
+    let Some(serde_json::Value::Array(items)) = imported_plan.and_then(|p| p.groups.as_ref())
+    else {
+        return map;
+    };
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(ops_arr) = obj.get("operators").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let ops: Vec<String> = ops_arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_string)
+            .collect();
+        map.insert(name.trim().to_string(), ops);
+    }
+    map
+}
+
+fn imported_group_matches(
+    imp_operators: &[Option<ContractMaaOperatorEntry>],
+    imported_groups: &HashMap<String, Vec<String>>,
+    primary_names: &[String],
+    capacity: usize,
+) -> bool {
+    let group_names: Vec<&str> = imp_operators
+        .iter()
+        .filter_map(|opt| opt.as_ref().map(entry_name))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if group_names.is_empty() {
+        return primary_names.is_empty();
+    }
+    group_names.iter().any(|gname| {
+        imported_groups.get(*gname).is_some_and(|members| {
+            let sliced: Vec<&str> = members.iter().take(capacity).map(String::as_str).collect();
+            sliced.len() == primary_names.len()
+                && sliced
+                    .iter()
+                    .zip(primary_names.iter())
+                    .all(|(l, r)| *l == r.as_str())
+        })
+    })
+}
+
 fn build_manual_maa_rooms(
     blueprint: &BaseBlueprint,
     shift: &crate::contracts::ManualShiftInput,
@@ -922,9 +992,11 @@ fn build_manual_maa_rooms(
     cycle: u8,
     effective_locks: &BTreeSet<(u8, usize, String)>,
     imported_plan: Option<&ImportedMaaPlan>,
+    lossy_notes: &mut Vec<String>,
 ) -> Result<(ContractMaaRooms, bool)> {
     let mut rooms = ContractMaaRooms::default();
     let mut had_lock = false;
+    let imported_groups = extract_imported_groups(imported_plan);
 
     let mut group_indices: BTreeMap<&'static str, usize> = BTreeMap::new();
 
@@ -948,7 +1020,15 @@ fn build_manual_maa_rooms(
                 let imported_slot = imported_plan
                     .and_then(|p| p.rooms.recycle.as_ref())
                     .and_then(|v| v.first());
-                let slot = build_recycle_slot(room.operator_capacity(), assignment, imported_slot);
+                let slot = build_recycle_slot(
+                    &room.id.0,
+                    shift_index,
+                    room.operator_capacity(),
+                    assignment,
+                    imported_slot,
+                    &imported_groups,
+                    lossy_notes,
+                )?;
                 rooms.recycle = Some(vec![slot]);
             } else if shift.empty_recycle == Some(true) {
                 rooms.recycle = Some(Vec::new());
@@ -961,7 +1041,8 @@ fn build_manual_maa_rooms(
             let imported_training = imported_plan
                 .and_then(|p| p.rooms.training.as_ref())
                 .and_then(|v| v.first());
-            if resolved.trainee.is_some() || resolved.trainer.is_some() {
+            let explicit_skip = assignment.and_then(|a| a.skip);
+            if resolved.trainee.is_some() || resolved.trainer.is_some() || explicit_skip.is_some() {
                 let merge_candidates =
                     |primary: Option<String>, orig: Option<&[String]>| match primary {
                         Some(p) => {
@@ -986,7 +1067,7 @@ fn build_manual_maa_rooms(
                         resolved.trainee,
                         imported_training.and_then(|t| t.operators_b.as_deref()),
                     ),
-                    skip: imported_training.and_then(|t| t.skip),
+                    skip: explicit_skip.or_else(|| imported_training.and_then(|t| t.skip)),
                 }]);
             } else if imported_plan.is_some_and(|p| p.rooms.training.is_some()) {
                 rooms.training = Some(Vec::new());
@@ -1022,6 +1103,8 @@ fn build_manual_maa_rooms(
             cycle,
             effective_locks,
             imported_slot,
+            &imported_groups,
+            lossy_notes,
         )?;
         if room_locked {
             had_lock = true;
@@ -1081,6 +1164,8 @@ fn build_standard_room_slot(
     cycle: u8,
     effective_locks: &BTreeSet<(u8, usize, String)>,
     imported_slot: Option<&ImportedMaaRoomSlot>,
+    imported_groups: &HashMap<String, Vec<String>>,
+    lossy_notes: &mut Vec<String>,
 ) -> Result<(ContractMaaRoomSlot, bool)> {
     let capacity = manual_room_capacity(room);
     let raw_slots = assignment.map(|a| a.operators.as_slice()).unwrap_or(&[]);
@@ -1114,73 +1199,38 @@ fn build_standard_room_slot(
             .iter()
             .any(|name| effective_locks.contains(&(cycle, shift_index, name.clone())));
 
+    let imp_uses_groups = imported_slot.is_some_and(|imp| imp.use_operator_groups == Some(true));
+    let want_groups = assignment
+        .and_then(|a| a.use_groups)
+        .unwrap_or(imp_uses_groups);
+
     let imported_matches = imported_slot.is_some_and(|imp| {
-        let imp_names: Vec<&str> = imp
-            .operators
-            .iter()
-            .filter_map(|opt| opt.as_ref().map(entry_name))
-            .collect();
-        imp_names.len() == primary_names.len()
-            && imp_names
-                .iter()
-                .zip(primary_names.iter())
-                .all(|(l, r)| *l == r.as_str())
-    });
-    let mut detailed_entries: Vec<ContractMaaOperatorEntry> = if imported_matches {
-        imported_slot
-            .expect("checked imported_matches")
-            .operators
-            .iter()
-            .flatten()
-            .cloned()
-            .collect()
-    } else {
-        primary_names
-            .iter()
-            .map(|name| ContractMaaOperatorEntry::Name(name.clone()))
-            .collect()
-    };
-
-    // Preserve positional coordinates whenever all occupied entries fit within `0..capacity`.
-    // Only compact leading empty slots when an occupied operator sits at index >= capacity
-    // (e.g., 1-bed dorm receiving `[null, "芬"]`), and remap `autofill_slots` accordingly.
-    let fits_positionally = occupied_entries.iter().all(|(idx, _)| *idx < capacity);
-    let (operators, slot_remap): (Vec<Option<ContractMaaOperatorEntry>>, Vec<Option<usize>>) =
-        if fits_positionally {
-            let max_occ = occupied_entries
-                .iter()
-                .map(|(i, _)| *i + 1)
-                .max()
-                .unwrap_or(0);
-            let mut ops_vec: Vec<Option<ContractMaaOperatorEntry>> = vec![None; max_occ];
-            for ((idx, _), entry) in occupied_entries.iter().zip(detailed_entries.drain(..)) {
-                ops_vec[*idx] = Some(entry);
-            }
-            let remap = (0..capacity).map(Some).collect();
-            (ops_vec, remap)
+        if imp.use_operator_groups == Some(true) {
+            imported_group_matches(&imp.operators, imported_groups, &primary_names, capacity)
         } else {
-            let mut ops_vec: Vec<Option<ContractMaaOperatorEntry>> =
-                detailed_entries.into_iter().map(Some).collect();
-            let mut remap = vec![None; raw_slots.len().max(capacity)];
-            let mut next_free = ops_vec.len();
-            for old_idx in 0..capacity {
-                let is_empty = raw_slots
-                    .get(old_idx)
-                    .and_then(|o| o.as_deref())
-                    .map(str::trim)
-                    .is_none_or(str::is_empty);
-                if is_empty && next_free < capacity {
-                    remap[old_idx] = Some(next_free);
-                    next_free += 1;
-                }
-            }
-            while ops_vec.last().is_some_and(Option::is_none) {
-                ops_vec.pop();
-            }
-            (ops_vec, remap)
-        };
+            let imp_names: Vec<&str> = imp
+                .operators
+                .iter()
+                .filter_map(|opt| opt.as_ref().map(entry_name))
+                .collect();
+            imp_names.len() == primary_names.len()
+                && imp_names
+                    .iter()
+                    .zip(primary_names.iter())
+                    .all(|(l, r)| *l == r.as_str())
+        }
+    });
 
-    let filtered_autofill_slots: Vec<usize> = assignment
+    let preserve_group_refs = want_groups && imp_uses_groups && imported_matches;
+    if want_groups && !preserve_group_refs {
+        lossy_notes.push(format!(
+            "班次 {} {} 的干员或分组映射已变更，无法保留原 MAA 分组引用；已改为导出具体干员并关闭 use_operator_groups。",
+            shift_index + 1,
+            room.id.0
+        ));
+    }
+
+    let raw_autofill_slots: Vec<usize> = assignment
         .and_then(|a| a.autofill_slots.as_ref())
         .map(|slots| {
             let mut valid: Vec<usize> = slots
@@ -1194,17 +1244,94 @@ fn build_standard_room_slot(
                             .map(str::trim)
                             .is_none_or(str::is_empty)
                 })
-                .filter_map(|raw_idx| slot_remap.get(raw_idx).copied().flatten())
-                .filter(|&mapped_idx| {
-                    mapped_idx < capacity
-                        && operators.get(mapped_idx).and_then(Option::as_ref).is_none()
-                })
                 .collect();
             valid.sort_unstable();
             valid.dedup();
             valid
         })
         .unwrap_or_default();
+
+    let (operators, slot_remap): (Vec<Option<ContractMaaOperatorEntry>>, Vec<Option<usize>>) =
+        if preserve_group_refs {
+            let ops_vec = imported_slot
+                .expect("checked imported_matches")
+                .operators
+                .clone();
+            let remap = (0..capacity).map(Some).collect();
+            (ops_vec, remap)
+        } else {
+            let mut detailed_entries: Vec<ContractMaaOperatorEntry> =
+                if imported_matches && !imp_uses_groups {
+                    imported_slot
+                        .expect("checked imported_matches")
+                        .operators
+                        .iter()
+                        .flatten()
+                        .cloned()
+                        .collect()
+                } else {
+                    primary_names
+                        .iter()
+                        .map(|name| ContractMaaOperatorEntry::Name(name.clone()))
+                        .collect()
+                };
+
+            // Preserve positional coordinates whenever all occupied entries fit within `0..capacity`.
+            // Only compact leading empty slots when an occupied operator sits at index >= capacity
+            // (e.g., 1-bed dorm receiving `[null, "芬"]`), and remap requested `autofill_slots`
+            // before unrelated empty positions so explicit autofill targets are never dropped.
+            let fits_positionally = occupied_entries.iter().all(|(idx, _)| *idx < capacity);
+            if fits_positionally {
+                let max_occ = occupied_entries
+                    .iter()
+                    .map(|(i, _)| *i + 1)
+                    .max()
+                    .unwrap_or(0);
+                let mut ops_vec: Vec<Option<ContractMaaOperatorEntry>> = vec![None; max_occ];
+                for ((idx, _), entry) in occupied_entries.iter().zip(detailed_entries.drain(..)) {
+                    ops_vec[*idx] = Some(entry);
+                }
+                let remap = (0..capacity).map(Some).collect();
+                (ops_vec, remap)
+            } else {
+                let mut ops_vec: Vec<Option<ContractMaaOperatorEntry>> =
+                    detailed_entries.into_iter().map(Some).collect();
+                let mut remap = vec![None; raw_slots.len().max(capacity)];
+                let mut used: HashSet<usize> = (0..ops_vec.len()).collect();
+                for &raw_idx in &raw_autofill_slots {
+                    if raw_idx >= ops_vec.len() && raw_idx < capacity && used.insert(raw_idx) {
+                        remap[raw_idx] = Some(raw_idx);
+                    }
+                }
+                for &raw_idx in &raw_autofill_slots {
+                    if remap[raw_idx].is_some() {
+                        continue;
+                    }
+                    if let Some(free_slot) = (ops_vec.len()..capacity).find(|c| used.insert(*c)) {
+                        remap[raw_idx] = Some(free_slot);
+                    }
+                }
+                while ops_vec.last().is_some_and(Option::is_none) {
+                    ops_vec.pop();
+                }
+                (ops_vec, remap)
+            }
+        };
+
+    let filtered_autofill_slots: Vec<usize> = {
+        let mut valid: Vec<usize> = raw_autofill_slots
+            .iter()
+            .copied()
+            .filter_map(|raw_idx| slot_remap.get(raw_idx).copied().flatten())
+            .filter(|&mapped_idx| {
+                mapped_idx < capacity
+                    && operators.get(mapped_idx).and_then(Option::as_ref).is_none()
+            })
+            .collect();
+        valid.sort_unstable();
+        valid.dedup();
+        valid
+    };
 
     let free_beds = capacity.saturating_sub(primary_names.len());
     let base_autofill = assignment.is_some_and(|a| a.autofill == Some(true))
@@ -1241,14 +1368,7 @@ fn build_standard_room_slot(
     }
 
     let product = effective_maa_product(room, assignment.and_then(|a| a.product.as_ref()));
-    let use_operator_groups = assignment
-        .and_then(|a| a.use_groups)
-        .or_else(|| {
-            imported_matches
-                .then(|| imported_slot.and_then(|s| s.use_operator_groups))
-                .flatten()
-        })
-        .filter(|&v| v);
+    let use_operator_groups = preserve_group_refs.then_some(true);
     let candidates = assignment
         .and_then(|a| a.candidates.clone())
         .or_else(|| imported_slot.and_then(|s| s.candidates.clone()));
@@ -1273,30 +1393,60 @@ fn build_standard_room_slot(
 }
 
 fn build_recycle_slot(
+    room_id: &str,
+    shift_index: usize,
     capacity: usize,
     assignment: Option<&ManualRoomAssignmentInput>,
     imported_slot: Option<&ImportedMaaRecycleSlot>,
-) -> ContractMaaRecycleSlot {
+    imported_groups: &HashMap<String, Vec<String>>,
+    lossy_notes: &mut Vec<String>,
+) -> Result<ContractMaaRecycleSlot> {
     let raw_slots = assignment.map(|a| a.operators.as_slice()).unwrap_or(&[]);
     let primary_names: Vec<String> = raw_slots
         .iter()
-        .take(capacity)
         .filter_map(|opt| opt.as_deref().map(str::trim).filter(|s| !s.is_empty()))
         .map(str::to_string)
         .collect();
+    if primary_names.len() > capacity {
+        return Err(Error::msg(format!(
+            "shift {} room {} capacity {} exceeded: got {}",
+            shift_index + 1,
+            room_id,
+            capacity,
+            primary_names.len()
+        )));
+    }
+
+    let imp_uses_groups = imported_slot.is_some_and(|imp| imp.use_operator_groups == Some(true));
+    let want_groups = assignment
+        .and_then(|a| a.use_groups)
+        .unwrap_or(imp_uses_groups);
 
     let imported_matches = imported_slot.is_some_and(|imp| {
-        let imp_names: Vec<&str> = imp
-            .operators
-            .iter()
-            .filter_map(|opt| opt.as_ref().map(entry_name))
-            .collect();
-        imp_names.len() == primary_names.len()
-            && imp_names
+        if imp.use_operator_groups == Some(true) {
+            imported_group_matches(&imp.operators, imported_groups, &primary_names, capacity)
+        } else {
+            let imp_names: Vec<&str> = imp
+                .operators
                 .iter()
-                .zip(primary_names.iter())
-                .all(|(l, r)| *l == r.as_str())
+                .filter_map(|opt| opt.as_ref().map(entry_name))
+                .collect();
+            imp_names.len() == primary_names.len()
+                && imp_names
+                    .iter()
+                    .zip(primary_names.iter())
+                    .all(|(l, r)| *l == r.as_str())
+        }
     });
+
+    let preserve_group_refs = want_groups && imp_uses_groups && imported_matches;
+    if want_groups && !preserve_group_refs {
+        lossy_notes.push(format!(
+            "班次 {} {} 的干员或分组映射已变更，无法保留原 MAA 分组引用；已改为导出具体干员并关闭 use_operator_groups。",
+            shift_index + 1,
+            room_id
+        ));
+    }
 
     let operators = if imported_matches {
         imported_slot
@@ -1314,7 +1464,7 @@ fn build_recycle_slot(
         a.autofill == Some(true) || a.autofill_slots.as_ref().is_some_and(|s| !s.is_empty())
     });
 
-    ContractMaaRecycleSlot {
+    Ok(ContractMaaRecycleSlot {
         operators,
         autofill,
         skip: assignment
@@ -1324,15 +1474,8 @@ fn build_recycle_slot(
         candidates: assignment
             .and_then(|a| a.candidates.clone())
             .or_else(|| imported_slot.and_then(|s| s.candidates.clone())),
-        use_operator_groups: assignment
-            .and_then(|a| a.use_groups)
-            .or_else(|| {
-                imported_matches
-                    .then(|| imported_slot.and_then(|s| s.use_operator_groups))
-                    .flatten()
-            })
-            .filter(|&v| v),
-    }
+        use_operator_groups: preserve_group_refs.then_some(true),
+    })
 }
 
 fn entry_name(entry: &ContractMaaOperatorEntry) -> &str {

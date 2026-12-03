@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::contracts::{MoodOperatorRateLedger, MoodRateItem, MoodRateSide};
+use crate::contracts::{
+    ContractFacilityKind, ContractFactoryRecipeKind, ContractRoomProduct, MoodOperatorRateLedger,
+    MoodRateItem, MoodRateSide,
+};
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::mood::{
@@ -13,7 +16,7 @@ use crate::runtime::SolverCoreData;
 use crate::skill_table::SkillTable;
 use crate::support_facility::{SupportEffect, SupportFacility, SupportRegistry};
 use crate::tier::PromotionTier;
-use crate::types::{Action, Condition, MoodDrainScope};
+use crate::types::{Action, Condition, MoodDrainScope, RecipeKind};
 
 pub(crate) const EPS: f64 = 1e-12;
 pub(crate) const FIAMMETTA_SKILL_TEMPLATE: &str = "M15a";
@@ -21,6 +24,125 @@ pub(crate) const FIAMMETTA_OPERATOR: &str = "菲亚梅塔";
 pub(crate) const MONSTER_CUISINE: &str = "魔物料理";
 
 const WORKPLACE_TYPES: [&str; 5] = ["power", "manufacturing", "trading", "office", "reception"];
+const WANDERMEDIC_OPERATORS: [&str; 5] = ["纯烬艾雅法拉", "桑葚", "蜜莓", "褐果", "哈洛德"];
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EvalBoundaryMode<'a> {
+    ExactPoint,
+    RightLimit { dirs: &'a [i8] },
+}
+
+#[inline]
+pub(crate) fn is_op_active(op: &SimOp, mode: EvalBoundaryMode<'_>) -> bool {
+    match mode {
+        EvalBoundaryMode::ExactPoint => op.mood > EPS,
+        EvalBoundaryMode::RightLimit { dirs } => {
+            op.mood > EPS || (op.mood >= -EPS && dirs.get(op.id).copied().unwrap_or(0) > 0)
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn mood_lt(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
+    match mode {
+        EvalBoundaryMode::ExactPoint => op.mood < thresh - EPS,
+        EvalBoundaryMode::RightLimit { dirs } => {
+            if op.mood < thresh - EPS {
+                true
+            } else if op.mood > thresh + EPS {
+                false
+            } else {
+                dirs.get(op.id).copied().unwrap_or(0) < 0
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn mood_le(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
+    match mode {
+        EvalBoundaryMode::ExactPoint => op.mood <= thresh + EPS,
+        EvalBoundaryMode::RightLimit { dirs } => {
+            if op.mood < thresh - EPS {
+                true
+            } else if op.mood > thresh + EPS {
+                false
+            } else {
+                dirs.get(op.id).copied().unwrap_or(0) <= 0
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn mood_gt(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
+    match mode {
+        EvalBoundaryMode::ExactPoint => op.mood > thresh + EPS,
+        EvalBoundaryMode::RightLimit { dirs } => {
+            if op.mood > thresh + EPS {
+                true
+            } else if op.mood < thresh - EPS {
+                false
+            } else {
+                dirs.get(op.id).copied().unwrap_or(0) > 0
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn mood_ge(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
+    match mode {
+        EvalBoundaryMode::ExactPoint => op.mood >= thresh - EPS,
+        EvalBoundaryMode::RightLimit { dirs } => {
+            if op.mood > thresh + EPS {
+                true
+            } else if op.mood < thresh - EPS {
+                false
+            } else {
+                dirs.get(op.id).copied().unwrap_or(0) >= 0
+            }
+        }
+    }
+}
+
+pub(crate) fn contract_recipe_to_str(recipe: ContractFactoryRecipeKind) -> &'static str {
+    match recipe {
+        ContractFactoryRecipeKind::All => "all",
+        ContractFactoryRecipeKind::BattleRecord => "battle_record",
+        ContractFactoryRecipeKind::Gold => "gold",
+        ContractFactoryRecipeKind::Originium => "originium",
+    }
+}
+
+pub(crate) fn contract_room_product_to_recipe(
+    kind: ContractFacilityKind,
+    product: Option<&ContractRoomProduct>,
+) -> Result<Option<String>> {
+    match (kind, product) {
+        (ContractFacilityKind::Factory, Some(ContractRoomProduct::Factory { factory })) => {
+            Ok(Some(contract_recipe_to_str(factory.recipe).to_string()))
+        }
+        (ContractFacilityKind::Factory, None) => Ok(Some("gold".to_string())),
+        (ContractFacilityKind::TradePost, Some(ContractRoomProduct::Trade { .. }) | None) => {
+            Ok(None)
+        }
+        (_, None) => Ok(None),
+        _ => Err(Error::msg(format!(
+            "room kind {:?} does not accept product {:?}",
+            kind, product
+        ))),
+    }
+}
+
+fn recipe_kind_to_str(recipe: RecipeKind) -> &'static str {
+    match recipe {
+        RecipeKind::All => "all",
+        RecipeKind::BattleRecord => "battle_record",
+        RecipeKind::Gold => "gold",
+        RecipeKind::Originium => "originium",
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct SimOp {
@@ -38,6 +160,7 @@ pub(crate) struct SimRoom {
     pub(crate) room_type: String,
     pub(crate) level: u8,
     pub(crate) capacity: usize,
+    pub(crate) recipe: Option<String>,
     pub(crate) op_ids: Vec<usize>,
 }
 
@@ -74,18 +197,17 @@ impl ResolvedCatalog {
                     "mood_model.simulation_catalog must not be empty when provided",
                 ));
             }
-            return Ok((
-                Self {
-                    known_operators: sim.known_operators.iter().cloned().collect(),
-                    factions: sim.factions.clone(),
-                    spread: sim.spread.iter().cloned().collect(),
-                    producers: sim.producers.clone(),
-                    skills: sim.skills.clone(),
-                    operators: sim.operators.clone(),
-                    equips: sim.equips.clone(),
-                },
-                None,
-            ));
+            let mut catalog = Self {
+                known_operators: sim.known_operators.iter().cloned().collect(),
+                factions: sim.factions.clone(),
+                spread: sim.spread.iter().cloned().collect(),
+                producers: sim.producers.clone(),
+                skills: sim.skills.clone(),
+                operators: sim.operators.clone(),
+                equips: sim.equips.clone(),
+            };
+            Self::enrich_simulation_catalog(&mut catalog, core);
+            return Ok((catalog, None));
         }
         let catalog = Self::synthesize_from_core(&core.mood_model, &core.instances, &core.table)?;
         Ok((
@@ -95,6 +217,118 @@ impl ResolvedCatalog {
                     .to_string(),
             ),
         ))
+    }
+
+    fn enrich_simulation_catalog(catalog: &mut Self, core: &SolverCoreData) {
+        for op in WANDERMEDIC_OPERATORS {
+            let entry = catalog.factions.entry(op.to_string()).or_default();
+            if !entry.iter().any(|f| f == "行医") {
+                entry.push("行医".to_string());
+            }
+        }
+
+        for producer in &mut catalog.producers {
+            if producer.facility_types.is_empty() {
+                producer.facility_types = infer_producer_facilities(
+                    &producer.id,
+                    &producer.holders,
+                    &core.table,
+                    &core.instances,
+                );
+            }
+        }
+
+        // Preserve dual conditional StateProduce actions from `SkillTable` (e.g. 令 5198
+        // `mood_below_or_eq_12 -> 感知信息` and 夕 `mood_above_or_eq_12 -> 感知信息`).
+        for (buff_id, op_name, tier_idx) in [
+            ("control_costToBD[000]", "令", 2u8),
+            ("control_mp_cost&bd2[000]", "夕", 0u8),
+        ] {
+            let Some(skill_def) = core.table.get(buff_id) else {
+                continue;
+            };
+            let fac_sim = mm_facility_to_sim(&skill_def.facility).to_string();
+            for atom in &skill_def.atoms {
+                let Action::StateProduce {
+                    key: state_key,
+                    amount,
+                } = &atom.action
+                else {
+                    continue;
+                };
+                let cond_str = atom_condition_to_producer_str(atom.condition.as_ref());
+                let var_name = state_key_to_sim_var(state_key).to_string();
+                let already_present = catalog.producers.iter().any(|p| {
+                    p.var_name == var_name
+                        && p.condition == cond_str
+                        && p.holders.iter().any(|h| h.name == op_name)
+                });
+                if !already_present {
+                    catalog.producers.push(MoodSimProducer {
+                        id: buff_id.to_string(),
+                        var_name,
+                        value: *amount,
+                        count: "flat".to_string(),
+                        condition: cond_str,
+                        skill: skill_def.skill_name.clone(),
+                        facility_types: vec![fac_sim.clone()],
+                        holders: vec![MoodSimProducerHolder {
+                            name: op_name.to_string(),
+                            elite: tier_idx,
+                            level: 1,
+                        }],
+                    });
+                }
+            }
+        }
+
+        // Align `余`「调众口」 & `纯烬艾雅法拉`「火山温泉浴」 dynamic base count basis.
+        if let Some(s) = catalog.skills.get_mut("dorm_rec_all&group_000#1") {
+            if s.basis.is_none() {
+                s.basis = Some("sui_in_base_cap4".to_string());
+            }
+        }
+        if let Some(s) = catalog.skills.get_mut("dorm_rec_all&profession_000#1") {
+            if s.basis.is_none() {
+                s.basis = Some("wandermedic_in_base_cap4".to_string());
+            }
+        }
+
+        // Align `祐天寺若麦`「成效优先」 target (`丰川祥子`, not `若麦`).
+        for sid in ["control_mp&meet_spd_000#1", "control_mp_cost&bd3_010#1"] {
+            if let Some(s) = catalog.skills.get_mut(sid) {
+                s.kind = "room_others_consume".to_string();
+                s.condition = Some(MoodSimCondition {
+                    name: "_cond_target_is".to_string(),
+                    args: vec![MoodSimCondArg::List(vec!["丰川祥子".to_string()])],
+                });
+            }
+        }
+
+        // Align recipe-gated skills declared in `mood_model.operator_mood_skills` (e.g. 阿罗玛 `gold`).
+        for mm_skill in &core.mood_model.operator_mood_skills {
+            let Some(recipe) = mm_skill.recipe.as_deref() else {
+                continue;
+            };
+            let target_title = normalize_skill_title(&mm_skill.skill);
+            let target_fac = mm_facility_to_sim(&mm_skill.facility);
+            if let Some(op_sids) = catalog.operators.get(&mm_skill.name) {
+                for sid in op_sids {
+                    if let Some(s) = catalog.skills.get_mut(sid) {
+                        if s.condition.is_none()
+                            && normalize_skill_title(&s.name) == target_title
+                            && (s.facility_types.is_empty()
+                                || s.facility_types.iter().any(|ft| ft == target_fac))
+                        {
+                            s.condition = Some(MoodSimCondition {
+                                name: "_cond_active_recipe".to_string(),
+                                args: vec![MoodSimCondArg::Text(recipe.to_string())],
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Fallback catalog constructed strictly from existing `SolverCoreData` tables when
@@ -148,6 +382,12 @@ impl ResolvedCatalog {
                 if !entry.iter().any(|f| f == faction) {
                     entry.push(faction.to_string());
                 }
+            }
+        }
+        for op in WANDERMEDIC_OPERATORS {
+            let entry = factions.entry(op.to_string()).or_default();
+            if !entry.iter().any(|f| f == "行医") {
+                entry.push("行医".to_string());
             }
         }
 
@@ -208,7 +448,12 @@ impl ResolvedCatalog {
                     _ => "self_consume",
                 }
                 .to_string();
-                let condition = if s.min_room_occupancy >= 2 {
+                let condition = if let Some(recipe) = s.recipe.as_deref() {
+                    Some(MoodSimCondition {
+                        name: "_cond_active_recipe".to_string(),
+                        args: vec![MoodSimCondArg::Text(recipe.to_string())],
+                    })
+                } else if s.min_room_occupancy >= 2 {
                     Some(MoodSimCondition {
                         name: "_cond_with_other_operator".to_string(),
                         args: Vec::new(),
@@ -523,7 +768,10 @@ impl ResolvedCatalog {
             for (idx, p) in smiley.providers.iter().enumerate() {
                 known_operators.insert(p.name.clone());
                 let base = format!("mm_cc_smiley_{idx}");
-                spread.insert(base.clone());
+                // `夕`「不以物喜」仅作用于控制中枢内部，不在玛恩纳「公事公办」的扩散列表内。
+                if p.name != "夕" {
+                    spread.insert(base.clone());
+                }
                 let sid = format!("{base}#1");
                 skills.insert(
                     sid.clone(),
@@ -854,7 +1102,7 @@ impl ResolvedCatalog {
         // `OperatorInstances` (including PartnerInRoom, ActiveRecipe, StateProduce, StateStep,
         // α -> β upgrade chains, and buff_id-mapped conditional/basis rules from `mood_model`).
         let mut seen_op_name: HashSet<String> = HashSet::new();
-        let mut seen_producers: HashSet<(String, String)> = HashSet::new();
+        let mut seen_producers: HashSet<(String, usize, String)> = HashSet::new();
         for (key, _) in instances.iter() {
             let Some((op_name, _)) = key.rsplit_once('@') else {
                 continue;
@@ -965,7 +1213,22 @@ impl ResolvedCatalog {
                                                 args: vec![MoodSimCondArg::Text(partner.clone())],
                                             })
                                         }
-                                        Some(Condition::ActiveRecipe { .. }) | None => {
+                                        Some(Condition::ActiveRecipe { kind }) => {
+                                            if covered_work_skills.contains(&(
+                                                op_name.to_string(),
+                                                fac_sim.clone(),
+                                                normalize_skill_title(&skill_def.skill_name),
+                                            )) {
+                                                continue;
+                                            }
+                                            Some(MoodSimCondition {
+                                                name: "_cond_active_recipe".to_string(),
+                                                args: vec![MoodSimCondArg::Text(
+                                                    recipe_kind_to_str(*kind).to_string(),
+                                                )],
+                                            })
+                                        }
+                                        None => {
                                             if covered_work_skills.contains(&(
                                                 op_name.to_string(),
                                                 fac_sim.clone(),
@@ -1054,13 +1317,64 @@ impl ResolvedCatalog {
                                         prev_t0_st_by_stem.insert(stem_key, sid);
                                     }
                                 }
+                                Action::MoodDrainDeltaForOperator { operator, delta } => {
+                                    if !is_new_buff {
+                                        continue;
+                                    }
+                                    let sid = format!("st_{op_name}_{buff_id}_{a_idx}#1");
+                                    if !skills.contains_key(&sid) {
+                                        skills.insert(
+                                            sid.clone(),
+                                            MoodSimSkill {
+                                                id: sid.clone(),
+                                                name: skill_def.skill_name.clone(),
+                                                kind: "room_others_consume".to_string(),
+                                                value: *delta,
+                                                facility_types: vec![fac_sim.clone()],
+                                                target_faction: None,
+                                                condition: Some(MoodSimCondition {
+                                                    name: "_cond_target_is".to_string(),
+                                                    args: vec![MoodSimCondArg::List(vec![
+                                                        operator.clone(),
+                                                    ])],
+                                                }),
+                                                exclusive: false,
+                                                pool: false,
+                                                untranslated: false,
+                                                count_faction: None,
+                                                template_id: String::new(),
+                                                max_group: None,
+                                                spread_whitelist: false,
+                                                var_name: None,
+                                                var_per: None,
+                                                var_min: None,
+                                                basis: None,
+                                                self_only: false,
+                                                boost_provider: None,
+                                                boost_group: None,
+                                            },
+                                        );
+                                        operators
+                                            .entry(op_name.to_string())
+                                            .or_default()
+                                            .push(sid.clone());
+                                        equips.entry(op_name.to_string()).or_default().insert(
+                                            sid,
+                                            MoodSimEquip {
+                                                unlock_elite: tier_idx,
+                                                unlock_level: 1,
+                                                replaces: None,
+                                            },
+                                        );
+                                    }
+                                }
                                 Action::MoodDrainPerStateStep {
                                     key: state_key,
                                     step_size,
                                     delta_per_step,
                                     scope,
                                 } => {
-                                    if !is_new_buff {
+                                    if !is_new_buff || buff_id == "control_mp_cost&bd3[000]" {
                                         continue;
                                     }
                                     let kind = match scope {
@@ -1146,32 +1460,51 @@ impl ResolvedCatalog {
                                     key: state_key,
                                     amount,
                                 } => {
-                                    if !seen_producers
-                                        .insert((buff_id.clone(), op_name.to_string()))
-                                    {
+                                    if !seen_producers.insert((
+                                        buff_id.clone(),
+                                        a_idx,
+                                        op_name.to_string(),
+                                    )) {
                                         continue;
                                     }
-                                    let (prod_value, count) = if buff_id == "dorm_bd_num[000]" {
-                                        (1.0, "dorm_operator")
+                                    let (var_name, prod_value, count) = if buff_id
+                                        == "dorm_bd_num[000]"
+                                    {
+                                        ("无声共鸣".to_string(), 1.0, "dorm_operator")
+                                    } else if buff_id == "trade_ord_spd_bd_n1[000]" {
+                                        ("无声共鸣".to_string(), 1.0, "dorm_operator")
                                     } else {
                                         let c = match atom.selector.as_ref() {
                                             Some(crate::types::Selector::DormOccupantCount) => {
                                                 "dorm_operator"
                                             }
-                                            Some(crate::types::Selector::FacilityLevel) => {
+                                            Some(crate::types::Selector::FacilityLevel)
+                                                if fac_sim == "dormitory" =>
+                                            {
                                                 "dorm_level"
                                             }
+                                            Some(crate::types::Selector::FacilityLevelMinusOne) => {
+                                                "recruit_slot"
+                                            }
+                                            Some(
+                                                crate::types::Selector::CappedSuiFacilityCount {
+                                                    ..
+                                                },
+                                            ) => "sui_non_dorm",
                                             _ => "flat",
                                         };
-                                        (*amount, c)
+                                        (state_key_to_sim_var(state_key).to_string(), *amount, c)
                                     };
+                                    let condition =
+                                        atom_condition_to_producer_str(atom.condition.as_ref());
                                     producers.push(MoodSimProducer {
                                         id: buff_id.clone(),
-                                        var_name: state_key_to_sim_var(state_key).to_string(),
+                                        var_name,
                                         value: prod_value,
                                         count: count.to_string(),
-                                        condition: String::new(),
+                                        condition,
                                         skill: skill_def.skill_name.clone(),
+                                        facility_types: vec![fac_sim.clone()],
                                         holders: vec![MoodSimProducerHolder {
                                             name: op_name.to_string(),
                                             elite: tier_idx,
@@ -1496,6 +1829,7 @@ fn synthesize_buff_id_special_skills(buff_id: &str) -> Vec<MoodSimSkill> {
                 .into_iter()
                 .map(str::to_string)
                 .collect();
+            s.max_group = Some("room2_recover".to_string());
             s.var_name = Some("人间烟火".to_string());
             s.var_per = Some(20.0);
             vec![s]
@@ -1558,13 +1892,6 @@ fn synthesize_buff_id_special_skills(buff_id: &str) -> Vec<MoodSimSkill> {
             s.count_faction = Some("精英干员".to_string());
             vec![s]
         }
-        "control_mp_bd&trade[000]" => {
-            let mut s = make_sim_skill("演技的怪物", "self_consume", 0.01);
-            s.facility_types = vec!["control_center".to_string()];
-            s.var_name = Some("热情值".to_string());
-            s.var_per = Some(8.0);
-            vec![s]
-        }
         "control_mp_cost&bd3[000]" => {
             let mut s = make_sim_skill("生活的重压", "self_consume", 0.05);
             s.facility_types = vec!["control_center".to_string()];
@@ -1572,8 +1899,16 @@ fn synthesize_buff_id_special_skills(buff_id: &str) -> Vec<MoodSimSkill> {
             s.var_min = Some(40.0);
             vec![s]
         }
-        "dorm_rec_all&group[000]" => vec![make_sim_skill("调众口", "dorm_group", 0.06)],
-        "dorm_rec_all&profession[000]" => vec![make_sim_skill("火山温泉浴", "dorm_group", 0.06)],
+        "dorm_rec_all&group[000]" => {
+            let mut s = make_sim_skill("调众口", "dorm_group", 0.06);
+            s.basis = Some("sui_in_base_cap4".to_string());
+            vec![s]
+        }
+        "dorm_rec_all&profession[000]" => {
+            let mut s = make_sim_skill("火山温泉浴", "dorm_group", 0.06);
+            s.basis = Some("wandermedic_in_base_cap4".to_string());
+            vec![s]
+        }
         "manu_formula_spd&cost_bd[000]" => {
             let mut s = make_sim_skill("挑大梁", "self_consume", -0.15);
             s.facility_types = vec!["manufacturing".to_string()];
@@ -1589,17 +1924,76 @@ fn synthesize_buff_id_special_skills(buff_id: &str) -> Vec<MoodSimSkill> {
             s.facility_types = vec!["control_center".to_string()];
             vec![s]
         }
-        "control_mp_cost&bd3[010]" => {
-            let mut s = make_sim_skill("成效优先", "self_consume", 0.05);
-            s.facility_types = vec!["control_center".to_string()];
-            s.condition = Some(MoodSimCondition {
-                name: "_cond_with_cc_operator".to_string(),
-                args: vec![MoodSimCondArg::Text("丰川祥子".to_string())],
-            });
-            vec![s]
-        }
         _ => Vec::new(),
     }
+}
+
+fn atom_condition_to_producer_str(cond: Option<&Condition>) -> String {
+    match cond {
+        Some(Condition::MoodBelow { n: 12 }) => "mood_below_12".to_string(),
+        Some(Condition::MoodBelowOrEq { n: 12 }) => "mood_below_or_eq_12".to_string(),
+        Some(Condition::MoodAbove { n: 12 }) => "mood_above_12".to_string(),
+        Some(Condition::MoodAboveOrEq { n: 12 }) => "mood_above_or_eq_12".to_string(),
+        _ => String::new(),
+    }
+}
+
+fn producer_id_to_buff_id(id: &str) -> Option<String> {
+    if let Some((prefix, suffix)) = id.rsplit_once('_') {
+        if suffix.len() == 3 && suffix.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("{prefix}[{suffix}]"));
+        }
+    }
+    None
+}
+
+fn infer_producer_facilities(
+    id: &str,
+    holders: &[MoodSimProducerHolder],
+    table: &SkillTable,
+    instances: &OperatorInstances,
+) -> Vec<String> {
+    if let Some(buff_id) =
+        producer_id_to_buff_id(id).or_else(|| table.get(id).map(|_| id.to_string()))
+    {
+        if let Some(skill_def) = table.get(&buff_id) {
+            return vec![mm_facility_to_sim(&skill_def.facility).to_string()];
+        }
+    }
+    if let Some(buff_id) = producer_id_to_buff_id(id) {
+        let mut out = Vec::new();
+        for holder in holders {
+            for tier in [PromotionTier::Tier0, PromotionTier::TierUp] {
+                if let Some(inst) = instances.get(&holder.name, tier) {
+                    for (fac_key, binding) in &inst.facilities {
+                        if binding.buff_ids.iter().any(|b| b == &buff_id) {
+                            let sim_fac = mm_facility_to_sim(fac_key).to_string();
+                            if !out.contains(&sim_fac) {
+                                out.push(sim_fac);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    for (prefix, sim_fac) in [
+        ("control_", "control_center"),
+        ("hire_", "office"),
+        ("trade_", "trading"),
+        ("dorm_", "dormitory"),
+        ("manu_", "manufacturing"),
+        ("power_", "power"),
+        ("meet_", "reception"),
+    ] {
+        if id.starts_with(prefix) {
+            return vec![sim_fac.to_string()];
+        }
+    }
+    Vec::new()
 }
 
 fn mm_facility_to_sim(fac: &str) -> &str {
@@ -1625,11 +2019,15 @@ fn mm_facility_to_inst(fac: &str) -> &str {
 }
 
 fn normalize_skill_title(raw: &str) -> String {
-    raw.replace(['“', '”'], "\"")
+    raw.replace(['“', '”', '"', '‘', '’', '\''], "")
 }
 
-fn active_skills_of_kind<'a>(op: &'a SimOp, kind: &str) -> Vec<&'a MoodSimSkill> {
-    if op.mood <= EPS {
+pub(crate) fn active_skills_of_kind<'a>(
+    op: &'a SimOp,
+    kind: &str,
+    mode: EvalBoundaryMode<'_>,
+) -> Vec<&'a MoodSimSkill> {
+    if !is_op_active(op, mode) {
         return Vec::new();
     }
     op.skills.iter().filter(|s| s.kind == kind).collect()
@@ -1656,6 +2054,28 @@ fn count_faction_in_ops(
         .count()
 }
 
+fn count_faction_in_base_capped(
+    catalog: &ResolvedCatalog,
+    world: &SimWorld,
+    ops: &[SimOp],
+    faction: &str,
+    cap: usize,
+) -> usize {
+    let mut seen: HashSet<usize> = HashSet::new();
+    for r in &world.rooms {
+        for &oid in &r.op_ids {
+            if catalog
+                .factions_of(&ops[oid].name)
+                .iter()
+                .any(|f| f == faction)
+            {
+                seen.insert(oid);
+            }
+        }
+    }
+    seen.len().min(cap)
+}
+
 pub(crate) fn compute_basis(
     catalog: &ResolvedCatalog,
     world: &SimWorld,
@@ -1663,6 +2083,7 @@ pub(crate) fn compute_basis(
     key: Option<&str>,
     room: Option<&SimRoom>,
     op_id: Option<usize>,
+    mode: EvalBoundaryMode<'_>,
 ) -> f64 {
     match key {
         Some("dorm_operator") => world
@@ -1686,6 +2107,12 @@ pub(crate) fn compute_basis(
             }
             (count.min(5)) as f64
         }
+        Some("sui_in_base_cap4") => {
+            count_faction_in_base_capped(catalog, world, ops, "岁", 4) as f64
+        }
+        Some("wandermedic_in_base_cap4") => {
+            count_faction_in_base_capped(catalog, world, ops, "行医", 4) as f64
+        }
         Some("abyssal_non_dorm") => {
             let mut count = 0usize;
             for r in &world.rooms {
@@ -1705,7 +2132,7 @@ pub(crate) fn compute_basis(
             .map(|r| {
                 r.op_ids
                     .iter()
-                    .filter(|&&oid| ops[oid].mood < 24.0 - EPS)
+                    .filter(|&&oid| mood_lt(&ops[oid], 24.0, mode))
                     .count() as f64
             })
             .unwrap_or(0.0),
@@ -1721,27 +2148,42 @@ pub(crate) fn compute_variables(
     world: &SimWorld,
     ops: &[SimOp],
 ) -> BTreeMap<String, f64> {
+    compute_variables_with_mode(catalog, world, ops, EvalBoundaryMode::ExactPoint)
+}
+
+pub(crate) fn compute_variables_with_mode(
+    catalog: &ResolvedCatalog,
+    world: &SimWorld,
+    ops: &[SimOp],
+    mode: EvalBoundaryMode<'_>,
+) -> BTreeMap<String, f64> {
     let mut out = world.initial.clone();
-    let mut by_name: HashMap<&str, usize> = HashMap::new();
+    let mut by_name: HashMap<&str, (usize, &str)> = HashMap::new();
     for r in &world.rooms {
         for &oid in &r.op_ids {
-            by_name.insert(ops[oid].name.as_str(), oid);
+            by_name.insert(ops[oid].name.as_str(), (oid, r.room_type.as_str()));
         }
     }
     for producer in &catalog.producers {
         for holder in &producer.holders {
-            let Some(&oid) = by_name.get(holder.name.as_str()) else {
+            let Some(&(oid, room_type)) = by_name.get(holder.name.as_str()) else {
                 continue;
             };
+            if !producer.facility_types.is_empty()
+                && !producer.facility_types.iter().any(|ft| ft == room_type)
+            {
+                continue;
+            }
             let op = &ops[oid];
-            if op.elite < holder.elite || op.level < holder.level || op.mood <= EPS {
+            if op.elite < holder.elite || op.level < holder.level || !is_op_active(op, mode) {
                 continue;
             }
-            if producer.condition == "mood_below_12" && !(op.mood < 12.0 - EPS) {
-                continue;
-            }
-            if producer.condition == "mood_above_12" && !(op.mood > 12.0 + EPS) {
-                continue;
+            match producer.condition.as_str() {
+                "mood_below_12" if !mood_lt(op, 12.0, mode) => continue,
+                "mood_above_12" if !mood_gt(op, 12.0, mode) => continue,
+                "mood_below_or_eq_12" if !mood_le(op, 12.0, mode) => continue,
+                "mood_above_or_eq_12" if !mood_ge(op, 12.0, mode) => continue,
+                _ => {}
             }
             let mult = compute_basis(
                 catalog,
@@ -1750,6 +2192,7 @@ pub(crate) fn compute_variables(
                 (!producer.count.is_empty()).then_some(producer.count.as_str()),
                 None,
                 None,
+                mode,
             );
             *out.entry(producer.var_name.clone()).or_insert(0.0) += producer.value * mult;
         }
@@ -1779,6 +2222,7 @@ fn condition_met(
     owner_id: usize,
     target_id: usize,
     room: &SimRoom,
+    mode: EvalBoundaryMode<'_>,
 ) -> bool {
     let Some(cond) = &skill.condition else {
         return true;
@@ -1789,8 +2233,12 @@ fn condition_met(
     let target = &ops[target_id];
     let owner = &ops[owner_id];
     match cond.name.as_str() {
-        "_cond_mood_below_18" => target.mood < 18.0 - EPS,
-        "_cond_mood_below_20" => target.mood < 20.0 - EPS,
+        "_cond_mood_below_18" => mood_lt(target, 18.0, mode),
+        "_cond_mood_below_20" => mood_lt(target, 20.0, mode),
+        "_cond_active_recipe" => {
+            let want = first_arg_text(cond).unwrap_or("");
+            room.recipe.as_deref() == Some(want)
+        }
         "_cond_with_cc_mogui" => center.iter().any(|&oid| ops[oid].name == "魔王"),
         "_cond_with_cc_xiangzi" => center.iter().any(|&oid| ops[oid].name == "丰川祥子"),
         "_cond_with_cc_operator" => {
@@ -1819,12 +2267,29 @@ fn condition_met(
             let list = first_arg_list(cond);
             list.iter().any(|n| n == &target.name)
         }
-        "_cond_self_full_mood" => owner.mood >= 24.0 - EPS,
+        "_cond_self_full_mood" => mood_ge(owner, 24.0, mode),
         "_cond_no_abyssal_outside_dorm" => {
-            compute_basis(catalog, world, ops, Some("abyssal_non_dorm"), None, None) <= EPS
+            compute_basis(
+                catalog,
+                world,
+                ops,
+                Some("abyssal_non_dorm"),
+                None,
+                None,
+                mode,
+            ) <= EPS
         }
         "_cond_dorm_abyssals_full_mood" => {
-            if compute_basis(catalog, world, ops, Some("abyssal_non_dorm"), None, None) > EPS {
+            if compute_basis(
+                catalog,
+                world,
+                ops,
+                Some("abyssal_non_dorm"),
+                None,
+                None,
+                mode,
+            ) > EPS
+            {
                 return false;
             }
             let dorm_abyssals: Vec<usize> = world
@@ -1841,7 +2306,9 @@ fn condition_met(
                 })
                 .collect();
             !dorm_abyssals.is_empty()
-                && dorm_abyssals.iter().all(|&oid| ops[oid].mood >= 24.0 - EPS)
+                && dorm_abyssals
+                    .iter()
+                    .all(|&oid| mood_ge(&ops[oid], 24.0, mode))
         }
         _ => false,
     }
@@ -1855,6 +2322,7 @@ fn scaled_value(
     room: &SimRoom,
     op_id: usize,
     vars: &BTreeMap<String, f64>,
+    mode: EvalBoundaryMode<'_>,
 ) -> Option<f64> {
     let mut value = skill.value;
     if let Some(var_name) = &skill.var_name {
@@ -1878,6 +2346,7 @@ fn scaled_value(
             Some(basis_key),
             Some(room),
             Some(op_id),
+            mode,
         );
     }
     Some(value)
@@ -1901,6 +2370,94 @@ pub(crate) fn compute_ledger(
     ops: &[SimOp],
     op_id: usize,
     vars: &BTreeMap<String, f64>,
+) -> MoodOperatorRateLedger {
+    compute_ledger_with_mode(
+        catalog,
+        world,
+        ops,
+        op_id,
+        vars,
+        EvalBoundaryMode::ExactPoint,
+        None,
+    )
+}
+
+pub(crate) fn compute_ledger_with_mode(
+    catalog: &ResolvedCatalog,
+    world: &SimWorld,
+    ops: &[SimOp],
+    op_id: usize,
+    vars: &BTreeMap<String, f64>,
+    mode: EvalBoundaryMode<'_>,
+    dorm_single_locks: Option<&HashMap<String, usize>>,
+) -> MoodOperatorRateLedger {
+    compute_ledger_inner(
+        catalog,
+        world,
+        ops,
+        op_id,
+        vars,
+        mode,
+        dorm_single_locks,
+        false,
+    )
+}
+
+pub(crate) fn select_dorm_single_beneficiary(
+    catalog: &ResolvedCatalog,
+    world: &SimWorld,
+    ops: &[SimOp],
+    room: &SimRoom,
+    vars: &BTreeMap<String, f64>,
+    mode: EvalBoundaryMode<'_>,
+    candidate_subset: Option<&[usize]>,
+) -> Option<usize> {
+    let providers: Vec<usize> = room
+        .op_ids
+        .iter()
+        .copied()
+        .filter(|&oid| !active_skills_of_kind(&ops[oid], "dorm_single", mode).is_empty())
+        .collect();
+    if providers.is_empty() {
+        return None;
+    }
+    let pool: &[usize] = candidate_subset.unwrap_or(room.op_ids.as_slice());
+    pool.iter()
+        .copied()
+        .filter(|&oid| {
+            room.op_ids.contains(&oid)
+                && !providers.contains(&oid)
+                && mood_lt(&ops[oid], 24.0, mode)
+        })
+        .min_by(|&a, &b| {
+            let da = ops[a].mood;
+            let db = ops[b].mood;
+            if (da - db).abs() <= EPS {
+                let net_a =
+                    compute_ledger_inner(catalog, world, ops, a, vars, mode, None, true).net;
+                let net_b =
+                    compute_ledger_inner(catalog, world, ops, b, vars, mode, None, true).net;
+                if (net_a - net_b).abs() > EPS {
+                    // Higher `net` recovers slower (or drains faster), so after dt > 0 it is lower.
+                    net_b.total_cmp(&net_a)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            } else {
+                da.total_cmp(&db)
+            }
+        })
+}
+
+fn compute_ledger_inner(
+    catalog: &ResolvedCatalog,
+    world: &SimWorld,
+    ops: &[SimOp],
+    op_id: usize,
+    vars: &BTreeMap<String, f64>,
+    mode: EvalBoundaryMode<'_>,
+    dorm_single_locks: Option<&HashMap<String, usize>>,
+    skip_dorm_single: bool,
 ) -> MoodOperatorRateLedger {
     let Some(room) = world.rooms.iter().find(|r| r.op_ids.contains(&op_id)) else {
         return MoodOperatorRateLedger::default();
@@ -1943,10 +2500,10 @@ pub(crate) fn compute_ledger(
                       owner_id: usize,
                       s: &MoodSimSkill,
                       aggregation: Option<String>| {
-        if !condition_met(catalog, s, world, ops, owner_id, op_id, room) {
+        if !condition_met(catalog, s, world, ops, owner_id, op_id, room, mode) {
             return;
         }
-        if let Some(value) = scaled_value(catalog, s, world, ops, room, op_id, vars) {
+        if let Some(value) = scaled_value(catalog, s, world, ops, room, op_id, vars, mode) {
             push_entry(
                 entries,
                 side,
@@ -1999,7 +2556,7 @@ pub(crate) fn compute_ledger(
                 None,
             );
         }
-        for s in active_skills_of_kind(op, "self_consume") {
+        for s in active_skills_of_kind(op, "self_consume", mode) {
             if scope_matches(s) {
                 emit_skill(
                     &mut entries,
@@ -2013,7 +2570,7 @@ pub(crate) fn compute_ledger(
         }
         for &owner_id in &room.op_ids {
             let owner = &ops[owner_id];
-            for s in active_skills_of_kind(owner, "facility_consume") {
+            for s in active_skills_of_kind(owner, "facility_consume", mode) {
                 if scope_matches(s) {
                     emit_skill(
                         &mut entries,
@@ -2026,9 +2583,9 @@ pub(crate) fn compute_ledger(
                 }
             }
             if owner_id != op_id {
-                for s in active_skills_of_kind(owner, "room_others_consume") {
+                for s in active_skills_of_kind(owner, "room_others_consume", mode) {
                     if scope_matches(s)
-                        && condition_met(catalog, s, world, ops, owner_id, op_id, room)
+                        && condition_met(catalog, s, world, ops, owner_id, op_id, room, mode)
                     {
                         push_entry(
                             &mut entries,
@@ -2052,10 +2609,10 @@ pub(crate) fn compute_ledger(
             for &owner_id in &cc.op_ids {
                 let owner = &ops[owner_id];
                 let mut amount = 0.0;
-                for s in active_skills_of_kind(owner, "cc_reduce") {
+                for s in active_skills_of_kind(owner, "cc_reduce", mode) {
                     if (s.facility_types.is_empty()
                         || s.facility_types.iter().any(|ft| ft == &room.room_type))
-                        && condition_met(catalog, s, world, ops, owner_id, op_id, room)
+                        && condition_met(catalog, s, world, ops, owner_id, op_id, room, mode)
                     {
                         amount += s.value;
                         if amount > best_cc_reduce {
@@ -2080,12 +2637,12 @@ pub(crate) fn compute_ledger(
         }
 
         let eliminate = room.op_ids.iter().any(|&owner_id| {
-            active_skills_of_kind(&ops[owner_id], "eliminate_self")
+            active_skills_of_kind(&ops[owner_id], "eliminate_self", mode)
                 .into_iter()
                 .any(|s| {
                     (!s.self_only || owner_id == op_id)
                         && scope_matches(s)
-                        && condition_met(catalog, s, world, ops, owner_id, op_id, room)
+                        && condition_met(catalog, s, world, ops, owner_id, op_id, room, mode)
                 })
         });
         if eliminate {
@@ -2097,7 +2654,7 @@ pub(crate) fn compute_ledger(
         }
 
         if let Some(cc) = center {
-            for s in active_skills_of_kind(op, "dorm_self") {
+            for s in active_skills_of_kind(op, "dorm_self", mode) {
                 if s.template_id == "M07b" {
                     emit_skill(
                         &mut entries,
@@ -2110,20 +2667,23 @@ pub(crate) fn compute_ledger(
                 }
             }
             let spread = cc.op_ids.iter().any(|&oid| {
-                ops[oid].mood > EPS && ops[oid].skills.iter().any(|s| s.spread_whitelist)
+                is_op_active(&ops[oid], mode) && ops[oid].skills.iter().any(|s| s.spread_whitelist)
             });
             for &owner_id in &cc.op_ids {
                 let owner = &ops[owner_id];
-                for s in active_skills_of_kind(owner, "cc_recover") {
+                for s in active_skills_of_kind(owner, "cc_recover", mode) {
                     let reaches = s.facility_types.is_empty()
                         || s.facility_types.iter().any(|ft| ft == &room.room_type)
                         || (spread
                             && catalog.spread.contains(base_id(&s.id))
                             && WORKPLACE_TYPES.contains(&room.room_type.as_str()));
-                    if !reaches || !condition_met(catalog, s, world, ops, owner_id, op_id, room) {
+                    if !reaches
+                        || !condition_met(catalog, s, world, ops, owner_id, op_id, room, mode)
+                    {
                         continue;
                     }
-                    let Some(mut amount) = scaled_value(catalog, s, world, ops, room, op_id, vars)
+                    let Some(mut amount) =
+                        scaled_value(catalog, s, world, ops, room, op_id, vars, mode)
                     else {
                         continue;
                     };
@@ -2175,14 +2735,14 @@ pub(crate) fn compute_ledger(
             if let Some(cc) = center {
                 for &owner_id in &cc.op_ids {
                     let owner = &ops[owner_id];
-                    for s in active_skills_of_kind(owner, "cc_recover") {
+                    for s in active_skills_of_kind(owner, "cc_recover", mode) {
                         if !s.facility_types.iter().any(|ft| ft == "dormitory")
-                            || !condition_met(catalog, s, world, ops, owner_id, op_id, room)
+                            || !condition_met(catalog, s, world, ops, owner_id, op_id, room, mode)
                         {
                             continue;
                         }
                         let Some(mut value) =
-                            scaled_value(catalog, s, world, ops, room, op_id, vars)
+                            scaled_value(catalog, s, world, ops, room, op_id, vars, mode)
                         else {
                             continue;
                         };
@@ -2202,7 +2762,7 @@ pub(crate) fn compute_ledger(
                 }
             }
 
-            for s in active_skills_of_kind(op, "dorm_self") {
+            for s in active_skills_of_kind(op, "dorm_self", mode) {
                 if !s.exclusive {
                     emit_skill(
                         &mut entries,
@@ -2217,7 +2777,7 @@ pub(crate) fn compute_ledger(
 
             let mut pool: Option<&MoodSimSkill> = None;
             for &owner_id in &room.op_ids {
-                for s in active_skills_of_kind(&ops[owner_id], "dorm_group") {
+                for s in active_skills_of_kind(&ops[owner_id], "dorm_group", mode) {
                     if s.pool {
                         if pool.is_none_or(|p| s.value > p.value) {
                             pool = Some(s);
@@ -2235,43 +2795,53 @@ pub(crate) fn compute_ledger(
                 }
             }
 
-            let providers: Vec<usize> = room
-                .op_ids
-                .iter()
-                .copied()
-                .filter(|&oid| !active_skills_of_kind(&ops[oid], "dorm_single").is_empty())
-                .collect();
-            let beneficiary = room
-                .op_ids
-                .iter()
-                .copied()
-                .filter(|&oid| ops[oid].mood < 24.0 - EPS && !providers.contains(&oid))
-                .min_by(|&a, &b| {
-                    let da = ops[a].mood;
-                    let db = ops[b].mood;
-                    if (da - db).abs() <= EPS {
-                        std::cmp::Ordering::Equal
-                    } else {
-                        da.total_cmp(&db)
-                    }
-                });
-            if beneficiary == Some(op_id) {
-                for provider_id in providers {
-                    for s in active_skills_of_kind(&ops[provider_id], "dorm_single") {
-                        emit_skill(
-                            &mut entries,
-                            MoodRateSide::Recover,
-                            "dorm_single",
-                            provider_id,
-                            s,
-                            Some("skill:dorm_single".to_string()),
-                        );
+            if !skip_dorm_single {
+                let providers: Vec<usize> = room
+                    .op_ids
+                    .iter()
+                    .copied()
+                    .filter(|&oid| {
+                        !active_skills_of_kind(&ops[oid], "dorm_single", mode).is_empty()
+                    })
+                    .collect();
+                let locked = dorm_single_locks
+                    .and_then(|locks| locks.get(&room.id).copied())
+                    .filter(|&oid| {
+                        room.op_ids.contains(&oid)
+                            && !providers.contains(&oid)
+                            && mood_lt(&ops[oid], 24.0, mode)
+                    });
+                let beneficiary = if dorm_single_locks.is_some() {
+                    locked.or_else(|| {
+                        if providers.is_empty() {
+                            None
+                        } else {
+                            select_dorm_single_beneficiary(
+                                catalog, world, ops, room, vars, mode, None,
+                            )
+                        }
+                    })
+                } else {
+                    select_dorm_single_beneficiary(catalog, world, ops, room, vars, mode, None)
+                };
+                if beneficiary == Some(op_id) {
+                    for provider_id in providers {
+                        for s in active_skills_of_kind(&ops[provider_id], "dorm_single", mode) {
+                            emit_skill(
+                                &mut entries,
+                                MoodRateSide::Recover,
+                                "dorm_single",
+                                provider_id,
+                                s,
+                                Some("skill:dorm_single".to_string()),
+                            );
+                        }
                     }
                 }
             }
 
             for &owner_id in &room.op_ids {
-                for s in active_skills_of_kind(&ops[owner_id], "dorm_targeted") {
+                for s in active_skills_of_kind(&ops[owner_id], "dorm_targeted", mode) {
                     emit_skill(
                         &mut entries,
                         MoodRateSide::Recover,
@@ -2284,21 +2854,20 @@ pub(crate) fn compute_ledger(
             }
 
             for &owner_id in &room.op_ids {
-                for s in active_skills_of_kind(&ops[owner_id], "dorm_meta") {
-                    if !condition_met(catalog, s, world, ops, owner_id, op_id, room) {
+                for s in active_skills_of_kind(&ops[owner_id], "dorm_meta", mode) {
+                    if !condition_met(catalog, s, world, ops, owner_id, op_id, room, mode) {
                         continue;
                     }
                     let Some(boost_provider) = &s.boost_provider else {
                         continue;
                     };
-                    if !room
-                        .op_ids
-                        .iter()
-                        .any(|&oid| &ops[oid].name == boost_provider && ops[oid].mood > EPS)
-                    {
+                    if !room.op_ids.iter().any(|&oid| {
+                        &ops[oid].name == boost_provider && is_op_active(&ops[oid], mode)
+                    }) {
                         continue;
                     }
-                    let Some(amount) = scaled_value(catalog, s, world, ops, room, op_id, vars)
+                    let Some(amount) =
+                        scaled_value(catalog, s, world, ops, room, op_id, vars, mode)
                     else {
                         continue;
                     };
@@ -2326,7 +2895,7 @@ pub(crate) fn compute_ledger(
                     .op_ids
                     .iter()
                     .copied()
-                    .filter(|&oid| ops[oid].mood < 24.0 - EPS)
+                    .filter(|&oid| mood_lt(&ops[oid], 24.0, mode))
                     .collect();
                 if !recipients.is_empty() && recipients.contains(&op_id) {
                     push_entry(

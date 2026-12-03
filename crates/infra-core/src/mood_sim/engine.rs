@@ -14,11 +14,14 @@ use crate::error::{Error, Result};
 use crate::runtime::SolverCoreData;
 
 use super::catalog::{
-    compute_ledger, compute_variables, is_working_room, ResolvedCatalog, SimOp, SimRoom, SimWorld,
+    active_skills_of_kind, compute_ledger, compute_ledger_with_mode, compute_variables,
+    compute_variables_with_mode, contract_room_product_to_recipe, is_working_room, mood_lt,
+    select_dorm_single_beneficiary, EvalBoundaryMode, ResolvedCatalog, SimOp, SimRoom, SimWorld,
     EPS, FIAMMETTA_OPERATOR, FIAMMETTA_SKILL_TEMPLATE, MONSTER_CUISINE,
 };
 
 const MIN_GAP: f64 = 1e-6;
+const SNAP_GAP: f64 = 1e-12;
 const MAX_STEP: f64 = 0.25;
 const THRESHOLDS: [f64; 5] = [0.0, 12.0, 18.0, 20.0, 24.0];
 const MAX_ITERATIONS_PER_SHIFT: usize = 20_000;
@@ -248,11 +251,14 @@ fn world_for_shift(
                 .ok_or_else(|| Error::msg(format!("Unknown operator: {n}")))?;
             op_ids.push(oid);
         }
+        let shift_product = shift.rooms.get(&r.id).and_then(|a| a.product.as_ref());
+        let recipe = contract_room_product_to_recipe(r.kind, shift_product.or(r.product.as_ref()))?;
         rooms.push(SimRoom {
             id: r.id.clone(),
             room_type: contract_facility_to_sim_type(r.kind).to_string(),
             level: r.level,
             capacity,
+            recipe,
             op_ids,
         });
     }
@@ -301,12 +307,123 @@ fn snapshot_rooms(world: &SimWorld, ops: &[SimOp]) -> BTreeMap<String, Vec<Strin
         .collect()
 }
 
-fn evaluate_all_ledgers(
+#[derive(Debug, Clone, Default)]
+struct DormRoomLockState {
+    prev_slots: Vec<usize>,
+    locked_target: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DormSingleTracker {
+    rooms: HashMap<String, DormRoomLockState>,
+}
+
+impl DormSingleTracker {
+    fn sync_world(
+        &mut self,
+        catalog: &ResolvedCatalog,
+        world: &SimWorld,
+        ops: &[SimOp],
+        vars: &BTreeMap<String, f64>,
+        mode: EvalBoundaryMode<'_>,
+    ) {
+        let mut active_dorm_ids: HashSet<&str> = HashSet::new();
+        for r in &world.rooms {
+            if r.room_type != "dormitory" {
+                continue;
+            }
+            active_dorm_ids.insert(r.id.as_str());
+            let state = self.rooms.entry(r.id.clone()).or_default();
+            let same_queue = state.prev_slots == r.op_ids;
+
+            let is_active_provider =
+                |oid: usize| !active_skills_of_kind(&ops[oid], "dorm_single", mode).is_empty();
+
+            let mut valid_target: Option<usize> = None;
+            if let Some(target) = state.locked_target {
+                let target_kept_seat =
+                    r.op_ids.iter().enumerate().any(|(idx, &oid)| {
+                        oid == target && state.prev_slots.get(idx) == Some(&oid)
+                    });
+                let provider_kept_seat = r.op_ids.iter().enumerate().any(|(idx, &oid)| {
+                    is_active_provider(oid)
+                        && (same_queue || state.prev_slots.get(idx) == Some(&oid))
+                });
+                if target_kept_seat
+                    && provider_kept_seat
+                    && !is_active_provider(target)
+                    && mood_lt(&ops[target], 24.0, mode)
+                {
+                    valid_target = Some(target);
+                }
+            }
+
+            if let Some(target) = valid_target {
+                state.prev_slots = r.op_ids.clone();
+                state.locked_target = Some(target);
+                continue;
+            }
+
+            let mut present: Vec<usize> = Vec::with_capacity(r.op_ids.len());
+            let mut newly_added: Vec<usize> = Vec::with_capacity(r.op_ids.len());
+            for (idx, &oid) in r.op_ids.iter().enumerate() {
+                if state.prev_slots.get(idx) == Some(&oid) {
+                    present.push(oid);
+                } else {
+                    newly_added.push(oid);
+                }
+            }
+
+            let mut new_lock = if present.iter().any(|&oid| is_active_provider(oid)) {
+                select_dorm_single_beneficiary(catalog, world, ops, r, vars, mode, Some(&present))
+            } else {
+                None
+            };
+
+            if new_lock.is_none() {
+                for oid in newly_added {
+                    present.push(oid);
+                    if present.iter().any(|&p| is_active_provider(p)) {
+                        new_lock = select_dorm_single_beneficiary(
+                            catalog,
+                            world,
+                            ops,
+                            r,
+                            vars,
+                            mode,
+                            Some(&present),
+                        );
+                        if new_lock.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            state.prev_slots = r.op_ids.clone();
+            state.locked_target = new_lock;
+        }
+        self.rooms
+            .retain(|room_id, _| active_dorm_ids.contains(room_id.as_str()));
+    }
+
+    fn as_room_locks(&self) -> HashMap<String, usize> {
+        self.rooms
+            .iter()
+            .filter_map(|(room_id, state)| state.locked_target.map(|t| (room_id.clone(), t)))
+            .collect()
+    }
+}
+
+fn evaluate_all_ledgers_with_mode(
     catalog: &ResolvedCatalog,
     world: &SimWorld,
     ops: &[SimOp],
+    mode: EvalBoundaryMode<'_>,
+    dorm_tracker: Option<&DormSingleTracker>,
 ) -> BTreeMap<String, MoodOperatorRateLedger> {
-    let vars = compute_variables(catalog, world, ops);
+    let vars = compute_variables_with_mode(catalog, world, ops, mode);
+    let locks = dorm_tracker.map(DormSingleTracker::as_room_locks);
     let mut present = HashSet::new();
     for r in &world.rooms {
         for &oid in &r.op_ids {
@@ -316,13 +433,103 @@ fn evaluate_all_ledgers(
     ops.iter()
         .map(|op| {
             let ledger = if present.contains(&op.id) {
-                compute_ledger(catalog, world, ops, op.id, &vars)
+                compute_ledger_with_mode(catalog, world, ops, op.id, &vars, mode, locks.as_ref())
             } else {
                 MoodOperatorRateLedger::default()
             };
             (op.name.clone(), ledger)
         })
         .collect()
+}
+
+fn evaluate_all_ledgers(
+    catalog: &ResolvedCatalog,
+    world: &SimWorld,
+    ops: &[SimOp],
+    dorm_tracker: Option<&DormSingleTracker>,
+) -> BTreeMap<String, MoodOperatorRateLedger> {
+    evaluate_all_ledgers_with_mode(
+        catalog,
+        world,
+        ops,
+        EvalBoundaryMode::ExactPoint,
+        dorm_tracker,
+    )
+}
+
+fn dir_from_rate(mood: f64, rate: f64) -> i8 {
+    if rate > EPS && mood > EPS {
+        -1
+    } else if rate < -EPS && mood < 24.0 - EPS {
+        1
+    } else {
+        0
+    }
+}
+
+fn evaluate_open_interval_ledgers(
+    catalog: &ResolvedCatalog,
+    world: &SimWorld,
+    ops: &[SimOp],
+    point_ledgers: &BTreeMap<String, MoodOperatorRateLedger>,
+    dorm_tracker: &DormSingleTracker,
+) -> (BTreeMap<String, MoodOperatorRateLedger>, DormSingleTracker) {
+    let mut dirs: Vec<i8> = ops
+        .iter()
+        .map(|op| {
+            let rate = point_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
+            dir_from_rate(op.mood, rate)
+        })
+        .collect();
+    let mut seen_dirs: Vec<Vec<i8>> = Vec::new();
+    let mut active_tracker = dorm_tracker.clone();
+
+    for _iter in 0..8 {
+        let mode = EvalBoundaryMode::RightLimit { dirs: &dirs };
+        let mut trial_tracker = dorm_tracker.clone();
+        let trial_vars = compute_variables_with_mode(catalog, world, ops, mode);
+        trial_tracker.sync_world(catalog, world, ops, &trial_vars, mode);
+        let ledgers =
+            evaluate_all_ledgers_with_mode(catalog, world, ops, mode, Some(&trial_tracker));
+        let next_dirs: Vec<i8> = ops
+            .iter()
+            .map(|op| {
+                let rate = ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
+                dir_from_rate(op.mood, rate)
+            })
+            .collect();
+        if next_dirs == dirs {
+            return (ledgers, trial_tracker);
+        }
+        if seen_dirs.contains(&next_dirs) {
+            for (i, d) in dirs.iter_mut().enumerate() {
+                if *d != next_dirs[i] {
+                    *d = 0;
+                }
+            }
+            let clamped_mode = EvalBoundaryMode::RightLimit { dirs: &dirs };
+            let mut final_tracker = dorm_tracker.clone();
+            let final_vars = compute_variables_with_mode(catalog, world, ops, clamped_mode);
+            final_tracker.sync_world(catalog, world, ops, &final_vars, clamped_mode);
+            let final_ledgers = evaluate_all_ledgers_with_mode(
+                catalog,
+                world,
+                ops,
+                clamped_mode,
+                Some(&final_tracker),
+            );
+            return (final_ledgers, final_tracker);
+        }
+        seen_dirs.push(dirs);
+        dirs = next_dirs;
+        active_tracker = trial_tracker;
+    }
+
+    let mode = EvalBoundaryMode::RightLimit { dirs: &dirs };
+    (
+        evaluate_all_ledgers_with_mode(catalog, world, ops, mode, Some(&active_tracker)),
+        active_tracker,
+    )
 }
 
 fn locate_room_index(world: &SimWorld, op_id: usize) -> Option<usize> {
@@ -457,6 +664,7 @@ fn apply_idle(
     ops: &[SimOp],
     request: &MoodSimulateRequest,
     effective_locks: &BTreeSet<(u8, usize, String)>,
+    dorm_tracker: &mut DormSingleTracker,
     cycle: u8,
     shift: usize,
     time: f64,
@@ -622,6 +830,7 @@ fn apply_idle(
                             room_type: r.room_type.clone(),
                             level: r.level,
                             capacity: r.capacity,
+                            recipe: r.recipe.clone(),
                             op_ids: r.op_ids.iter().copied().filter(|&q| q != p_id).collect(),
                         })
                         .collect(),
@@ -757,6 +966,15 @@ fn apply_idle(
             None
         };
 
+        let sync_vars = compute_variables(catalog, world, ops);
+        dorm_tracker.sync_world(
+            catalog,
+            world,
+            ops,
+            &sync_vars,
+            EvalBoundaryMode::ExactPoint,
+        );
+
         let rooms_after = snapshot_rooms(world, ops);
         let seq = events.len();
         events.push(MoodTimelineEvent {
@@ -820,6 +1038,14 @@ pub(crate) fn simulate_mood_trajectory_impl(
     }
 
     validate_sim_blueprint(&request.layout)?;
+    crate::manual_eval::validate_training_assist_presence(
+        &request.shifts,
+        request
+            .layout
+            .rooms
+            .iter()
+            .any(|r| r.kind == ContractFacilityKind::TrainingRoom),
+    )?;
 
     let (catalog, fallback_warning) = ResolvedCatalog::from_core(core)?;
     let owned_map = build_owned_roster_map(&request.operbox)?;
@@ -852,6 +1078,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
     let mut t = 0.0f64;
     let mut prev_rooms: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut last_world: Option<SimWorld> = None;
+    let mut dorm_tracker = DormSingleTracker::default();
 
     points.push(MoodTimelinePoint {
         time: 0.0,
@@ -864,6 +1091,14 @@ pub(crate) fn simulate_mood_trajectory_impl(
             cancel.check()?;
             let mut world = world_for_shift(&request.layout, shift_input, shift_idx, &name_to_id)?;
             let end = t + shift_input.duration_hours;
+            let shift_vars = compute_variables(&catalog, &world, &ops);
+            dorm_tracker.sync_world(
+                &catalog,
+                &world,
+                &ops,
+                &shift_vars,
+                EvalBoundaryMode::ExactPoint,
+            );
 
             let initial_rooms = snapshot_rooms(&world, &ops);
             let moods_snap = snapshot_moods(&ops);
@@ -899,7 +1134,8 @@ pub(crate) fn simulate_mood_trajectory_impl(
 
             if request.fiammetta_enabled && rule.enabled {
                 if (t - 0.0).abs() <= EPS && points.last().is_some_and(|p| p.rates.is_empty()) {
-                    let pre_swap_rates = evaluate_all_ledgers(&catalog, &world, &ops);
+                    let pre_swap_rates =
+                        evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker));
                     if let Some(last) = points.last_mut() {
                         last.rates = pre_swap_rates;
                     }
@@ -917,6 +1153,14 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     &mut events,
                 );
                 if success {
+                    let post_swap_vars = compute_variables(&catalog, &world, &ops);
+                    dorm_tracker.sync_world(
+                        &catalog,
+                        &world,
+                        &ops,
+                        &post_swap_vars,
+                        EvalBoundaryMode::ExactPoint,
+                    );
                     points.push(MoodTimelinePoint {
                         time: t,
                         moods: snapshot_moods(&ops),
@@ -936,6 +1180,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     &ops,
                     request,
                     &effective_lock_set,
+                    &mut dorm_tracker,
                     cycle,
                     shift_idx,
                     t,
@@ -948,8 +1193,6 @@ pub(crate) fn simulate_mood_trajectory_impl(
             let rooms_map = snapshot_rooms(&world, &ops);
             prev_rooms = rooms_map.clone();
 
-            const SNAP_GAP: f64 = 1e-11;
-            const PROBE_DT: f64 = 1e-8;
             let mut cached_interval_ledgers: Option<BTreeMap<String, MoodOperatorRateLedger>> =
                 None;
             let mut iterations = 0usize;
@@ -965,10 +1208,21 @@ pub(crate) fn simulate_mood_trajectory_impl(
 
                 let mut point_ledgers = match cached_interval_ledgers.take() {
                     Some(l) => l,
-                    None => evaluate_all_ledgers(&catalog, &world, &ops),
+                    None => {
+                        let sync_vars = compute_variables(&catalog, &world, &ops);
+                        dorm_tracker.sync_world(
+                            &catalog,
+                            &world,
+                            &ops,
+                            &sync_vars,
+                            EvalBoundaryMode::ExactPoint,
+                        );
+                        evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker))
+                    }
                 };
 
                 let mut immediate_snaps: Vec<(usize, f64)> = Vec::new();
+                let rem = end - t;
                 for op in &ops {
                     let rate = point_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
                     if rate.abs() <= EPS {
@@ -982,7 +1236,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             continue;
                         }
                         let dt = (op.mood - h) / rate;
-                        if dt < SNAP_GAP && (op.mood - h).abs() > EPS {
+                        if dt < SNAP_GAP && dt <= rem && (op.mood - h).abs() > EPS {
                             if best.is_none_or(|(bdt, _)| dt < bdt) {
                                 best = Some((dt, h));
                             }
@@ -1032,7 +1286,16 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             });
                         }
                     }
-                    point_ledgers = evaluate_all_ledgers(&catalog, &world, &ops);
+                    let snap_vars = compute_variables(&catalog, &world, &ops);
+                    dorm_tracker.sync_world(
+                        &catalog,
+                        &world,
+                        &ops,
+                        &snap_vars,
+                        EvalBoundaryMode::ExactPoint,
+                    );
+                    point_ledgers =
+                        evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker));
                 }
 
                 // Attach exact point-evaluated rates at `t` to current boundary point.
@@ -1042,28 +1305,17 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     }
                 }
 
-                // Evaluate open-interval `(t, t_next)` ledgers by nudging along `point_ledgers`
-                // so strict thresholds (`<12`, `<18`, `<20`, `>=24`, leaving `0`/`24`) and
-                // same-room ties resolve to their exact right-limit on `(t, t_next)`.
-                let interval_ledgers = {
-                    let mut probe_ops = ops.clone();
-                    let mut nudged = false;
-                    for op in &mut probe_ops {
-                        let rate = point_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
-                        if rate.abs() > EPS {
-                            let next_m = (op.mood - rate * PROBE_DT).clamp(0.0, 24.0);
-                            if (next_m - op.mood).abs() > 0.0 {
-                                op.mood = next_m;
-                                nudged = true;
-                            }
-                        }
-                    }
-                    if nudged {
-                        evaluate_all_ledgers(&catalog, &world, &probe_ops)
-                    } else {
-                        point_ledgers
-                    }
-                };
+                // Evaluate open-interval `(t, t_next)` ledgers analytically via right-limit
+                // derivatives so strict thresholds (`<12`, `<18`, `<20`, `>=24`, leaving `0`/`24`)
+                // and dorm_single beneficiary locks resolve exactly without probe step errors.
+                let (interval_ledgers, interval_tracker) = evaluate_open_interval_ledgers(
+                    &catalog,
+                    &world,
+                    &ops,
+                    &point_ledgers,
+                    &dorm_tracker,
+                );
+                dorm_tracker = interval_tracker;
 
                 let mut next = end;
                 let mut snaps: HashMap<usize, f64> = HashMap::new();
@@ -1150,6 +1402,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 t = next;
 
                 let moods_at_t = snapshot_moods(&ops);
+                let had_boundary_hits = !boundary_hits.is_empty();
                 for (oid, kind) in boundary_hits {
                     let room_id =
                         locate_room_index(&world, oid).map(|idx| world.rooms[idx].id.clone());
@@ -1200,16 +1453,29 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     });
                 }
 
-                points.push(MoodTimelinePoint {
-                    time: t,
-                    moods: moods_at_t,
-                    rates: interval_ledgers.clone(),
-                });
-
                 let holder_ready = pending
                     && entry_holders(&world, &ops)
                         .into_iter()
                         .any(|(oid, _)| ops[oid].mood >= 24.0 - EPS);
+                let point_rates = if !snaps.is_empty() || had_boundary_hits || holder_ready {
+                    let boundary_vars = compute_variables(&catalog, &world, &ops);
+                    dorm_tracker.sync_world(
+                        &catalog,
+                        &world,
+                        &ops,
+                        &boundary_vars,
+                        EvalBoundaryMode::ExactPoint,
+                    );
+                    evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker))
+                } else {
+                    interval_ledgers.clone()
+                };
+                points.push(MoodTimelinePoint {
+                    time: t,
+                    moods: moods_at_t,
+                    rates: point_rates,
+                });
+
                 if holder_ready {
                     pending = false;
                     if run_swap(
@@ -1224,6 +1490,14 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         &rooms_map,
                         &mut events,
                     ) {
+                        let post_swap_vars = compute_variables(&catalog, &world, &ops);
+                        dorm_tracker.sync_world(
+                            &catalog,
+                            &world,
+                            &ops,
+                            &post_swap_vars,
+                            EvalBoundaryMode::ExactPoint,
+                        );
                         points.push(MoodTimelinePoint {
                             time: t,
                             moods: snapshot_moods(&ops),
@@ -1247,7 +1521,15 @@ pub(crate) fn simulate_mood_trajectory_impl(
     cancel.check()?;
 
     if let Some(world) = last_world.as_ref() {
-        let final_ledgers = evaluate_all_ledgers(&catalog, world, &ops);
+        let final_vars = compute_variables(&catalog, world, &ops);
+        dorm_tracker.sync_world(
+            &catalog,
+            world,
+            &ops,
+            &final_vars,
+            EvalBoundaryMode::ExactPoint,
+        );
+        let final_ledgers = evaluate_all_ledgers(&catalog, world, &ops, Some(&dorm_tracker));
         if let Some(last) = points.last_mut() {
             last.rates = final_ledgers;
         }

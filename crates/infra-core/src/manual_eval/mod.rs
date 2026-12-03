@@ -30,6 +30,7 @@ const GOLD_VALUE_BASE_DAILY: f64 = 10_000.0;
 const EXPERIENCE_BASE_DAILY: f64 = 8_000.0;
 const SHARD_BASE_DAILY: f64 = 24.0;
 const ORUNDUM_PER_SHARD: f64 = 10.0;
+pub(crate) const MIN_SHIFT_DURATION_HOURS: f64 = 1.0 / 60.0;
 pub(crate) const MAX_SHIFT_DURATION_HOURS: f64 = 8_760.0;
 const MAX_MANUAL_SKILL_EFFICIENCY_PCT: f64 = 10_000.0;
 
@@ -67,7 +68,7 @@ pub fn evaluate_manual_schedule(
         if !shift.duration_hours.is_finite()
             || shift.duration_hours <= 0.0
             || shift.duration_hours > MAX_SHIFT_DURATION_HOURS
-            || (shift.duration_hours * 60.0).round() < 1.0
+            || shift.duration_hours < MIN_SHIFT_DURATION_HOURS - 1e-9
         {
             return Err(Error::msg(format!(
                 "shift {} duration_hours must be finite, >= 1 minute and <= {MAX_SHIFT_DURATION_HOURS}",
@@ -102,6 +103,13 @@ pub fn evaluate_manual_schedule(
 
     let base_blueprint: BaseBlueprint = (&request.layout).into();
     base_blueprint.validate()?;
+    validate_training_assist_presence(
+        &request.shifts,
+        base_blueprint
+            .rooms
+            .iter()
+            .any(|r| r.kind == FacilityKind::TrainingRoom),
+    )?;
 
     let owned_progress = build_owned_progress_map(request)?;
     let durin_plan = durin_planning_count(&owned_progress, &core.instances);
@@ -402,6 +410,30 @@ fn durin_planning_count(
     (count.min(4)) as u8
 }
 
+pub(crate) fn validate_training_assist_presence(
+    shifts: &[ManualShiftInput],
+    has_training_room: bool,
+) -> Result<()> {
+    if has_training_room {
+        return Ok(());
+    }
+    for (idx, shift) in shifts.iter().enumerate() {
+        if let Some(trainer) = shift
+            .training_assist
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(Error::msg(format!(
+                "shift {} specifies training_assist '{}' without a training_room in layout",
+                idx + 1,
+                trainer
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct ResolvedTrainingSlots {
     pub trainee: Option<String>,
     pub trainer: Option<String>,
@@ -477,10 +509,14 @@ pub(crate) fn normalize_dorm_locks_for_rooms(
                         "invalid dorm_lock '{raw}': operator name must not be empty"
                     )));
                 }
-                if is_in_shift_dorm(&shifts[shift_idx], dorm_ids, op_name) {
-                    for cycle in 0..cycles {
-                        effective.insert((cycle, shift_idx, op_name.to_string()));
-                    }
+                if !is_in_shift_dorm(&shifts[shift_idx], dorm_ids, op_name) {
+                    return Err(Error::msg(format!(
+                        "invalid dorm_lock '{raw}': operator '{op_name}' is not assigned to any dormitory in shift {}",
+                        shift_idx + 1
+                    )));
+                }
+                for cycle in 0..cycles {
+                    effective.insert((cycle, shift_idx, op_name.to_string()));
                 }
             }
             [cycle_str, shift_str, op] => {
@@ -507,9 +543,13 @@ pub(crate) fn normalize_dorm_locks_for_rooms(
                         "invalid dorm_lock '{raw}': operator name must not be empty"
                     )));
                 }
-                if is_in_shift_dorm(&shifts[shift_idx], dorm_ids, op_name) {
-                    effective.insert((cycle, shift_idx, op_name.to_string()));
+                if !is_in_shift_dorm(&shifts[shift_idx], dorm_ids, op_name) {
+                    return Err(Error::msg(format!(
+                        "invalid dorm_lock '{raw}': operator '{op_name}' is not assigned to any dormitory in shift {}",
+                        shift_idx + 1
+                    )));
                 }
+                effective.insert((cycle, shift_idx, op_name.to_string()));
             }
             _ => {
                 return Err(Error::msg(format!(
