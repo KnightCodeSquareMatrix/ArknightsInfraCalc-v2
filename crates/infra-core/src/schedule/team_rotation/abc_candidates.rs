@@ -80,20 +80,26 @@ pub(super) fn fiammetta_b_eligible(
     if !room_exists {
         return Ok(false);
     }
-    let has_tailor = trade_pool.entries.iter().any(|entry| {
-        entry.name != "巫恋"
-            && entry.name != "龙舌兰"
-            && match_witch_group_shortcut(
-                &[
-                    witch_op.clone(),
-                    tequila_op.clone(),
-                    entry.to_trade_operator(),
-                ],
-                table,
-                3,
-            )
-            .is_some()
-    });
+    let mut has_tailor = false;
+    for entry in &trade_pool.entries {
+        if entry.name == "巫恋" || entry.name == "龙舌兰" {
+            continue;
+        }
+        if match_witch_group_shortcut(
+            &[
+                witch_op.clone(),
+                tequila_op.clone(),
+                entry.to_trade_operator(),
+            ],
+            table,
+            3,
+        )?
+        .is_some()
+        {
+            has_tailor = true;
+            break;
+        }
+    }
     Ok(has_tailor)
 }
 

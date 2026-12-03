@@ -48,6 +48,7 @@ pub enum ShortcutTailorTier {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShortcutMatchRule {
     pub kind: String,
     #[serde(default)]
@@ -55,6 +56,7 @@ pub struct ShortcutMatchRule {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TradeShortcutEntry {
     pub id: String,
     pub label: String,
@@ -87,7 +89,7 @@ pub enum CommunityValuePrecision {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CommunityUnitOutputRule {
     UnitOutputMultiplier { value: f64 },
     EnhancedUnitOutputPerDay { value: f64 },

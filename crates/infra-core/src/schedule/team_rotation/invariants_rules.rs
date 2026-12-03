@@ -616,7 +616,8 @@ pub(super) fn collect_mechanism_issues(
                             compiled_atoms: Arc::from([]),
                         })
                         .collect::<Vec<_>>();
-                    let valid_rule = match_witch_group_shortcut(&operators, table, level).is_some();
+                    let valid_rule =
+                        match_witch_group_shortcut(&operators, table, level)?.is_some();
                     if !valid_room || !valid_rule {
                         return Err(Error::msg(format!(
                             "assert-invariants witch_tequila_admission failed in shift {} room {}",

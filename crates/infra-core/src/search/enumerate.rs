@@ -129,6 +129,30 @@ where
     Eval: Fn(usize, &[usize]) -> Option<T> + Sync + Send,
     Accept: Fn(&T) -> bool + Sync + Send,
 {
+    evaluate_flat_combinations_result(
+        flat,
+        k,
+        cancel,
+        batch_counters,
+        |index, combo| Ok(evaluate(index, combo)),
+        accept,
+    )
+}
+
+/// 同 [`evaluate_flat_combinations`]，但允许单组合求值向调用方传播非取消错误。
+pub(super) fn evaluate_flat_combinations_result<T, Eval, Accept>(
+    flat: &[usize],
+    k: usize,
+    cancel: &CancelToken,
+    batch_counters: &Arc<HotPathCounters>,
+    evaluate: Eval,
+    accept: Accept,
+) -> Result<Vec<T>>
+where
+    T: Send,
+    Eval: Fn(usize, &[usize]) -> Result<Option<T>> + Sync + Send,
+    Accept: Fn(&T) -> bool + Sync + Send,
+{
     cancel.check()?;
     if k == 0 || k > 3 {
         return Ok(Vec::new());
@@ -139,7 +163,7 @@ where
             || start_hot_path_batch(Arc::clone(batch_counters)),
             |_, (index, combo)| {
                 cancel.check()?;
-                Ok(evaluate(index, combo).filter(|hit| accept(hit)))
+                Ok(evaluate(index, combo)?.filter(|hit| accept(hit)))
             },
         )
         .try_fold(Vec::new, |mut acc, item: Result<Option<T>>| {

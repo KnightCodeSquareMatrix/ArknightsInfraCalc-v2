@@ -129,7 +129,7 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
         let hit = match hit {
             Ok(hit) => hit,
             Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(error) => {
+            Err(Error::NoCandidate(message)) => {
                 if let Some(anchor) = plan_anchors.iter().find(|anchor| {
                     anchor.optional_trade_role.is_some()
                         && anchor.room_id.as_ref() == Some(&room.id)
@@ -139,7 +139,7 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
                         system_id: anchor.system_id.clone(),
                         role_id: anchor.optional_trade_role.clone().unwrap_or_default(),
                         operator: anchor.operator.clone(),
-                        message: format!("trade {}: {error}", room.id.0),
+                        message: format!("trade {}: {message}", room.id.0),
                     });
                 }
                 if plan_anchors.iter().any(|anchor| {
@@ -152,19 +152,17 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
                 }) {
                     return Err(Error::GoldFlowCoreInfeasible {
                         message: format!(
-                            "four-gold core cannot complete required trade room {}: {error}",
+                            "four-gold core cannot complete required trade room {}: {message}",
                             room.id.0
                         ),
                     });
                 }
-                if let Error::NoCandidate(message) = error {
-                    assignment
-                        .construction_warnings
-                        .push(format!("trade {}: {message}", room.id.0));
-                    continue;
-                }
-                return Err(Error::msg(format!("trade {}: {error}", room.id.0)));
+                assignment
+                    .construction_warnings
+                    .push(format!("trade {}: {message}", room.id.0));
+                continue;
             }
+            Err(error) => return Err(error),
         };
         let hit = if options.auto_rotation {
             let required_names: HashSet<String> = anchors.iter().cloned().collect();
@@ -289,7 +287,8 @@ pub(super) fn prune_auto_zero_marginal_trade_hit(
         return Ok(None);
     };
     let room_options = trade_room_options(layout, gold_lines, options, order, room_level);
-    let Some((rebuilt, _)) = room_options.solve_trade_combo(pool, table, order, &combo, None, None)
+    let Some((rebuilt, _)) =
+        room_options.solve_trade_combo(pool, table, order, &combo, None, None)?
     else {
         return Ok(None);
     };

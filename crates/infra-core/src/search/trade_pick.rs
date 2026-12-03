@@ -53,6 +53,7 @@ pub(crate) fn query_trade_meta_then_plain_with_cancel<U: BlockedNameLookup + ?Si
     cancel: &crate::cancel::CancelToken,
 ) -> Result<TradeSearchHit> {
     cancel.check()?;
+    crate::trade::segment::ensure_trade_segments_loaded()?;
     if order == TradeOrderKind::Originium
         && required_names
             .iter()
@@ -94,8 +95,8 @@ pub(crate) fn query_trade_meta_then_plain_with_cancel<U: BlockedNameLookup + ?Si
                     return Ok(hit);
                 }
             }
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(_) => {}
+            Err(Error::NoCandidate(_)) => {}
+            Err(err) => return Err(err),
         }
     }
     if order == TradeOrderKind::Gold
@@ -114,7 +115,6 @@ pub(crate) fn query_trade_meta_then_plain_with_cancel<U: BlockedNameLookup + ?Si
             required_names,
         ) {
             Ok(hit) => return Ok(hit),
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(Error::NoCandidate(error))
                 if required_names.iter().any(|name| name == DOCUS_TRADE_NAME) =>
             {
@@ -122,7 +122,8 @@ pub(crate) fn query_trade_meta_then_plain_with_cancel<U: BlockedNameLookup + ?Si
                     "required docus core has no legal teammate combination: {error}"
                 )));
             }
-            Err(_) => {}
+            Err(Error::NoCandidate(_)) => {}
+            Err(err) => return Err(err),
         }
     }
     if order == TradeOrderKind::Gold
@@ -143,8 +144,8 @@ pub(crate) fn query_trade_meta_then_plain_with_cancel<U: BlockedNameLookup + ?Si
             required_names,
         ) {
             Ok(hit) => return Ok(hit),
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(_) => {}
+            Err(Error::NoCandidate(_)) => {}
+            Err(err) => return Err(err),
         }
     }
     if order == TradeOrderKind::Gold && !role_is_blocked(WITCH_TRADE_NAME) {
@@ -164,8 +165,8 @@ pub(crate) fn query_trade_meta_then_plain_with_cancel<U: BlockedNameLookup + ?Si
                     return Ok(hit);
                 }
             }
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(_) => {}
+            Err(Error::NoCandidate(_)) => {}
+            Err(err) => return Err(err),
         }
     }
     if order == TradeOrderKind::Gold
@@ -190,8 +191,8 @@ pub(crate) fn query_trade_meta_then_plain_with_cancel<U: BlockedNameLookup + ?Si
                     return Ok(hit);
                 }
             }
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(_) => {}
+            Err(Error::NoCandidate(_)) => {}
+            Err(err) => return Err(err),
         }
     }
     if order == TradeOrderKind::Gold {
@@ -207,8 +208,8 @@ pub(crate) fn query_trade_meta_then_plain_with_cancel<U: BlockedNameLookup + ?Si
             required_names,
         ) {
             Ok(hit) => return Ok(hit),
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(_) => {}
+            Err(Error::NoCandidate(_)) => {}
+            Err(err) => return Err(err),
         }
     }
     let plain_forbidden_pairs: Vec<(String, String)> = PLAIN_FORBIDDEN_TRADE_PAIRS
@@ -314,8 +315,7 @@ fn pick_trade_plain_hit<U: BlockedNameLookup + ?Sized>(
     opts.top_k = top_k;
     let ordinary = match search_trade_triples_filtered(&sub, table, &opts, filter.clone()) {
         Ok(report) => Ok(report),
-        Err(Error::Cancelled) => return Err(Error::Cancelled),
-        Err(_) if !filter.has_must_include() => {
+        Err(Error::NoCandidate(_)) if !filter.has_must_include() => {
             let mut fallback_filter = filter.clone();
             fallback_filter.hit_filter = None;
             search_trade_triples_filtered(&full_pool, table, &opts, fallback_filter)
@@ -323,8 +323,10 @@ fn pick_trade_plain_hit<U: BlockedNameLookup + ?Sized>(
         Err(error) => Err(error),
     }
     .and_then(|report| pick_first_disjoint_trade_hit(report.best, report.top, blocked));
-    if let Err(Error::Cancelled) = ordinary {
-        return Err(Error::Cancelled);
+    if let Err(err) = &ordinary {
+        if !matches!(err, Error::NoCandidate(_)) {
+            return ordinary;
+        }
     }
 
     // The standalone pool omits this two-line gold-flow pair. Compare its best
@@ -357,8 +359,8 @@ fn pick_trade_plain_hit<U: BlockedNameLookup + ?Sized>(
                     }
                 }
             }
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(_) => {}
+            Err(Error::NoCandidate(_)) => {}
+            Err(err) => return Err(err),
         }
     }
     ordinary

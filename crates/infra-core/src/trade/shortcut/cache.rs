@@ -10,6 +10,7 @@ use crate::skill_table::data_path;
 use super::TradeShortcutEntry;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TradeShortcutFile {
     pub version: u32,
     pub source: String,
@@ -46,11 +47,36 @@ fn entry_requires_community_unit_output(entry: &TradeShortcutEntry) -> bool {
     )
 }
 
+const REQUIRED_SHORTCUT_IDS: &[&str] = &[
+    "gsl_witch_long_beta",
+    "gsl_witch_long_alpha",
+    "gsl_witch_long_blank",
+    "gsl_witch_long0_beta",
+    "gsl_witch_long0_alpha",
+    "gsl_witch_long0_blank",
+    "gsl_witch_beta_blank",
+    "gsl_docus_solo",
+    "gsl_docus_solo_e0",
+    "gsl_blackkey_closure",
+    "gsl_vina_lungmen",
+    "gsl_penguin_texlap_e0",
+    "gsl_penguin_texangel_e2",
+    "gsl_penguin_exusiai_lemuen",
+];
+
 fn validate_trade_shortcuts(entries: &[TradeShortcutEntry]) -> std::result::Result<(), String> {
     let mut ids = std::collections::HashSet::new();
+    let mut has_closure_entry = false;
     for entry in entries {
         if !ids.insert(entry.id.as_str()) {
             return Err(format!("duplicate trade shortcut id {}", entry.id));
+        }
+        if entry
+            .r#match
+            .as_ref()
+            .is_some_and(|rule| rule.kind == "closure")
+        {
+            has_closure_entry = true;
         }
         if entry_requires_community_unit_output(entry) && entry.unit_output.is_none() {
             return Err(format!(
@@ -72,6 +98,14 @@ fn validate_trade_shortcuts(entries: &[TradeShortcutEntry]) -> std::result::Resu
                 return Err(format!("{} has unit_output without precision", entry.id));
             }
         }
+    }
+    for required_id in REQUIRED_SHORTCUT_IDS {
+        if !ids.contains(required_id) {
+            return Err(format!("missing required trade shortcut id {required_id}"));
+        }
+    }
+    if !has_closure_entry {
+        return Err("missing closure entry in trade_shortcuts".to_string());
     }
     Ok(())
 }
@@ -161,21 +195,12 @@ pub(crate) fn trade_shortcut_cache_result() -> Result<&'static TradeShortcutCach
     if let Some(cache) = TRADE_SHORTCUT_CACHE.get() {
         return Ok(cache);
     }
-    let cache = load_trade_shortcuts_cache()?;
-    let _guard = crate::runtime::lock_registry_init();
-    if let Some(cache) = TRADE_SHORTCUT_CACHE.get() {
-        return Ok(cache);
-    }
-    publish_trade_shortcuts_cache_locked(cache)?;
-    Ok(TRADE_SHORTCUT_CACHE
+    crate::trade::segment::ensure_trade_segments_loaded()?;
+    TRADE_SHORTCUT_CACHE
         .get()
-        .expect("trade shortcut cache initialized under registry lock"))
+        .ok_or_else(|| crate::error::Error::msg("trade shortcut cache was not published"))
 }
 
 pub(crate) fn ensure_trade_shortcuts_loaded() -> Result<()> {
     trade_shortcut_cache_result().map(|_| ())
-}
-
-pub(crate) fn trade_shortcut_cache() -> Option<&'static TradeShortcutCache> {
-    trade_shortcut_cache_result().ok()
 }

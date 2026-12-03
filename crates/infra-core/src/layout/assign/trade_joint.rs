@@ -326,7 +326,7 @@ pub(super) fn assign_trade_joint_with_occupancy(
                 members,
                 None,
                 None,
-            )
+            )?
             .ok_or_else(|| Error::msg("selected trade allocation could not be materialized"))?;
         let hit = if options.auto_rotation {
             let room_required: HashSet<String> = required_by_room[room_index]

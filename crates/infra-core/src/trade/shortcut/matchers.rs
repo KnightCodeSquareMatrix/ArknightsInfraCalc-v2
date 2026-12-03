@@ -11,13 +11,22 @@ use crate::trade::input::{
 };
 use crate::trade::order_mechanic::GoldDistribution;
 
-use super::cache::trade_shortcut_cache;
+use super::cache::trade_shortcut_cache_result;
 use super::exclusivity::{
     has_closure, has_docus_buff, has_tailor_alpha, has_tailor_beta, has_witch_e2,
     penguin_bond_excluded, room_has_docus_mechanic, room_has_witch_side_group_refs,
     trade_station_exclusive_violation_refs,
 };
-use super::{ShortcutTailorTier, TradeShortcutEntry, TradeShortcutMatch};
+use super::{ShortcutTailorTier, TradeShortcutCache, TradeShortcutEntry, TradeShortcutMatch};
+
+fn required_shortcut_entry<'a>(
+    cache: &'a TradeShortcutCache,
+    id: &str,
+) -> Result<&'a TradeShortcutEntry> {
+    cache
+        .get_by_id(id)
+        .ok_or_else(|| crate::error::Error::msg(format!("missing required trade shortcut {id:?}")))
+}
 
 /// 公孙：但书单走最终效率 = 纸面效率 × 社区单位产出倍率。
 pub const DOCUS_MECHANIC_GOLD_PCT: f64 = 55.0;
@@ -104,6 +113,7 @@ fn resolve_trade_shortcut_inner(
     inject: &GlobalInjectManifest,
     check_exclusivity: bool,
 ) -> Result<Option<TradeShortcutMatch>> {
+    crate::trade::segment::ensure_trade_segments_loaded()?;
     if check_exclusivity && trade_station_exclusive_violation_refs(ops, table) {
         return Ok(None);
     }
@@ -111,32 +121,27 @@ fn resolve_trade_shortcut_inner(
     {
         return Ok(Some(m));
     }
-    if let Some(m) = match_docus_solo_shortcut_refs(ops, table) {
+    if let Some(m) = match_docus_solo_shortcut_refs(ops, table)? {
         return Ok(Some(m));
     }
-    if let Some(m) = match_witch_group_shortcut_refs(ops, table, trade_level) {
+    if let Some(m) = match_witch_group_shortcut_refs(ops, table, trade_level)? {
         return Ok(Some(m));
     }
-    if let Some(m) = match_blackkey_closure_shortcut_refs(ops, table) {
+    if let Some(m) = match_blackkey_closure_shortcut_refs(ops, table)? {
         return Ok(Some(m));
     }
     // 推王龙门的 135% 贸易效率是戴菲恩中枢 producer 激活后的 RIIC-knowledge 满配值，
     // 只能通过 trade_segments 的 producer-gated 路径命中；无戴菲恩 fallback 需另建锚点。
-    if let Some(m) = match_penguin_exusiai_lemuen_shortcut_refs(ops, table) {
+    if let Some(m) = match_penguin_exusiai_lemuen_shortcut_refs(ops, table)? {
         return Ok(Some(m));
     }
-    if let Some(m) = match_penguin_texangel_e2_shortcut_refs(ops, table) {
+    if let Some(m) = match_penguin_texangel_e2_shortcut_refs(ops, table)? {
         return Ok(Some(m));
     }
-    if let Some(m) = match_penguin_texlap_e0_shortcut_refs(ops, table) {
+    if let Some(m) = match_penguin_texlap_e0_shortcut_refs(ops, table)? {
         return Ok(Some(m));
     }
-    Ok(match_closure_shortcut(
-        ops,
-        table,
-        order_eff_pre,
-        trade_level,
-    ))
+    match_closure_shortcut(ops, table, order_eff_pre, trade_level)
 }
 
 /// 公孙感知链贸站：黑键 E2（乐感）+ 可露希尔 closure，第三人任意高效散件；不与但书/巫恋同房。
@@ -159,7 +164,7 @@ pub(crate) fn is_blackkey_closure_station_refs(
 pub fn match_blackkey_closure_shortcut(
     ops: &[TradeOperator],
     table: &SkillTable,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
     let ops: SmallVec<[_; 5]> = ops.iter().map(TradeOperator::as_ref).collect();
     match_blackkey_closure_shortcut_refs(&ops, table)
 }
@@ -167,13 +172,13 @@ pub fn match_blackkey_closure_shortcut(
 pub(crate) fn match_blackkey_closure_shortcut_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
+    let cache = trade_shortcut_cache_result()?;
     if !is_blackkey_closure_station_refs(ops, table) {
-        return None;
+        return Ok(None);
     }
-    let cache = trade_shortcut_cache()?;
-    let entry = cache.get_by_id("gsl_blackkey_closure")?.clone();
-    Some(TradeShortcutMatch { entry })
+    let entry = required_shortcut_entry(cache, "gsl_blackkey_closure")?.clone();
+    Ok(Some(TradeShortcutMatch { entry }))
 }
 
 /// 德狼「恩怨」+ 拉普兰德；第三人任意。
@@ -198,7 +203,7 @@ pub(crate) fn is_penguin_texlap_e0_station_refs(
 pub fn match_penguin_texlap_e0_shortcut(
     ops: &[TradeOperator],
     table: &SkillTable,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
     let ops: SmallVec<[_; 5]> = ops.iter().map(TradeOperator::as_ref).collect();
     match_penguin_texlap_e0_shortcut_refs(&ops, table)
 }
@@ -206,13 +211,13 @@ pub fn match_penguin_texlap_e0_shortcut(
 pub(crate) fn match_penguin_texlap_e0_shortcut_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
+    let cache = trade_shortcut_cache_result()?;
     if !is_penguin_texlap_e0_station_refs(ops, table) {
-        return None;
+        return Ok(None);
     }
-    let cache = trade_shortcut_cache()?;
-    let entry = cache.get_by_id("gsl_penguin_texlap_e0")?.clone();
-    Some(TradeShortcutMatch { entry })
+    let entry = required_shortcut_entry(cache, "gsl_penguin_texlap_e0")?.clone();
+    Ok(Some(TradeShortcutMatch { entry }))
 }
 
 /// 德克萨斯 E2「默契」+ 能天使；不含蕾缪安 E2 相伴链。
@@ -237,7 +242,7 @@ pub(crate) fn is_penguin_texangel_e2_station_refs(
 pub fn match_penguin_texangel_e2_shortcut(
     ops: &[TradeOperator],
     table: &SkillTable,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
     let ops: SmallVec<[_; 5]> = ops.iter().map(TradeOperator::as_ref).collect();
     match_penguin_texangel_e2_shortcut_refs(&ops, table)
 }
@@ -245,13 +250,13 @@ pub fn match_penguin_texangel_e2_shortcut(
 pub(crate) fn match_penguin_texangel_e2_shortcut_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
+    let cache = trade_shortcut_cache_result()?;
     if !is_penguin_texangel_e2_station_refs(ops, table) {
-        return None;
+        return Ok(None);
     }
-    let cache = trade_shortcut_cache()?;
-    let entry = cache.get_by_id("gsl_penguin_texangel_e2")?.clone();
-    Some(TradeShortcutMatch { entry })
+    let entry = required_shortcut_entry(cache, "gsl_penguin_texangel_e2")?.clone();
+    Ok(Some(TradeShortcutMatch { entry }))
 }
 
 /// 能天使 + 蕾缪安 E2「相伴」；第三人任意。
@@ -275,7 +280,7 @@ pub(crate) fn is_penguin_exusiai_lemuen_station_refs(
 pub fn match_penguin_exusiai_lemuen_shortcut(
     ops: &[TradeOperator],
     table: &SkillTable,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
     let ops: SmallVec<[_; 5]> = ops.iter().map(TradeOperator::as_ref).collect();
     match_penguin_exusiai_lemuen_shortcut_refs(&ops, table)
 }
@@ -283,13 +288,13 @@ pub fn match_penguin_exusiai_lemuen_shortcut(
 pub(crate) fn match_penguin_exusiai_lemuen_shortcut_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
+    let cache = trade_shortcut_cache_result()?;
     if !is_penguin_exusiai_lemuen_station_refs(ops, table) {
-        return None;
+        return Ok(None);
     }
-    let cache = trade_shortcut_cache()?;
-    let entry = cache.get_by_id("gsl_penguin_exusiai_lemuen")?.clone();
-    Some(TradeShortcutMatch { entry })
+    let entry = required_shortcut_entry(cache, "gsl_penguin_exusiai_lemuen")?.clone();
+    Ok(Some(TradeShortcutMatch { entry }))
 }
 
 /// 推王组：推进之王 + 摩根 + 维娜·维多利亚（需中枢戴菲恩 E2 producer）。
@@ -311,7 +316,7 @@ pub(crate) fn is_vina_lungmen_station_refs(
 pub fn match_vina_lungmen_shortcut(
     ops: &[TradeOperator],
     table: &SkillTable,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
     let ops: SmallVec<[_; 5]> = ops.iter().map(TradeOperator::as_ref).collect();
     match_vina_lungmen_shortcut_refs(&ops, table)
 }
@@ -319,19 +324,19 @@ pub fn match_vina_lungmen_shortcut(
 pub(crate) fn match_vina_lungmen_shortcut_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
+    let cache = trade_shortcut_cache_result()?;
     if !is_vina_lungmen_station_refs(ops, table) {
-        return None;
+        return Ok(None);
     }
-    let cache = trade_shortcut_cache()?;
-    let entry = cache.get_by_id("gsl_vina_lungmen")?.clone();
-    Some(TradeShortcutMatch { entry })
+    let entry = required_shortcut_entry(cache, "gsl_vina_lungmen")?.clone();
+    Ok(Some(TradeShortcutMatch { entry }))
 }
 
 pub fn match_docus_solo_shortcut(
     ops: &[TradeOperator],
     table: &SkillTable,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
     let ops: SmallVec<[_; 5]> = ops.iter().map(TradeOperator::as_ref).collect();
     match_docus_solo_shortcut_refs(&ops, table)
 }
@@ -339,19 +344,19 @@ pub fn match_docus_solo_shortcut(
 pub(crate) fn match_docus_solo_shortcut_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
+    let cache = trade_shortcut_cache_result()?;
     if !is_docus_solo_station_refs(ops, table) {
-        return None;
+        return Ok(None);
     }
-    let cache = trade_shortcut_cache()?;
     let docus_e2 = docus_operator_is_e2_refs(ops, table);
     let shortcut_id = if docus_e2 {
         "gsl_docus_solo"
     } else {
         "gsl_docus_solo_e0"
     };
-    let entry = cache.get_by_id(shortcut_id)?.clone();
-    Some(TradeShortcutMatch { entry })
+    let entry = required_shortcut_entry(cache, shortcut_id)?.clone();
+    Ok(Some(TradeShortcutMatch { entry }))
 }
 
 pub(crate) fn docus_operator_is_e2_refs(ops: &[TradeOperatorRef<'_>], table: &SkillTable) -> bool {
@@ -385,7 +390,7 @@ pub fn match_witch_group_shortcut(
     ops: &[TradeOperator],
     table: &SkillTable,
     trade_level: u8,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
     let ops: SmallVec<[_; 5]> = ops.iter().map(TradeOperator::as_ref).collect();
     match_witch_group_shortcut_refs(&ops, table, trade_level)
 }
@@ -394,11 +399,14 @@ pub(crate) fn match_witch_group_shortcut_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
     trade_level: u8,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
+    let cache = trade_shortcut_cache_result()?;
     if trade_level != 3 {
-        return None;
+        return Ok(None);
     }
-    let kind = classify_witch_room(ops, table)?;
+    let Some(kind) = classify_witch_room(ops, table) else {
+        return Ok(None);
+    };
     let id = match kind {
         WitchRoomKind::LongTierUpBeta => "gsl_witch_long_beta",
         WitchRoomKind::LongTierUpAlpha => "gsl_witch_long_alpha",
@@ -408,9 +416,8 @@ pub(crate) fn match_witch_group_shortcut_refs(
         WitchRoomKind::LongTier0Blank => "gsl_witch_long0_blank",
         WitchRoomKind::BetaBlankNoLongE2 => "gsl_witch_beta_blank",
     };
-    let cache = trade_shortcut_cache()?;
-    let entry = cache.get_by_id(id)?.clone();
-    Some(TradeShortcutMatch { entry })
+    let entry = required_shortcut_entry(cache, id)?.clone();
+    Ok(Some(TradeShortcutMatch { entry }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -540,26 +547,27 @@ fn match_closure_shortcut(
     table: &SkillTable,
     order_eff_pre: f64,
     _trade_level: u8,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
+    let cache = trade_shortcut_cache_result()?;
     if !has_closure(ops, table) {
-        return None;
+        return Ok(None);
     }
     // 低语清零：同房有精二巫恋时不得按可露希尔分档短路。
     if has_witch_e2(ops, table) || room_has_docus_mechanic(ops, table) {
-        return None;
+        return Ok(None);
     }
-    let cache = trade_shortcut_cache()?;
     let tiers: Vec<_> = cache.closure_entries().collect();
     let station_bonus = Efficiency::from_percent_points(order_eff_pre);
     let best = tiers
         .iter()
-        .min_by_key(|entry| (station_bonus.millis() - closure_tier(entry).millis()).abs())?;
+        .min_by_key(|entry| (station_bonus.millis() - closure_tier(entry).millis()).abs())
+        .ok_or_else(|| crate::error::Error::msg("missing closure entries in trade_shortcuts"))?;
     if (station_bonus.millis() - closure_tier(best).millis()).abs() > 250 {
-        return None;
+        return Ok(None);
     }
-    Some(TradeShortcutMatch {
+    Ok(Some(TradeShortcutMatch {
         entry: (*best).clone(),
-    })
+    }))
 }
 
 fn closure_tier(entry: &TradeShortcutEntry) -> Efficiency {

@@ -359,8 +359,8 @@ fn complete_trade_role(
         ctx.cancel,
     ) {
         Ok(hit) => hit,
-        Err(Error::Cancelled) => return Err(Error::Cancelled),
-        Err(_) => return Ok(false),
+        Err(Error::NoCandidate(_)) => return Ok(false),
+        Err(err) => return Err(err),
     };
     let mut operators = Vec::new();
     for name in &hit.names {

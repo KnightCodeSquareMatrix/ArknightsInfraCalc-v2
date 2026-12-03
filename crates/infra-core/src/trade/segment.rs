@@ -23,12 +23,20 @@ use crate::trade::shortcut::{
 };
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TradeSegmentFile {
+    #[serde(default)]
+    #[allow(dead_code)]
+    version: Option<u32>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    source: Option<String>,
     segments: Vec<TradeSegmentDef>,
     roles: Vec<TradeRoleDef>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TradeSegmentDef {
     pub id: String,
     pub shortcut_id: String,
@@ -39,18 +47,21 @@ pub struct TradeSegmentDef {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SegmentProducerDef {
     #[serde(default)]
     pub required_control_buff_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TradeRoleDef {
     pub id: String,
     pub pick_steps: Vec<RolePickStep>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RolePickStep {
     pub kind: String,
     #[serde(default)]
@@ -64,7 +75,7 @@ pub struct RolePickStep {
     #[serde(default)]
     pub must_include_names: Vec<String>,
     #[serde(default)]
-    pub only_if_producer: bool,
+    pub only_if_producer: Option<bool>,
 }
 
 pub(crate) struct TradeSegmentCache {
@@ -131,6 +142,12 @@ pub(crate) fn validate_trade_segments_against_shortcuts(
     shortcuts: &TradeShortcutCache,
 ) -> Result<()> {
     for seg in &segments.segments {
+        if SegmentConsumerKind::parse(&seg.consumer).is_none() {
+            return Err(Error::msg(format!(
+                "trade segment {:?} references unsupported consumer {:?}",
+                seg.id, seg.consumer
+            )));
+        }
         if shortcuts.get_by_id(&seg.shortcut_id).is_none() {
             return Err(Error::msg(format!(
                 "trade segment {:?} references missing trade shortcut {:?}",
@@ -214,20 +231,38 @@ pub fn segment_producer_active(
         .is_none_or(|buff_id| inject.has_active_source_buff(buff_id))
 }
 
-fn segment_consumer_matches(
-    kind: &str,
-    ops: &[TradeOperatorRef<'_>],
-    table: &SkillTable,
-    _inject: &GlobalInjectManifest,
-) -> bool {
-    match kind {
-        "docus_syracusa" => is_docus_syracusa_station_refs(ops, table),
-        "blackkey_closure" => is_blackkey_closure_station_refs(ops, table),
-        "vina_lungmen" => is_vina_lungmen_station_refs(ops, table),
-        "penguin_texlap_e0" => is_penguin_texlap_e0_station_refs(ops, table),
-        "penguin_texangel_e2" => is_penguin_texangel_e2_station_refs(ops, table),
-        "penguin_exusiai_lemuen" => is_penguin_exusiai_lemuen_station_refs(ops, table),
-        _ => false,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentConsumerKind {
+    DocusSyracusa,
+    BlackkeyClosure,
+    VinaLungmen,
+    PenguinTexlapE0,
+    PenguinTexangelE2,
+    PenguinExusiaiLemuen,
+}
+
+impl SegmentConsumerKind {
+    fn parse(kind: &str) -> Option<Self> {
+        match kind {
+            "docus_syracusa" => Some(Self::DocusSyracusa),
+            "blackkey_closure" => Some(Self::BlackkeyClosure),
+            "vina_lungmen" => Some(Self::VinaLungmen),
+            "penguin_texlap_e0" => Some(Self::PenguinTexlapE0),
+            "penguin_texangel_e2" => Some(Self::PenguinTexangelE2),
+            "penguin_exusiai_lemuen" => Some(Self::PenguinExusiaiLemuen),
+            _ => None,
+        }
+    }
+
+    fn matches(self, ops: &[TradeOperatorRef<'_>], table: &SkillTable) -> bool {
+        match self {
+            Self::DocusSyracusa => is_docus_syracusa_station_refs(ops, table),
+            Self::BlackkeyClosure => is_blackkey_closure_station_refs(ops, table),
+            Self::VinaLungmen => is_vina_lungmen_station_refs(ops, table),
+            Self::PenguinTexlapE0 => is_penguin_texlap_e0_station_refs(ops, table),
+            Self::PenguinTexangelE2 => is_penguin_texangel_e2_station_refs(ops, table),
+            Self::PenguinExusiaiLemuen => is_penguin_exusiai_lemuen_station_refs(ops, table),
+        }
     }
 }
 
@@ -248,10 +283,16 @@ pub(crate) fn match_registered_trade_segment_refs(
 ) -> Result<Option<TradeShortcutMatch>> {
     let cache = try_trade_segment_cache()?;
     for seg in cache.segments_by_priority() {
+        let consumer = SegmentConsumerKind::parse(&seg.consumer).ok_or_else(|| {
+            Error::msg(format!(
+                "trade segment {:?} references unsupported consumer {:?}",
+                seg.id, seg.consumer
+            ))
+        })?;
         if !segment_producer_active(&seg.producer, inject) {
             continue;
         }
-        if !segment_consumer_matches(&seg.consumer, ops, table, inject) {
+        if !consumer.matches(ops, table) {
             continue;
         }
         let shortcut_id = if seg.shortcut_id == "gsl_docus_syracusa"

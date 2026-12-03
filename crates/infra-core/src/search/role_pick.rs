@@ -61,7 +61,7 @@ pub fn pick_trade_role_hit_requiring(
     let sub = filter_trade_pool(pool, used);
     let operator_capacity = search_opts.operator_capacity.clamp(1, 3);
     if sub.entries.len() < operator_capacity {
-        return Err(crate::error::Error::msg(format!(
+        return Err(crate::error::Error::no_candidate(format!(
             "trade pool has {} ready operators (need {operator_capacity})",
             sub.entries.len(),
         )));
@@ -97,10 +97,8 @@ pub fn pick_trade_role_hit_requiring(
                     used,
                 ) {
                     Ok(hit) => return Ok(hit),
-                    Err(crate::error::Error::Cancelled) => {
-                        return Err(crate::error::Error::Cancelled)
-                    }
-                    Err(_) => {}
+                    Err(crate::error::Error::NoCandidate(_)) => {}
+                    Err(err) => return Err(err),
                 }
             }
             ParsedRolePickStep::Shortcut { hit_filter }
@@ -114,10 +112,8 @@ pub fn pick_trade_role_hit_requiring(
                     used,
                 ) {
                     Ok(hit) => return Ok(hit),
-                    Err(crate::error::Error::Cancelled) => {
-                        return Err(crate::error::Error::Cancelled)
-                    }
-                    Err(_) => {}
+                    Err(crate::error::Error::NoCandidate(_)) => {}
+                    Err(err) => return Err(err),
                 }
             }
             ParsedRolePickStep::Unfiltered => {
@@ -130,16 +126,14 @@ pub fn pick_trade_role_hit_requiring(
                     used,
                 ) {
                     Ok(hit) => return Ok(hit),
-                    Err(crate::error::Error::Cancelled) => {
-                        return Err(crate::error::Error::Cancelled)
-                    }
-                    Err(_) => {}
+                    Err(crate::error::Error::NoCandidate(_)) => {}
+                    Err(err) => return Err(err),
                 }
             }
         }
     }
 
-    Err(crate::error::Error::msg(format!(
+    Err(crate::error::Error::no_candidate(format!(
         "trade role {role_id}: no pick step succeeded"
     )))
 }
@@ -200,12 +194,15 @@ pub(crate) fn resolve_role_pick_step<'a>(
             })?;
             Ok(ParsedRolePickStep::Segment {
                 segment,
-                only_if_producer: step.only_if_producer,
+                only_if_producer: step.only_if_producer.unwrap_or(false),
                 hit_filter,
             })
         }
         "shortcut" => {
-            if step.segment_id.is_some() || step.hit_filter.is_some() || step.only_if_producer {
+            if step.segment_id.is_some()
+                || step.hit_filter.is_some()
+                || step.only_if_producer.is_some()
+            {
                 return Err(Error::msg(format!(
                     "trade role {:?} shortcut step must not specify segment_id, hit_filter, or only_if_producer",
                     role_id
@@ -232,7 +229,10 @@ pub(crate) fn resolve_role_pick_step<'a>(
             Ok(ParsedRolePickStep::Shortcut { hit_filter })
         }
         "filtered" => {
-            if step.segment_id.is_some() || step.shortcut_id.is_some() || step.only_if_producer {
+            if step.segment_id.is_some()
+                || step.shortcut_id.is_some()
+                || step.only_if_producer.is_some()
+            {
                 return Err(Error::msg(format!(
                     "trade role {:?} filtered step must not specify segment_id, shortcut_id, or only_if_producer",
                     role_id
@@ -256,7 +256,7 @@ pub(crate) fn resolve_role_pick_step<'a>(
             if step.segment_id.is_some()
                 || step.shortcut_id.is_some()
                 || step.hit_filter.is_some()
-                || step.only_if_producer
+                || step.only_if_producer.is_some()
             {
                 return Err(Error::msg(format!(
                     "trade role {:?} unfiltered step must not specify segment_id, shortcut_id, hit_filter, or only_if_producer",
@@ -396,7 +396,7 @@ fn pick_disjoint_trade_hit(
         .chain(std::iter::once(best))
         .filter(|hit| trade_hit_names(hit).iter().all(|n| !used.contains(n)))
         .max_by_key(role_pick_sort_key)
-        .ok_or_else(|| crate::error::Error::msg("no disjoint trade triple"))
+        .ok_or_else(|| crate::error::Error::no_candidate("no disjoint trade triple"))
 }
 
 fn role_pick_sort_key(hit: &TradeSearchHit) -> Efficiency {

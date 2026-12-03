@@ -192,8 +192,8 @@ pub(super) fn dynamic_gates_match(
                     20,
                 ) {
                     Ok(hit) => hit,
-                    Err(Error::Cancelled) => return Err(Error::Cancelled),
-                    Err(_) => return Ok(None),
+                    Err(Error::NoCandidate(_)) => return Ok(None),
+                    Err(err) => return Err(err),
                 };
                 let reserved_operators = first_hit.names;
                 let reserved_operator_set: HashSet<_> =
@@ -218,8 +218,8 @@ pub(super) fn dynamic_gates_match(
                                 hit.names.iter().cloned().collect::<HashSet<_>>()
                                     == reserved_operator_set
                             }
-                            Err(Error::Cancelled) => return Err(Error::Cancelled),
-                            Err(_) => false,
+                            Err(Error::NoCandidate(_)) => false,
+                            Err(err) => return Err(err),
                         }
                     };
                     if *all_matching_rooms {
