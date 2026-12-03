@@ -479,9 +479,9 @@ fn evaluate_all_ledgers(
 }
 
 fn dir_from_rate(mood: f64, rate: f64) -> i8 {
-    if rate > EPS && mood > 0.0 {
+    if rate > 0.0 && mood > 0.0 {
         -1
-    } else if rate < -EPS && mood < 24.0 {
+    } else if rate < 0.0 && mood < 24.0 {
         1
     } else {
         0
@@ -1284,7 +1284,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 None;
             let mut iterations = 0usize;
 
-            while t < end - EPS {
+            while t < end {
                 iterations += 1;
                 if iterations > MAX_ITERATIONS_PER_SHIFT {
                     return Err(Error::msg("Simulation event limit exceeded"));
@@ -1312,7 +1312,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 let rem = end - t;
                 for op in &ops {
                     let rate = point_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
-                    if rate.abs() <= EPS {
+                    if rate == 0.0 {
                         continue;
                     }
                     let mut best: Option<(f64, f64)> = None;
@@ -1391,6 +1391,44 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     }
                 }
 
+                // Execute pending Fiammetta swap immediately if a holder just reached 24.0 at `t`
+                // (e.g. via `immediate_snaps`) before integrating the next open interval.
+                let holder_ready_now = pending
+                    && entry_holders(&world, &ops)
+                        .into_iter()
+                        .any(|(oid, _)| ops[oid].mood >= 24.0);
+                if holder_ready_now {
+                    pending = false;
+                    if run_swap(
+                        &world,
+                        &mut ops,
+                        &rule,
+                        shift_input.fiammetta_target.as_deref(),
+                        &mut swapped,
+                        t,
+                        cycle,
+                        shift_idx,
+                        &rooms_map,
+                        &mut events,
+                    ) {
+                        let post_swap_vars = compute_variables(&catalog, &world, &ops);
+                        dorm_tracker.sync_world(
+                            &catalog,
+                            &world,
+                            &ops,
+                            &post_swap_vars,
+                            EvalBoundaryMode::ExactPoint,
+                        );
+                        points.push(MoodTimelinePoint {
+                            time: t,
+                            moods: snapshot_moods(&ops),
+                            rates: BTreeMap::new(),
+                        });
+                        cached_interval_ledgers = None;
+                        continue;
+                    }
+                }
+
                 // Evaluate open-interval `(t, t_next)` ledgers analytically via right-limit
                 // derivatives so strict thresholds (`<12`, `<18`, `<20`, `>=24`, leaving `0`/`24`)
                 // and dorm_single beneficiary locks resolve exactly without probe step errors.
@@ -1407,7 +1445,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 let mut snaps: HashMap<usize, f64> = HashMap::new();
                 for op in &ops {
                     let rate = interval_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
-                    if rate.abs() <= EPS {
+                    if rate == 0.0 {
                         continue;
                     }
                     for &h in &THRESHOLDS {

@@ -189,7 +189,10 @@ impl DormRecoverySkill {
     }
     /// 该干员是否为「宿管」（提供群回/单回，倾向最后回满）。
     pub fn is_manager(&self) -> bool {
-        self.is_single() || self.is_group() || self.is_pool()
+        self.is_single()
+            || self.is_group()
+            || self.is_pool()
+            || self.also_group.is_some_and(|v| v > 0.0)
     }
     /// 该宿舍技能是否按机制排除提供者自身（如赫拉格「挣脱」）。
     pub fn excludes_self(&self) -> bool {

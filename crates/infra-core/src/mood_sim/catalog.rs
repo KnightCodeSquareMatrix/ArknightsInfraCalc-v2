@@ -1078,9 +1078,7 @@ impl ResolvedCatalog {
                     _ => "dorm_self",
                 }
                 .to_string();
-                let condition = if d.note.as_deref().is_some_and(|n| n.contains("除自身以外"))
-                    || d.skill == "挣脱"
-                {
+                let condition = if d.excludes_self() {
                     Some(MoodSimCondition {
                         name: "_cond_exclude_self".to_string(),
                         args: Vec::new(),
@@ -2587,7 +2585,7 @@ pub(crate) fn select_dorm_single_beneficiary(
         .min_by(|&a, &b| {
             let da = ops[a].mood;
             let db = ops[b].mood;
-            if (da - db).abs() <= EPS {
+            da.total_cmp(&db).then_with(|| {
                 let net_a =
                     compute_ledger_inner(catalog, world, ops, a, vars, mode, None, true).net;
                 let net_b =
@@ -2598,9 +2596,7 @@ pub(crate) fn select_dorm_single_beneficiary(
                 } else {
                     std::cmp::Ordering::Equal
                 }
-            } else {
-                da.total_cmp(&db)
-            }
+            })
         })
 }
 
