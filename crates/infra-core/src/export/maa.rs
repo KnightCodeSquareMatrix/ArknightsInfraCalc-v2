@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cancel::CancelToken;
 use crate::contracts::{
     ContractMaaDrones, ContractMaaFiammetta, ContractMaaOperatorEntry, ContractMaaPlan,
     ContractMaaRecycleSlot, ContractMaaRoomSlot, ContractMaaRooms, ContractMaaSchedule,
@@ -10,6 +11,7 @@ use crate::contracts::{
 };
 use crate::error::{Error, Result};
 use crate::layout::{AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomProduct};
+use crate::manual_eval::{resolve_training_room_slots, MAX_SHIFT_DURATION_HOURS};
 use crate::operbox::OperBox;
 use crate::schedule::{DroneAction, TeamLabel, TeamRotationReport, TimedRotationProfile};
 use crate::trade::input::TradeOrderKind;
@@ -589,75 +591,147 @@ fn push_room_ops(
 const MINUTES_PER_DAY: u32 = 24 * 60;
 const DEFAULT_START_MINUTES: u32 = 8 * 60;
 
+pub(crate) fn validate_start_time_hhmm(raw: &str) -> Result<u32> {
+    parse_hhmm(raw).ok_or_else(|| {
+        Error::msg(format!(
+            "invalid start_time '{raw}': expected HH:MM in 00:00..=23:59"
+        ))
+    })
+}
+
 /// Build a cycle-specific `ContractMaaSchedule` from a manual evaluation request.
 ///
-/// - `duration` is emitted in integer **minutes** (`(duration_hours * 60.0).round()`).
+/// - `duration` is emitted in integer **minutes** computed via cumulative rounding across shifts
+///   so exact 24h schedules such as `[8.008, 8.008, 7.984]` preserve `1440` minutes and `period`.
 /// - `drones` for shift `k` is written onto MAA plan `(k + 1) % N`, supporting both
 ///   `trading` (`trade_post`) and `manufacture` (`factory`), and omitted (`None`) when unset.
 /// - `dorm_locks` protects locked dormitory operators from being overwritten by `autofill`.
 pub fn build_manual_maa_schedule(
     request: &ManualEvaluateRequest,
-    blueprint: &BaseBlueprint,
+    shift_blueprints: &[BaseBlueprint],
     effective_locks: &BTreeSet<(u8, usize, String)>,
     cycle: u8,
+    cancel: &CancelToken,
 ) -> Result<(ContractMaaSchedule, Vec<String>)> {
+    cancel.check()?;
+
     let shift_count = request.shifts.len();
     if shift_count == 0 {
         return Err(Error::msg("manual schedule requires at least one shift"));
     }
+    if shift_blueprints.len() != shift_count {
+        return Err(Error::msg(format!(
+            "shift_blueprints length {} does not match shifts length {}",
+            shift_blueprints.len(),
+            shift_count
+        )));
+    }
 
-    let imported_schedule = request
+    let imported_schedule = match request
         .maa_import
         .as_ref()
         .and_then(|meta| meta.raw_json.as_deref())
-        .and_then(parse_imported_maa_schedule);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(parse_imported_maa_schedule(raw)?),
+        None => None,
+    };
 
-    let shift_minutes: Vec<u32> = request
-        .shifts
+    let mut cum_hours = 0.0_f64;
+    let mut prev_min = 0_u32;
+    let mut shift_minutes = Vec::with_capacity(shift_count);
+    for (idx, shift) in request.shifts.iter().enumerate() {
+        if !shift.duration_hours.is_finite()
+            || shift.duration_hours <= 0.0
+            || shift.duration_hours > MAX_SHIFT_DURATION_HOURS
+        {
+            return Err(Error::msg(format!(
+                "shift {} duration_hours out of valid bounds: {}",
+                idx + 1,
+                shift.duration_hours
+            )));
+        }
+        cum_hours += shift.duration_hours;
+        let next_min_f = (cum_hours * 60.0).round();
+        if !next_min_f.is_finite() || next_min_f > f64::from(u32::MAX / 2) {
+            return Err(Error::msg("total shift duration exceeds minute range"));
+        }
+        let mut next_min = next_min_f as u32;
+        if next_min <= prev_min {
+            next_min = prev_min
+                .checked_add(1)
+                .ok_or_else(|| Error::msg("shift minute sum overflow"))?;
+        }
+        shift_minutes.push(next_min - prev_min);
+        prev_min = next_min;
+    }
+    let cycle_minutes: u32 = shift_minutes
         .iter()
-        .map(|shift| ((shift.duration_hours * 60.0).round().max(1.0)) as u32)
-        .collect();
-    let cycle_minutes: u32 = shift_minutes.iter().sum();
+        .try_fold(0_u32, |acc, &m| acc.checked_add(m))
+        .ok_or_else(|| Error::msg("cycle minutes overflow"))?;
     let use_daily_periods = request.schedule_mode == Some(ManualScheduleMode::Period)
         && cycle_minutes == MINUTES_PER_DAY;
-    let first_start = request
-        .start_time
-        .as_deref()
-        .and_then(parse_hhmm)
-        .unwrap_or(DEFAULT_START_MINUTES);
+    let first_start = match request.start_time.as_deref() {
+        Some(raw) => validate_start_time_hhmm(raw)?,
+        None => DEFAULT_START_MINUTES,
+    };
 
     let mut elapsed_minutes: u32 = 0;
     let mut plans = Vec::with_capacity(shift_count);
     let mut lossy_notes = Vec::new();
     let mut any_locked_in_cycle = false;
 
-    let imported_matching_plans = imported_schedule
-        .as_ref()
-        .filter(|sched| sched.plans.len() == shift_count)
-        .map(|sched| sched.plans.as_slice());
+    if request.schedule_mode == Some(ManualScheduleMode::Period) && cycle_minutes != MINUTES_PER_DAY
+    {
+        lossy_notes.push(format!(
+            "单周期总时长折合 {cycle_minutes} 分钟（非 1440 分钟），已按无 period 连续班次导出。"
+        ));
+    }
+
+    let imported_matching_plans = match imported_schedule.as_ref() {
+        Some(sched) if sched.plans.len() == shift_count => Some(sched.plans.as_slice()),
+        Some(sched) => {
+            lossy_notes.push(format!(
+                "导入的 MAA 排班包含 {} 个班次，与当前 {} 班次数量不一致；无法逐班保留导入分组或候补名单。",
+                sched.plans.len(),
+                shift_count
+            ));
+            None
+        }
+        None => None,
+    };
 
     for (shift_index, shift) in request.shifts.iter().enumerate() {
+        cancel.check()?;
+        let bp = &shift_blueprints[shift_index];
         let duration_min = shift_minutes[shift_index];
         let period = if use_daily_periods {
             Some(period_for_segment(
-                (first_start + elapsed_minutes) % MINUTES_PER_DAY,
+                first_start
+                    .checked_add(elapsed_minutes)
+                    .ok_or_else(|| Error::msg("schedule start minute overflow"))?
+                    % MINUTES_PER_DAY,
                 duration_min,
             ))
         } else {
             None
         };
-        elapsed_minutes += duration_min;
+        elapsed_minutes = elapsed_minutes
+            .checked_add(duration_min)
+            .ok_or_else(|| Error::msg("elapsed minute sum overflow"))?;
 
         let imported_plan = imported_matching_plans.and_then(|p| p.get(shift_index));
 
         // Shift `k`'s drone target is stored as pre-action on plan `(k + 1) % N`.
         let drone_target_shift_index = (shift_index + shift_count - 1) % shift_count;
         let drones = resolve_manual_drones(
-            blueprint,
+            bp,
             request.shifts[drone_target_shift_index]
                 .drone_target_room_id
                 .as_deref(),
-        );
+            drone_target_shift_index,
+        )?;
 
         let fiammetta = match shift
             .fiammetta_target
@@ -678,13 +752,13 @@ pub fn build_manual_maa_schedule(
         };
 
         let (rooms, shift_had_lock) = build_manual_maa_rooms(
-            blueprint,
+            bp,
             shift,
             shift_index,
             cycle,
             effective_locks,
             imported_plan,
-        );
+        )?;
         if shift_had_lock {
             any_locked_in_cycle = true;
         }
@@ -708,7 +782,7 @@ pub fn build_manual_maa_schedule(
         );
     }
 
-    let template = blueprint
+    let template = shift_blueprints[0]
         .template
         .as_deref()
         .filter(|s| !s.is_empty())
@@ -744,6 +818,8 @@ pub fn build_manual_maa_schedule(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| Some("由可露希尔基建终端手动排班生成".to_string()));
+
+    cancel.check()?;
 
     Ok((
         ContractMaaSchedule {
@@ -796,30 +872,47 @@ fn period_for_segment(start: u32, duration: u32) -> Vec<[String; 2]> {
 fn resolve_manual_drones(
     blueprint: &BaseBlueprint,
     target_room_id: Option<&str>,
-) -> Option<ContractMaaDrones> {
-    let target_id = target_room_id?.trim();
-    if target_id.is_empty() {
-        return None;
-    }
-    let room = blueprint.rooms.iter().find(|r| r.id.0 == target_id)?;
+    shift_index: usize,
+) -> Result<Option<ContractMaaDrones>> {
+    let Some(target_id) = target_room_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let room = blueprint
+        .rooms
+        .iter()
+        .find(|r| r.id.0 == target_id)
+        .ok_or_else(|| {
+            Error::msg(format!(
+                "shift {} references unknown drone_target_room_id: {target_id}",
+                shift_index + 1
+            ))
+        })?;
     let (maa_room_kind, target_kind) = match room.kind {
         FacilityKind::TradePost => ("trading", FacilityKind::TradePost),
         FacilityKind::Factory => ("manufacture", FacilityKind::Factory),
-        _ => return None,
+        other => {
+            return Err(Error::msg(format!(
+                "shift {} drone_target_room_id '{}' ({:?}) does not support drone acceleration",
+                shift_index + 1,
+                target_id,
+                other
+            )));
+        }
     };
     let index = blueprint
         .rooms
         .iter()
         .filter(|r| r.kind == target_kind)
         .position(|r| r.id.0 == target_id)
-        .map(|i| (i + 1) as u8)?;
-    Some(ContractMaaDrones {
+        .map(|i| (i + 1) as u8)
+        .ok_or_else(|| Error::msg(format!("failed to index drone target room {target_id}")))?;
+    Ok(Some(ContractMaaDrones {
         enable: true,
         room: maa_room_kind.to_string(),
         index,
         rule: Some("all".to_string()),
         order: "pre".to_string(),
-    })
+    }))
 }
 
 fn build_manual_maa_rooms(
@@ -828,8 +921,8 @@ fn build_manual_maa_rooms(
     shift_index: usize,
     cycle: u8,
     effective_locks: &BTreeSet<(u8, usize, String)>,
-    imported_plan: Option<&ContractMaaPlan>,
-) -> (ContractMaaRooms, bool) {
+    imported_plan: Option<&ImportedMaaPlan>,
+) -> Result<(ContractMaaRooms, bool)> {
     let mut rooms = ContractMaaRooms::default();
     let mut had_lock = false;
 
@@ -864,36 +957,13 @@ fn build_manual_maa_rooms(
         }
 
         if room.kind == FacilityKind::TrainingRoom {
-            let trainee = assignment.and_then(|a| {
-                a.operators
-                    .first()
-                    .and_then(|o| o.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
-            let trainer = shift
-                .training_assist
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    assignment.and_then(|a| {
-                        a.operators
-                            .get(1)
-                            .and_then(|o| o.as_deref())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    })
-                });
+            let resolved = resolve_training_room_slots(assignment, shift, shift_index, &room.id.0)?;
             let imported_training = imported_plan
                 .and_then(|p| p.rooms.training.as_ref())
                 .and_then(|v| v.first());
-            if trainee.is_some() || trainer.is_some() {
+            if resolved.trainee.is_some() || resolved.trainer.is_some() {
                 let merge_candidates =
-                    |primary: Option<String>, orig: Option<&Vec<String>>| match primary {
+                    |primary: Option<String>, orig: Option<&[String]>| match primary {
                         Some(p) => {
                             let mut list = vec![p.clone()];
                             if let Some(orig_list) = orig {
@@ -909,12 +979,12 @@ fn build_manual_maa_rooms(
                     };
                 rooms.training = Some(vec![ContractMaaTrainingSlot {
                     operators_a: merge_candidates(
-                        trainer,
-                        imported_training.and_then(|t| t.operators_a.as_ref()),
+                        resolved.trainer,
+                        imported_training.and_then(|t| t.operators_a.as_deref()),
                     ),
                     operators_b: merge_candidates(
-                        trainee,
-                        imported_training.and_then(|t| t.operators_b.as_ref()),
+                        resolved.trainee,
+                        imported_training.and_then(|t| t.operators_b.as_deref()),
                     ),
                     skip: imported_training.and_then(|t| t.skip),
                 }]);
@@ -952,7 +1022,7 @@ fn build_manual_maa_rooms(
             cycle,
             effective_locks,
             imported_slot,
-        );
+        )?;
         if room_locked {
             had_lock = true;
         }
@@ -975,7 +1045,7 @@ fn build_manual_maa_rooms(
         rooms.recycle = Some(Vec::new());
     }
 
-    (rooms, had_lock)
+    Ok((rooms, had_lock))
 }
 
 fn maa_group_key(kind: FacilityKind) -> Option<&'static str> {
@@ -1010,15 +1080,32 @@ fn build_standard_room_slot(
     shift_index: usize,
     cycle: u8,
     effective_locks: &BTreeSet<(u8, usize, String)>,
-    imported_slot: Option<&ContractMaaRoomSlot>,
-) -> (ContractMaaRoomSlot, bool) {
+    imported_slot: Option<&ImportedMaaRoomSlot>,
+) -> Result<(ContractMaaRoomSlot, bool)> {
     let capacity = manual_room_capacity(room);
     let raw_slots = assignment.map(|a| a.operators.as_slice()).unwrap_or(&[]);
-    let primary_names: Vec<String> = raw_slots
+    let occupied_entries: Vec<(usize, String)> = raw_slots
         .iter()
-        .take(capacity)
-        .filter_map(|opt| opt.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-        .map(str::to_string)
+        .enumerate()
+        .filter_map(|(idx, opt)| {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| (idx, s.to_string()))
+        })
+        .collect();
+    if occupied_entries.len() > capacity {
+        return Err(Error::msg(format!(
+            "shift {} room {} capacity {} exceeded: got {}",
+            shift_index + 1,
+            room.id.0,
+            capacity,
+            occupied_entries.len()
+        )));
+    }
+    let primary_names: Vec<String> = occupied_entries
+        .iter()
+        .map(|(_, name)| name.clone())
         .collect();
 
     let is_dorm = room.kind == FacilityKind::Dormitory;
@@ -1039,18 +1126,59 @@ fn build_standard_room_slot(
                 .zip(primary_names.iter())
                 .all(|(l, r)| *l == r.as_str())
     });
-
-    let operators: Vec<Option<ContractMaaOperatorEntry>> = if imported_matches {
+    let mut detailed_entries: Vec<ContractMaaOperatorEntry> = if imported_matches {
         imported_slot
             .expect("checked imported_matches")
             .operators
-            .clone()
+            .iter()
+            .flatten()
+            .cloned()
+            .collect()
     } else {
         primary_names
             .iter()
-            .map(|name| Some(ContractMaaOperatorEntry::Name(name.clone())))
+            .map(|name| ContractMaaOperatorEntry::Name(name.clone()))
             .collect()
     };
+
+    // Preserve positional coordinates whenever all occupied entries fit within `0..capacity`.
+    // Only compact leading empty slots when an occupied operator sits at index >= capacity
+    // (e.g., 1-bed dorm receiving `[null, "芬"]`), and remap `autofill_slots` accordingly.
+    let fits_positionally = occupied_entries.iter().all(|(idx, _)| *idx < capacity);
+    let (operators, slot_remap): (Vec<Option<ContractMaaOperatorEntry>>, Vec<Option<usize>>) =
+        if fits_positionally {
+            let max_occ = occupied_entries
+                .iter()
+                .map(|(i, _)| *i + 1)
+                .max()
+                .unwrap_or(0);
+            let mut ops_vec: Vec<Option<ContractMaaOperatorEntry>> = vec![None; max_occ];
+            for ((idx, _), entry) in occupied_entries.iter().zip(detailed_entries.drain(..)) {
+                ops_vec[*idx] = Some(entry);
+            }
+            let remap = (0..capacity).map(Some).collect();
+            (ops_vec, remap)
+        } else {
+            let mut ops_vec: Vec<Option<ContractMaaOperatorEntry>> =
+                detailed_entries.into_iter().map(Some).collect();
+            let mut remap = vec![None; raw_slots.len().max(capacity)];
+            let mut next_free = ops_vec.len();
+            for old_idx in 0..capacity {
+                let is_empty = raw_slots
+                    .get(old_idx)
+                    .and_then(|o| o.as_deref())
+                    .map(str::trim)
+                    .is_none_or(str::is_empty);
+                if is_empty && next_free < capacity {
+                    remap[old_idx] = Some(next_free);
+                    next_free += 1;
+                }
+            }
+            while ops_vec.last().is_some_and(Option::is_none) {
+                ops_vec.pop();
+            }
+            (ops_vec, remap)
+        };
 
     let filtered_autofill_slots: Vec<usize> = assignment
         .and_then(|a| a.autofill_slots.as_ref())
@@ -1058,13 +1186,18 @@ fn build_standard_room_slot(
             let mut valid: Vec<usize> = slots
                 .iter()
                 .copied()
-                .filter(|&idx| {
-                    idx < capacity
+                .filter(|&raw_idx| {
+                    raw_idx < capacity
                         && raw_slots
-                            .get(idx)
+                            .get(raw_idx)
                             .and_then(|o| o.as_deref())
                             .map(str::trim)
                             .is_none_or(str::is_empty)
+                })
+                .filter_map(|raw_idx| slot_remap.get(raw_idx).copied().flatten())
+                .filter(|&mapped_idx| {
+                    mapped_idx < capacity
+                        && operators.get(mapped_idx).and_then(Option::as_ref).is_none()
                 })
                 .collect();
             valid.sort_unstable();
@@ -1087,6 +1220,26 @@ fn build_standard_room_slot(
         )
     };
 
+    // Final invariant check on exported MAA slot: locked operators and `autofill_slots`
+    // must never share a coordinate.
+    if let Some(ref af_slots) = autofill_slots {
+        for &af_idx in af_slots {
+            if let Some(Some(entry)) = operators.get(af_idx) {
+                let name = entry_name(entry);
+                if is_dorm && effective_locks.contains(&(cycle, shift_index, name.to_string())) {
+                    return Err(Error::msg(format!(
+                        "internal error: locked operator {name} overlaps autofill_slot {af_idx} in {}",
+                        room.id.0
+                    )));
+                }
+                return Err(Error::msg(format!(
+                    "internal error: occupied slot {af_idx} ({name}) overlaps autofill_slot in {}",
+                    room.id.0
+                )));
+            }
+        }
+    }
+
     let product = effective_maa_product(room, assignment.and_then(|a| a.product.as_ref()));
     let use_operator_groups = assignment
         .and_then(|a| a.use_groups)
@@ -1101,10 +1254,10 @@ fn build_standard_room_slot(
         .or_else(|| imported_slot.and_then(|s| s.candidates.clone()));
     let skip = assignment
         .and_then(|a| a.skip)
-        .or_else(|| imported_slot.map(|s| s.skip))
+        .or_else(|| imported_slot.and_then(|s| s.skip))
         .unwrap_or(false);
 
-    (
+    Ok((
         ContractMaaRoomSlot {
             skip,
             product,
@@ -1116,13 +1269,13 @@ fn build_standard_room_slot(
             autofill_slots,
         },
         has_locked,
-    )
+    ))
 }
 
 fn build_recycle_slot(
     capacity: usize,
     assignment: Option<&ManualRoomAssignmentInput>,
-    imported_slot: Option<&ContractMaaRecycleSlot>,
+    imported_slot: Option<&ImportedMaaRecycleSlot>,
 ) -> ContractMaaRecycleSlot {
     let raw_slots = assignment.map(|a| a.operators.as_slice()).unwrap_or(&[]);
     let primary_names: Vec<String> = raw_slots
@@ -1219,7 +1372,155 @@ fn effective_maa_product(
     }
 }
 
-fn parse_imported_maa_schedule(raw: &str) -> Option<ContractMaaSchedule> {
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ImportedMaaRoomSlot {
+    #[serde(default)]
+    skip: Option<bool>,
+    #[serde(default)]
+    operators: Vec<Option<ContractMaaOperatorEntry>>,
+    #[serde(default)]
+    candidates: Option<Vec<String>>,
+    #[serde(default)]
+    use_operator_groups: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ImportedMaaRecycleSlot {
+    #[serde(default)]
+    operators: Vec<Option<ContractMaaOperatorEntry>>,
+    #[serde(default)]
+    skip: Option<bool>,
+    #[serde(default)]
+    candidates: Option<Vec<String>>,
+    #[serde(default)]
+    use_operator_groups: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ImportedMaaTrainingSlot {
+    #[serde(rename = "operatorsA", default)]
+    operators_a: Option<Vec<String>>,
+    #[serde(rename = "operatorsB", default)]
+    operators_b: Option<Vec<String>>,
+    #[serde(default)]
+    skip: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ImportedMaaRooms {
+    #[serde(default)]
+    trading: Option<Vec<ImportedMaaRoomSlot>>,
+    #[serde(default)]
+    manufacture: Option<Vec<ImportedMaaRoomSlot>>,
+    #[serde(default)]
+    power: Option<Vec<ImportedMaaRoomSlot>>,
+    #[serde(default)]
+    dormitory: Option<Vec<ImportedMaaRoomSlot>>,
+    #[serde(default)]
+    control: Option<Vec<ImportedMaaRoomSlot>>,
+    #[serde(default)]
+    meeting: Option<Vec<ImportedMaaRoomSlot>>,
+    #[serde(default)]
+    hire: Option<Vec<ImportedMaaRoomSlot>>,
+    #[serde(default)]
+    processing: Option<Vec<ImportedMaaRoomSlot>>,
+    #[serde(default)]
+    recycle: Option<Vec<ImportedMaaRecycleSlot>>,
+    #[serde(default)]
+    training: Option<Vec<ImportedMaaTrainingSlot>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ImportedMaaPlan {
+    #[serde(default)]
+    groups: Option<serde_json::Value>,
+    #[serde(default)]
+    rooms: ImportedMaaRooms,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ImportedMaaSchedule {
+    plans: Vec<ImportedMaaPlan>,
+}
+
+fn strip_jsonc_comments(raw: &str) -> String {
     let trimmed = raw.trim_start_matches('\u{feff}');
-    serde_json::from_str::<ContractMaaSchedule>(trimmed).ok()
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if in_string {
+            let b = bytes[i];
+            let ch = trimmed[i..].chars().next().expect("valid utf8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            out.push(' ');
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            out.push(' ');
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i = bytes.len();
+            }
+            continue;
+        }
+        let ch = trimmed[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_imported_maa_schedule(raw: &str) -> Result<ImportedMaaSchedule> {
+    let cleaned = strip_jsonc_comments(raw);
+    let sched: ImportedMaaSchedule = serde_json::from_str(&cleaned)
+        .map_err(|e| Error::msg(format!("invalid maa_import raw_json: {e}")))?;
+    if sched.plans.is_empty() {
+        return Err(Error::msg(
+            "invalid maa_import raw_json: plans must not be empty",
+        ));
+    }
+    for (idx, plan) in sched.plans.iter().enumerate() {
+        if plan.rooms.training.as_ref().is_some_and(|v| v.len() > 1) {
+            return Err(Error::msg(format!(
+                "invalid maa_import raw_json: plan {} training exceeds 1 slot",
+                idx + 1
+            )));
+        }
+        if plan.rooms.recycle.as_ref().is_some_and(|v| v.len() > 1) {
+            return Err(Error::msg(format!(
+                "invalid maa_import raw_json: plan {} recycle exceeds 1 slot",
+                idx + 1
+            )));
+        }
+    }
+    Ok(sched)
 }

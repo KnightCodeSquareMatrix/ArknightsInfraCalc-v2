@@ -119,8 +119,26 @@ fn shift_room_operator_names(
     room_id: &str,
     room_kind: ContractFacilityKind,
     shift: &ManualShiftInput,
-) -> Vec<String> {
-    let mut names: Vec<String> = shift
+    shift_index: usize,
+) -> Result<Vec<String>> {
+    if room_kind == ContractFacilityKind::TrainingRoom {
+        let resolved = crate::manual_eval::resolve_training_room_slots(
+            shift.rooms.get(room_id),
+            shift,
+            shift_index,
+            room_id,
+        )?;
+        let mut names = Vec::new();
+        if let Some(trainee) = resolved.trainee {
+            names.push(trainee);
+        }
+        if let Some(trainer) = resolved.trainer {
+            names.push(trainer);
+        }
+        return Ok(names);
+    }
+
+    Ok(shift
         .rooms
         .get(room_id)
         .map(|a| {
@@ -130,21 +148,7 @@ fn shift_room_operator_names(
                 .map(str::to_string)
                 .collect()
         })
-        .unwrap_or_default();
-
-    if room_kind == ContractFacilityKind::TrainingRoom && names.len() < 2 {
-        if let Some(trainer) = shift
-            .training_assist
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !names.iter().any(|n| n == trainer) {
-                names.push(trainer.to_string());
-            }
-        }
-    }
-    names
+        .unwrap_or_default())
 }
 
 fn prepare_operators(
@@ -159,15 +163,15 @@ fn prepare_operators(
     let mut ordered_names = Vec::new();
 
     // Preserve first-assignment order across shifts and rooms (matches reference `prepare()`).
-    for shift in shifts {
+    for (shift_index, shift) in shifts.iter().enumerate() {
         for room in &layout.rooms {
-            for name in shift_room_operator_names(&room.id, room.kind, shift) {
+            for name in shift_room_operator_names(&room.id, room.kind, shift, shift_index)? {
                 if seen.insert(name.clone()) {
                     ordered_names.push(name);
                 }
             }
         }
-        // Any operators assigned in `shift.rooms` keys not matching blueprint are still validated in `world_for`.
+        // Any operators assigned in `shift.rooms` keys not matching blueprint are still validated in `world_for_shift`.
     }
     let scheduled_count = ordered_names.len();
 
@@ -229,7 +233,7 @@ fn world_for_shift(
     let mut assigned = HashSet::new();
     let mut rooms = Vec::with_capacity(layout.rooms.len());
     for r in &layout.rooms {
-        let names = shift_room_operator_names(&r.id, r.kind, shift);
+        let names = shift_room_operator_names(&r.id, r.kind, shift, shift_index)?;
         let capacity = room_capacity_from_blueprint(r.kind, r.level, r.dorm_beds);
         if names.len() > capacity {
             return Err(Error::msg(format!("Room capacity exceeded: {}", r.id)));
@@ -270,66 +274,14 @@ fn normalize_sim_dorm_locks(
     cycles: u8,
     shifts: &[ManualShiftInput],
     layout: &ContractBaseBlueprint,
-) -> (BTreeSet<(u8, usize, String)>, Vec<String>) {
-    let dorm_ids: HashSet<&str> = layout
+) -> Result<(BTreeSet<(u8, usize, String)>, Vec<String>)> {
+    let dorm_ids: BTreeSet<&str> = layout
         .rooms
         .iter()
         .filter(|r| r.kind == ContractFacilityKind::Dormitory)
         .map(|r| r.id.as_str())
         .collect();
-
-    let is_in_shift_dorm = |shift: &ManualShiftInput, op_name: &str| -> bool {
-        shift.rooms.iter().any(|(room_id, assignment)| {
-            dorm_ids.contains(room_id.as_str())
-                && assignment
-                    .operators
-                    .iter()
-                    .flatten()
-                    .any(|n| n.trim() == op_name)
-        })
-    };
-
-    let mut effective = BTreeSet::new();
-    for raw in raw_locks {
-        let parts: Vec<&str> = raw.split(':').collect();
-        match parts.as_slice() {
-            [shift_str, op] => {
-                let Ok(shift_idx) = shift_str.trim().parse::<usize>() else {
-                    continue;
-                };
-                let op_name = op.trim();
-                if op_name.is_empty() || shift_idx >= shifts.len() {
-                    continue;
-                }
-                if is_in_shift_dorm(&shifts[shift_idx], op_name) {
-                    for cycle in 0..cycles {
-                        effective.insert((cycle, shift_idx, op_name.to_string()));
-                    }
-                }
-            }
-            [cycle_str, shift_str, op] => {
-                let Ok(cycle) = cycle_str.trim().parse::<u8>() else {
-                    continue;
-                };
-                let Ok(shift_idx) = shift_str.trim().parse::<usize>() else {
-                    continue;
-                };
-                let op_name = op.trim();
-                if op_name.is_empty() || cycle >= cycles || shift_idx >= shifts.len() {
-                    continue;
-                }
-                if is_in_shift_dorm(&shifts[shift_idx], op_name) {
-                    effective.insert((cycle, shift_idx, op_name.to_string()));
-                }
-            }
-            _ => {}
-        }
-    }
-    let formatted = effective
-        .iter()
-        .map(|(cycle, shift_idx, op)| format!("{cycle}:{shift_idx}:{op}"))
-        .collect();
-    (effective, formatted)
+    crate::manual_eval::normalize_dorm_locks_for_rooms(raw_locks, cycles, shifts, &dorm_ids)
 }
 
 fn snapshot_moods(ops: &[SimOp]) -> BTreeMap<String, f64> {
@@ -510,7 +462,9 @@ fn apply_idle(
     time: f64,
     events: &mut Vec<MoodTimelineEvent>,
     idle_candidates: &mut Vec<MoodIdleCandidate>,
-) {
+    cancel: &CancelToken,
+) -> Result<()> {
+    cancel.check()?;
     let dorm_indices: Vec<usize> = world
         .rooms
         .iter()
@@ -561,6 +515,7 @@ fn apply_idle(
     let mut removed: HashSet<usize> = HashSet::new();
 
     for o_id in candidates {
+        cancel.check()?;
         let current_room = locate_room_index(world, o_id).map(|idx| world.rooms[idx].id.clone());
         let options: Vec<MoodIdleDormOption> = dorm_indices
             .iter()
@@ -647,14 +602,16 @@ fn apply_idle(
             let vars = compute_variables(catalog, world, ops);
             let mut before_net: HashMap<usize, f64> = HashMap::new();
             for r in &world.rooms {
+                cancel.check()?;
                 for &pid in &r.op_ids {
                     before_net.insert(pid, compute_ledger(catalog, world, ops, pid, &vars).net);
                 }
             }
             let mut pendant_memo: HashMap<usize, bool> = HashMap::new();
-            let mut is_pendant = |p_id: usize| -> bool {
+            let mut is_pendant = |p_id: usize| -> Result<bool> {
+                cancel.check()?;
                 if let Some(&cached) = pendant_memo.get(&p_id) {
-                    return cached;
+                    return Ok(cached);
                 }
                 let probe = SimWorld {
                     rooms: world
@@ -681,7 +638,7 @@ fn apply_idle(
                         after > prev + EPS
                     });
                 pendant_memo.insert(p_id, bad);
-                bad
+                Ok(bad)
             };
 
             let mut work_factions: HashSet<String> = HashSet::new();
@@ -700,29 +657,31 @@ fn apply_idle(
                     .iter()
                     .any(|f| work_factions.contains(f))
             };
-            let mut pickable = |p_id: usize| -> bool {
-                !removed.contains(&p_id)
+            let mut pickable = |p_id: usize| -> Result<bool> {
+                cancel.check()?;
+                Ok(!removed.contains(&p_id)
                     && !is_locked(p_id)
                     && ops[p_id].mood >= 24.0 - EPS
-                    && !is_pendant(p_id)
+                    && !is_pendant(p_id)?)
             };
 
             for &r_idx in dorm_indices.iter().skip(1).take(3).rev() {
-                if let Some(&cand) = world.rooms[r_idx]
-                    .op_ids
-                    .iter()
-                    .skip(1)
-                    .take(4)
-                    .find(|&&pid| pickable(pid))
-                {
-                    mate_id = Some(cand);
-                    dorm_idx = Some(r_idx);
+                cancel.check()?;
+                for &pid in world.rooms[r_idx].op_ids.iter().skip(1).take(4) {
+                    if pickable(pid)? {
+                        mate_id = Some(pid);
+                        dorm_idx = Some(r_idx);
+                        break;
+                    }
+                }
+                if mate_id.is_some() {
                     break;
                 }
             }
 
             if mate_id.is_none() {
                 for &r_idx in &reverse_dorm_indices {
+                    cancel.check()?;
                     let r = &world.rooms[r_idx];
                     let scan_order: Vec<usize> = r
                         .op_ids
@@ -732,12 +691,16 @@ fn apply_idle(
                         .chain(r.op_ids.iter().take(1))
                         .copied()
                         .collect();
-                    if let Some(cand) = scan_order.into_iter().find(|&pid| {
-                        (ops[pid].name == FIAMMETTA_OPERATOR || !protected_faction(pid))
-                            && pickable(pid)
-                    }) {
-                        mate_id = Some(cand);
-                        dorm_idx = Some(r_idx);
+                    for pid in scan_order {
+                        if (ops[pid].name == FIAMMETTA_OPERATOR || !protected_faction(pid))
+                            && pickable(pid)?
+                        {
+                            mate_id = Some(pid);
+                            dorm_idx = Some(r_idx);
+                            break;
+                        }
+                    }
+                    if mate_id.is_some() {
                         break;
                     }
                 }
@@ -751,6 +714,7 @@ fn apply_idle(
             if mate_id.is_none() {
                 if let Some(target_name) = rule_target {
                     for &r_idx in &reverse_dorm_indices {
+                        cancel.check()?;
                         if let Some(&cand) = world.rooms[r_idx].op_ids.iter().find(|&&pid| {
                             ops[pid].name == target_name
                                 && !removed.contains(&pid)
@@ -811,6 +775,7 @@ fn apply_idle(
             rooms_after,
         });
     }
+    Ok(())
 }
 
 fn ledgers_equal(
@@ -842,26 +807,32 @@ pub(crate) fn simulate_mood_trajectory_impl(
         return Err(Error::msg("Invalid shift duration"));
     }
     for shift in &request.shifts {
-        if !shift.duration_hours.is_finite() || shift.duration_hours <= 0.0 {
+        if !shift.duration_hours.is_finite()
+            || shift.duration_hours <= 0.0
+            || shift.duration_hours > crate::manual_eval::MAX_SHIFT_DURATION_HOURS
+        {
             return Err(Error::msg("Invalid shift duration"));
         }
     }
     let cycle_hours: f64 = request.shifts.iter().map(|s| s.duration_hours).sum();
-    if (cycle_hours - 24.0).abs() > MIN_GAP {
+    if !cycle_hours.is_finite() || (cycle_hours - 24.0).abs() > MIN_GAP {
         return Err(Error::msg("Shift durations must total 24 hours"));
     }
 
     validate_sim_blueprint(&request.layout)?;
 
-    let catalog = ResolvedCatalog::from_core(core);
+    let (catalog, fallback_warning) = ResolvedCatalog::from_core(core)?;
     let owned_map = build_owned_roster_map(&request.operbox)?;
-    let (mut ops, name_to_id, warnings) = prepare_operators(
+    let (mut ops, name_to_id, mut warnings) = prepare_operators(
         &catalog,
         &request.layout,
         &request.shifts,
         &owned_map,
         &request.operbox,
     )?;
+    if let Some(warn) = fallback_warning {
+        warnings.push(warn);
+    }
     let names: Vec<String> = ops.iter().map(|o| o.name.clone()).collect();
     let total_hours = cycle_hours * f64::from(request.cycles);
 
@@ -870,7 +841,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
         request.cycles,
         &request.shifts,
         &request.layout,
-    );
+    )?;
 
     let mut points: Vec<MoodTimelinePoint> = Vec::new();
     let mut events: Vec<MoodTimelineEvent> = Vec::new();
@@ -970,16 +941,20 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     t,
                     &mut events,
                     &mut idle_candidates,
-                );
+                    cancel,
+                )?;
             }
 
             let rooms_map = snapshot_rooms(&world, &ops);
             prev_rooms = rooms_map.clone();
 
-            let mut cached_ledgers: Option<BTreeMap<String, MoodOperatorRateLedger>> = None;
+            const SNAP_GAP: f64 = 1e-11;
+            const PROBE_DT: f64 = 1e-8;
+            let mut cached_interval_ledgers: Option<BTreeMap<String, MoodOperatorRateLedger>> =
+                None;
             let mut iterations = 0usize;
 
-            while t < end - MIN_GAP * 0.01 {
+            while t < end - EPS {
                 iterations += 1;
                 if iterations > MAX_ITERATIONS_PER_SHIFT {
                     return Err(Error::msg("Simulation event limit exceeded"));
@@ -988,17 +963,112 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     cancel.check()?;
                 }
 
-                let ledgers = match cached_ledgers.take() {
+                let mut point_ledgers = match cached_interval_ledgers.take() {
                     Some(l) => l,
                     None => evaluate_all_ledgers(&catalog, &world, &ops),
                 };
 
+                let mut immediate_snaps: Vec<(usize, f64)> = Vec::new();
+                for op in &ops {
+                    let rate = point_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
+                    if rate.abs() <= EPS {
+                        continue;
+                    }
+                    let mut best: Option<(f64, f64)> = None;
+                    for &h in &THRESHOLDS {
+                        let crosses =
+                            (rate > 0.0 && op.mood > h + EPS) || (rate < 0.0 && op.mood < h - EPS);
+                        if !crosses {
+                            continue;
+                        }
+                        let dt = (op.mood - h) / rate;
+                        if dt < SNAP_GAP && (op.mood - h).abs() > EPS {
+                            if best.is_none_or(|(bdt, _)| dt < bdt) {
+                                best = Some((dt, h));
+                            }
+                        }
+                    }
+                    if let Some((_, h)) = best {
+                        immediate_snaps.push((op.id, h));
+                    }
+                }
+
+                let snapped = !immediate_snaps.is_empty();
+                if snapped {
+                    for (oid, h) in immediate_snaps {
+                        let prev_mood = ops[oid].mood;
+                        let event_kind = if prev_mood > EPS && h <= EPS {
+                            Some(MoodEventKind::MoodZero)
+                        } else if prev_mood < 24.0 - EPS && h >= 24.0 - EPS {
+                            Some(MoodEventKind::MoodFull)
+                        } else {
+                            None
+                        };
+                        let moods_before = event_kind.map(|_| snapshot_moods(&ops));
+                        ops[oid].mood = h;
+                        if let Some(last) = points.last_mut() {
+                            if (last.time - t).abs() <= 1e-12 {
+                                last.moods.insert(ops[oid].name.clone(), h);
+                            }
+                        }
+                        if let (Some(kind), Some(mb)) = (event_kind, moods_before) {
+                            let room_id = locate_room_index(&world, oid)
+                                .map(|idx| world.rooms[idx].id.clone());
+                            let seq = events.len();
+                            events.push(MoodTimelineEvent {
+                                seq,
+                                time: t,
+                                cycle,
+                                shift: shift_idx,
+                                kind,
+                                operator: ops[oid].name.clone(),
+                                target: None,
+                                room: room_id,
+                                reason: None,
+                                moods_before: mb,
+                                moods_after: snapshot_moods(&ops),
+                                rooms_before: rooms_map.clone(),
+                                rooms_after: rooms_map.clone(),
+                            });
+                        }
+                    }
+                    point_ledgers = evaluate_all_ledgers(&catalog, &world, &ops);
+                }
+
+                // Attach exact point-evaluated rates at `t` to current boundary point.
+                if let Some(last) = points.last_mut() {
+                    if (last.time - t).abs() <= 1e-12 {
+                        last.rates = point_ledgers.clone();
+                    }
+                }
+
+                // Evaluate open-interval `(t, t_next)` ledgers by nudging along `point_ledgers`
+                // so strict thresholds (`<12`, `<18`, `<20`, `>=24`, leaving `0`/`24`) and
+                // same-room ties resolve to their exact right-limit on `(t, t_next)`.
+                let interval_ledgers = {
+                    let mut probe_ops = ops.clone();
+                    let mut nudged = false;
+                    for op in &mut probe_ops {
+                        let rate = point_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
+                        if rate.abs() > EPS {
+                            let next_m = (op.mood - rate * PROBE_DT).clamp(0.0, 24.0);
+                            if (next_m - op.mood).abs() > 0.0 {
+                                op.mood = next_m;
+                                nudged = true;
+                            }
+                        }
+                    }
+                    if nudged {
+                        evaluate_all_ledgers(&catalog, &world, &probe_ops)
+                    } else {
+                        point_ledgers
+                    }
+                };
+
                 let mut next = end;
                 let mut snaps: HashMap<usize, f64> = HashMap::new();
-                let mut immediate_snaps: Vec<(usize, f64)> = Vec::new();
-
                 for op in &ops {
-                    let rate = ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
+                    let rate = interval_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
                     if rate.abs() <= EPS {
                         continue;
                     }
@@ -1009,11 +1079,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             continue;
                         }
                         let dt = (op.mood - h) / rate;
-                        if dt < MIN_GAP {
-                            if (op.mood - h).abs() > EPS {
-                                immediate_snaps.push((op.id, h));
-                            }
-                        } else {
+                        if dt >= SNAP_GAP {
                             let rem = next - t;
                             if dt < rem - 1e-12 {
                                 next = t + dt;
@@ -1026,75 +1092,20 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     }
                 }
 
-                let snapped = !immediate_snaps.is_empty();
-                if snapped {
-                    for (oid, h) in immediate_snaps {
-                        ops[oid].mood = h;
-                        if let Some(last) = points.last_mut() {
-                            last.moods.insert(ops[oid].name.clone(), h);
-                        }
-                    }
-                }
-
-                // Recompute if `snapped` modified threshold boundary right at `t`,
-                // else keep `ledgers` for segment `[t, next)`.
-                let active_ledgers = if snapped {
-                    evaluate_all_ledgers(&catalog, &world, &ops)
-                } else {
-                    ledgers
-                };
-
-                if snapped {
-                    // Recompute `next` and `snaps` against post-snap moods and `active_ledgers`.
-                    next = end;
-                    snaps.clear();
-                    for op in &ops {
-                        let rate = active_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
-                        if rate.abs() <= EPS {
-                            continue;
-                        }
-                        for &h in &THRESHOLDS {
-                            let crosses = (rate > 0.0 && op.mood > h + EPS)
-                                || (rate < 0.0 && op.mood < h - EPS);
-                            if !crosses {
-                                continue;
-                            }
-                            let dt = (op.mood - h) / rate;
-                            if dt >= MIN_GAP {
-                                let rem = next - t;
-                                if dt < rem - 1e-12 {
-                                    next = t + dt;
-                                    snaps.clear();
-                                    snaps.insert(op.id, h);
-                                } else if (dt - rem).abs() <= 1e-12 {
-                                    snaps.insert(op.id, h);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Attach right-limit rates to current boundary point at `t`.
-                if let Some(last) = points.last_mut() {
-                    if (last.time - t).abs() <= 1e-12 {
-                        last.rates = active_ledgers.clone();
-                    }
-                }
-
-                // Same-room crossing check (matches reference engine convention in `engine.ts:123-129`).
+                // Same-room crossing check: solve `a - ra*dt == b - rb*dt` -> `dt = (a - b) / (ra - rb)`.
                 for r in &world.rooms {
                     for i in 0..r.op_ids.len() {
                         for j in (i + 1)..r.op_ids.len() {
                             let a = &ops[r.op_ids[i]];
                             let b = &ops[r.op_ids[j]];
-                            let ra = active_ledgers.get(&a.name).map(|l| l.net).unwrap_or(0.0);
-                            let rb = active_ledgers.get(&b.name).map(|l| l.net).unwrap_or(0.0);
+                            let ra = interval_ledgers.get(&a.name).map(|l| l.net).unwrap_or(0.0);
+                            let rb = interval_ledgers.get(&b.name).map(|l| l.net).unwrap_or(0.0);
                             let dv = ra - rb;
                             if dv.abs() <= EPS {
                                 continue;
                             }
-                            let dt = (b.mood - a.mood) / dv;
-                            if dt >= MIN_GAP - 1e-12 && dt < (next - t) - 1e-12 {
+                            let dt = (a.mood - b.mood) / dv;
+                            if dt >= SNAP_GAP && dt < (next - t) - 1e-12 {
                                 next = t + dt;
                                 snaps.clear();
                             }
@@ -1119,12 +1130,11 @@ pub(crate) fn simulate_mood_trajectory_impl(
 
                 let t_prev = t;
                 let dt = next - t_prev;
-                let moods_before_step = snapshot_moods(&ops);
                 let mut boundary_hits: Vec<(usize, MoodEventKind)> = Vec::new();
 
                 for op in &mut ops {
                     let prev_mood = op.mood;
-                    let rate = active_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
+                    let rate = interval_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
                     let mut new_mood = (prev_mood - rate * dt).clamp(0.0, 24.0);
                     if let Some(&h) = snaps.get(&op.id) {
                         new_mood = h;
@@ -1139,7 +1149,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
 
                 t = next;
 
-                let moods_after_step = snapshot_moods(&ops);
+                let moods_at_t = snapshot_moods(&ops);
                 for (oid, kind) in boundary_hits {
                     let room_id =
                         locate_room_index(&world, oid).map(|idx| world.rooms[idx].id.clone());
@@ -1154,8 +1164,8 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         target: None,
                         room: room_id,
                         reason: None,
-                        moods_before: moods_before_step.clone(),
-                        moods_after: moods_after_step.clone(),
+                        moods_before: moods_at_t.clone(),
+                        moods_after: moods_at_t.clone(),
                         rooms_before: rooms_map.clone(),
                         rooms_after: rooms_map.clone(),
                     });
@@ -1166,7 +1176,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         && last_seg.shift == shift_idx
                         && (last_seg.end - t_prev).abs() <= 1e-12
                         && last_seg.rooms == rooms_map
-                        && ledgers_equal(&last_seg.rates, &active_ledgers)
+                        && ledgers_equal(&last_seg.rates, &interval_ledgers)
                     {
                         last_seg.end = t;
                     } else {
@@ -1176,7 +1186,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             cycle,
                             shift: shift_idx,
                             rooms: rooms_map.clone(),
-                            rates: active_ledgers.clone(),
+                            rates: interval_ledgers.clone(),
                         });
                     }
                 } else {
@@ -1186,14 +1196,14 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         cycle,
                         shift: shift_idx,
                         rooms: rooms_map.clone(),
-                        rates: active_ledgers.clone(),
+                        rates: interval_ledgers.clone(),
                     });
                 }
 
                 points.push(MoodTimelinePoint {
                     time: t,
-                    moods: moods_after_step,
-                    rates: active_ledgers.clone(),
+                    moods: moods_at_t,
+                    rates: interval_ledgers.clone(),
                 });
 
                 let holder_ready = pending
@@ -1220,11 +1230,11 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             rates: BTreeMap::new(),
                         });
                     }
-                    cached_ledgers = None;
+                    cached_interval_ledgers = None;
                 } else if event_fired {
-                    cached_ledgers = None;
+                    cached_interval_ledgers = None;
                 } else {
-                    cached_ledgers = Some(active_ledgers);
+                    cached_interval_ledgers = Some(interval_ledgers);
                 }
             }
 
@@ -1233,6 +1243,8 @@ pub(crate) fn simulate_mood_trajectory_impl(
         }
         cycle_ends.push(snapshot_moods(&ops));
     }
+
+    cancel.check()?;
 
     if let Some(world) = last_world.as_ref() {
         let final_ledgers = evaluate_all_ledgers(&catalog, world, &ops);

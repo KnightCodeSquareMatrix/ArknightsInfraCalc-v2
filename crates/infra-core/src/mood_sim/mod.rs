@@ -44,13 +44,16 @@ pub fn evaluate_mood_rates_snapshot(
         }
     }
 
-    let catalog = ResolvedCatalog::from_core(core);
+    let (catalog, fallback_warning) = ResolvedCatalog::from_core(core)?;
     let owned_map = engine::build_owned_roster_map(&request.operbox)?;
 
     let mut ops: Vec<SimOp> = Vec::new();
     let mut assigned: HashSet<String> = HashSet::new();
     let mut rooms: Vec<SimRoom> = Vec::with_capacity(request.layout.rooms.len());
     let mut warnings: Vec<String> = Vec::new();
+    if let Some(warn) = fallback_warning {
+        warnings.push(warn);
+    }
 
     for r in &request.layout.rooms {
         let names: Vec<String> = request
@@ -64,11 +67,7 @@ pub fn evaluate_mood_rates_snapshot(
                     .collect()
             })
             .unwrap_or_default();
-        let base_cap = engine::room_capacity_from_blueprint(r.kind, r.level, r.dorm_beds);
-        let capacity = r
-            .dorm_beds
-            .map(|s| (s as usize).clamp(1, 5).max(base_cap))
-            .unwrap_or(base_cap);
+        let capacity = engine::room_capacity_from_blueprint(r.kind, r.level, r.dorm_beds);
         if names.len() > capacity {
             return Err(Error::msg(format!("Room capacity exceeded: {}", r.id)));
         }
@@ -89,12 +88,13 @@ pub fn evaluate_mood_rates_snapshot(
             let mut sim_op = catalog
                 .build_operator(id, &name, elite, level)
                 .ok_or_else(|| Error::msg(format!("Unknown operator: {name}")))?;
-            sim_op.mood = request
-                .moods
-                .get(&name)
-                .copied()
-                .unwrap_or(24.0)
-                .clamp(0.0, 24.0);
+            let mood = request.moods.get(&name).copied().unwrap_or(24.0);
+            if !mood.is_finite() {
+                return Err(Error::msg(format!(
+                    "Invalid mood for {name}: must be finite"
+                )));
+            }
+            sim_op.mood = mood.clamp(0.0, 24.0);
             ops.push(sim_op);
             op_ids.push(id);
         }

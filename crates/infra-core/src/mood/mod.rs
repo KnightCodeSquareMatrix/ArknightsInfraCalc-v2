@@ -229,10 +229,14 @@ where
         Num(f64),
         Str(String),
     }
-    match NumOrStr::deserialize(deserializer)? {
-        NumOrStr::Num(v) => Ok(v),
-        NumOrStr::Str(s) => s.trim().parse::<f64>().map_err(serde::de::Error::custom),
+    let val = match NumOrStr::deserialize(deserializer)? {
+        NumOrStr::Num(v) => v,
+        NumOrStr::Str(s) => s.trim().parse::<f64>().map_err(serde::de::Error::custom)?,
+    };
+    if !val.is_finite() {
+        return Err(serde::de::Error::custom("mood_model number must be finite"));
     }
+    Ok(val)
 }
 
 fn deserialize_opt_f64_or_str<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
@@ -245,15 +249,19 @@ where
         Num(f64),
         Str(String),
     }
-    match Option::<OptNumOrStr>::deserialize(deserializer)? {
-        None => Ok(None),
-        Some(OptNumOrStr::Num(v)) => Ok(Some(v)),
-        Some(OptNumOrStr::Str(s)) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(serde::de::Error::custom),
+    let opt = match Option::<OptNumOrStr>::deserialize(deserializer)? {
+        None => None,
+        Some(OptNumOrStr::Num(v)) => Some(v),
+        Some(OptNumOrStr::Str(s)) => {
+            Some(s.trim().parse::<f64>().map_err(serde::de::Error::custom)?)
+        }
+    };
+    if let Some(v) = opt {
+        if !v.is_finite() {
+            return Err(serde::de::Error::custom("mood_model number must be finite"));
+        }
     }
+    Ok(opt)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -474,16 +482,82 @@ impl MoodModel {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.mood_cap <= 0.0 {
-            return Err(Error::msg("mood_model.mood_cap must be > 0"));
+        if !self.mood_cap.is_finite() || self.mood_cap <= 0.0 {
+            return Err(Error::msg("mood_model.mood_cap must be finite and > 0"));
         }
-        if self.base_drain_per_hour <= 0.0 {
-            return Err(Error::msg("mood_model.base_drain_per_hour must be > 0"));
-        }
-        if !(0.0..self.mood_cap).contains(&self.rest_threshold) {
+        if !self.base_drain_per_hour.is_finite() || self.base_drain_per_hour <= 0.0 {
             return Err(Error::msg(
-                "mood_model.rest_threshold must be >= 0 and < mood_cap",
+                "mood_model.base_drain_per_hour must be finite and > 0",
             ));
+        }
+        if !self.full_control_reduction.is_finite() {
+            return Err(Error::msg(
+                "mood_model.full_control_reduction must be finite",
+            ));
+        }
+        if !self.rest_threshold.is_finite() || !(0.0..self.mood_cap).contains(&self.rest_threshold)
+        {
+            return Err(Error::msg(
+                "mood_model.rest_threshold must be finite, >= 0 and < mood_cap",
+            ));
+        }
+        for by_occ in self.facility_occupancy_reduction.values() {
+            for val in by_occ.values() {
+                if !val.is_finite() {
+                    return Err(Error::msg(
+                        "mood_model.facility_occupancy_reduction values must be finite",
+                    ));
+                }
+            }
+        }
+        for val in self.dorm_recovery_by_level.values() {
+            if !val.is_finite() {
+                return Err(Error::msg(
+                    "mood_model.dorm_recovery_by_level values must be finite",
+                ));
+            }
+        }
+        for skill in &self.operator_mood_skills {
+            if !skill.drain_delta.is_finite() {
+                return Err(Error::msg(format!(
+                    "mood_model.operator_mood_skills {}: drain_delta must be finite",
+                    skill.name
+                )));
+            }
+        }
+        for entry in &self.control_global_recovery {
+            if !entry.value.is_finite() || !entry.bonus_value.is_finite() {
+                return Err(Error::msg(format!(
+                    "mood_model.control_global_recovery {}: values must be finite",
+                    entry.name
+                )));
+            }
+        }
+        if let Some(smiley) = &self.control_smiley_recovery {
+            if !smiley.per_provider.is_finite() {
+                return Err(Error::msg(
+                    "mood_model.control_smiley_recovery.per_provider must be finite",
+                ));
+            }
+        }
+        for entry in &self.control_faction_recovery {
+            if !entry.per_member.is_finite() {
+                return Err(Error::msg(format!(
+                    "mood_model.control_faction_recovery {}: per_member must be finite",
+                    entry.id
+                )));
+            }
+        }
+        for skill in &self.dorm_recovery_skills {
+            if !skill.value.is_finite()
+                || skill.also_group.is_some_and(|v| !v.is_finite())
+                || skill.self_delta.is_some_and(|v| !v.is_finite())
+            {
+                return Err(Error::msg(format!(
+                    "mood_model.dorm_recovery_skills {}: values must be finite",
+                    skill.name
+                )));
+            }
         }
         let mut pair_tiers = HashSet::new();
         for entry in &self.control_pair_recovery {
@@ -503,6 +577,31 @@ impl MoodModel {
                 return Err(Error::msg(
                     "mood_model.control_pair_recovery: duplicate source/partner/elite",
                 ));
+            }
+        }
+        if let Some(sim) = &self.simulation_catalog {
+            if sim.known_operators.is_empty() || sim.skills.is_empty() {
+                return Err(Error::msg(
+                    "mood_model.simulation_catalog must not be empty when provided",
+                ));
+            }
+            for (sid, skill) in &sim.skills {
+                if !skill.value.is_finite()
+                    || skill.var_per.is_some_and(|v| !v.is_finite())
+                    || skill.var_min.is_some_and(|v| !v.is_finite())
+                {
+                    return Err(Error::msg(format!(
+                        "mood_model.simulation_catalog.skills.{sid} contains non-finite numeric value"
+                    )));
+                }
+            }
+            for producer in &sim.producers {
+                if !producer.value.is_finite() {
+                    return Err(Error::msg(format!(
+                        "mood_model.simulation_catalog.producers.{} contains non-finite value",
+                        producer.id
+                    )));
+                }
             }
         }
         Ok(())

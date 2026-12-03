@@ -1,17 +1,18 @@
 //! Manual schedule evaluation (`schedule` and `efficiency` dual modes) and MAA export.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use crate::cancel::CancelToken;
 use crate::contracts::{
     ContractDailyProduction, ContractDailyTotals, ContractDroneProduction, ContractFacilityKind,
     ManualDroneAccounting, ManualEvaluateMode, ManualEvaluateRequest, ManualEvaluateResponse,
-    ManualEvaluationWarning, ManualOutputKind, ManualRoomEvaluation, ManualShiftDroneSummary,
-    ManualShiftInput, ManualShiftSummary,
+    ManualEvaluationWarning, ManualOutputKind, ManualRoomAssignmentInput, ManualRoomEvaluation,
+    ManualShiftDroneSummary, ManualShiftInput, ManualShiftSummary,
 };
 use crate::error::{Error, Result};
-use crate::export::maa::build_manual_maa_schedule;
+use crate::export::maa::{build_manual_maa_schedule, validate_start_time_hhmm};
+use crate::instances::OperatorInstances;
 use crate::layout::{
     AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomBlueprint, RoomId,
     RoomProduct,
@@ -19,6 +20,7 @@ use crate::layout::{
 use crate::roster::OperatorProgress;
 use crate::runtime::SolverCoreData;
 use crate::schedule::evaluate_base_assignment_efficiencies;
+use crate::tier::PromotionTier;
 use crate::trade::input::TradeOrderKind;
 use crate::trade::unit_output::regular_trade_unit_output_per_day;
 use crate::types::RecipeKind;
@@ -28,6 +30,8 @@ const GOLD_VALUE_BASE_DAILY: f64 = 10_000.0;
 const EXPERIENCE_BASE_DAILY: f64 = 8_000.0;
 const SHARD_BASE_DAILY: f64 = 24.0;
 const ORUNDUM_PER_SHARD: f64 = 10.0;
+pub(crate) const MAX_SHIFT_DURATION_HOURS: f64 = 8_760.0;
+const MAX_MANUAL_SKILL_EFFICIENCY_PCT: f64 = 10_000.0;
 
 fn round3(value: f64) -> f64 {
     (value * 1_000.0).round() / 1_000.0
@@ -56,15 +60,30 @@ pub fn evaluate_manual_schedule(
     if request.shifts.is_empty() {
         return Err(Error::msg("manual schedule requires at least one shift"));
     }
+    if let Some(raw_start) = request.start_time.as_deref() {
+        validate_start_time_hhmm(raw_start)?;
+    }
     for (idx, shift) in request.shifts.iter().enumerate() {
         if !shift.duration_hours.is_finite()
             || shift.duration_hours <= 0.0
+            || shift.duration_hours > MAX_SHIFT_DURATION_HOURS
             || (shift.duration_hours * 60.0).round() < 1.0
         {
             return Err(Error::msg(format!(
-                "shift {} duration_hours must be finite and >= 1 minute",
+                "shift {} duration_hours must be finite, >= 1 minute and <= {MAX_SHIFT_DURATION_HOURS}",
                 idx + 1
             )));
+        }
+        for (room_id, room_input) in &shift.rooms {
+            if let Some(pct) = room_input.manual_skill_efficiency_pct {
+                if !pct.is_finite() || !(0.0..=MAX_MANUAL_SKILL_EFFICIENCY_PCT).contains(&pct) {
+                    return Err(Error::msg(format!(
+                        "shift {} room {} manual_skill_efficiency_pct must be finite in 0..={MAX_MANUAL_SKILL_EFFICIENCY_PCT}",
+                        idx + 1,
+                        room_id
+                    )));
+                }
+            }
         }
     }
 
@@ -93,13 +112,20 @@ pub fn evaluate_manual_schedule(
         cycles,
         &request.shifts,
         &base_blueprint,
-    );
+    )?;
 
     let total_hours: f64 = request.shifts.iter().map(|s| s.duration_hours).sum();
     if !total_hours.is_finite() || total_hours <= 0.0 {
-        return Err(Error::msg("total shift duration must be positive"));
+        return Err(Error::msg(
+            "total shift duration must be finite and positive",
+        ));
     }
 
+    let valid_room_ids: HashSet<&str> = base_blueprint
+        .rooms
+        .iter()
+        .map(|r| r.id.0.as_str())
+        .collect();
     let mut rooms_by_shift = Vec::with_capacity(request.shifts.len());
     let mut shifts_summary = Vec::with_capacity(request.shifts.len());
     let mut shift_blueprints = Vec::with_capacity(request.shifts.len());
@@ -107,12 +133,95 @@ pub fn evaluate_manual_schedule(
     for (shift_index, shift) in request.shifts.iter().enumerate() {
         cancel.check()?;
 
+        for room_id in shift.rooms.keys() {
+            if !valid_room_ids.contains(room_id.as_str()) {
+                return Err(Error::msg(format!(
+                    "shift {} references unknown room: {room_id}",
+                    shift_index + 1
+                )));
+            }
+        }
+
         let (shift_blueprint, shift_warnings) =
-            shift_blueprint_with_overrides(&base_blueprint, shift, shift_index);
+            shift_blueprint_with_overrides(&base_blueprint, shift, shift_index)?;
         warnings.extend(shift_warnings);
 
-        let shift_assignment =
-            build_shift_assignment(&shift_blueprint, shift, shift_index, &owned_progress)?;
+        if let Some(target_id) = shift
+            .drone_target_room_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let target_room = shift_blueprint
+                .room(&RoomId::new(target_id.to_string()))
+                .ok_or_else(|| {
+                    Error::msg(format!(
+                        "shift {} references unknown drone_target_room_id: {target_id}",
+                        shift_index + 1
+                    ))
+                })?;
+            match target_room.kind {
+                FacilityKind::TradePost => {
+                    if matches!(
+                        target_room.product,
+                        Some(RoomProduct::Trade {
+                            order: TradeOrderKind::Originium
+                        })
+                    ) {
+                        warnings.push(ManualEvaluationWarning {
+                            code: "drone-target-unaccounted".to_string(),
+                            room_id: Some(target_room.id.0.clone()),
+                            operator: None,
+                            operators: Vec::new(),
+                            shift_index: Some(shift_index),
+                            message: format!(
+                                "shift {} 无人机目标 {} 为源石贸易站，MAA 导出已保留无人机加速，但 drone_accounting 仅统计龙门币/赤金/作战记录日产出",
+                                shift_index + 1,
+                                target_room.id.0
+                            ),
+                        });
+                    }
+                }
+                FacilityKind::Factory => {
+                    if matches!(
+                        target_room.product,
+                        Some(RoomProduct::Factory {
+                            recipe: RecipeKind::Originium | RecipeKind::All
+                        })
+                    ) {
+                        warnings.push(ManualEvaluationWarning {
+                            code: "drone-target-unaccounted".to_string(),
+                            room_id: Some(target_room.id.0.clone()),
+                            operator: None,
+                            operators: Vec::new(),
+                            shift_index: Some(shift_index),
+                            message: format!(
+                                "shift {} 无人机目标 {} 当前配方非赤金/作战记录，MAA 导出已保留无人机加速，但 drone_accounting 该项日产出计为 0",
+                                shift_index + 1,
+                                target_room.id.0
+                            ),
+                        });
+                    }
+                }
+                other => {
+                    return Err(Error::msg(format!(
+                        "shift {} drone_target_room_id '{}' ({:?}) does not support drone acceleration",
+                        shift_index + 1,
+                        target_id,
+                        other
+                    )));
+                }
+            }
+        }
+
+        let shift_assignment = build_shift_assignment(
+            &shift_blueprint,
+            shift,
+            shift_index,
+            &owned_progress,
+            &core.instances,
+            &mut warnings,
+        )?;
 
         let efficiencies = evaluate_base_assignment_efficiencies(
             &shift_blueprint,
@@ -187,12 +296,14 @@ pub fn evaluate_manual_schedule(
     for cycle in 0..cycles {
         cancel.check()?;
         let (schedule, notes) =
-            build_manual_maa_schedule(request, &base_blueprint, &effective_locks, cycle)?;
+            build_manual_maa_schedule(request, &shift_blueprints, &effective_locks, cycle, cancel)?;
         if cycle == export_cycle {
             maa_lossy_notes = notes;
         }
         per_cycle_schedules.push(schedule);
     }
+
+    cancel.check()?;
 
     let maa_plan = per_cycle_schedules[export_cycle as usize].clone();
     let has_distinct_cycles = cycles > 1
@@ -208,6 +319,8 @@ pub fn evaluate_manual_schedule(
     } else {
         None
     };
+
+    cancel.check()?;
 
     Ok(ManualEvaluateResponse {
         mode: request.mode,
@@ -289,59 +402,141 @@ fn durin_planning_count(
     (count.min(4)) as u8
 }
 
-fn normalize_dorm_locks(
+pub(crate) struct ResolvedTrainingSlots {
+    pub trainee: Option<String>,
+    pub trainer: Option<String>,
+}
+
+pub(crate) fn resolve_training_room_slots(
+    assignment: Option<&ManualRoomAssignmentInput>,
+    shift: &ManualShiftInput,
+    shift_index: usize,
+    room_id: &str,
+) -> Result<ResolvedTrainingSlots> {
+    if let Some(a) = assignment {
+        let extra_occupied = a
+            .operators
+            .iter()
+            .skip(2)
+            .any(|opt| opt.as_deref().is_some_and(|s| !s.trim().is_empty()));
+        if extra_occupied {
+            return Err(Error::msg(format!(
+                "shift {} room {} capacity 2 exceeded",
+                shift_index + 1,
+                room_id
+            )));
+        }
+    }
+    let trainee = assignment
+        .and_then(|a| a.operators.first())
+        .and_then(|o| o.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let slot1_trainer = assignment
+        .and_then(|a| a.operators.get(1))
+        .and_then(|o| o.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let assist_trainer = shift
+        .training_assist
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(ResolvedTrainingSlots {
+        trainee,
+        trainer: assist_trainer.or(slot1_trainer),
+    })
+}
+
+pub(crate) fn normalize_dorm_locks_for_rooms(
     raw_locks: &[String],
     cycles: u8,
     shifts: &[ManualShiftInput],
-    blueprint: &BaseBlueprint,
-) -> (BTreeSet<(u8, usize, String)>, Vec<String>) {
-    let dorm_ids: BTreeSet<&str> = blueprint
-        .rooms_of(FacilityKind::Dormitory)
-        .into_iter()
-        .map(|r| r.id.0.as_str())
-        .collect();
-
+    dorm_ids: &BTreeSet<&str>,
+) -> Result<(BTreeSet<(u8, usize, String)>, Vec<String>)> {
     let mut effective = BTreeSet::new();
     for raw in raw_locks {
         let parts: Vec<&str> = raw.split(':').collect();
         match parts.as_slice() {
             [shift_str, op] => {
-                let Ok(shift_idx) = shift_str.trim().parse::<usize>() else {
-                    continue;
-                };
-                let op_name = op.trim();
-                if op_name.is_empty() || shift_idx >= shifts.len() {
-                    continue;
+                let shift_idx = shift_str.trim().parse::<usize>().map_err(|_| {
+                    Error::msg(format!("invalid dorm_lock '{raw}': invalid shift index"))
+                })?;
+                if shift_idx >= shifts.len() {
+                    return Err(Error::msg(format!(
+                        "invalid dorm_lock '{raw}': shift index {shift_idx} out of range (shifts={})",
+                        shifts.len()
+                    )));
                 }
-                if is_in_shift_dorm(&shifts[shift_idx], &dorm_ids, op_name) {
+                let op_name = op.trim();
+                if op_name.is_empty() {
+                    return Err(Error::msg(format!(
+                        "invalid dorm_lock '{raw}': operator name must not be empty"
+                    )));
+                }
+                if is_in_shift_dorm(&shifts[shift_idx], dorm_ids, op_name) {
                     for cycle in 0..cycles {
                         effective.insert((cycle, shift_idx, op_name.to_string()));
                     }
                 }
             }
             [cycle_str, shift_str, op] => {
-                let Ok(cycle) = cycle_str.trim().parse::<u8>() else {
-                    continue;
-                };
-                let Ok(shift_idx) = shift_str.trim().parse::<usize>() else {
-                    continue;
-                };
-                let op_name = op.trim();
-                if op_name.is_empty() || cycle >= cycles || shift_idx >= shifts.len() {
-                    continue;
+                let cycle = cycle_str.trim().parse::<u8>().map_err(|_| {
+                    Error::msg(format!("invalid dorm_lock '{raw}': invalid cycle index"))
+                })?;
+                if cycle >= cycles {
+                    return Err(Error::msg(format!(
+                        "invalid dorm_lock '{raw}': cycle index {cycle} out of range (cycles={cycles})"
+                    )));
                 }
-                if is_in_shift_dorm(&shifts[shift_idx], &dorm_ids, op_name) {
+                let shift_idx = shift_str.trim().parse::<usize>().map_err(|_| {
+                    Error::msg(format!("invalid dorm_lock '{raw}': invalid shift index"))
+                })?;
+                if shift_idx >= shifts.len() {
+                    return Err(Error::msg(format!(
+                        "invalid dorm_lock '{raw}': shift index {shift_idx} out of range (shifts={})",
+                        shifts.len()
+                    )));
+                }
+                let op_name = op.trim();
+                if op_name.is_empty() {
+                    return Err(Error::msg(format!(
+                        "invalid dorm_lock '{raw}': operator name must not be empty"
+                    )));
+                }
+                if is_in_shift_dorm(&shifts[shift_idx], dorm_ids, op_name) {
                     effective.insert((cycle, shift_idx, op_name.to_string()));
                 }
             }
-            _ => {}
+            _ => {
+                return Err(Error::msg(format!(
+                    "invalid dorm_lock '{raw}': expected 'shift:operator' or 'cycle:shift:operator'"
+                )));
+            }
         }
     }
     let formatted = effective
         .iter()
         .map(|(cycle, shift_idx, op)| format!("{cycle}:{shift_idx}:{op}"))
         .collect();
-    (effective, formatted)
+    Ok((effective, formatted))
+}
+
+fn normalize_dorm_locks(
+    raw_locks: &[String],
+    cycles: u8,
+    shifts: &[ManualShiftInput],
+    blueprint: &BaseBlueprint,
+) -> Result<(BTreeSet<(u8, usize, String)>, Vec<String>)> {
+    let dorm_ids: BTreeSet<&str> = blueprint
+        .rooms_of(FacilityKind::Dormitory)
+        .into_iter()
+        .map(|r| r.id.0.as_str())
+        .collect();
+    normalize_dorm_locks_for_rooms(raw_locks, cycles, shifts, &dorm_ids)
 }
 
 fn is_in_shift_dorm(shift: &ManualShiftInput, dorm_ids: &BTreeSet<&str>, op_name: &str) -> bool {
@@ -359,7 +554,7 @@ fn shift_blueprint_with_overrides(
     base: &BaseBlueprint,
     shift: &ManualShiftInput,
     shift_index: usize,
-) -> (BaseBlueprint, Vec<ManualEvaluationWarning>) {
+) -> Result<(BaseBlueprint, Vec<ManualEvaluationWarning>)> {
     let mut bp = base.clone();
     let mut warnings = Vec::new();
     for room in &mut bp.rooms {
@@ -393,10 +588,46 @@ fn shift_blueprint_with_overrides(
             (FacilityKind::Factory, RoomProduct::Factory { recipe }) => {
                 room.product = Some(RoomProduct::Factory { recipe });
             }
-            _ => {}
+            _ => {
+                return Err(Error::msg(format!(
+                    "shift {} room {} ({:?}) does not accept product override {:?}",
+                    shift_index + 1,
+                    room.id.0,
+                    room.kind,
+                    override_product
+                )));
+            }
         }
     }
-    (bp, warnings)
+    Ok((bp, warnings))
+}
+
+fn operator_in_instances(instances: &OperatorInstances, name: &str) -> bool {
+    instances.get(name, PromotionTier::Tier0).is_some()
+        || instances.get(name, PromotionTier::TierUp).is_some()
+}
+
+fn warn_if_missing_instance(
+    instances: &OperatorInstances,
+    warnings: &mut Vec<ManualEvaluationWarning>,
+    shift_index: usize,
+    room_id: Option<&str>,
+    name: &str,
+) {
+    if !operator_in_instances(instances, name) {
+        warnings.push(ManualEvaluationWarning {
+            code: "unknown-operator-instance".to_string(),
+            room_id: room_id.map(str::to_string),
+            operator: Some(name.to_string()),
+            operators: Vec::new(),
+            shift_index: Some(shift_index),
+            message: format!(
+                "shift {} 中的干员 {} 未在运行时实例库找到，其基建技能效率按 0% 结算",
+                shift_index + 1,
+                name
+            ),
+        });
+    }
 }
 
 fn build_shift_assignment(
@@ -404,12 +635,77 @@ fn build_shift_assignment(
     shift: &ManualShiftInput,
     shift_index: usize,
     owned: &HashMap<String, OperatorProgress>,
+    instances: &OperatorInstances,
+    warnings: &mut Vec<ManualEvaluationWarning>,
 ) -> Result<BaseAssignment> {
     let mut assignment = BaseAssignment::default();
     let mut assigned_in_shift = BTreeSet::new();
 
     for room in &blueprint.rooms {
-        let Some(room_input) = shift.rooms.get(&room.id.0) else {
+        let room_input = shift.rooms.get(&room.id.0);
+        if room.kind == FacilityKind::TrainingRoom {
+            if room_input.is_none()
+                && shift
+                    .training_assist
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+            {
+                continue;
+            }
+            let resolved = resolve_training_room_slots(room_input, shift, shift_index, &room.id.0)?;
+            if let Some(trainee_name) = resolved.trainee {
+                if !assigned_in_shift.insert(trainee_name.clone()) {
+                    return Err(Error::msg(format!(
+                        "shift {} duplicate assignment: {}",
+                        shift_index + 1,
+                        trainee_name
+                    )));
+                }
+                let progress = owned.get(&trainee_name).ok_or_else(|| {
+                    Error::msg(format!(
+                        "[MISSING_SCHEDULED_OPERATOR] {trainee_name} is not owned in the current operator box"
+                    ))
+                })?;
+                warn_if_missing_instance(
+                    instances,
+                    warnings,
+                    shift_index,
+                    Some(&room.id.0),
+                    &trainee_name,
+                );
+                assignment.set_room(
+                    room.id.clone(),
+                    vec![AssignedOperator::from_progress(&trainee_name, *progress)],
+                );
+            }
+            if let Some(trainer) = resolved.trainer {
+                if !assigned_in_shift.insert(trainer.clone()) {
+                    return Err(Error::msg(format!(
+                        "shift {} duplicate assignment: {}",
+                        shift_index + 1,
+                        trainer
+                    )));
+                }
+                let progress = owned.get(&trainer).ok_or_else(|| {
+                    Error::msg(format!(
+                        "[MISSING_SCHEDULED_OPERATOR] {trainer} is not owned in the current operator box"
+                    ))
+                })?;
+                warn_if_missing_instance(
+                    instances,
+                    warnings,
+                    shift_index,
+                    Some(&room.id.0),
+                    &trainer,
+                );
+                assignment.training_assist =
+                    Some(AssignedOperator::from_progress(&trainer, *progress));
+            }
+            continue;
+        }
+
+        let Some(room_input) = room_input else {
             continue;
         };
         let cap = room_capacity(room);
@@ -430,51 +726,6 @@ fn build_shift_assignment(
             )));
         }
 
-        if room.kind == FacilityKind::TrainingRoom {
-            if let Some(trainee_name) = names.first() {
-                if !assigned_in_shift.insert(trainee_name.clone()) {
-                    return Err(Error::msg(format!(
-                        "shift {} duplicate assignment: {}",
-                        shift_index + 1,
-                        trainee_name
-                    )));
-                }
-                let progress = owned.get(trainee_name).ok_or_else(|| {
-                    Error::msg(format!(
-                        "[MISSING_SCHEDULED_OPERATOR] {trainee_name} is not owned in the current operator box"
-                    ))
-                })?;
-                assignment.set_room(
-                    room.id.clone(),
-                    vec![AssignedOperator::from_progress(trainee_name, *progress)],
-                );
-            }
-            let trainer_name = shift
-                .training_assist
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| names.get(1).cloned());
-            if let Some(trainer) = trainer_name {
-                if !assigned_in_shift.insert(trainer.clone()) {
-                    return Err(Error::msg(format!(
-                        "shift {} duplicate assignment: {}",
-                        shift_index + 1,
-                        trainer
-                    )));
-                }
-                let progress = owned.get(&trainer).ok_or_else(|| {
-                    Error::msg(format!(
-                        "[MISSING_SCHEDULED_OPERATOR] {trainer} is not owned in the current operator box"
-                    ))
-                })?;
-                assignment.training_assist =
-                    Some(AssignedOperator::from_progress(&trainer, *progress));
-            }
-            continue;
-        }
-
         let mut ops = Vec::with_capacity(names.len());
         for name in names {
             if !assigned_in_shift.insert(name.clone()) {
@@ -489,6 +740,7 @@ fn build_shift_assignment(
                     "[MISSING_SCHEDULED_OPERATOR] {name} is not owned in the current operator box"
                 ))
             })?;
+            warn_if_missing_instance(instances, warnings, shift_index, Some(&room.id.0), &name);
             ops.push(AssignedOperator::from_progress(&name, *progress));
         }
         if !ops.is_empty() {
@@ -516,6 +768,7 @@ fn build_shift_assignment(
                     "[MISSING_SCHEDULED_OPERATOR] {trainer} is not owned in the current operator box"
                 ))
             })?;
+            warn_if_missing_instance(instances, warnings, shift_index, None, trainer);
             assignment.training_assist = Some(AssignedOperator::from_progress(trainer, *progress));
         }
     }
@@ -743,7 +996,7 @@ fn apply_manual_skill_efficiency(
     if gold_mult > 0.0 {
         eval.gold_equivalent_efficiency = round3(total_efficiency * gold_mult);
     }
-    if eval.facility != ContractFacilityKind::PowerPlant && !eval.members.is_empty() {
+    if eval.facility == ContractFacilityKind::TradePost && !eval.members.is_empty() {
         eval.trade_equivalent_efficiency = Some(round3(
             final_efficiency - eval.base_efficiency - eval.global_efficiency,
         ));
