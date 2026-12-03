@@ -233,6 +233,23 @@ pub fn validate_solve_request(request: &SolveRequest) -> Result<ValidatedSolveIn
         "operbox label",
     )?;
     let rotation_request = request.options.rotation.to_core()?;
+    if matches!(rotation_request, RotationRequest::Auto(_)) && request.schema_version != 8 {
+        return Err(Error::msg(format!(
+            "auto rotation requires schema_version 8 (got {})",
+            request.schema_version
+        )));
+    }
+    if matches!(
+        rotation_request,
+        RotationRequest::Timed(TimedRotationRequest::Named(
+            TimedRotationProfile::Fiammetta8_8_4_4
+        ))
+    ) && !request.options.fiammetta_enable
+    {
+        return Err(Error::msg(
+            "fiammetta-8844 requires fiammetta_enable=true; disable conflicts with the explicit Fiammetta rotation profile",
+        ));
+    }
     let system_preferences: HashMap<String, String> = request
         .options
         .system_preferences

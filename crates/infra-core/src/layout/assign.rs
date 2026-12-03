@@ -463,6 +463,7 @@ pub(crate) fn complete_standalone_assignment(
         instances,
         table,
         Some(&result.plan),
+        &options.cancel,
         |trial, room, candidate| {
             if !operbox.admits_facility(&candidate.name, room.kind) {
                 return false;
@@ -871,6 +872,7 @@ where
             &planning_seed,
             &skip_system_ids,
             &mut disabled_conditional_packs,
+            &options.cancel,
         );
         let stage_after = crate::profile::solver_perf_snapshot();
         crate::profile::emit_solver_stage(

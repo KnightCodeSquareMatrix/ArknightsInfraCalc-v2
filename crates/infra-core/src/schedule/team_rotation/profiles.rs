@@ -369,10 +369,11 @@ pub(crate) fn solve_policy_backup_with_continuous_targets(
         options,
         shift_hours,
     )
-    .map_err(|error| {
-        Error::msg(format!(
-            "no solution under current-main complete-state-disjoint backup policy: {error}"
-        ))
+    .map_err(|error| match error {
+        Error::Cancelled => Error::Cancelled,
+        other => Error::msg(format!(
+            "no solution under current-main complete-state-disjoint backup policy: {other}"
+        )),
     })
 }
 
@@ -872,7 +873,15 @@ pub(super) fn schedule_fiammetta_8_8_4_4(
         started,
     )?;
     report.runtime_shift_binds = binds;
-    prepare_rotation_state(blueprint, operbox, instances, table, &mut report, false)?;
+    prepare_rotation_state(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        &mut report,
+        false,
+        &options.cancel,
+    )?;
     let ordinary = report.clone();
     report.prepared = false;
     if options.fiammetta_enable {
@@ -905,9 +914,15 @@ pub(super) fn schedule_fiammetta_8_8_4_4(
             }
         }
     }
-    if let Err(error) =
-        prepare_rotation_state(blueprint, operbox, instances, table, &mut report, true)
-    {
+    if let Err(error) = prepare_rotation_state(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        &mut report,
+        true,
+        &options.cancel,
+    ) {
         match error {
             Error::FiammettaCandidateUnavailable(message) => {
                 report = ordinary;

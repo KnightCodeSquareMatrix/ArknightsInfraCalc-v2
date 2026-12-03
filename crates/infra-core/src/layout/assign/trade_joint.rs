@@ -183,6 +183,7 @@ pub(super) fn assign_trade_joint_with_occupancy(
             })
     }).collect();
     let mut selections = Vec::new();
+    let mut subset_ticks = 0usize;
     source_subsets(
         &sources,
         0,
@@ -193,9 +194,12 @@ pub(super) fn assign_trade_joint_with_occupancy(
             .saturating_sub(required.len()),
         &mut Vec::new(),
         &mut selections,
-    );
+        &options.cancel,
+        &mut subset_ticks,
+    )?;
     let mut states = Vec::new();
     for selected in selections {
+        options.cancel.check()?;
         let mut context = fixed.clone();
         for (room, members) in rooms.iter().zip(&room_members) {
             context.set_room(room.id.clone(), members.clone());
@@ -359,15 +363,30 @@ fn source_subsets(
     remaining: usize,
     selected: &mut Vec<usize>,
     out: &mut Vec<Vec<usize>>,
-) {
+    cancel: &crate::cancel::CancelToken,
+    ticks: &mut usize,
+) -> Result<()> {
+    *ticks += 1;
+    if (*ticks & 255) == 0 {
+        cancel.check()?;
+    }
     if index == sources.len() {
         out.push(selected.clone());
-        return;
+        return Ok(());
     }
-    source_subsets(sources, index + 1, remaining, selected, out);
+    source_subsets(sources, index + 1, remaining, selected, out, cancel, ticks)?;
     if remaining > 0 {
         selected.push(sources[index]);
-        source_subsets(sources, index + 1, remaining - 1, selected, out);
+        source_subsets(
+            sources,
+            index + 1,
+            remaining - 1,
+            selected,
+            out,
+            cancel,
+            ticks,
+        )?;
         selected.pop();
     }
+    Ok(())
 }

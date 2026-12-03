@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::error::Result;
 use crate::layout::assignment::{AssignedOperator, BaseAssignment};
 use crate::layout::blueprint::{FacilityKind, RoomBlueprint, RoomId, RoomProduct};
 
@@ -50,7 +51,8 @@ pub(super) fn admit_roles(
     assignment: BaseAssignment,
     used: HashSet<String>,
     control_reservations: usize,
-) -> Option<RolePlacementState> {
+) -> Result<Option<RolePlacementState>> {
+    ctx.cancel.check()?;
     place_role_recursive(
         rule_id,
         roles,
@@ -132,13 +134,18 @@ fn place_role_recursive(
     existing_constraints: &[SystemConstraint],
     new_constraints: &[SystemConstraint],
     state: RolePlacementState,
-) -> Option<RolePlacementState> {
+) -> Result<Option<RolePlacementState>> {
+    ctx.cancel.check()?;
     if role_index == roles.len() {
         return select_in_environment(rule_id, roles, ctx, state);
     }
     let role = &roles[role_index];
     if role.fill == RoleFillMode::Search {
-        let (resolved, added_control_reservations, room_id) = admit_search_role(role, ctx, &state)?;
+        let Some((resolved, added_control_reservations, room_id)) =
+            admit_search_role(role, ctx, &state)
+        else {
+            return Ok(None);
+        };
         let mut next = state.clone();
         next.search_reserved_names.extend(resolved.iter().cloned());
         next.control_reservations += added_control_reservations;
@@ -161,6 +168,7 @@ fn place_role_recursive(
     for placement in
         enumerate_role_placements(role, ctx, &state, existing_constraints, new_constraints)
     {
+        ctx.cancel.check()?;
         let mut next = state.clone();
         let work_mood = role.work_mood.filter(|_| {
             role.work_mood_if_operator_present
@@ -217,11 +225,11 @@ fn place_role_recursive(
             existing_constraints,
             new_constraints,
             next,
-        ) {
-            return Some(resolved);
+        )? {
+            return Ok(Some(resolved));
         }
     }
-    None
+    Ok(None)
 }
 
 fn enumerate_role_placements<'a>(

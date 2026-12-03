@@ -33,6 +33,7 @@ pub(crate) fn explain_orchestration_rules(
 
     let preferences = HashMap::new();
     let disabled_conditional_packs = HashSet::new();
+    let cancel = crate::cancel::CancelToken::none();
     let ctx = RuleCompileContext {
         blueprint,
         operbox,
@@ -43,6 +44,7 @@ pub(crate) fn explain_orchestration_rules(
         shift_hours: seed.work_hours.unwrap_or(24.0),
         sustain_hours: None,
         preferences: &preferences,
+        cancel: &cancel,
     };
 
     let mut scratch = seed.clone();

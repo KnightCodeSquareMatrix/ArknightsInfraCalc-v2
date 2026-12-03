@@ -60,6 +60,7 @@ pub fn build_plan_with_runtime(
     let admitted =
         operbox.with_roster_eta(blueprint, instances, seed.work_hours.unwrap_or(24.0))?;
     let operbox = &admitted;
+    let cancel = crate::cancel::CancelToken::none();
     build_plan_with_runtime_and_disabled_packs(
         blueprint,
         operbox,
@@ -75,6 +76,7 @@ pub fn build_plan_with_runtime(
         seed,
         skip_system_ids,
         &mut disabled_conditional_packs,
+        &cancel,
     )
 }
 
@@ -96,7 +98,9 @@ pub(crate) fn build_plan_with_runtime_and_disabled_packs(
     seed: &BaseAssignment,
     skip_system_ids: &std::collections::HashSet<String>,
     disabled_conditional_packs: &mut std::collections::HashSet<String>,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<AssignmentPlan> {
+    cancel.check()?;
     if crate::layout::blackkey_witch_same_trade_room(seed, blueprint) {
         return Err(Error::msg("trade seed cannot colocate 黑键 and 巫恋"));
     }
@@ -173,6 +177,7 @@ pub(crate) fn build_plan_with_runtime_and_disabled_packs(
             disabled_conditional_packs,
             registry_sustain_hours,
             control_work_hours,
+            cancel,
         )?;
         plan.support_combinations_enable = support_combinations_enable;
         plan.auto_rotation = seed.auto_rotation;
@@ -228,7 +233,9 @@ fn compile_plan_once(
     disabled_conditional_packs: &std::collections::HashSet<String>,
     registry_sustain_hours: Option<f64>,
     _control_work_hours: Option<f64>,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<(AssignmentPlan, BaseAssignment)> {
+    cancel.check()?;
     let shift_hours = seed.work_hours.unwrap_or(24.0);
     // 阶段 A（>=18）：先行体系（含 4gold/trade_core/automation_group/pinus/rosemary/human_fireworks_perception）。
     let mut compiled = compile_rules(
@@ -243,6 +250,7 @@ fn compile_plan_once(
             shift_hours,
             sustain_hours: None,
             preferences,
+            cancel,
         },
         seed,
         &std::collections::HashSet::new(),
@@ -269,6 +277,7 @@ fn compile_plan_once(
             shift_hours,
             sustain_hours: registry_sustain_hours.filter(|_| mode == AssignShiftMode::Peak),
             preferences,
+            cancel,
         },
         &compiled.scratch,
         &inherited_excluded,
@@ -295,6 +304,7 @@ fn compile_plan_once(
             shift_hours,
             sustain_hours: None,
             preferences,
+            cancel,
         },
         &compiled.scratch,
         &inherited_excluded,
@@ -356,6 +366,7 @@ fn compile_plan_once(
             shift_hours,
             sustain_hours: None,
             preferences: &std::collections::HashMap::new(),
+            cancel,
         },
         &compiled.scratch,
         &inherited_excluded,
@@ -384,6 +395,7 @@ fn compile_plan_once(
                 shift_hours,
                 sustain_hours: None,
                 preferences: &mujica_preferences,
+                cancel,
             },
             &compiled.scratch,
             &inherited_excluded,

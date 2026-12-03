@@ -151,22 +151,46 @@ impl IsolatedLanePool {
         self.threads
     }
 
-    /// Execute `f` inside this dedicated Rayon pool with an active `SearchMemoScopeGuard`
-    /// and a `catch_unwind` barrier so TLS memo caches are cleaned on both normal return and panic.
+    /// Execute `f` inside this dedicated Rayon pool with fresh request-scoped
+    /// `SearchMemoScopeGuard` and `SolverPerfTraceGuard` plus a `catch_unwind` barrier.
     pub fn install_isolated<R: Send>(
         &self,
         f: impl FnOnce() -> R + Send,
     ) -> std::thread::Result<R> {
         self.pool.install(|| {
-            let _memo_scope = crate::search::ensure_search_memo_scope();
+            let _memo_scope = crate::search::start_search_memo_scope();
+            let _trace_scope = crate::profile::start_solver_perf_trace("http", self.lane_name);
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         })
+    }
+
+    /// Spawn `f` directly onto this dedicated Rayon pool with fresh request-scoped
+    /// TLS memo/trace guards and run `complete` only after `f` and its TLS guards have dropped.
+    pub fn spawn_isolated<R, F, C>(&self, f: F, complete: C)
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+        C: FnOnce(std::thread::Result<R>) + Send + 'static,
+    {
+        let lane_name = self.lane_name;
+        self.pool.spawn(move || {
+            let result = {
+                let _memo_scope = crate::search::start_search_memo_scope();
+                let _trace_scope = crate::profile::start_solver_perf_trace("http", lane_name);
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            };
+            complete(result);
+        });
     }
 }
 
 fn compute_data_dir_fingerprint(data_dir: &Path) -> Result<String> {
     let mut files = BTreeMap::<String, Vec<u8>>::new();
     collect_data_files_in_dir(data_dir, data_dir, &mut files)?;
+    files.insert(
+        "support_skill_registry.json".to_string(),
+        crate::support_facility::support_registry_source_bytes().to_vec(),
+    );
     for required in RUNTIME_CATALOG_FILES {
         if !files.contains_key(*required) {
             return Err(Error::msg(format!(
@@ -215,9 +239,13 @@ fn collect_data_files_in_dir(
 fn compute_default_data_fingerprint() -> Result<String> {
     let mut files = BTreeMap::<String, Vec<u8>>::new();
     for name in RUNTIME_CATALOG_FILES {
-        let path = data_path(name)?;
-        let bytes = fs::read(&path)
-            .map_err(|err| Error::msg(format!("read catalog {}: {err}", path.display())))?;
+        let bytes = if *name == "support_skill_registry.json" {
+            crate::support_facility::support_registry_source_bytes().to_vec()
+        } else {
+            let path = data_path(name)?;
+            fs::read(&path)
+                .map_err(|err| Error::msg(format!("read catalog {}: {err}", path.display())))?
+        };
         files.insert((*name).to_string(), bytes);
     }
     Ok(hash_catalog_entries(&files))

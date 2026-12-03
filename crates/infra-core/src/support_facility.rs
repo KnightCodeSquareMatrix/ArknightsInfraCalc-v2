@@ -21,8 +21,17 @@ pub struct SupportRegistry {
     pub entries: Vec<SupportSkillEntry>,
 }
 
+const SUPPORT_SKILL_REGISTRY_RAW: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../data/support_skill_registry.json"
+));
+
 static DEFAULT_SUPPORT_REGISTRY: OnceLock<Arc<SupportRegistry>> = OnceLock::new();
 static DEFAULT_SUPPORT_REGISTRY_INIT: Mutex<()> = Mutex::new(());
+
+pub(crate) fn support_registry_source_bytes() -> &'static [u8] {
+    SUPPORT_SKILL_REGISTRY_RAW.as_bytes()
+}
 
 pub(crate) fn ensure_default_registry_loaded() -> Result<()> {
     SupportRegistry::get_or_init_default()?;
@@ -47,11 +56,7 @@ impl SupportRegistry {
         }
 
         let started = Instant::now();
-        let raw = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../data/support_skill_registry.json"
-        ));
-        let registry: Self = serde_json::from_str(raw)?;
+        let registry: Self = serde_json::from_str(SUPPORT_SKILL_REGISTRY_RAW)?;
         if registry.version != 1 {
             return Err(Error::msg(format!(
                 "unsupported support skill registry version {}",

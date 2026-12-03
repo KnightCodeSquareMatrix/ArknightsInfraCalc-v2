@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -37,6 +38,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const PROTOCOL_VERSION: u32 = 1;
 const MAX_TERMINAL_JOBS: usize = 1024;
+const MAX_TERMINAL_JOB_IDENTITIES: usize = 65_536;
 
 mod solver_build_info {
     include!(concat!(env!("OUT_DIR"), "/solver_build_info.rs"));
@@ -220,6 +222,7 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
     let executable_sha256 = solver_executable_sha256().unwrap_or_default();
     let addr = config.socket_addr()?;
     let lifecycle_log = env::var_os("INFRA_HTTP_LIFECYCLE_LOG").is_some_and(|v| v == "1");
+    let boot_id = generate_boot_id();
 
     let state = Arc::new(HttpAppState {
         core: Arc::new(core),
@@ -228,9 +231,11 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
         solve_timeout: Duration::from_millis(config.solve_timeout_ms),
         fast_timeout: Duration::from_millis(config.fast_timeout_ms),
         solver_executable_sha256: executable_sha256,
+        boot_id,
         jobs: Mutex::new(JobRegistry::default()),
         next_job_seq: AtomicU64::new(1),
         shutting_down: AtomicBool::new(false),
+        inflight: InflightTracker::default(),
         lifecycle_log,
     });
 
@@ -256,39 +261,159 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
         );
 
         let app = build_router(Arc::clone(&state));
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal(state))
+        let serve_result = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal(Arc::clone(&state)))
             .await
-            .map_err(|err| Error::msg(format!("http server error: {err}")))
+            .map_err(|err| Error::msg(format!("http server error: {err}")));
+        state.inflight.wait_idle().await;
+        serve_result
     })
 }
 
-async fn shutdown_signal(state: Arc<HttpAppState>) {
-    let _ = tokio::signal::ctrl_c().await;
-    state.shutting_down.store(true, Ordering::Release);
-    state.slow.semaphore.close();
-    state.fast.semaphore.close();
-    let jobs = state.jobs.lock().expect("jobs lock poisoned");
-    for entry in jobs.by_id.values() {
-        entry.cancel.cancel();
-        entry.cancel_notify.notify_waiters();
+async fn wait_shutdown_trigger() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
+async fn shutdown_signal(state: Arc<HttpAppState>) {
+    wait_shutdown_trigger().await;
+    state.shutting_down.store(true, Ordering::Release);
+    state.slow.semaphore.close();
+    state.fast.semaphore.close();
+    {
+        let jobs = lock_unpoison(&state.jobs);
+        for entry in jobs.by_id.values() {
+            entry.cancel.cancel();
+            entry.cancel_notify.notify_waiters();
+        }
+    }
+    // Brief pre-stop drain window so /healthz 503 is observable before the listener stops accepting.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+async fn attach_solver_identity_headers(
+    State(state): State<Arc<HttpAppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    if let Ok(val) = HeaderValue::from_str(&state.solver_executable_sha256) {
+        headers.insert(HeaderName::from_static("x-solver-executable-sha256"), val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&state.core.data_fingerprint) {
+        headers.insert(HeaderName::from_static("x-solver-data-fingerprint"), val);
+    }
+    if let Some(commit) = solver_build_info::GIT_COMMIT {
+        if let Ok(val) = HeaderValue::from_str(commit) {
+            headers.insert(HeaderName::from_static("x-solver-git-commit"), val);
+        }
+    }
+    response
+}
+
 fn build_router(state: Arc<HttpAppState>) -> Router {
-    Router::new()
-        .route("/healthz", get(healthz_handler))
-        .route("/v1/capabilities", get(capabilities_handler))
+    let solve_and_job_routes = Router::new()
         .route("/v1/solve", post(solve_handler))
         .route("/v1/jobs", post(submit_job_handler))
         .route(
             "/v1/jobs/{id}",
             get(get_job_handler).delete(delete_job_handler),
         )
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            attach_solver_identity_headers,
+        ));
+
+    Router::new()
+        .route("/healthz", get(healthz_handler))
+        .route("/v1/capabilities", get(capabilities_handler))
+        .merge(solve_and_job_routes)
         .route("/v1/manual/evaluate", post(manual_evaluate_handler))
         .route("/v1/mood/simulate", post(mood_simulate_handler))
         .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
         .with_state(state)
+}
+
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn generate_boot_id() -> String {
+    let mut hasher = Sha256::new();
+    if let Ok(mut file) = fs::File::open("/dev/urandom") {
+        let mut buf = [0u8; 16];
+        if std::io::Read::read_exact(&mut file, &mut buf).is_ok() {
+            hasher.update(buf);
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    let heap_probe = Box::new(0u8);
+    let heap_addr = (&*heap_probe as *const u8) as usize;
+    let stack_probe = 0u8;
+    let stack_addr = (&stack_probe as *const u8) as usize;
+    hasher.update(heap_addr.to_le_bytes());
+    hasher.update(stack_addr.to_le_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    hex[..12].to_string()
+}
+
+#[derive(Default)]
+struct InflightTracker {
+    count: AtomicUsize,
+    idle_notify: Notify,
+}
+
+struct InflightGuard(Arc<HttpAppState>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if self.0.inflight.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.inflight.idle_notify.notify_waiters();
+        }
+    }
+}
+
+impl InflightTracker {
+    fn enter(state: &Arc<HttpAppState>) -> InflightGuard {
+        state.inflight.count.fetch_add(1, Ordering::AcqRel);
+        InflightGuard(Arc::clone(state))
+    }
+
+    async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 struct HttpAppState {
@@ -298,9 +423,11 @@ struct HttpAppState {
     solve_timeout: Duration,
     fast_timeout: Duration,
     solver_executable_sha256: String,
+    boot_id: String,
     jobs: Mutex<JobRegistry>,
     next_job_seq: AtomicU64,
     shutting_down: AtomicBool,
+    inflight: InflightTracker,
     lifecycle_log: bool,
 }
 
@@ -313,8 +440,25 @@ impl HttpAppState {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros();
-        eprintln!("[HTTP-LIFECYCLE] ts_us={us} event={event} tag={tag}");
+        let mut stderr = std::io::stderr().lock();
+        let _ = std::io::Write::write_fmt(
+            &mut stderr,
+            format_args!("[HTTP-LIFECYCLE] ts_us={us} event={event} tag={tag}\n"),
+        );
     }
+}
+
+struct WaitingGuard(Arc<AtomicUsize>);
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum QueuedLaneReservation {
+    Permit(LaneLease),
+    Waiting(WaitingGuard),
 }
 
 #[derive(Clone)]
@@ -348,27 +492,14 @@ impl LaneCoordinator {
         }
     }
 
-    fn has_room_for_queued_job(&self) -> bool {
-        if self.semaphore.is_closed() {
-            return false;
-        }
-        let active = self.active.load(Ordering::Acquire);
-        let waiting = self.waiting.load(Ordering::Acquire);
-        active < self.capacity || waiting < self.wait_limit
-    }
-
-    async fn acquire_permit(
-        &self,
-        cancel: Option<&CancelToken>,
-        cancel_notify: Option<&Notify>,
-    ) -> Result<LaneLease, ApiFailure> {
+    fn reserve_queued_slot(&self) -> Result<QueuedLaneReservation, ApiFailure> {
         match Arc::clone(&self.semaphore).try_acquire_owned() {
             Ok(permit) => {
                 self.active.fetch_add(1, Ordering::AcqRel);
-                return Ok(LaneLease {
+                return Ok(QueuedLaneReservation::Permit(LaneLease {
                     permit: Some(permit),
                     active: Arc::clone(&self.active),
-                });
+                }));
             }
             Err(TryAcquireError::Closed) => {
                 return Err(api_error(
@@ -417,65 +548,113 @@ impl LaneCoordinator {
                 Err(next) => cur = next,
             }
         }
-
-        struct WaitingGuard(Arc<AtomicUsize>);
-        impl Drop for WaitingGuard {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
+        let guard = WaitingGuard(Arc::clone(&self.waiting));
+        if self.semaphore.is_closed() {
+            return Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "solver lane is shutting down",
+                true,
+            ));
         }
-        let _wait_guard = WaitingGuard(Arc::clone(&self.waiting));
+        Ok(QueuedLaneReservation::Waiting(guard))
+    }
 
-        if let (Some(tok), Some(notify)) = (cancel, cancel_notify) {
-            if tok.is_cancelled() {
-                return Err(api_error(
-                    StatusCode::REQUEST_TIMEOUT,
-                    "CANCELLED",
-                    "job cancelled while waiting in queue",
-                    false,
-                ));
+    async fn wait_for_permit_with_reservation(
+        &self,
+        reservation: QueuedLaneReservation,
+        cancel: Option<&CancelToken>,
+        cancel_notify: Option<&Notify>,
+    ) -> Result<LaneLease, ApiFailure> {
+        match reservation {
+            QueuedLaneReservation::Permit(lease) => {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    drop(lease);
+                    return Err(api_error(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "CANCELLED",
+                        "job cancelled while waiting in queue",
+                        false,
+                    ));
+                }
+                Ok(lease)
             }
-            tokio::select! {
-                res = Arc::clone(&self.semaphore).acquire_owned() => {
-                    let permit = res.map_err(|_| api_error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "SERVICE_UNAVAILABLE",
-                        "solver lane is shutting down",
-                        true,
-                    ))?;
+            QueuedLaneReservation::Waiting(_wait_guard) => {
+                if let (Some(tok), Some(notify)) = (cancel, cancel_notify) {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if tok.is_cancelled() {
+                        return Err(api_error(
+                            StatusCode::REQUEST_TIMEOUT,
+                            "CANCELLED",
+                            "job cancelled while waiting in queue",
+                            false,
+                        ));
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => {
+                            Err(api_error(
+                                StatusCode::REQUEST_TIMEOUT,
+                                "CANCELLED",
+                                "job cancelled while waiting in queue",
+                                false,
+                            ))
+                        }
+                        res = Arc::clone(&self.semaphore).acquire_owned() => {
+                            let permit = res.map_err(|_| api_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "SERVICE_UNAVAILABLE",
+                                "solver lane is shutting down",
+                                true,
+                            ))?;
+                            if tok.is_cancelled() {
+                                return Err(api_error(
+                                    StatusCode::REQUEST_TIMEOUT,
+                                    "CANCELLED",
+                                    "job cancelled while waiting in queue",
+                                    false,
+                                ));
+                            }
+                            self.active.fetch_add(1, Ordering::AcqRel);
+                            Ok(LaneLease {
+                                permit: Some(permit),
+                                active: Arc::clone(&self.active),
+                            })
+                        }
+                    }
+                } else {
+                    let permit =
+                        Arc::clone(&self.semaphore)
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| {
+                                api_error(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "SERVICE_UNAVAILABLE",
+                                    "solver lane is shutting down",
+                                    true,
+                                )
+                            })?;
                     self.active.fetch_add(1, Ordering::AcqRel);
                     Ok(LaneLease {
                         permit: Some(permit),
                         active: Arc::clone(&self.active),
                     })
                 }
-                _ = notify.notified() => {
-                    Err(api_error(
-                        StatusCode::REQUEST_TIMEOUT,
-                        "CANCELLED",
-                        "job cancelled while waiting in queue",
-                        false,
-                    ))
-                }
             }
-        } else {
-            let permit = Arc::clone(&self.semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| {
-                    api_error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "SERVICE_UNAVAILABLE",
-                        "solver lane is shutting down",
-                        true,
-                    )
-                })?;
-            self.active.fetch_add(1, Ordering::AcqRel);
-            Ok(LaneLease {
-                permit: Some(permit),
-                active: Arc::clone(&self.active),
-            })
         }
+    }
+
+    async fn acquire_permit(
+        &self,
+        cancel: Option<&CancelToken>,
+        cancel_notify: Option<&Notify>,
+    ) -> Result<LaneLease, ApiFailure> {
+        let reservation = self.reserve_queued_slot()?;
+        self.wait_for_permit_with_reservation(reservation, cancel, cancel_notify)
+            .await
     }
 }
 
@@ -494,8 +673,9 @@ impl Drop for LaneLease {
 #[derive(Default)]
 struct JobRegistry {
     by_id: HashMap<String, Arc<JobEntry>>,
-    id_by_key: HashMap<String, String>,
-    terminal_order: VecDeque<(String, String)>,
+    id_by_key: HashMap<(String, u64), String>,
+    terminal_results: VecDeque<String>,
+    terminal_identities: VecDeque<(String, (String, u64))>,
 }
 
 struct JobEntry {
@@ -511,6 +691,8 @@ struct JobEntry {
 #[derive(Clone)]
 struct JobSnapshot {
     status: ContractJobState,
+    cancel_requested: bool,
+    terminal_recorded: bool,
     result: Option<SolveResponse>,
     error: Option<ApiErrorResponse>,
     elapsed_ms: Option<u64>,
@@ -518,7 +700,7 @@ struct JobSnapshot {
 
 impl JobEntry {
     fn to_status_response(&self) -> JobStatusResponse {
-        let guard = self.snapshot.lock().expect("job snapshot lock poisoned");
+        let guard = lock_unpoison(&self.snapshot);
         JobStatusResponse {
             job_id: self.job_id.clone(),
             task_id: self.task_id.clone(),
@@ -596,12 +778,22 @@ fn map_core_error_to_api(error: Error) -> ApiFailure {
     }
 }
 
-async fn healthz_handler(State(state): State<Arc<HttpAppState>>) -> Json<HealthResponse> {
+async fn healthz_handler(State(state): State<Arc<HttpAppState>>) -> Response {
+    if state.shutting_down.load(Ordering::Acquire) {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "server is shutting down",
+            true,
+        )
+        .into_response();
+    }
     Json(HealthResponse {
-        ok: !state.shutting_down.load(Ordering::Acquire),
+        ok: true,
         http_api_version: HTTP_API_VERSION.to_string(),
         data_fingerprint: state.core.data_fingerprint.clone(),
     })
+    .into_response()
 }
 
 async fn capabilities_handler(
@@ -659,9 +851,7 @@ async fn run_isolated_with_supervisor<R, F>(
     cancel: CancelToken,
     tag: String,
     work: F,
-) -> tokio::sync::oneshot::Receiver<
-    std::result::Result<std::thread::Result<R>, tokio::task::JoinError>,
->
+) -> tokio::sync::oneshot::Receiver<std::thread::Result<R>>
 where
     R: Send + 'static,
     F: FnOnce(CancelToken) -> R + Send + 'static,
@@ -671,23 +861,42 @@ where
     let tag_worker = tag.clone();
     let tag_supervisor = tag;
     let state_sup = Arc::clone(state);
+    let inflight = InflightTracker::enter(state);
 
-    let join_handle = tokio::task::spawn_blocking(move || {
-        pool.install_isolated(move || {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    pool.spawn_isolated(
+        move || {
+            struct ChunkExitGuard {
+                state: Arc<HttpAppState>,
+                tag: String,
+            }
+            impl Drop for ChunkExitGuard {
+                fn drop(&mut self) {
+                    self.state.log_lifecycle("last_chunk_exit", &self.tag);
+                }
+            }
             state_worker.log_lifecycle("next_request_start", &tag_worker);
-            let output = work(cancel);
-            state_worker.log_lifecycle("last_chunk_exit", &tag_worker);
-            output
-        })
-    });
+            let _exit_guard = ChunkExitGuard {
+                state: Arc::clone(&state_worker),
+                tag: tag_worker,
+            };
+            work(cancel)
+        },
+        move |res| {
+            let _ = done_tx.send(res);
+        },
+    );
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let join_res = join_handle.await;
-        // Release SemaphorePermit ONLY AFTER spawn_blocking + Rayon pool.install_isolated completely exits.
+        let _inflight = inflight;
+        let join_res = done_rx.await;
+        // Release SemaphorePermit ONLY AFTER Rayon worker + TLS guards completely exit.
         drop(lease);
         state_sup.log_lifecycle("permit_released", &tag_supervisor);
-        let _ = tx.send(join_res);
+        if let Ok(res) = join_res {
+            let _ = tx.send(res);
+        }
     });
     rx
 }
@@ -739,15 +948,23 @@ async fn solve_handler(
     .await;
 
     match tokio::time::timeout(state.solve_timeout, &mut rx).await {
-        Ok(Ok(Ok(Ok(Ok(response))))) => {
+        Ok(Ok(Ok(Ok(response)))) => {
             drop_guard.disarm();
+            if let Some(plan_err) = response.error.as_ref() {
+                return Err(api_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "PLAN_FAILED",
+                    plan_err.message.clone(),
+                    false,
+                ));
+            }
             Ok(Json(response))
         }
-        Ok(Ok(Ok(Ok(Err(error))))) => {
+        Ok(Ok(Ok(Err(error)))) => {
             drop_guard.disarm();
             Err(map_core_error_to_api(error))
         }
-        Ok(Ok(Ok(Err(_panic)))) => {
+        Ok(Ok(Err(_panic))) => {
             drop_guard.disarm();
             Err(api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -756,7 +973,7 @@ async fn solve_handler(
                 false,
             ))
         }
-        Ok(Ok(Err(_))) | Ok(Err(_)) => {
+        Ok(Err(_)) => {
             drop_guard.disarm();
             Err(api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -769,10 +986,6 @@ async fn solve_handler(
             cancel.cancel();
             state.log_lifecycle("cancel_set", &tag);
             drop_guard.disarm();
-            // Wait until supervisor confirms JoinHandle exit & permit release before responding,
-            // or let supervisor finish holding the permit until worker exits? Awaiting `rx` with a short
-            // cancel drain keeps `cancel_set -> last_chunk_exit -> permit_released` tight, and even if
-            // dropped, supervisor still holds `lease` until `join_handle.await` finishes!
             let _ = rx.await;
             Err(api_error(
                 StatusCode::REQUEST_TIMEOUT,
@@ -788,8 +1001,15 @@ async fn solve_handler(
 }
 
 fn parse_client_job_key(key: &str) -> Result<(String, u64), ApiFailure> {
-    let trimmed = key.trim();
-    let rest = trimmed.strip_prefix("task:").ok_or_else(|| {
+    if key != key.trim() {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_CLIENT_JOB_KEY",
+            "client_job_key must not contain leading or trailing whitespace",
+            false,
+        ));
+    }
+    let rest = key.strip_prefix("task:").ok_or_else(|| {
         api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "INVALID_CLIENT_JOB_KEY",
@@ -805,11 +1025,22 @@ fn parse_client_job_key(key: &str) -> Result<(String, u64), ApiFailure> {
             false,
         )
     })?;
-    if task_id.is_empty() || task_id.contains(':') {
+    if task_id.is_empty() || task_id.contains(':') || task_id.chars().any(char::is_whitespace) {
         return Err(api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "INVALID_CLIENT_JOB_KEY",
-            "client_job_key task_id must be non-empty and must not contain ':'",
+            "client_job_key task_id must be non-empty and must not contain ':' or whitespace",
+            false,
+        ));
+    }
+    if attempt_str.is_empty()
+        || !attempt_str.bytes().all(|b| b.is_ascii_digit())
+        || (attempt_str.len() > 1 && attempt_str.starts_with('0'))
+    {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_CLIENT_JOB_KEY",
+            "client_job_key attempt must be a canonical unsigned integer",
             false,
         ));
     }
@@ -847,11 +1078,12 @@ async fn submit_job_handler(
         )
     })?;
 
-    let entry = {
-        let mut jobs = state.jobs.lock().expect("jobs lock poisoned");
-        if let Some(existing_id) = jobs.id_by_key.get(&submit.client_job_key).cloned() {
+    let canonical_key = (task_id.clone(), attempt);
+    let (entry, reservation) = {
+        let mut jobs = lock_unpoison(&state.jobs);
+        if let Some(existing_id) = jobs.id_by_key.get(&canonical_key).cloned() {
             if let Some(existing) = jobs.by_id.get(&existing_id) {
-                let status = existing.snapshot.lock().expect("snapshot lock").status;
+                let status = lock_unpoison(&existing.snapshot).status;
                 return Ok((
                     StatusCode::ACCEPTED,
                     Json(JobSubmitResponse {
@@ -865,17 +1097,9 @@ async fn submit_job_handler(
             }
         }
 
-        if !state.slow.has_room_for_queued_job() {
-            return Err(api_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "QUEUE_FULL",
-                "slow lane capacity and wait queue are full",
-                true,
-            ));
-        }
-
+        let reservation = state.slow.reserve_queued_slot()?;
         let seq = state.next_job_seq.fetch_add(1, Ordering::Relaxed);
-        let job_id = format!("job-{seq}");
+        let job_id = format!("job-{}-{seq}", state.boot_id);
         let entry = Arc::new(JobEntry {
             job_id: job_id.clone(),
             task_id: task_id.clone(),
@@ -885,47 +1109,117 @@ async fn submit_job_handler(
             cancel_notify: Notify::new(),
             snapshot: Mutex::new(JobSnapshot {
                 status: ContractJobState::Queued,
+                cancel_requested: false,
+                terminal_recorded: false,
                 result: None,
                 error: None,
                 elapsed_ms: None,
             }),
         });
-        jobs.id_by_key
-            .insert(submit.client_job_key.clone(), job_id.clone());
+        jobs.id_by_key.insert(canonical_key, job_id.clone());
         jobs.by_id.insert(job_id, Arc::clone(&entry));
-        entry
+        (entry, reservation)
     };
 
     let state_bg = Arc::clone(&state);
     let entry_bg = Arc::clone(&entry);
+    let inflight = InflightTracker::enter(&state);
     tokio::spawn(async move {
+        let _inflight = inflight;
         let started = Instant::now();
+        struct JobFinalizeGuard {
+            state: Arc<HttpAppState>,
+            entry: Arc<JobEntry>,
+            started: Instant,
+            done: bool,
+        }
+        impl Drop for JobFinalizeGuard {
+            fn drop(&mut self) {
+                if self.done {
+                    return;
+                }
+                {
+                    let mut snap = lock_unpoison(&self.entry.snapshot);
+                    if !matches!(
+                        snap.status,
+                        ContractJobState::Succeeded
+                            | ContractJobState::Failed
+                            | ContractJobState::Cancelled
+                    ) {
+                        if snap.cancel_requested {
+                            snap.status = ContractJobState::Cancelled;
+                            snap.result = None;
+                            snap.error = Some(ApiErrorResponse {
+                                code: "CANCELLED".to_string(),
+                                message: "job cancelled".to_string(),
+                                retryable: false,
+                            });
+                        } else {
+                            snap.status = ContractJobState::Failed;
+                            snap.error = Some(ApiErrorResponse {
+                                code: "JOB_TASK_ABORTED".to_string(),
+                                message: "job background task exited unexpectedly".to_string(),
+                                retryable: false,
+                            });
+                        }
+                        snap.elapsed_ms = Some(self.started.elapsed().as_millis() as u64);
+                    }
+                }
+                record_terminal_job(&self.state, &self.entry);
+            }
+        }
+        let mut finalize_guard = JobFinalizeGuard {
+            state: Arc::clone(&state_bg),
+            entry: Arc::clone(&entry_bg),
+            started,
+            done: false,
+        };
+
         let lease = match state_bg
             .slow
-            .acquire_permit(Some(&entry_bg.cancel), Some(&entry_bg.cancel_notify))
+            .wait_for_permit_with_reservation(
+                reservation,
+                Some(&entry_bg.cancel),
+                Some(&entry_bg.cancel_notify),
+            )
             .await
         {
             Ok(lease) => lease,
             Err(failure) => {
-                let mut snap = entry_bg.snapshot.lock().expect("snapshot lock");
-                if entry_bg.cancel.is_cancelled() || failure.body.code == "CANCELLED" {
-                    snap.status = ContractJobState::Cancelled;
-                } else {
-                    snap.status = ContractJobState::Failed;
+                {
+                    let mut snap = lock_unpoison(&entry_bg.snapshot);
+                    if snap.cancel_requested
+                        || entry_bg.cancel.is_cancelled()
+                        || failure.body.code == "CANCELLED"
+                    {
+                        snap.status = ContractJobState::Cancelled;
+                        snap.result = None;
+                        snap.error = Some(ApiErrorResponse {
+                            code: "CANCELLED".to_string(),
+                            message: "job cancelled while waiting in queue".to_string(),
+                            retryable: false,
+                        });
+                    } else {
+                        snap.status = ContractJobState::Failed;
+                        snap.error = Some(failure.body);
+                    }
+                    snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
                 }
-                snap.error = Some(failure.body);
-                snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-                drop(snap);
+                finalize_guard.done = true;
                 record_terminal_job(&state_bg, &entry_bg);
                 return;
             }
         };
 
         {
-            let mut snap = entry_bg.snapshot.lock().expect("snapshot lock");
-            if entry_bg.cancel.is_cancelled() || snap.status == ContractJobState::Cancelled {
+            let mut snap = lock_unpoison(&entry_bg.snapshot);
+            if snap.cancel_requested
+                || entry_bg.cancel.is_cancelled()
+                || snap.status == ContractJobState::Cancelled
+            {
                 snap.status = ContractJobState::Cancelled;
-                snap.error.get_or_insert_with(|| ApiErrorResponse {
+                snap.result = None;
+                snap.error = Some(ApiErrorResponse {
                     code: "CANCELLED".to_string(),
                     message: "job cancelled before execution started".to_string(),
                     retryable: false,
@@ -933,6 +1227,7 @@ async fn submit_job_handler(
                 snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
                 drop(snap);
                 drop(lease);
+                finalize_guard.done = true;
                 record_terminal_job(&state_bg, &entry_bg);
                 return;
             }
@@ -954,16 +1249,35 @@ async fn submit_job_handler(
 
         let outcome = tokio::time::timeout(state_bg.solve_timeout, &mut rx).await;
         match outcome {
-            Ok(Ok(Ok(Ok(Ok(solve_resp))))) => {
-                let mut snap = entry_bg.snapshot.lock().expect("snapshot lock");
-                snap.status = ContractJobState::Succeeded;
-                snap.result = Some(solve_resp);
-                snap.error = None;
+            Ok(Ok(Ok(Ok(solve_resp)))) => {
+                let mut snap = lock_unpoison(&entry_bg.snapshot);
+                if snap.cancel_requested {
+                    snap.status = ContractJobState::Cancelled;
+                    snap.result = None;
+                    snap.error = Some(ApiErrorResponse {
+                        code: "CANCELLED".to_string(),
+                        message: "job cancelled".to_string(),
+                        retryable: false,
+                    });
+                } else if let Some(plan_err) = solve_resp.error.clone() {
+                    snap.status = ContractJobState::Failed;
+                    snap.result = Some(solve_resp);
+                    snap.error = Some(ApiErrorResponse {
+                        code: "PLAN_FAILED".to_string(),
+                        message: plan_err.message,
+                        retryable: false,
+                    });
+                } else {
+                    snap.status = ContractJobState::Succeeded;
+                    snap.result = Some(solve_resp);
+                    snap.error = None;
+                }
                 snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
             }
-            Ok(Ok(Ok(Ok(Err(Error::Cancelled))))) => {
-                let mut snap = entry_bg.snapshot.lock().expect("snapshot lock");
+            Ok(Ok(Ok(Err(Error::Cancelled)))) => {
+                let mut snap = lock_unpoison(&entry_bg.snapshot);
                 snap.status = ContractJobState::Cancelled;
+                snap.result = None;
                 snap.error = Some(ApiErrorResponse {
                     code: "CANCELLED".to_string(),
                     message: "job cancelled".to_string(),
@@ -971,53 +1285,98 @@ async fn submit_job_handler(
                 });
                 snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
             }
-            Ok(Ok(Ok(Ok(Err(err))))) => {
-                let mut snap = entry_bg.snapshot.lock().expect("snapshot lock");
-                snap.status = ContractJobState::Failed;
-                snap.error = Some(map_core_error_to_api(err).body);
+            Ok(Ok(Ok(Err(err)))) => {
+                let mut snap = lock_unpoison(&entry_bg.snapshot);
+                if snap.cancel_requested {
+                    snap.status = ContractJobState::Cancelled;
+                    snap.result = None;
+                    snap.error = Some(ApiErrorResponse {
+                        code: "CANCELLED".to_string(),
+                        message: "job cancelled".to_string(),
+                        retryable: false,
+                    });
+                } else {
+                    snap.status = ContractJobState::Failed;
+                    snap.error = Some(map_core_error_to_api(err).body);
+                }
                 snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
             }
-            Ok(Ok(Ok(Err(_panic)))) => {
-                let mut snap = entry_bg.snapshot.lock().expect("snapshot lock");
-                snap.status = ContractJobState::Failed;
-                snap.error = Some(ApiErrorResponse {
-                    code: "SOLVER_PANIC".to_string(),
-                    message: "solver panicked during job execution".to_string(),
-                    retryable: false,
-                });
+            Ok(Ok(Err(_panic))) => {
+                let mut snap = lock_unpoison(&entry_bg.snapshot);
+                if snap.cancel_requested {
+                    snap.status = ContractJobState::Cancelled;
+                    snap.result = None;
+                    snap.error = Some(ApiErrorResponse {
+                        code: "CANCELLED".to_string(),
+                        message: "job cancelled".to_string(),
+                        retryable: false,
+                    });
+                } else {
+                    snap.status = ContractJobState::Failed;
+                    snap.error = Some(ApiErrorResponse {
+                        code: "SOLVER_PANIC".to_string(),
+                        message: "solver panicked during job execution".to_string(),
+                        retryable: false,
+                    });
+                }
                 snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
             }
-            Ok(Ok(Err(_))) | Ok(Err(_)) => {
-                let mut snap = entry_bg.snapshot.lock().expect("snapshot lock");
-                snap.status = ContractJobState::Failed;
-                snap.error = Some(ApiErrorResponse {
-                    code: "WORKER_JOIN_FAILED".to_string(),
-                    message: "job worker failed unexpectedly".to_string(),
-                    retryable: false,
-                });
+            Ok(Err(_)) => {
+                let mut snap = lock_unpoison(&entry_bg.snapshot);
+                if snap.cancel_requested {
+                    snap.status = ContractJobState::Cancelled;
+                    snap.result = None;
+                    snap.error = Some(ApiErrorResponse {
+                        code: "CANCELLED".to_string(),
+                        message: "job cancelled".to_string(),
+                        retryable: false,
+                    });
+                } else {
+                    snap.status = ContractJobState::Failed;
+                    snap.error = Some(ApiErrorResponse {
+                        code: "WORKER_JOIN_FAILED".to_string(),
+                        message: "job worker failed unexpectedly".to_string(),
+                        retryable: false,
+                    });
+                }
                 snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
             }
             Err(_elapsed) => {
                 cancel.cancel();
                 state_bg.log_lifecycle("cancel_set", &tag);
                 let _ = rx.await;
-                let mut snap = entry_bg.snapshot.lock().expect("snapshot lock");
-                snap.status = if snap.status == ContractJobState::Cancelled {
-                    ContractJobState::Cancelled
+                let mut snap = lock_unpoison(&entry_bg.snapshot);
+                if snap.cancel_requested {
+                    snap.status = ContractJobState::Cancelled;
+                    snap.result = None;
+                    snap.error = Some(ApiErrorResponse {
+                        code: "CANCELLED".to_string(),
+                        message: "job cancelled".to_string(),
+                        retryable: false,
+                    });
+                } else if state_bg.shutting_down.load(Ordering::Acquire) {
+                    snap.status = ContractJobState::Cancelled;
+                    snap.result = None;
+                    snap.error = Some(ApiErrorResponse {
+                        code: "CANCELLED".to_string(),
+                        message: "job cancelled during server shutdown".to_string(),
+                        retryable: false,
+                    });
                 } else {
-                    ContractJobState::Failed
-                };
-                snap.error = Some(ApiErrorResponse {
-                    code: "SOLVE_TIMEOUT".to_string(),
-                    message: format!(
-                        "job timed out after {} ms",
-                        state_bg.solve_timeout.as_millis()
-                    ),
-                    retryable: true,
-                });
+                    snap.status = ContractJobState::Failed;
+                    snap.error = Some(ApiErrorResponse {
+                        code: "SOLVE_TIMEOUT".to_string(),
+                        message: format!(
+                            "job timed out after {} ms",
+                            state_bg.solve_timeout.as_millis()
+                        ),
+                        retryable: true,
+                    });
+                }
                 snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
             }
         }
+        finalize_guard.done = true;
         record_terminal_job(&state_bg, &entry_bg);
     });
 
@@ -1034,15 +1393,46 @@ async fn submit_job_handler(
 }
 
 fn record_terminal_job(state: &HttpAppState, entry: &JobEntry) {
-    let mut jobs = state.jobs.lock().expect("jobs lock poisoned");
-    jobs.terminal_order
-        .push_back((entry.job_id.clone(), entry.client_job_key.clone()));
-    while jobs.terminal_order.len() > MAX_TERMINAL_JOBS {
-        if let Some((old_id, old_key)) = jobs.terminal_order.pop_front() {
-            jobs.by_id.remove(&old_id);
-            if jobs.id_by_key.get(&old_key).is_some_and(|id| id == &old_id) {
-                jobs.id_by_key.remove(&old_key);
+    {
+        let mut snap = lock_unpoison(&entry.snapshot);
+        if snap.terminal_recorded {
+            return;
+        }
+        snap.terminal_recorded = true;
+    }
+
+    let mut evict_result_ids = Vec::new();
+    {
+        let mut jobs = lock_unpoison(&state.jobs);
+        jobs.terminal_results.push_back(entry.job_id.clone());
+        while jobs.terminal_results.len() > MAX_TERMINAL_JOBS {
+            if let Some(old_id) = jobs.terminal_results.pop_front() {
+                evict_result_ids.push(old_id);
             }
+        }
+        jobs.terminal_identities
+            .push_back((entry.job_id.clone(), (entry.task_id.clone(), entry.attempt)));
+        while jobs.terminal_identities.len() > MAX_TERMINAL_JOB_IDENTITIES {
+            if let Some((old_id, old_key)) = jobs.terminal_identities.pop_front() {
+                jobs.by_id.remove(&old_id);
+                if jobs.id_by_key.get(&old_key).is_some_and(|id| id == &old_id) {
+                    jobs.id_by_key.remove(&old_key);
+                }
+            }
+        }
+    }
+
+    if !evict_result_ids.is_empty() {
+        let entries: Vec<Arc<JobEntry>> = {
+            let jobs = lock_unpoison(&state.jobs);
+            evict_result_ids
+                .into_iter()
+                .filter_map(|id| jobs.by_id.get(&id).cloned())
+                .collect()
+        };
+        for old_entry in entries {
+            let mut snap = lock_unpoison(&old_entry.snapshot);
+            snap.result = None;
         }
     }
 }
@@ -1052,7 +1442,7 @@ async fn get_job_handler(
     Path(id): Path<String>,
 ) -> std::result::Result<Json<JobStatusResponse>, ApiFailure> {
     let entry = {
-        let jobs = state.jobs.lock().expect("jobs lock poisoned");
+        let jobs = lock_unpoison(&state.jobs);
         jobs.by_id.get(&id).cloned()
     };
     let Some(entry) = entry else {
@@ -1066,33 +1456,84 @@ async fn get_job_handler(
     Ok(Json(entry.to_status_response()))
 }
 
+#[derive(serde::Deserialize, Default)]
+struct DeleteJobQuery {
+    #[serde(default)]
+    client_job_key: Option<String>,
+}
+
 async fn delete_job_handler(
     State(state): State<Arc<HttpAppState>>,
     Path(id): Path<String>,
+    Query(query): Query<DeleteJobQuery>,
+    headers: HeaderMap,
 ) -> std::result::Result<Json<JobStatusResponse>, ApiFailure> {
-    let entry = {
-        let jobs = state.jobs.lock().expect("jobs lock poisoned");
-        jobs.by_id.get(&id).cloned()
+    let header_key = match headers.get("x-expected-client-job-key") {
+        Some(raw) => {
+            let s = raw.to_str().map_err(|_| {
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_HEADER",
+                    "x-expected-client-job-key header must be valid ASCII/UTF-8",
+                    false,
+                )
+            })?;
+            Some(s.to_string())
+        }
+        None => None,
     };
-    let Some(entry) = entry else {
-        return Err(api_error(
-            StatusCode::NOT_FOUND,
-            "JOB_NOT_FOUND",
-            format!("job {id:?} not found"),
-            false,
-        ));
+    let expected_client_job_key = match (header_key, query.client_job_key) {
+        (Some(h), Some(q)) if h != q => {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "JOB_IDENTITY_MISMATCH",
+                format!("expected client_job_key header {h:?} disagrees with query {q:?}"),
+                false,
+            ));
+        }
+        (Some(h), _) => Some(h),
+        (None, Some(q)) => Some(q),
+        (None, None) => None,
+    };
+
+    let entry = {
+        let jobs = lock_unpoison(&state.jobs);
+        let Some(entry) = jobs.by_id.get(&id).cloned() else {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                "JOB_NOT_FOUND",
+                format!("job {id:?} not found"),
+                false,
+            ));
+        };
+        if let Some(expected_key) = expected_client_job_key.as_deref() {
+            if entry.client_job_key != expected_key {
+                return Err(api_error(
+                    StatusCode::CONFLICT,
+                    "JOB_IDENTITY_MISMATCH",
+                    format!(
+                        "job {id:?} client_job_key mismatch (expected {expected_key:?}, actual {:?})",
+                        entry.client_job_key
+                    ),
+                    false,
+                ));
+            }
+        }
+        entry
     };
 
     let already_terminal = {
-        let mut snap = entry.snapshot.lock().expect("snapshot lock");
+        let mut snap = lock_unpoison(&entry.snapshot);
         match snap.status {
             ContractJobState::Succeeded
             | ContractJobState::Failed
             | ContractJobState::Cancelled => true,
             ContractJobState::Queued => {
+                snap.cancel_requested = true;
                 entry.cancel.cancel();
                 entry.cancel_notify.notify_waiters();
                 snap.status = ContractJobState::Cancelled;
+                snap.result = None;
                 snap.error = Some(ApiErrorResponse {
                     code: "CANCELLED".to_string(),
                     message: "job cancelled".to_string(),
@@ -1101,6 +1542,7 @@ async fn delete_job_handler(
                 false
             }
             ContractJobState::Running => {
+                snap.cancel_requested = true;
                 entry.cancel.cancel();
                 entry.cancel_notify.notify_waiters();
                 false
@@ -1148,15 +1590,15 @@ async fn manual_evaluate_handler(
     .await;
 
     match tokio::time::timeout(state.fast_timeout, &mut rx).await {
-        Ok(Ok(Ok(Ok(Ok(resp))))) => {
+        Ok(Ok(Ok(Ok(resp)))) => {
             drop_guard.disarm();
             Ok(Json(resp))
         }
-        Ok(Ok(Ok(Ok(Err(error))))) => {
+        Ok(Ok(Ok(Err(error)))) => {
             drop_guard.disarm();
             Err(map_core_error_to_api(error))
         }
-        Ok(Ok(Ok(Err(_panic)))) => {
+        Ok(Ok(Err(_panic))) => {
             drop_guard.disarm();
             Err(api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1165,7 +1607,7 @@ async fn manual_evaluate_handler(
                 false,
             ))
         }
-        Ok(Ok(Err(_))) | Ok(Err(_)) => {
+        Ok(Err(_)) => {
             drop_guard.disarm();
             Err(api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1226,15 +1668,15 @@ async fn mood_simulate_handler(
     .await;
 
     match tokio::time::timeout(state.fast_timeout, &mut rx).await {
-        Ok(Ok(Ok(Ok(Ok(resp))))) => {
+        Ok(Ok(Ok(Ok(resp)))) => {
             drop_guard.disarm();
             Ok(Json(resp))
         }
-        Ok(Ok(Ok(Ok(Err(error))))) => {
+        Ok(Ok(Ok(Err(error)))) => {
             drop_guard.disarm();
             Err(map_core_error_to_api(error))
         }
-        Ok(Ok(Ok(Err(_panic)))) => {
+        Ok(Ok(Err(_panic))) => {
             drop_guard.disarm();
             Err(api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1243,7 +1685,7 @@ async fn mood_simulate_handler(
                 false,
             ))
         }
-        Ok(Ok(Err(_))) | Ok(Err(_)) => {
+        Ok(Err(_)) => {
             drop_guard.disarm();
             Err(api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,

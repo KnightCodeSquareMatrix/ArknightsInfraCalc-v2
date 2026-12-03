@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::error::{Error, Result};
 use crate::layout::assignment::{AssignedOperator, BaseAssignment};
 use crate::layout::blueprint::{FacilityKind, RoomBlueprint, RoomProduct};
 
@@ -16,7 +17,8 @@ pub(super) fn select_in_environment(
     roles: &[RoleSpec],
     ctx: &RuleCompileContext<'_>,
     mut state: RolePlacementState,
-) -> Option<RolePlacementState> {
+) -> Result<Option<RolePlacementState>> {
+    ctx.cancel.check()?;
     state.pending_domain_roles.sort_by(|left, right| {
         left.1
              .0
@@ -27,6 +29,7 @@ pub(super) fn select_in_environment(
         .pending_domain_roles
         .dedup_by(|left, right| left.0 == right.0 && left.1 == right.1);
     for (role_index, room_id) in state.pending_domain_roles.clone() {
+        ctx.cancel.check()?;
         if !complete_domain_role(
             rule_id,
             &roles[role_index],
@@ -36,11 +39,11 @@ pub(super) fn select_in_environment(
             &mut state.used,
             &mut state.anchors,
             roles[role_index].support_receiver,
-        ) {
-            return None;
+        )? {
+            return Ok(None);
         }
     }
-    Some(state)
+    Ok(Some(state))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -53,9 +56,10 @@ fn complete_domain_role(
     used: &mut HashSet<String>,
     anchors: &mut Vec<SystemAnchor>,
     optional_receiver: bool,
-) -> bool {
+) -> Result<bool> {
+    ctx.cancel.check()?;
     let Some(room) = ctx.blueprint.room(room_id) else {
-        return false;
+        return Ok(false);
     };
     let required: Vec<_> = assignment
         .operators_in(room_id)
@@ -74,8 +78,8 @@ fn complete_domain_role(
                 used,
                 anchors,
                 optional_receiver,
-            ) {
-                return false;
+            )? {
+                return Ok(false);
             }
             assignment
                 .operators_in(room_id)
@@ -93,8 +97,8 @@ fn complete_domain_role(
                 used,
                 anchors,
                 optional_receiver,
-            ) {
-                return false;
+            )? {
+                return Ok(false);
             }
             assignment
                 .operators_in(room_id)
@@ -103,14 +107,14 @@ fn complete_domain_role(
                 .collect()
         }
         FacilityKind::PowerPlant if optional_receiver => {
-            let Some(selected) = select_power_role(ctx, room, assignment, used) else {
-                return false;
+            let Some(selected) = select_power_role(ctx, room, assignment, used)? else {
+                return Ok(false);
             };
             selected
         }
-        _ => return !optional_receiver,
+        _ => return Ok(!optional_receiver),
     };
-    required.iter().all(|name| selected.contains(name))
+    Ok(required.iter().all(|name| selected.contains(name)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -123,9 +127,10 @@ fn complete_manufacture_role(
     used: &mut HashSet<String>,
     anchors: &mut Vec<SystemAnchor>,
     optional_receiver: bool,
-) -> bool {
+) -> Result<bool> {
+    ctx.cancel.check()?;
     let Some(RoomProduct::Factory { recipe }) = room.product.as_ref() else {
-        return false;
+        return Ok(false);
     };
     let recipe = *recipe;
     let required: Vec<String> = assignment
@@ -134,14 +139,16 @@ fn complete_manufacture_role(
         .map(|operator| operator.name.clone())
         .collect();
     if required.len() != 1 {
-        return false;
+        return Ok(false);
     }
-    let Ok(pool) = crate::pool::build_manufacture_pool(
+    let pool = match crate::pool::build_manufacture_pool(
         &ctx.operbox.manufacture_roster(ctx.instances),
         ctx.instances,
         ctx.table,
-    ) else {
-        return false;
+    ) {
+        Ok(pool) => pool,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(_) => return Ok(false),
     };
 
     let mut candidate_excluded = used.clone();
@@ -155,15 +162,17 @@ fn complete_manufacture_role(
     if optional_receiver {
         search_assignment.set_room(room.id.clone(), Vec::new());
     }
-    let Ok(candidate_layout) = crate::layout::resolve_layout_snapshot(
+    let candidate_layout = match crate::layout::resolve_layout_snapshot(
         ctx.blueprint,
         &search_assignment,
         Some(ctx.instances),
         Some(ctx.table),
         ctx.mood,
         None,
-    ) else {
-        return false;
+    ) {
+        Ok(layout) => layout,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(_) => return Ok(false),
     };
     let candidate_options = crate::search::ManuSearchOptions {
         level: room.level,
@@ -175,22 +184,27 @@ fn complete_manufacture_role(
         recipe_mode: crate::manufacture::ManuSearchRecipeMode::Single(recipe),
         must_include_name: (!optional_receiver).then(|| required[0].clone()),
         full_pool: true,
+        cancel: ctx.cancel.clone(),
         ..crate::search::ManuSearchOptions::default()
     };
-    let Ok(candidate_report) =
-        crate::search::search_manufacture_triples(&candidate_pool, ctx.table, &candidate_options)
-    else {
-        return false;
+    let candidate_report = match crate::search::search_manufacture_triples(
+        &candidate_pool,
+        ctx.table,
+        &candidate_options,
+    ) {
+        Ok(report) => report,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(_) => return Ok(false),
     };
     let candidate = candidate_report.best;
     if candidate.names.len() != room.operator_capacity() {
-        return false;
+        return Ok(false);
     }
 
     let mut operators = Vec::new();
     for name in &candidate.names {
         let Some(progress) = ctx.operbox.progress_of(name) else {
-            return false;
+            return Ok(false);
         };
         operators.push(AssignedOperator::from_progress(name, progress));
     }
@@ -218,7 +232,7 @@ fn complete_manufacture_role(
         }
     }
     assignment.set_room(room.id.clone(), operators);
-    true
+    Ok(true)
 }
 
 fn select_power_role(
@@ -226,32 +240,36 @@ fn select_power_role(
     room: &RoomBlueprint,
     assignment: &BaseAssignment,
     used: &HashSet<String>,
-) -> Option<Vec<String>> {
+) -> Result<Option<Vec<String>>> {
+    ctx.cancel.check()?;
     let required = assignment.operators_in(&room.id);
     if required.len() != 1 {
-        return None;
+        return Ok(None);
     }
-    let Ok(pool) =
-        crate::pool::build_power_pool_with_fillers(ctx.operbox, ctx.instances, ctx.table)
-    else {
-        return None;
-    };
+    let pool =
+        match crate::pool::build_power_pool_with_fillers(ctx.operbox, ctx.instances, ctx.table) {
+            Ok(pool) => pool,
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => return Ok(None),
+        };
     let mut excluded = used.clone();
     excluded.remove(&required[0].name);
     let pool = crate::pool::filter_power_pool(&pool, &excluded);
     let mut search_assignment = assignment.clone();
     search_assignment.set_room(room.id.clone(), Vec::new());
-    let Ok(layout) = crate::layout::resolve_layout_snapshot(
+    let layout = match crate::layout::resolve_layout_snapshot(
         ctx.blueprint,
         &search_assignment,
         Some(ctx.instances),
         Some(ctx.table),
         ctx.mood,
         None,
-    ) else {
-        return None;
+    ) {
+        Ok(layout) => layout,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(_) => return Ok(None),
     };
-    let report = crate::search::search_power_assignment(
+    let report = match crate::search::search_power_assignment(
         &pool,
         ctx.table,
         &crate::search::PowerSearchOptions {
@@ -259,11 +277,17 @@ fn select_power_role(
             mood: ctx.mood,
             shift_hours: ctx.shift_hours,
             layout,
-            ..crate::search::PowerSearchOptions::default()
+            cancel: ctx.cancel.clone(),
         },
-    )
-    .ok()?;
-    Some(vec![report.assignments.first()?.hit.name.clone()])
+    ) {
+        Ok(report) => report,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(_) => return Ok(None),
+    };
+    Ok(report
+        .assignments
+        .first()
+        .map(|slot| vec![slot.hit.name.clone()]))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -275,21 +299,24 @@ fn complete_trade_role(
     used: &mut HashSet<String>,
     anchors: &mut Vec<SystemAnchor>,
     optional_receiver: bool,
-) -> bool {
+) -> Result<bool> {
+    ctx.cancel.check()?;
     let Some(RoomProduct::Trade { order }) = room.product else {
-        return false;
+        return Ok(false);
     };
     let required: Vec<_> = assignment
         .operators_in(&room.id)
         .iter()
         .map(|op| op.name.clone())
         .collect();
-    let Ok(pool) = crate::pool::build_trade_pool(
+    let pool = match crate::pool::build_trade_pool(
         &ctx.operbox.trade_roster(ctx.instances),
         ctx.instances,
         ctx.table,
-    ) else {
-        return false;
+    ) {
+        Ok(pool) => pool,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(_) => return Ok(false),
     };
     let mut search_assignment = assignment.clone();
     let mut search_used = used.clone();
@@ -299,15 +326,17 @@ fn complete_trade_role(
             search_used.remove(name);
         }
     }
-    let Ok(layout) = crate::layout::resolve_layout_snapshot(
+    let layout = match crate::layout::resolve_layout_snapshot(
         ctx.blueprint,
         &search_assignment,
         Some(ctx.instances),
         Some(ctx.table),
         ctx.mood,
         None,
-    ) else {
-        return false;
+    ) {
+        Ok(layout) => layout,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(_) => return Ok(false),
     };
     let options = crate::search::TradeMetaPickOptions {
         trade_level: room.level,
@@ -319,7 +348,7 @@ fn complete_trade_role(
         prefer_witch: false,
         full_pool: optional_receiver,
     };
-    let Ok(hit) = crate::search::query_trade_meta_then_plain(
+    let hit = match crate::search::query_trade_meta_then_plain_with_cancel(
         &pool,
         ctx.table,
         &layout,
@@ -327,13 +356,16 @@ fn complete_trade_role(
         options,
         &search_used,
         if optional_receiver { &[] } else { &required },
-    ) else {
-        return false;
+        ctx.cancel,
+    ) {
+        Ok(hit) => hit,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(_) => return Ok(false),
     };
     let mut operators = Vec::new();
     for name in &hit.names {
         let Some(progress) = ctx.operbox.progress_of(name) else {
-            return false;
+            return Ok(false);
         };
         operators.push(AssignedOperator::from_progress(name, progress));
         used.insert(name.clone());
@@ -356,5 +388,5 @@ fn complete_trade_role(
         });
     }
     assignment.set_room(room.id.clone(), operators);
-    true
+    Ok(true)
 }

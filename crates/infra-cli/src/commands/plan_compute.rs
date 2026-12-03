@@ -37,7 +37,7 @@ pub(super) struct PlanComputeLabels {
     pub operbox: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PlanComputeOptions<R: Default = TimedRotationRequest> {
     #[serde(default)]
@@ -54,6 +54,20 @@ pub(super) struct PlanComputeOptions<R: Default = TimedRotationRequest> {
     pub support_combinations_enable: bool,
     #[serde(default)]
     pub assert_invariants: bool,
+}
+
+impl<R: Default> Default for PlanComputeOptions<R> {
+    fn default() -> Self {
+        Self {
+            rotation: R::default(),
+            top: default_top_k(),
+            system_preferences: HashMap::new(),
+            maa_title: None,
+            fiammetta_enable: default_fiammetta_enable(),
+            support_combinations_enable: false,
+            assert_invariants: false,
+        }
+    }
 }
 
 fn default_top_k() -> usize {

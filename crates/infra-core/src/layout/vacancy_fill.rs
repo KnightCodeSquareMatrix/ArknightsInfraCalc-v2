@@ -568,8 +568,10 @@ pub(crate) fn fill_workplace_vacancies(
     instances: &OperatorInstances,
     table: &SkillTable,
     plan: Option<&super::AssignmentPlan>,
+    cancel: &crate::cancel::CancelToken,
     mut admits: impl FnMut(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> bool,
 ) -> Result<Vec<(RoomId, AssignedOperator)>> {
+    cancel.check()?;
     let registry = SupportRegistry::load_default_shared()?;
     let roster = Roster::from_progress_map(
         candidates
@@ -595,12 +597,14 @@ pub(crate) fn fill_workplace_vacancies(
             .collect();
         rooms.sort_by_key(|room| room.kind == FacilityKind::ControlCenter);
         for room in rooms {
+            cancel.check()?;
             if assignment.operators_in(&room.id).len() >= room.operator_capacity() {
                 continue;
             }
             let modeled =
                 modeled_candidates(room.kind, &roster, instances, table, &registry, true)?;
             while assignment.operators_in(&room.id).len() < room.operator_capacity() {
+                cancel.check()?;
                 let layout = crate::layout::resolve_layout_snapshot(
                     blueprint,
                     assignment,
@@ -611,6 +615,7 @@ pub(crate) fn fill_workplace_vacancies(
                 )?;
                 let mut best: Option<(f64, f64, &AssignedOperator, BaseAssignment)> = None;
                 for candidate in candidates {
+                    cancel.check()?;
                     if occupancy.is_blocked(&candidate.name, Some(room.kind), true)
                         || instances.get(&candidate.name, candidate.tier()).is_none()
                         || candidate_is_skillless(room.kind, candidate, instances, &registry)
@@ -678,20 +683,25 @@ pub(crate) fn fill_workplace_vacancies(
                 placed.push((room.id.clone(), winner.clone()));
             }
         }
-        // 所有有效技能干员竞争完毕仍有空位时，随机 Fallback 兜底并记录 FALLBACK_WARNING。
-        let random_order = std::collections::hash_map::RandomState::new();
+        // 所有有效技能干员竞争完毕仍有空位时，按确定性顺序 Fallback 兜底并记录 FALLBACK_WARNING。
         let mut remaining: Vec<_> = candidates
             .iter()
             .filter(|operator| !occupancy.is_blocked(&operator.name, None, true))
             .collect();
-        remaining.sort_by_key(|operator| {
-            std::hash::BuildHasher::hash_one(&random_order, &operator.name)
+        remaining.sort_by(|left, right| {
+            left.elite
+                .cmp(&right.elite)
+                .then_with(|| left.level.cmp(&right.level))
+                .then_with(|| left.rarity.cmp(&right.rarity))
+                .then_with(|| right.name.cmp(&left.name))
         });
         for room in &blueprint.rooms {
+            cancel.check()?;
             if !ordinary_workplace(room.kind) {
                 continue;
             }
             while assignment.operators_in(&room.id).len() < room.operator_capacity() {
+                cancel.check()?;
                 let Some(chosen_idx) = remaining.iter().rposition(|candidate| {
                     let mut trial = assignment.clone();
                     let mut ops = trial.operators_in(&room.id).to_vec();
@@ -724,6 +734,7 @@ pub(crate) fn fill_workplace_vacancies(
     }
 
     for room in &blueprint.rooms {
+        cancel.check()?;
         if !ordinary_workplace(room.kind)
             || assignment.operators_in(&room.id).len() >= room.operator_capacity()
         {
@@ -749,6 +760,7 @@ pub(crate) fn fill_workplace_vacancies(
         };
         for &skillless in skillless_order {
             for candidate in &ranked {
+                cancel.check()?;
                 if assignment.operators_in(&room.id).len() >= room.operator_capacity() {
                     break;
                 }

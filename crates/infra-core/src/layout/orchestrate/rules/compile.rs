@@ -100,6 +100,7 @@ pub(super) fn try_admit_rule<'a>(
     }
 
     for alternative in alternatives {
+        ctx.cancel.check()?;
         if alternative.explicit_only && ctx.preferences.get(&rule.id) != Some(&alternative.id) {
             continue;
         }
@@ -144,6 +145,7 @@ pub(super) fn try_admit_rule<'a>(
         ));
         let mut placed = None;
         for (candidate_roles, candidate_relations, conditional_pack) in variants {
+            ctx.cancel.check()?;
             let mut candidate_used = used.clone();
             candidate_used.extend(excluded.iter().cloned());
             let candidate_constraints = compile_relations(&candidate_relations);
@@ -156,7 +158,8 @@ pub(super) fn try_admit_rule<'a>(
                 seed.clone(),
                 candidate_used,
                 initial_control_reservations,
-            ) else {
+            )?
+            else {
                 continue;
             };
             let RolePlacementState {
@@ -334,6 +337,7 @@ pub(in crate::layout::orchestrate) fn compile_rule_specs(
     }
 
     for rule in rules {
+        ctx.cancel.check()?;
         if rule.peak_only && seed.auto_rotation {
             continue;
         }

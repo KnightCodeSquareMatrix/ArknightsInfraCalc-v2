@@ -9,7 +9,7 @@ mod trade;
 pub(crate) mod trade_allocation;
 mod trade_pick;
 
-pub use memo::{ensure_search_memo_scope, SearchMemoScopeGuard};
+pub use memo::{ensure_search_memo_scope, start_search_memo_scope, SearchMemoScopeGuard};
 
 pub use control::{
     control_efficiency_fill_sort_weight, control_entry_core_inject_fill,
@@ -42,6 +42,4 @@ pub use trade::{
     hit_witch_shortcut, search_trade_triples, search_trade_triples_filtered, SearchTripleFilter,
     TradeEfficiencyBreakdown, TradeSearchHit, TradeSearchOptions, TradeSearchReport,
 };
-pub(crate) use trade_pick::{
-    query_trade_meta_then_plain, query_trade_meta_then_plain_with_cancel, TradeMetaPickOptions,
-};
+pub(crate) use trade_pick::{query_trade_meta_then_plain_with_cancel, TradeMetaPickOptions};

@@ -199,7 +199,9 @@ pub(super) fn complete_timed_rotation(
     initial_mood: f64,
     fiammetta_enable: bool,
     mut report: RotationDraft,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<TeamRotationReport> {
+    cancel.check()?;
     report.auxiliary_initial_mood = initial_mood;
     let preserve_actions = report.shifts.iter().any(|shift| shift.fiammetta.is_some())
         && (report.profile.is_ordinary_abc()
@@ -212,6 +214,7 @@ pub(super) fn complete_timed_rotation(
         table,
         &mut report,
         preserve_actions,
+        cancel,
     )?;
     finalize_timed_rotation(
         blueprint,
@@ -233,6 +236,7 @@ pub(super) fn prepare_rotation_state(
     table: &SkillTable,
     report: &mut RotationDraft,
     preserve_actions: bool,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<()> {
     if report.prepared {
         return Ok(());
@@ -283,7 +287,9 @@ pub(super) fn prepare_rotation_state(
             Err(error) => return Err(error),
         }
     }
-    if let Err(error) = fill_rotation_vacancies(blueprint, operbox, instances, table, report) {
+    if let Err(error) =
+        fill_rotation_vacancies(blueprint, operbox, instances, table, report, cancel)
+    {
         return Err(error);
     }
     for shift in &mut report.shifts {

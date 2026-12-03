@@ -185,11 +185,13 @@ pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
     main: &OwnedRotationAssignment,
     backup: &OwnedRotationAssignment,
     actions: &[Option<FiammettaShiftAction>; 2],
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<(
     OwnedRotationAssignment,
     OwnedRotationAssignment,
     Vec<TeamAssignment>,
 )> {
+    cancel.check()?;
     if !actions.iter().any(Option::is_some) {
         return Err(Error::msg(
             "fiammetta_24_24_candidate requires at least one action",
@@ -205,7 +207,15 @@ pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
         ));
     }
     let mut report = main_backup_24_24_probe_report(main, backup, actions);
-    prepare_rotation_state(blueprint, operbox, instances, table, &mut report, true)?;
+    prepare_rotation_state(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        &mut report,
+        true,
+        cancel,
+    )?;
     let mut repeated_shifts = Vec::with_capacity(report.shifts.len() * 2);
     for cycle in 0..2 {
         for shift in &report.shifts {
@@ -374,6 +384,7 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                     &main,
                     &candidate_backup,
                     &actions,
+                    &options.cancel,
                 ) {
                     Ok(prepared) => prepared,
                     Err(error) => {
@@ -412,6 +423,7 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                 &main,
                 &candidate_backup,
                 &actions,
+                &options.cancel,
             ) {
                 Ok((prepared_main, prepared_backup, teams)) => {
                     prepared_teams = Some(teams);
@@ -478,6 +490,7 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                             &main,
                             &disjoint_backup,
                             &actions,
+                            &options.cancel,
                         ) {
                             Ok(prepared) => prepared,
                             Err(error) => {
@@ -526,6 +539,7 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                             &main,
                             &disjoint_backup,
                             &actions,
+                            &options.cancel,
                         ) {
                             Ok((prepared_main, prepared_backup, teams)) => {
                                 prepared_teams = Some(teams);

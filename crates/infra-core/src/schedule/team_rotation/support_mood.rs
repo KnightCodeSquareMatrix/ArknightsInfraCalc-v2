@@ -405,7 +405,9 @@ pub(super) fn rotation_vacancy_commit(
     table: &SkillTable,
     report: &TeamRotationReport,
     index: usize,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<Option<RotationVacancyCommit>> {
+    cancel.check()?;
     let originally_occupied: HashSet<String> = report
         .shifts
         .iter()
@@ -528,6 +530,7 @@ pub(super) fn rotation_vacancy_commit(
         instances,
         table,
         Some(plan),
+        cancel,
         |trial, room, candidate| {
             if !crate::layout::plan_admits_workplace_candidate(
                 blueprint, plan, trial, room, candidate,
@@ -620,14 +623,16 @@ pub(super) fn fill_rotation_vacancies(
     instances: &OperatorInstances,
     table: &SkillTable,
     report: &mut TeamRotationReport,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<()> {
     for index in 0..report.shifts.len() {
+        cancel.check()?;
         let Some(RotationVacancyCommit {
             assignment,
             placements,
             continuation_indices,
             memberships,
-        }) = rotation_vacancy_commit(blueprint, operbox, instances, table, report, index)?
+        }) = rotation_vacancy_commit(blueprint, operbox, instances, table, report, index, cancel)?
         else {
             continue;
         };

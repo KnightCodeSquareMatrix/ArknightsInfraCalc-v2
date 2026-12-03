@@ -1013,6 +1013,7 @@ pub(super) fn manu_options(
         layout: Arc::new(layout.clone()),
         recipe_mode: ManuSearchRecipeMode::Single(recipe),
         full_pool: true,
+        cancel: options.cancel.clone(),
         ..ManuSearchOptions::default()
     }
 }

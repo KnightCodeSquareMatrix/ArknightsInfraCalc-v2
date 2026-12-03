@@ -245,6 +245,7 @@ fn schedule_timed_rotation_inner(
         options.mood,
         options.fiammetta_enable,
         report,
+        &options.cancel,
     )?;
     if let Some(diagnostic) = fiammetta_24_diagnostic {
         append_main_backup_24_fiammetta_warning(&mut report, diagnostic);
@@ -359,6 +360,7 @@ fn schedule_generic_main_backup(
         options.mood,
         options.fiammetta_enable,
         report,
+        &options.cancel,
     )
 }
 

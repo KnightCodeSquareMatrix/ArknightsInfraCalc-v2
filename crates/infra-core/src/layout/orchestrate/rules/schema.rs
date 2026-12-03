@@ -345,6 +345,7 @@ pub(in crate::layout::orchestrate) struct RuleCompileContext<'a> {
     pub shift_hours: f64,
     pub sustain_hours: Option<f64>,
     pub preferences: &'a HashMap<String, String>,
+    pub cancel: &'a crate::cancel::CancelToken,
 }
 
 #[derive(Debug, Clone)]

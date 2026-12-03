@@ -181,13 +181,16 @@ pub(super) fn solve_abyssal_profile_main(
     }
     let mut distributions = Vec::new();
     enumerate_capacity_counts(4, &capacities, &mut Vec::new(), &mut distributions);
+    options.cancel.check()?;
     let mut profile_options = options.clone();
     profile_options.shift_hours = 7.0;
     profile_options.skip_standalone_control = true;
     let mut best: Option<(OwnedRotationAssignment, Efficiency, Vec<String>)> = None;
 
     for group in choose_four(&hunters) {
+        options.cancel.check()?;
         for counts in &distributions {
+            options.cancel.check()?;
             let mut planning_seed = BaseAssignment::default();
             planning_seed.set_room(
                 control_room.id.clone(),

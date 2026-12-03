@@ -209,6 +209,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
             options.mood,
             fiammetta_enable,
             report,
+            &options.cancel,
         )
     };
     if !options.fiammetta_enable || !operbox.owns(FIAMMETTA_NAME) || (!a_eligible && !b_eligible) {
@@ -320,7 +321,15 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
                 if let Some(offset) = input_order_offset {
                     restore_input_shift_order(&mut candidate, offset)?;
                 }
-                prepare_rotation_state(blueprint, operbox, instances, table, &mut candidate, true)?;
+                prepare_rotation_state(
+                    blueprint,
+                    operbox,
+                    instances,
+                    table,
+                    &mut candidate,
+                    true,
+                    &options.cancel,
+                )?;
                 validate_relaxed_action_dependencies(blueprint, &candidate, &a_targets)?;
                 finalize_timed_rotation(
                     blueprint,
@@ -399,7 +408,15 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
                 if let Some(offset) = input_order_offset {
                     restore_input_shift_order(&mut candidate, offset)?;
                 }
-                prepare_rotation_state(blueprint, operbox, instances, table, &mut candidate, true)?;
+                prepare_rotation_state(
+                    blueprint,
+                    operbox,
+                    instances,
+                    table,
+                    &mut candidate,
+                    true,
+                    &options.cancel,
+                )?;
                 validate_relaxed_action_dependencies(blueprint, &candidate, &relaxed)?;
                 finalize_timed_rotation(
                     blueprint,

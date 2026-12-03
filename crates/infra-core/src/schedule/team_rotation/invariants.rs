@@ -510,9 +510,15 @@ pub fn collect_final_rotation_issues(
     });
     check!("ordinary_complete", {
         for index in 0..report.shifts.len() {
-            if let Some(commit) =
-                rotation_vacancy_commit(blueprint, operbox, instances, table, report, index)?
-            {
+            if let Some(commit) = rotation_vacancy_commit(
+                blueprint,
+                operbox,
+                instances,
+                table,
+                report,
+                index,
+                &crate::cancel::CancelToken::none(),
+            )? {
                 let room = &commit.placements[0].0;
                 return Err(Error::msg(format!("assert-invariants ordinary_fallback_complete failed in shift {} room {}: a legal vacancy remained after completion", index + 1, room.0)));
             }

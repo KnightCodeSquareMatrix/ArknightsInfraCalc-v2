@@ -35,8 +35,19 @@ thread_local! {
 /// guard 绑定创建线程，须保活到请求完成（包括所有内层搜索返回）。
 #[must_use = "保活 guard 到请求结束，才能复用请求内搜索 memo"]
 pub struct SearchMemoScopeGuard {
+    previous: Option<MemoState>,
     owns_scope: bool,
     _thread_bound: PhantomData<Rc<()>>,
+}
+
+/// 强制压入请求级全新 scope，并在退出（含 unwind）时恢复外层既有 scope。
+pub fn start_search_memo_scope() -> SearchMemoScopeGuard {
+    let previous = SEARCH_MEMO.with(|memo| memo.borrow_mut().replace(MemoState::default()));
+    SearchMemoScopeGuard {
+        previous,
+        owns_scope: true,
+        _thread_bound: PhantomData,
+    }
 }
 
 /// 为当前线程确保一个请求 scope；嵌套调用不会替换或清空既有 memo。
@@ -51,6 +62,7 @@ pub fn ensure_search_memo_scope() -> SearchMemoScopeGuard {
         }
     });
     SearchMemoScopeGuard {
+        previous: None,
         owns_scope,
         _thread_bound: PhantomData,
     }
@@ -59,8 +71,9 @@ pub fn ensure_search_memo_scope() -> SearchMemoScopeGuard {
 impl Drop for SearchMemoScopeGuard {
     fn drop(&mut self) {
         if self.owns_scope {
+            let previous = self.previous.take();
             SEARCH_MEMO.with(|memo| {
-                *memo.borrow_mut() = None;
+                *memo.borrow_mut() = previous;
             });
         }
     }

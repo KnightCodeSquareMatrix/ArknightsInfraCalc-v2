@@ -41,27 +41,6 @@ pub(crate) struct TradeMetaPickOptions {
 /// 未被 plan 认领的金单贸易站：但书 -> 可露希尔 -> 完整龙巫 -> 巫恋兜底 -> 企鹅 -> 普通散件。
 ///
 /// 无副作用只读查询：供编排准入与单班填房共用。
-pub(crate) fn query_trade_meta_then_plain<U: BlockedNameLookup + ?Sized>(
-    pool: &TradePool,
-    table: &SkillTable,
-    layout: &LayoutContext,
-    order: TradeOrderKind,
-    options: TradeMetaPickOptions,
-    used: &U,
-    required_names: &[String],
-) -> Result<TradeSearchHit> {
-    query_trade_meta_then_plain_with_cancel(
-        pool,
-        table,
-        layout,
-        order,
-        options,
-        used,
-        required_names,
-        &crate::cancel::CancelToken::none(),
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn query_trade_meta_then_plain_with_cancel<U: BlockedNameLookup + ?Sized>(
     pool: &TradePool,

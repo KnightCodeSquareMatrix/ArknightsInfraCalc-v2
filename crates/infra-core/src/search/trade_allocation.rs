@@ -217,6 +217,10 @@ impl JointSearch<'_> {
             return Ok(());
         }
         for candidate in &self.lists[room_index] {
+            self.nodes += 1;
+            if (self.nodes & 255) == 0 {
+                self.request.cancel.check()?;
+            }
             let next = score.add_room(self.request.rooms[room_index].order, candidate.score);
             if self
                 .best
