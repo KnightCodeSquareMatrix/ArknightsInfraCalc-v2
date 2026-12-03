@@ -57,6 +57,12 @@ impl OperBox {
         Self::from_entries(entries)
     }
 
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|err| Error::msg(format!("operbox UTF-8 decode failed: {err}")))?;
+        Self::from_json(raw)
+    }
+
     pub fn from_entries(entries: Vec<OperBoxEntry>) -> Result<Self> {
         Self::from_entries_inner(entries, false)
     }

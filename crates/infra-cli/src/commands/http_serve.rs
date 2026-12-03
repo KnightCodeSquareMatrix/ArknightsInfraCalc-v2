@@ -1,6 +1,6 @@
 //! Tokio + Axum resident HTTP backend (`infra-cli http-serve`) with physical fast/slow lane isolation.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::net::SocketAddr;
@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::rejection::{BytesRejection, JsonRejection};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -36,6 +36,8 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tower_http::limit::RequestBodyLimitLayer;
 
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CLIENT_JOB_KEY_BYTES: usize = 256;
+const MAX_TASK_ID_BYTES: usize = 128;
 const PROTOCOL_VERSION: u32 = 1;
 const MAX_TERMINAL_JOBS: usize = 1024;
 
@@ -218,15 +220,22 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
     let slow_pool = Arc::new(IsolatedLanePool::new("slow", config.slow_threads)?);
     let fast_pool = Arc::new(IsolatedLanePool::new("fast", config.fast_threads)?);
 
-    let executable_sha256 = solver_executable_sha256()?;
-    if executable_sha256.trim().is_empty() {
-        return Err(Error::msg("solver_executable_sha256 must not be empty"));
+    let executable_sha256 =
+        validate_sha256_hex(&solver_executable_sha256()?, "solver_executable_sha256")?;
+    let data_fingerprint = validate_sha256_hex(&core.data_fingerprint, "data_fingerprint")?;
+    if let Ok(runtime_git_commit) = env::var("SOLVER_GIT_COMMIT") {
+        validate_git_commit_hex(&runtime_git_commit)
+            .map_err(|err| Error::msg(format!("invalid runtime SOLVER_GIT_COMMIT: {err}")))?;
     }
-    let git_commit = solver_build_info::GIT_COMMIT
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::msg("solver_git_commit build metadata must not be empty"))?
-        .to_string();
+    let git_commit_raw = solver_build_info::GIT_COMMIT
+        .ok_or_else(|| Error::msg("solver_git_commit build metadata must not be empty"))?;
+    let git_commit = validate_git_commit_hex(git_commit_raw)?;
+    let header_executable_sha256 = HeaderValue::from_str(&executable_sha256)
+        .map_err(|err| Error::msg(format!("invalid x-solver-executable-sha256 header: {err}")))?;
+    let header_data_fingerprint = HeaderValue::from_str(&data_fingerprint)
+        .map_err(|err| Error::msg(format!("invalid x-solver-data-fingerprint header: {err}")))?;
+    let header_git_commit = HeaderValue::from_str(&git_commit)
+        .map_err(|err| Error::msg(format!("invalid x-solver-git-commit header: {err}")))?;
     let addr = config.socket_addr()?;
     let lifecycle_log = env::var_os("INFRA_HTTP_LIFECYCLE_LOG").is_some_and(|v| v == "1");
     let boot_id = generate_boot_id();
@@ -239,6 +248,9 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
         fast_timeout: Duration::from_millis(config.fast_timeout_ms),
         solver_executable_sha256: executable_sha256,
         solver_git_commit: git_commit,
+        header_executable_sha256,
+        header_data_fingerprint,
+        header_git_commit,
         boot_id,
         jobs: Mutex::new(JobRegistry::default()),
         active_sync_cancels: Mutex::new(HashMap::new()),
@@ -304,8 +316,6 @@ async fn wait_shutdown_trigger() {
 async fn shutdown_signal(state: Arc<HttpAppState>) {
     wait_shutdown_trigger().await;
     state.shutting_down.store(true, Ordering::Release);
-    state.slow.semaphore.close();
-    state.fast.semaphore.close();
     {
         let active_sync = lock_unpoison(&state.active_sync_cancels);
         for token in active_sync.values() {
@@ -314,7 +324,10 @@ async fn shutdown_signal(state: Arc<HttpAppState>) {
     }
     let job_entries: Vec<Arc<JobEntry>> = {
         let jobs = lock_unpoison(&state.jobs);
-        jobs.by_id.values().cloned().collect()
+        jobs.active_job_ids
+            .iter()
+            .filter_map(|id| jobs.by_id.get(id).cloned())
+            .collect()
     };
     for entry in job_entries {
         let mut snap = lock_unpoison(&entry.snapshot);
@@ -336,6 +349,8 @@ async fn shutdown_signal(state: Arc<HttpAppState>) {
             entry.cancel_notify.notify_waiters();
         }
     }
+    state.slow.semaphore.close();
+    state.fast.semaphore.close();
     // Brief pre-stop drain window so /healthz 503 is observable before the listener stops accepting.
     tokio::time::sleep(Duration::from_millis(200)).await;
 }
@@ -347,15 +362,18 @@ async fn attach_solver_identity_headers(
 ) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    if let Ok(val) = HeaderValue::from_str(&state.solver_executable_sha256) {
-        headers.insert(HeaderName::from_static("x-solver-executable-sha256"), val);
-    }
-    if let Ok(val) = HeaderValue::from_str(&state.core.data_fingerprint) {
-        headers.insert(HeaderName::from_static("x-solver-data-fingerprint"), val);
-    }
-    if let Ok(val) = HeaderValue::from_str(&state.solver_git_commit) {
-        headers.insert(HeaderName::from_static("x-solver-git-commit"), val);
-    }
+    headers.insert(
+        HeaderName::from_static("x-solver-executable-sha256"),
+        state.header_executable_sha256.clone(),
+    );
+    headers.insert(
+        HeaderName::from_static("x-solver-data-fingerprint"),
+        state.header_data_fingerprint.clone(),
+    );
+    headers.insert(
+        HeaderName::from_static("x-solver-git-commit"),
+        state.header_git_commit.clone(),
+    );
     response
 }
 
@@ -371,6 +389,7 @@ fn build_router(state: Arc<HttpAppState>) -> Router {
         )
         .route("/v1/manual/evaluate", post(manual_evaluate_handler))
         .route("/v1/mood/simulate", post(mood_simulate_handler))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -452,6 +471,9 @@ struct HttpAppState {
     fast_timeout: Duration,
     solver_executable_sha256: String,
     solver_git_commit: String,
+    header_executable_sha256: HeaderValue,
+    header_data_fingerprint: HeaderValue,
+    header_git_commit: HeaderValue,
     boot_id: String,
     jobs: Mutex<JobRegistry>,
     active_sync_cancels: Mutex<HashMap<u64, CancelToken>>,
@@ -737,15 +759,16 @@ impl Drop for LaneLease {
 
 #[derive(Default)]
 struct JobRegistry {
-    by_id: HashMap<String, Arc<JobEntry>>,
-    id_by_key: HashMap<(String, u64), String>,
-    terminal_results: VecDeque<String>,
+    by_id: HashMap<Arc<str>, Arc<JobEntry>>,
+    id_by_key: HashMap<(Arc<str>, u64), Arc<str>>,
+    active_job_ids: HashSet<Arc<str>>,
+    terminal_results: VecDeque<Arc<str>>,
 }
 
 struct JobEntry {
-    job_id: String,
-    task_id: String,
-    client_job_key: String,
+    job_id: Arc<str>,
+    task_id: Arc<str>,
+    client_job_key: Arc<str>,
     attempt: u64,
     cancel: CancelToken,
     cancel_notify: Notify,
@@ -766,9 +789,9 @@ impl JobEntry {
     fn to_status_response(&self) -> JobStatusResponse {
         let guard = lock_unpoison(&self.snapshot);
         JobStatusResponse {
-            job_id: self.job_id.clone(),
-            task_id: self.task_id.clone(),
-            client_job_key: self.client_job_key.clone(),
+            job_id: self.job_id.to_string(),
+            task_id: self.task_id.to_string(),
+            client_job_key: self.client_job_key.to_string(),
             attempt: self.attempt,
             status: guard.status,
             result: guard.result.clone(),
@@ -805,14 +828,39 @@ fn api_error(
     }
 }
 
+fn is_length_limit_rejection(rejection: &BytesRejection) -> bool {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return true;
+    }
+    let mut current: Option<&dyn std::error::Error> = Some(rejection);
+    while let Some(err) = current {
+        if err.to_string().contains("length limit exceeded") {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
 fn map_json_rejection(rejection: JsonRejection) -> ApiFailure {
     match rejection {
-        JsonRejection::BytesRejection(_) => api_error(
-            StatusCode::BAD_REQUEST,
-            "INVALID_BODY",
-            "failed to read request body",
-            false,
-        ),
+        JsonRejection::BytesRejection(bytes_rejection) => {
+            if is_length_limit_rejection(&bytes_rejection) {
+                api_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "PAYLOAD_TOO_LARGE",
+                    format!("request body exceeded the {MAX_HTTP_BODY_BYTES} byte limit"),
+                    false,
+                )
+            } else {
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_BODY",
+                    "failed to read request body",
+                    false,
+                )
+            }
+        }
         other => api_error(
             StatusCode::BAD_REQUEST,
             "INVALID_JSON",
@@ -1074,7 +1122,15 @@ async fn solve_handler(
     }
 }
 
-fn parse_client_job_key(key: &str) -> Result<(String, u64), ApiFailure> {
+fn parse_client_job_key(key: &str) -> Result<(&str, u64), ApiFailure> {
+    if key.len() > MAX_CLIENT_JOB_KEY_BYTES {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_CLIENT_JOB_KEY",
+            format!("client_job_key must not exceed {MAX_CLIENT_JOB_KEY_BYTES} bytes"),
+            false,
+        ));
+    }
     if key != key.trim() {
         return Err(api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1099,6 +1155,14 @@ fn parse_client_job_key(key: &str) -> Result<(String, u64), ApiFailure> {
             false,
         )
     })?;
+    if task_id.len() > MAX_TASK_ID_BYTES {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_CLIENT_JOB_KEY",
+            format!("client_job_key task_id must not exceed {MAX_TASK_ID_BYTES} bytes"),
+            false,
+        ));
+    }
     if task_id.is_empty() || task_id.contains(':') || task_id.chars().any(char::is_whitespace) {
         return Err(api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1126,7 +1190,18 @@ fn parse_client_job_key(key: &str) -> Result<(String, u64), ApiFailure> {
             false,
         )
     })?;
-    Ok((task_id.to_string(), attempt))
+    Ok((task_id, attempt))
+}
+
+fn is_job_cancelled_or_shutting_down(
+    snap: &JobSnapshot,
+    entry: &JobEntry,
+    state: &HttpAppState,
+) -> bool {
+    snap.cancel_requested
+        || entry.cancel.is_cancelled()
+        || snap.status == ContractJobState::Cancelled
+        || state.shutting_down.load(Ordering::Acquire)
 }
 
 async fn submit_job_handler(
@@ -1142,7 +1217,7 @@ async fn submit_job_handler(
             true,
         ));
     }
-    let (task_id, attempt) = parse_client_job_key(&submit.client_job_key)?;
+    let (task_id_str, attempt) = parse_client_job_key(&submit.client_job_key)?;
     let validated = validate_solve_request(&submit.request).map_err(|err| {
         api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1152,7 +1227,8 @@ async fn submit_job_handler(
         )
     })?;
 
-    let canonical_key = (task_id.clone(), attempt);
+    let task_id: Arc<str> = Arc::from(task_id_str);
+    let canonical_key = (Arc::clone(&task_id), attempt);
     let (entry, reservation) = {
         let mut jobs = lock_unpoison(&state.jobs);
         if let Some(existing_id) = jobs.id_by_key.get(&canonical_key).cloned() {
@@ -1161,9 +1237,9 @@ async fn submit_job_handler(
                 return Ok((
                     StatusCode::ACCEPTED,
                     Json(JobSubmitResponse {
-                        job_id: existing.job_id.clone(),
-                        task_id: existing.task_id.clone(),
-                        client_job_key: existing.client_job_key.clone(),
+                        job_id: existing.job_id.to_string(),
+                        task_id: existing.task_id.to_string(),
+                        client_job_key: existing.client_job_key.to_string(),
                         attempt: existing.attempt,
                         status,
                     }),
@@ -1181,11 +1257,12 @@ async fn submit_job_handler(
 
         let reservation = state.slow.reserve_queued_slot()?;
         let seq = state.next_job_seq.fetch_add(1, Ordering::Relaxed);
-        let job_id = format!("job-{}-{seq}", state.boot_id);
+        let job_id: Arc<str> = Arc::from(format!("job-{}-{seq}", state.boot_id));
+        let client_job_key: Arc<str> = Arc::from(submit.client_job_key.as_str());
         let entry = Arc::new(JobEntry {
-            job_id: job_id.clone(),
-            task_id: task_id.clone(),
-            client_job_key: submit.client_job_key.clone(),
+            job_id: Arc::clone(&job_id),
+            task_id,
+            client_job_key,
             attempt,
             cancel: CancelToken::new(),
             cancel_notify: Notify::new(),
@@ -1198,7 +1275,8 @@ async fn submit_job_handler(
                 elapsed_ms: None,
             }),
         });
-        jobs.id_by_key.insert(canonical_key, job_id.clone());
+        jobs.id_by_key.insert(canonical_key, Arc::clone(&job_id));
+        jobs.active_job_ids.insert(Arc::clone(&job_id));
         jobs.by_id.insert(job_id, Arc::clone(&entry));
         (entry, reservation)
     };
@@ -1228,12 +1306,16 @@ async fn submit_job_handler(
                             | ContractJobState::Failed
                             | ContractJobState::Cancelled
                     ) {
-                        if snap.cancel_requested {
+                        if is_job_cancelled_or_shutting_down(&snap, &self.entry, &self.state) {
                             snap.status = ContractJobState::Cancelled;
                             snap.result = None;
                             snap.error = Some(ApiErrorResponse {
                                 code: "CANCELLED".to_string(),
-                                message: "job cancelled".to_string(),
+                                message: if self.state.shutting_down.load(Ordering::Acquire) {
+                                    "job cancelled during server shutdown".to_string()
+                                } else {
+                                    "job cancelled".to_string()
+                                },
                                 retryable: false,
                             });
                         } else {
@@ -1270,15 +1352,18 @@ async fn submit_job_handler(
             Err(failure) => {
                 {
                     let mut snap = lock_unpoison(&entry_bg.snapshot);
-                    if snap.cancel_requested
-                        || entry_bg.cancel.is_cancelled()
+                    if is_job_cancelled_or_shutting_down(&snap, &entry_bg, &state_bg)
                         || failure.body.code == "CANCELLED"
                     {
                         snap.status = ContractJobState::Cancelled;
                         snap.result = None;
                         snap.error = Some(ApiErrorResponse {
                             code: "CANCELLED".to_string(),
-                            message: "job cancelled while waiting in queue".to_string(),
+                            message: if state_bg.shutting_down.load(Ordering::Acquire) {
+                                "job cancelled during server shutdown".to_string()
+                            } else {
+                                "job cancelled while waiting in queue".to_string()
+                            },
                             retryable: false,
                         });
                     } else {
@@ -1295,15 +1380,16 @@ async fn submit_job_handler(
 
         {
             let mut snap = lock_unpoison(&entry_bg.snapshot);
-            if snap.cancel_requested
-                || entry_bg.cancel.is_cancelled()
-                || snap.status == ContractJobState::Cancelled
-            {
+            if is_job_cancelled_or_shutting_down(&snap, &entry_bg, &state_bg) {
                 snap.status = ContractJobState::Cancelled;
                 snap.result = None;
                 snap.error = Some(ApiErrorResponse {
                     code: "CANCELLED".to_string(),
-                    message: "job cancelled before execution started".to_string(),
+                    message: if state_bg.shutting_down.load(Ordering::Acquire) {
+                        "job cancelled during server shutdown".to_string()
+                    } else {
+                        "job cancelled before execution started".to_string()
+                    },
                     retryable: false,
                 });
                 snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
@@ -1333,7 +1419,7 @@ async fn submit_job_handler(
         match outcome {
             Ok(Ok(Ok(Ok(solve_resp)))) => {
                 let mut snap = lock_unpoison(&entry_bg.snapshot);
-                if snap.cancel_requested {
+                if snap.cancel_requested || entry_bg.cancel.is_cancelled() {
                     snap.status = ContractJobState::Cancelled;
                     snap.result = None;
                     snap.error = Some(ApiErrorResponse {
@@ -1362,19 +1448,27 @@ async fn submit_job_handler(
                 snap.result = None;
                 snap.error = Some(ApiErrorResponse {
                     code: "CANCELLED".to_string(),
-                    message: "job cancelled".to_string(),
+                    message: if state_bg.shutting_down.load(Ordering::Acquire) {
+                        "job cancelled during server shutdown".to_string()
+                    } else {
+                        "job cancelled".to_string()
+                    },
                     retryable: false,
                 });
                 snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
             }
             Ok(Ok(Ok(Err(err)))) => {
                 let mut snap = lock_unpoison(&entry_bg.snapshot);
-                if snap.cancel_requested {
+                if is_job_cancelled_or_shutting_down(&snap, &entry_bg, &state_bg) {
                     snap.status = ContractJobState::Cancelled;
                     snap.result = None;
                     snap.error = Some(ApiErrorResponse {
                         code: "CANCELLED".to_string(),
-                        message: "job cancelled".to_string(),
+                        message: if state_bg.shutting_down.load(Ordering::Acquire) {
+                            "job cancelled during server shutdown".to_string()
+                        } else {
+                            "job cancelled".to_string()
+                        },
                         retryable: false,
                     });
                 } else {
@@ -1385,12 +1479,16 @@ async fn submit_job_handler(
             }
             Ok(Ok(Err(_panic))) => {
                 let mut snap = lock_unpoison(&entry_bg.snapshot);
-                if snap.cancel_requested {
+                if is_job_cancelled_or_shutting_down(&snap, &entry_bg, &state_bg) {
                     snap.status = ContractJobState::Cancelled;
                     snap.result = None;
                     snap.error = Some(ApiErrorResponse {
                         code: "CANCELLED".to_string(),
-                        message: "job cancelled".to_string(),
+                        message: if state_bg.shutting_down.load(Ordering::Acquire) {
+                            "job cancelled during server shutdown".to_string()
+                        } else {
+                            "job cancelled".to_string()
+                        },
                         retryable: false,
                     });
                 } else {
@@ -1405,12 +1503,16 @@ async fn submit_job_handler(
             }
             Ok(Err(_)) => {
                 let mut snap = lock_unpoison(&entry_bg.snapshot);
-                if snap.cancel_requested {
+                if is_job_cancelled_or_shutting_down(&snap, &entry_bg, &state_bg) {
                     snap.status = ContractJobState::Cancelled;
                     snap.result = None;
                     snap.error = Some(ApiErrorResponse {
                         code: "CANCELLED".to_string(),
-                        message: "job cancelled".to_string(),
+                        message: if state_bg.shutting_down.load(Ordering::Acquire) {
+                            "job cancelled during server shutdown".to_string()
+                        } else {
+                            "job cancelled".to_string()
+                        },
                         retryable: false,
                     });
                 } else {
@@ -1428,20 +1530,16 @@ async fn submit_job_handler(
                 state_bg.log_lifecycle("cancel_set", &tag);
                 let _ = rx.await;
                 let mut snap = lock_unpoison(&entry_bg.snapshot);
-                if snap.cancel_requested {
+                if is_job_cancelled_or_shutting_down(&snap, &entry_bg, &state_bg) {
                     snap.status = ContractJobState::Cancelled;
                     snap.result = None;
                     snap.error = Some(ApiErrorResponse {
                         code: "CANCELLED".to_string(),
-                        message: "job cancelled".to_string(),
-                        retryable: false,
-                    });
-                } else if state_bg.shutting_down.load(Ordering::Acquire) {
-                    snap.status = ContractJobState::Cancelled;
-                    snap.result = None;
-                    snap.error = Some(ApiErrorResponse {
-                        code: "CANCELLED".to_string(),
-                        message: "job cancelled during server shutdown".to_string(),
+                        message: if state_bg.shutting_down.load(Ordering::Acquire) {
+                            "job cancelled during server shutdown".to_string()
+                        } else {
+                            "job cancelled".to_string()
+                        },
                         retryable: false,
                     });
                 } else {
@@ -1465,9 +1563,9 @@ async fn submit_job_handler(
     Ok((
         StatusCode::ACCEPTED,
         Json(JobSubmitResponse {
-            job_id: entry.job_id.clone(),
-            task_id,
-            client_job_key: entry.client_job_key.clone(),
+            job_id: entry.job_id.to_string(),
+            task_id: entry.task_id.to_string(),
+            client_job_key: entry.client_job_key.to_string(),
             attempt,
             status: ContractJobState::Queued,
         }),
@@ -1484,17 +1582,16 @@ fn record_terminal_job(state: &HttpAppState, entry: &JobEntry) {
         snap.result.is_some()
     };
 
-    if !has_result {
-        return;
-    }
-
     let mut evict_result_ids = Vec::new();
     {
         let mut jobs = lock_unpoison(&state.jobs);
-        jobs.terminal_results.push_back(entry.job_id.clone());
-        while jobs.terminal_results.len() > MAX_TERMINAL_JOBS {
-            if let Some(old_id) = jobs.terminal_results.pop_front() {
-                evict_result_ids.push(old_id);
+        jobs.active_job_ids.remove(&entry.job_id);
+        if has_result {
+            jobs.terminal_results.push_back(Arc::clone(&entry.job_id));
+            while jobs.terminal_results.len() > MAX_TERMINAL_JOBS {
+                if let Some(old_id) = jobs.terminal_results.pop_front() {
+                    evict_result_ids.push(old_id);
+                }
             }
         }
     }
@@ -1520,7 +1617,7 @@ async fn get_job_handler(
 ) -> std::result::Result<Json<JobStatusResponse>, ApiFailure> {
     let entry = {
         let jobs = lock_unpoison(&state.jobs);
-        jobs.by_id.get(&id).cloned()
+        jobs.by_id.get(id.as_str()).cloned()
     };
     let Some(entry) = entry else {
         return Err(api_error(
@@ -1575,7 +1672,7 @@ async fn delete_job_handler(
 
     let entry = {
         let jobs = lock_unpoison(&state.jobs);
-        let Some(entry) = jobs.by_id.get(&id).cloned() else {
+        let Some(entry) = jobs.by_id.get(id.as_str()).cloned() else {
             return Err(api_error(
                 StatusCode::NOT_FOUND,
                 "JOB_NOT_FOUND",
@@ -1584,7 +1681,7 @@ async fn delete_job_handler(
             ));
         };
         if let Some(expected_key) = expected_client_job_key.as_deref() {
-            if entry.client_job_key != expected_key {
+            if entry.client_job_key.as_ref() != expected_key {
                 return Err(api_error(
                     StatusCode::CONFLICT,
                     "JOB_IDENTITY_MISMATCH",
@@ -1807,6 +1904,24 @@ async fn mood_simulate_handler(
             ))
         }
     }
+}
+
+fn validate_git_commit_hex(raw: &str) -> Result<String, Error> {
+    if !(7..=64).contains(&raw.len()) || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::msg(format!(
+            "solver_git_commit must be 7..=64 ASCII hex characters (got {raw:?})"
+        )));
+    }
+    Ok(raw.to_string())
+}
+
+fn validate_sha256_hex(raw: &str, label: &str) -> Result<String, Error> {
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::msg(format!(
+            "{label} must be 64 ASCII hex characters (got {raw:?})"
+        )));
+    }
+    Ok(raw.to_string())
 }
 
 fn solver_executable_sha256() -> Result<String, Error> {

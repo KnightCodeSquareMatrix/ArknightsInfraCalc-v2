@@ -434,7 +434,11 @@ pub(crate) fn search_trade_allocation(
             )
             .collect::<Result<Vec<_>>>()?;
         for (group_index, group) in groups.iter().enumerate() {
+            request.cancel.check()?;
             for (slot, (score, solved)) in scores_by_group[group_index].iter().enumerate() {
+                if (slot & 255) == 0 {
+                    request.cancel.check()?;
+                }
                 attempts += u64::from(*solved);
                 evaluated += u64::from(*solved && score.is_some());
                 if *solved
@@ -472,13 +476,17 @@ pub(crate) fn search_trade_allocation(
             .collect::<Result<Vec<_>>>()?;
         let mut lists = Vec::with_capacity(request.rooms.len());
         for room_index in 0..request.rooms.len() {
+            request.cancel.check()?;
             let group_index = room_groups[room_index];
             let group = &groups[group_index];
             let mut allowed_slots = vec![false; group.combinations.len()];
             let minimum_required = required_count.saturating_sub(
                 total_capacity - request.rooms[room_index].options.operator_capacity,
             );
-            for slot in group.room_slots[room_index].iter().copied() {
+            for (idx, slot) in group.room_slots[room_index].iter().copied().enumerate() {
+                if (idx & 255) == 0 {
+                    request.cancel.check()?;
+                }
                 allowed_slots[slot] = minimum_required == 0
                     || group.combinations[slot]
                         .iter()
@@ -486,14 +494,19 @@ pub(crate) fn search_trade_allocation(
                         .count()
                         >= minimum_required;
             }
-            let list = sorted_by_group[group_index]
-                .iter()
-                .filter(|(_, rank)| allowed_slots[group.lex_order[*rank]])
-                .map(|&(Reverse(score), rank)| Candidate {
-                    members: &group.combinations[group.lex_order[rank]],
-                    score,
-                })
-                .collect();
+            let mut list = Vec::new();
+            for (idx, &(Reverse(score), rank)) in sorted_by_group[group_index].iter().enumerate() {
+                if (idx & 255) == 0 {
+                    request.cancel.check()?;
+                }
+                let slot = group.lex_order[rank];
+                if allowed_slots[slot] {
+                    list.push(Candidate {
+                        members: &group.combinations[slot],
+                        score,
+                    });
+                }
+            }
             lists.push(list);
         }
         sort_topk += started.elapsed();

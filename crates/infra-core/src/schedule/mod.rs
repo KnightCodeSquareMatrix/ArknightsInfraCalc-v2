@@ -1,8 +1,9 @@
 mod auto_rotation;
 mod base_rotation;
 pub use auto_rotation::{
-    assert_auto_rotation_invariants, schedule_auto_rotation, AutoControlEffects,
-    AutoFiammettaConfig, AutoFiammettaTarget, AutoRoomRotation, AutoRoomState, AutoRotationReport,
+    assert_auto_rotation_invariants, assert_auto_rotation_invariants_with_cancel,
+    schedule_auto_rotation, AutoControlEffects, AutoFiammettaConfig, AutoFiammettaTarget,
+    AutoRoomRotation, AutoRoomState, AutoRotationReport,
 };
 pub(crate) mod control_rotation;
 mod cycle_mood;

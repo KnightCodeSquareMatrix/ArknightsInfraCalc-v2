@@ -161,6 +161,7 @@ fn compute_plan_attempt(
             instances: resources.instances,
             table: resources.table,
             training_advice_knowledge: None,
+            baseline_snapshot: None,
         },
         PlanAppInput {
             schema_version: 8,

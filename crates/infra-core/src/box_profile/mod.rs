@@ -5,13 +5,15 @@ mod probe;
 
 pub use build::{
     baseline_path_or_default, build_box_profile, build_box_profile_from_current_probe,
-    build_box_profile_from_metrics, ActionKind, BoxProfile, BoxProfileMetrics, BoxProfileOptions,
-    ComboSnapshot, DomainMetric, GapSeverity, OperboxSummary, ProfileAction, RotationSnapshot,
+    build_box_profile_from_metrics, ActionKind, BaselineSnapshot, BoxProfile, BoxProfileMetrics,
+    BoxProfileOptions, ComboSnapshot, DomainMetric, GapSeverity, OperboxSummary, ProfileAction,
+    RotationSnapshot,
 };
 pub use eval::{
     default_schedule_export_path, manu_report_from_assignment, manu_report_from_shift_efficiencies,
     reference_shift, reference_shift_assignment, run_schedule_eval_probe,
-    trade_report_from_assignment, trade_report_from_shift_efficiencies,
+    run_schedule_eval_probe_from_schedule, trade_report_from_assignment,
+    trade_report_from_shift_efficiencies,
 };
 pub use narrative::render_box_profile_narrative;
 pub use probe::{

@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
 
 use crate::efficiency::Efficiency;
 use crate::error::Result;
+use crate::export::maa::MaaScheduleImport;
 use crate::instances::OperatorInstances;
 use crate::layout::BaseBlueprint;
 use crate::operbox::{default_operbox_full_e2_path, OperBox};
@@ -12,8 +14,18 @@ use crate::search::{ManuSearchReport, TradeSearchReport};
 use crate::skill_table::SkillTable;
 use crate::tier::PromotionTier;
 
-use super::eval::{default_schedule_export_path, run_schedule_eval_probe};
+use super::eval::{
+    default_schedule_export_path, run_schedule_eval_probe, run_schedule_eval_probe_from_schedule,
+};
 use super::probe::LayoutProbe;
+
+/// 与运行时 `data_fingerprint` 同批启动字节构建的只读基线快照。
+#[derive(Debug, Clone)]
+pub struct BaselineSnapshot {
+    pub operbox: OperBox,
+    pub schedule: MaaScheduleImport,
+    pub baseline_label: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct BoxProfileOptions {
@@ -28,6 +40,8 @@ pub struct BoxProfileOptions {
     pub baseline_operbox: Option<PathBuf>,
     /// 公孙参考排班 JSON（默认 `schedule_export.json`）。
     pub baseline_schedule: Option<PathBuf>,
+    /// 启动期已锁定与 `data_fingerprint` 绑定的基线快照；无自定义路径时优先使用。
+    pub baseline_snapshot: Option<Arc<BaselineSnapshot>>,
     pub gap_warn: f64,
     pub gap_critical: f64,
     pub cancel: crate::cancel::CancelToken,
@@ -44,6 +58,7 @@ impl Default for BoxProfileOptions {
             support_combinations_enable: false,
             baseline_operbox: None,
             baseline_schedule: None,
+            baseline_snapshot: None,
             gap_warn: 0.08,
             gap_critical: 0.20,
             cancel: crate::cancel::CancelToken::none(),
@@ -232,6 +247,27 @@ pub fn build_box_profile_from_metrics(
     options: &BoxProfileOptions,
 ) -> Result<BoxProfile> {
     options.cancel.check()?;
+    if options.baseline_schedule.is_none() && options.baseline_operbox.is_none() {
+        if let Some(snapshot) = options.baseline_snapshot.as_deref() {
+            let baseline = run_schedule_eval_probe_from_schedule(
+                blueprint,
+                &snapshot.operbox,
+                instances,
+                table,
+                &snapshot.schedule,
+            )?;
+            return Ok(assemble_box_profile(
+                current,
+                &BoxProfileMetrics::from(&baseline),
+                operbox,
+                layout_label,
+                operbox_label,
+                snapshot.baseline_label.clone(),
+                options,
+            ));
+        }
+    }
+
     let schedule_path = match options.baseline_schedule.clone() {
         Some(path) => path,
         None => default_schedule_export_path()?,

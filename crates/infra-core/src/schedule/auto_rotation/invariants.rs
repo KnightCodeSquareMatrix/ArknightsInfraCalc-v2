@@ -1,3 +1,4 @@
+use crate::cancel::CancelToken;
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{
@@ -16,6 +17,27 @@ pub fn assert_auto_rotation_invariants(
     report: &AutoRotationReport,
     fiammetta_enabled: bool,
 ) -> Result<()> {
+    assert_auto_rotation_invariants_with_cancel(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        fiammetta_enabled,
+        &CancelToken::none(),
+    )
+}
+
+pub fn assert_auto_rotation_invariants_with_cancel(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    report: &AutoRotationReport,
+    fiammetta_enabled: bool,
+    cancel: &CancelToken,
+) -> Result<()> {
+    cancel.check()?;
     if report.mode != "auto_rotation" || report.assignment_plans.len() != 2 {
         return Err(Error::msg("assert-invariants auto_report_shape failed"));
     }
@@ -201,6 +223,7 @@ pub fn assert_auto_rotation_invariants(
         .into_iter()
         .enumerate()
     {
+        cancel.check()?;
         let admitted =
             operbox.with_auto_roster_eta(blueprint, instances, report.timing.shift_hours[index])?;
         let mut fallback_seen = std::collections::HashSet::new();
@@ -265,6 +288,7 @@ pub fn assert_auto_rotation_invariants(
             auto_rotation: true,
             mood: model.mood_cap,
             shift_hours: report.timing.shift_hours[index],
+            cancel: cancel.clone(),
             ..Default::default()
         };
         let mut recalculated = assignment.clone();
@@ -277,6 +301,7 @@ pub fn assert_auto_rotation_invariants(
             &options,
             &mut recalculated,
         )?;
+        cancel.check()?;
         let resolved = crate::layout::resolve_base(
             blueprint,
             assignment,
@@ -287,6 +312,7 @@ pub fn assert_auto_rotation_invariants(
         )?;
         assert_auto_cross_station_disabled(&resolved)?;
         for room_rotation in &report.rooms {
+            cancel.check()?;
             let state = if index == 0 {
                 &room_rotation.main
             } else {
@@ -414,7 +440,9 @@ pub fn assert_auto_rotation_invariants(
     {
         expected_warnings.push(FALLBACK_WARNING.to_string());
     }
-    expected_warnings.extend(auto_work_duration_issues(blueprint, instances, report)?);
+    expected_warnings.extend(auto_work_duration_issues(
+        blueprint, instances, report, cancel,
+    )?);
     if report.warnings != expected_warnings {
         return Err(Error::msg(
             "assert-invariants auto_quality_annotations failed",
@@ -436,13 +464,16 @@ pub(super) fn auto_work_duration_issues(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
     report: &AutoRotationReport,
+    cancel: &CancelToken,
 ) -> Result<Vec<String>> {
+    cancel.check()?;
     let model = crate::mood::default_mood_model()?;
     let mut issues = Vec::new();
     let assignments = [&report.main_assignment, &report.backup_assignment];
     // 当前唯一外站心情项是深海人数加耗：逐房取人数最多的真实名单，构造可共存混搭。
     let mut worst_outside = BaseAssignment::default();
     for room in &blueprint.rooms {
+        cancel.check()?;
         if matches!(
             room.kind,
             FacilityKind::ControlCenter | FacilityKind::Dormitory
@@ -467,9 +498,11 @@ pub(super) fn auto_work_duration_issues(
         worst_outside.set_room(room.id.clone(), members.to_vec());
     }
     for (index, assignment) in assignments.into_iter().enumerate() {
+        cancel.check()?;
         let hours = report.timing.shift_hours[index];
         // 非中枢成员只依赖本房与当时中枢；检查本态名单在两个实际中枢下的 ETA。
         for control in assignments {
+            cancel.check()?;
             let mut trial = assignment.clone();
             for room in blueprint
                 .rooms

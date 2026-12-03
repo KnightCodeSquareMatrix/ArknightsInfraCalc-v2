@@ -7,7 +7,7 @@ use std::time::Instant;
 use crate::box_profile::{
     build_box_profile_from_current_probe, build_box_profile_from_metrics,
     manu_report_from_shift_efficiencies, reference_shift, trade_report_from_shift_efficiencies,
-    BoxProfile, BoxProfileMetrics, BoxProfileOptions, LayoutProbe,
+    BaselineSnapshot, BoxProfile, BoxProfileMetrics, BoxProfileOptions, LayoutProbe,
 };
 use crate::cancel::CancelToken;
 use crate::contracts::{
@@ -29,11 +29,11 @@ use crate::operbox::{OperBox, OperBoxEntry};
 use crate::pool::{build_manufacture_pool, build_trade_pool};
 use crate::runtime::SolverCoreData;
 use crate::schedule::{
-    assert_auto_rotation_invariants, assert_final_rotation_invariants_for_request_with_cancel,
-    average_assignment_production, evaluate_base_assignment_efficiencies, schedule_auto_rotation,
-    schedule_timed_rotation_request, AutoRotationReport, AutoRotationTiming, DailyTotals,
-    RotationRequest, ShiftEfficiencies, TeamLabel, TeamRotationReport, TimedRotationProfile,
-    TimedRotationRequest,
+    assert_auto_rotation_invariants_with_cancel,
+    assert_final_rotation_invariants_for_request_with_cancel, average_assignment_production,
+    evaluate_base_assignment_efficiencies, schedule_auto_rotation, schedule_timed_rotation_request,
+    AutoRotationReport, AutoRotationTiming, DailyTotals, RotationRequest, ShiftEfficiencies,
+    TeamLabel, TeamRotationReport, TimedRotationProfile, TimedRotationRequest,
 };
 use crate::skill_table::SkillTable;
 use crate::tier::PromotionTier;
@@ -55,6 +55,7 @@ pub struct PlanAppResources<'a> {
     pub instances: &'a OperatorInstances,
     pub table: &'a SkillTable,
     pub training_advice_knowledge: Option<&'a TrainingAdviceKnowledge>,
+    pub baseline_snapshot: Option<&'a std::sync::Arc<BaselineSnapshot>>,
 }
 
 impl<'a> From<&'a SolverCoreData> for PlanAppResources<'a> {
@@ -63,6 +64,7 @@ impl<'a> From<&'a SolverCoreData> for PlanAppResources<'a> {
             instances: &core.instances,
             table: &core.table,
             training_advice_knowledge: Some(&core.training_advice_knowledge),
+            baseline_snapshot: core.baseline_snapshot.as_ref(),
         }
     }
 }
@@ -472,6 +474,7 @@ fn execute_timed_inner(
                 &BoxProfileOptions {
                     top_k: input.top_k,
                     baseline_operbox: input.baseline_operbox.map(Path::to_path_buf),
+                    baseline_snapshot: resources.baseline_snapshot.cloned(),
                     rotation_profile: rotation_request.profile(),
                     rotation_request: Some(rotation_request),
                     system_preferences: input.system_preferences.clone(),
@@ -698,13 +701,14 @@ fn execute_auto_with_resources(
     )?;
     cancel.check()?;
     if input.assert_invariants {
-        assert_auto_rotation_invariants(
+        assert_auto_rotation_invariants_with_cancel(
             input.blueprint,
             input.operbox,
             resources.instances,
             resources.table,
             &report,
             input.fiammetta_enable,
+            cancel,
         )?;
     }
     cancel.check()?;
@@ -795,6 +799,7 @@ fn execute_auto_with_resources(
         input.layout_label,
         input.operbox_label,
         &BoxProfileOptions {
+            baseline_snapshot: resources.baseline_snapshot.cloned(),
             cancel: cancel.clone(),
             ..BoxProfileOptions::default()
         },

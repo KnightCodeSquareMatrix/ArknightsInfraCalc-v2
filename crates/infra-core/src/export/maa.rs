@@ -508,14 +508,21 @@ pub struct MaaRoomSlotImport {
     pub operators: Vec<String>,
 }
 
+pub fn parse_maa_schedule_str(raw: &str) -> Result<MaaScheduleImport> {
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    serde_json::from_str(trimmed).map_err(|e| Error::msg(format!("maa schedule parse: {e}")))
+}
+
+pub fn parse_maa_schedule_bytes(bytes: &[u8]) -> Result<MaaScheduleImport> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|e| Error::msg(format!("maa schedule UTF-8 decode: {e}")))?;
+    parse_maa_schedule_str(raw)
+}
+
 pub fn load_maa_schedule(path: &Path) -> Result<MaaScheduleImport> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| Error::msg(format!("maa schedule read {}: {e}", path.display())))?;
-    let mut raw = raw;
-    if raw.starts_with('\u{feff}') {
-        raw = raw.trim_start_matches('\u{feff}').to_string();
-    }
-    serde_json::from_str(&raw)
+    parse_maa_schedule_str(&raw)
         .map_err(|e| Error::msg(format!("maa schedule parse {}: {e}", path.display())))
 }
 

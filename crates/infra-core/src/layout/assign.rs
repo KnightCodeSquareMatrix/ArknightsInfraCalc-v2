@@ -497,6 +497,7 @@ pub(crate) fn refresh_standalone_efficiency(
     options: &AssignBaseOptions,
     assignment: &mut BaseAssignment,
 ) -> Result<()> {
+    options.cancel.check()?;
     refresh_production_efficiency_snapshots(
         blueprint,
         assignment,
@@ -506,6 +507,7 @@ pub(crate) fn refresh_standalone_efficiency(
         Some(operbox.durin_dorm_planning_count(instances)),
     )?;
     if options.auto_rotation {
+        options.cancel.check()?;
         for room in blueprint.rooms_of(FacilityKind::PowerPlant) {
             assignment.clear_room_efficiency(&room.id);
         }
@@ -518,6 +520,7 @@ pub(crate) fn refresh_standalone_efficiency(
             None,
         )?;
         for room in resolved.power_rooms {
+            options.cancel.check()?;
             if assignment.operators_in(&room.id).is_empty() {
                 assignment.clear_room_efficiency(&room.id);
                 continue;
@@ -572,6 +575,7 @@ fn refresh_production_efficiency_snapshots(
     options: &AssignBaseOptions,
     durin_dorm_planning: Option<u8>,
 ) -> Result<()> {
+    options.cancel.check()?;
     for room in &blueprint.rooms {
         if matches!(room.kind, FacilityKind::TradePost | FacilityKind::Factory)
             && assignment.operators_in(&room.id).is_empty()
@@ -899,6 +903,7 @@ where
             let mut seen_symmetric_sigs = HashSet::new();
             let symmetric_eligible = mode == AssignShiftMode::Peak && !options.auto_rotation;
             for variant in variants {
+                options.cancel.check()?;
                 let sym_sig = symmetric_eligible
                     .then(|| trade_variant_symmetry_key(blueprint, &execution_seed, &variant));
                 if winner.is_some()

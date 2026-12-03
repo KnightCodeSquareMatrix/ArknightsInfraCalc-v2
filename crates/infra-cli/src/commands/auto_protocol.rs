@@ -126,6 +126,7 @@ pub(super) fn compute_auto_result(
             instances: resources.instances,
             table: resources.table,
             training_advice_knowledge: Some(knowledge),
+            baseline_snapshot: None,
         },
         PlanAppInput {
             schema_version: 8,

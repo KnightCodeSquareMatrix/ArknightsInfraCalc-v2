@@ -11,7 +11,9 @@ use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
 mod invariants;
-pub use invariants::assert_auto_rotation_invariants;
+pub use invariants::{
+    assert_auto_rotation_invariants, assert_auto_rotation_invariants_with_cancel,
+};
 
 pub(super) const FALLBACK_WARNING: &str =
     "可用干员太少，部分设施无法使用有技能的干员，已使用 Fallback 随机补位。";
@@ -613,7 +615,10 @@ pub fn schedule_auto_rotation(
     report
         .warnings
         .extend(invariants::auto_work_duration_issues(
-            blueprint, instances, &report,
+            blueprint,
+            instances,
+            &report,
+            &options.cancel,
         )?);
     Ok(report)
 }

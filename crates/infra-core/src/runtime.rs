@@ -2,20 +2,26 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use crate::box_profile::BaselineSnapshot;
 use crate::error::{Error, Result};
+use crate::export::maa::parse_maa_schedule_bytes;
 use crate::instances::{default_instances_path, OperatorInstances};
 use crate::mood::{default_mood_model, MoodModel};
+use crate::operbox::OperBox;
 use crate::skill_table::{data_path, default_skill_table_path, SkillTable};
 use crate::training_advice::{
     default_training_advice_knowledge_path, load_training_advice_knowledge, TrainingAdviceKnowledge,
 };
 
 const DATA_FINGERPRINT_SCOPE: &str = "arkinfra_runtime_data_v1";
+const BASELINE_OPERBOX_FILE: &str = "fixtures/243/operbox_full_e2.json";
+const BASELINE_SCHEDULE_FILE: &str = "fixtures/243/schedule_export.json";
 const RUNTIME_CATALOG_FILES: &[&str] = &[
-    "fixtures/243/operbox_full_e2.json",
-    "fixtures/243/schedule_export.json",
+    BASELINE_OPERBOX_FILE,
+    BASELINE_SCHEDULE_FILE,
     "mood_model.json",
     "operator_instances.json",
     "orchestration_rules.json",
@@ -35,6 +41,7 @@ pub struct SolverCoreData {
     pub table: SkillTable,
     pub mood_model: MoodModel,
     pub training_advice_knowledge: TrainingAdviceKnowledge,
+    pub baseline_snapshot: Option<Arc<BaselineSnapshot>>,
     pub data_fingerprint: String,
 }
 
@@ -47,12 +54,13 @@ impl SolverCoreData {
         let mood_model = default_mood_model()?.clone();
         let training_advice_knowledge =
             load_training_advice_knowledge(&default_training_advice_knowledge_path()?)?;
-        let data_fingerprint = compute_default_data_fingerprint()?;
+        let (data_fingerprint, baseline_snapshot) = load_default_catalog_snapshot()?;
         let core = Self {
             instances,
             table,
             mood_model,
             training_advice_knowledge,
+            baseline_snapshot: Some(Arc::new(baseline_snapshot)),
             data_fingerprint,
         };
         core.warmup_once_locks()?;
@@ -72,12 +80,13 @@ impl SolverCoreData {
         let mood_model = MoodModel::load(&data_dir.join("mood_model.json"))?;
         let training_advice_knowledge =
             load_training_advice_knowledge(&data_dir.join("training_advice_knowledge.json"))?;
-        let data_fingerprint = compute_data_dir_fingerprint(data_dir)?;
+        let (data_fingerprint, baseline_snapshot) = load_data_dir_catalog_snapshot(data_dir)?;
         let core = Self {
             instances,
             table,
             mood_model,
             training_advice_knowledge,
+            baseline_snapshot: Some(Arc::new(baseline_snapshot)),
             data_fingerprint,
         };
         core.warmup_once_locks()?;
@@ -91,13 +100,16 @@ impl SolverCoreData {
         mood_model: MoodModel,
         training_advice_knowledge: TrainingAdviceKnowledge,
     ) -> Self {
-        let data_fingerprint =
-            compute_default_data_fingerprint().unwrap_or_else(|_| sha256_hex(b"custom_parts_v1"));
+        let (data_fingerprint, baseline_snapshot) = match load_default_catalog_snapshot() {
+            Ok((fp, snap)) => (fp, Some(Arc::new(snap))),
+            Err(_) => (sha256_hex(b"custom_parts_v1"), None),
+        };
         Self {
             instances,
             table,
             mood_model,
             training_advice_knowledge,
+            baseline_snapshot,
             data_fingerprint,
         }
     }
@@ -180,8 +192,9 @@ impl IsolatedLanePool {
     }
 }
 
-fn compute_data_dir_fingerprint(data_dir: &Path) -> Result<String> {
+fn load_data_dir_catalog_snapshot(data_dir: &Path) -> Result<(String, BaselineSnapshot)> {
     let mut files = BTreeMap::<String, Vec<u8>>::new();
+    let mut schedule_display_path: Option<PathBuf> = None;
     for name in RUNTIME_CATALOG_FILES {
         let bytes = if *name == "support_skill_registry.json" {
             crate::support_facility::support_registry_source_bytes().to_vec()
@@ -193,27 +206,63 @@ fn compute_data_dir_fingerprint(data_dir: &Path) -> Result<String> {
                     data_dir.display()
                 )));
             }
+            if *name == BASELINE_SCHEDULE_FILE {
+                schedule_display_path = Some(path.clone());
+            }
             fs::read(&path)
                 .map_err(|err| Error::msg(format!("read catalog {}: {err}", path.display())))?
         };
         files.insert((*name).to_string(), bytes);
     }
-    Ok(hash_catalog_entries(&files))
+    build_fingerprint_and_baseline(&files, schedule_display_path)
 }
 
-fn compute_default_data_fingerprint() -> Result<String> {
+fn load_default_catalog_snapshot() -> Result<(String, BaselineSnapshot)> {
     let mut files = BTreeMap::<String, Vec<u8>>::new();
+    let mut schedule_display_path: Option<PathBuf> = None;
     for name in RUNTIME_CATALOG_FILES {
         let bytes = if *name == "support_skill_registry.json" {
             crate::support_facility::support_registry_source_bytes().to_vec()
         } else {
             let path = data_path(name)?;
+            if *name == BASELINE_SCHEDULE_FILE {
+                schedule_display_path = Some(path.clone());
+            }
             fs::read(&path)
                 .map_err(|err| Error::msg(format!("read catalog {}: {err}", path.display())))?
         };
         files.insert((*name).to_string(), bytes);
     }
-    Ok(hash_catalog_entries(&files))
+    build_fingerprint_and_baseline(&files, schedule_display_path)
+}
+
+fn build_fingerprint_and_baseline(
+    files: &BTreeMap<String, Vec<u8>>,
+    schedule_display_path: Option<PathBuf>,
+) -> Result<(String, BaselineSnapshot)> {
+    let fingerprint = hash_catalog_entries(files);
+    let operbox_bytes = files
+        .get(BASELINE_OPERBOX_FILE)
+        .ok_or_else(|| Error::msg(format!("missing catalog {BASELINE_OPERBOX_FILE}")))?;
+    let schedule_bytes = files
+        .get(BASELINE_SCHEDULE_FILE)
+        .ok_or_else(|| Error::msg(format!("missing catalog {BASELINE_SCHEDULE_FILE}")))?;
+    let operbox = OperBox::from_json_bytes(operbox_bytes)
+        .map_err(|err| Error::msg(format!("parse catalog {BASELINE_OPERBOX_FILE}: {err}")))?;
+    let schedule = parse_maa_schedule_bytes(schedule_bytes)
+        .map_err(|err| Error::msg(format!("parse catalog {BASELINE_SCHEDULE_FILE}: {err}")))?;
+    if schedule.plans.is_empty() {
+        return Err(Error::msg("schedule_export: no plans"));
+    }
+    let schedule_path_label = schedule_display_path
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| BASELINE_SCHEDULE_FILE.to_string());
+    let baseline = BaselineSnapshot {
+        operbox,
+        schedule,
+        baseline_label: format!("{schedule_path_label} (full_e2)"),
+    };
+    Ok((fingerprint, baseline))
 }
 
 fn hash_catalog_entries(files: &BTreeMap<String, Vec<u8>>) -> String {

@@ -47,12 +47,17 @@ fn find_git_entry(start: &Path) -> Option<PathBuf> {
 }
 
 fn is_hex_sha(value: &str) -> bool {
-    value.len() >= 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
+    (7..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn resolve_git_commit_from_files(manifest_dir: &Path) -> Option<String> {
+struct GitRepoPaths {
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+    head_path: PathBuf,
+}
+
+fn discover_git_repo_paths(manifest_dir: &Path) -> Option<(PathBuf, GitRepoPaths)> {
     let dot_git = find_git_entry(manifest_dir)?;
-    println!("cargo:rerun-if-changed={}", dot_git.display());
     let git_dir = if dot_git.is_dir() {
         dot_git.clone()
     } else {
@@ -62,32 +67,77 @@ fn resolve_git_commit_from_files(manifest_dir: &Path) -> Option<String> {
             .find_map(|line| line.trim().strip_prefix("gitdir:"))?;
         resolve_git_path(dot_git.parent()?, raw)
     };
-    let common_dir = fs::read_to_string(git_dir.join("commondir"))
+    let commondir_file = git_dir.join("commondir");
+    let common_dir = fs::read_to_string(&commondir_file)
         .ok()
         .map(|raw| resolve_git_path(&git_dir, &raw))
         .unwrap_or_else(|| git_dir.clone());
-
     let head_path = git_dir.join("HEAD");
-    if head_path.exists() {
-        println!("cargo:rerun-if-changed={}", head_path.display());
+    Some((
+        dot_git,
+        GitRepoPaths {
+            git_dir,
+            common_dir,
+            head_path,
+        },
+    ))
+}
+
+fn register_git_rerun_hints(manifest_dir: &Path) {
+    let Some((dot_git, paths)) = discover_git_repo_paths(manifest_dir) else {
+        return;
+    };
+    println!("cargo:rerun-if-changed={}", dot_git.display());
+    let commondir_file = paths.git_dir.join("commondir");
+    if commondir_file.is_file() {
+        println!("cargo:rerun-if-changed={}", commondir_file.display());
     }
-    let head = fs::read_to_string(&head_path).ok()?;
+    if paths.head_path.is_file() {
+        println!("cargo:rerun-if-changed={}", paths.head_path.display());
+        if let Ok(head) = fs::read_to_string(&paths.head_path) {
+            if let Some(ref_name) = head.trim().strip_prefix("ref:") {
+                let ref_name = ref_name.trim();
+                let mut registered_loose_ref = false;
+                for base in [&paths.git_dir, &paths.common_dir] {
+                    let ref_path = base.join(ref_name);
+                    if ref_path.is_file() {
+                        println!("cargo:rerun-if-changed={}", ref_path.display());
+                        registered_loose_ref = true;
+                    }
+                }
+                if !registered_loose_ref {
+                    if let Some(parent) = paths.common_dir.join(ref_name).parent() {
+                        if parent.is_dir() {
+                            println!("cargo:rerun-if-changed={}", parent.display());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let packed_refs = paths.common_dir.join("packed-refs");
+    if packed_refs.is_file() {
+        println!("cargo:rerun-if-changed={}", packed_refs.display());
+    }
+}
+
+fn resolve_git_commit_from_files(manifest_dir: &Path) -> Option<String> {
+    let (_, paths) = discover_git_repo_paths(manifest_dir)?;
+    let head = fs::read_to_string(&paths.head_path).ok()?;
     let head = head.trim();
     if let Some(ref_name) = head.strip_prefix("ref:") {
         let ref_name = ref_name.trim();
-        for base in [&git_dir, &common_dir] {
+        for base in [&paths.git_dir, &paths.common_dir] {
             let ref_path = base.join(ref_name);
             if ref_path.is_file() {
-                println!("cargo:rerun-if-changed={}", ref_path.display());
                 let oid = fs::read_to_string(&ref_path).ok()?.trim().to_string();
                 if is_hex_sha(&oid) {
                     return Some(oid);
                 }
             }
         }
-        let packed_refs = common_dir.join("packed-refs");
+        let packed_refs = paths.common_dir.join("packed-refs");
         if packed_refs.is_file() {
-            println!("cargo:rerun-if-changed={}", packed_refs.display());
             if let Ok(contents) = fs::read_to_string(&packed_refs) {
                 for line in contents.lines() {
                     let line = line.trim();
@@ -118,18 +168,14 @@ fn main() {
         env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by Cargo"),
     );
 
-    let git_commit = env::var("SOLVER_GIT_COMMIT")
+    let env_git_commit = env::var("SOLVER_GIT_COMMIT")
         .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| {
-            if let Some(head_path) = command_output(
-                "git",
-                &["-c", "safe.directory=*", "rev-parse", "--git-path", "HEAD"],
-            ) {
-                println!("cargo:rerun-if-changed={head_path}");
-            }
-            command_output("git", &["-c", "safe.directory=*", "rev-parse", "HEAD"])
-        })
+        .filter(|value| !value.is_empty());
+    if env_git_commit.is_none() {
+        register_git_rerun_hints(&manifest_dir);
+    }
+    let git_commit = env_git_commit
+        .or_else(|| command_output("git", &["-c", "safe.directory=*", "rev-parse", "HEAD"]))
         .or_else(|| resolve_git_commit_from_files(&manifest_dir));
     let built_at = env::var("SOLVER_BUILT_AT")
         .ok()

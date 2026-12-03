@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::efficiency::Efficiency;
 use crate::error::{Error, Result};
-use crate::export::maa::{assignment_from_maa_plan, load_maa_schedule};
+use crate::export::maa::{assignment_from_maa_plan, load_maa_schedule, MaaScheduleImport};
 use crate::instances::OperatorInstances;
 use crate::layout::{
     AssignedOperator, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomProduct,
@@ -71,6 +71,17 @@ pub fn run_schedule_eval_probe(
     schedule_path: &Path,
 ) -> Result<LayoutProbe> {
     let schedule = load_maa_schedule(schedule_path)?;
+    run_schedule_eval_probe_from_schedule(blueprint, operbox, instances, table, &schedule)
+}
+
+/// 公孙 `MaaScheduleImport` 快照 + 给定 operbox 练度 eval（baseline 侧，无 search）。
+pub fn run_schedule_eval_probe_from_schedule(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    schedule: &MaaScheduleImport,
+) -> Result<LayoutProbe> {
     if schedule.plans.is_empty() {
         return Err(Error::msg("schedule_export: no plans"));
     }

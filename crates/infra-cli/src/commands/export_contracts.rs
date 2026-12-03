@@ -231,6 +231,7 @@ fn build_openapi_document() -> Value {
                     "400": json_response("Invalid x-expected-client-job-key header", "ApiErrorResponse"),
                     "404": json_response("Job not found", "ApiErrorResponse"),
                     "409": json_response("Expected client_job_key conflicts with target job identity (`JOB_IDENTITY_MISMATCH`)", "ApiErrorResponse"),
+                    "413": payload_too_large_response(),
                     "500": json_response("Internal solver error", "ApiErrorResponse")
                 }
             }
