@@ -31,6 +31,8 @@ pub(super) fn collect_mechanism_issues(
     issues: &mut Vec<RotationIssue>,
 ) -> Result<()> {
     cancel.check()?;
+    crate::trade::segment::ensure_trade_segments_loaded()?;
+    crate::support_facility::ensure_default_registry_loaded()?;
     macro_rules! check {
         ($name:literal, $body:block) => {
             match (|| -> Result<()> {
@@ -38,7 +40,13 @@ pub(super) fn collect_mechanism_issues(
                 Ok(())
             })() {
                 Ok(()) => {}
-                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(
+                    error @ (Error::Cancelled
+                    | Error::Io(_)
+                    | Error::Json(_)
+                    | Error::Csv(_)
+                    | Error::Unsupported(_)),
+                ) => return Err(error),
                 Err(error) => {
                     issues.push(RotationIssue {
                         rule: $name,
@@ -48,8 +56,8 @@ pub(super) fn collect_mechanism_issues(
             }
         };
     }
-    let pool = build_control_pool_with_fillers(operbox, instances, table);
-    let mood = default_mood_model();
+    let pool = build_control_pool_with_fillers(operbox, instances, table)?;
+    let mood = default_mood_model()?;
     let peak_gold_flow_selected = report
         .peak_plan
         .selected_rules
@@ -396,9 +404,6 @@ pub(super) fn collect_mechanism_issues(
             }
         });
         let control_result = (|| -> Result<_> {
-            let pool = pool
-                .as_ref()
-                .map_err(|error| Error::msg(format!("cannot evaluate control pool: {error}")))?;
             let operators = control
                 .iter()
                 .map(|op| {
@@ -583,41 +588,39 @@ pub(super) fn collect_mechanism_issues(
             )));
                 }
             });
-            check!("trade_witch_admission", {
-                let has_witch = room
+            let has_witch = room
+                .operators
+                .iter()
+                .any(|operator| operator.name == "巫恋");
+            let has_tequila = room
+                .operators
+                .iter()
+                .any(|operator| operator.name == "龙舌兰");
+            if has_witch && has_tequila {
+                let level = blueprint
+                    .room(&room.room_id)
+                    .map(|spec| spec.level)
+                    .unwrap_or_default();
+                let valid_room = blueprint.room(&room.room_id).is_some_and(|spec| {
+                    spec.level == 3
+                        && spec.product
+                            == Some(RoomProduct::Trade {
+                                order: TradeOrderKind::Gold,
+                            })
+                });
+                let operators = room
                     .operators
                     .iter()
-                    .any(|operator| operator.name == "巫恋");
-                let has_tequila = room
-                    .operators
-                    .iter()
-                    .any(|operator| operator.name == "龙舌兰");
-                if has_witch && has_tequila {
-                    let level = blueprint
-                        .room(&room.room_id)
-                        .map(|spec| spec.level)
-                        .unwrap_or_default();
-                    let valid_room = blueprint.room(&room.room_id).is_some_and(|spec| {
-                        spec.level == 3
-                            && spec.product
-                                == Some(RoomProduct::Trade {
-                                    order: TradeOrderKind::Gold,
-                                })
-                    });
-                    let operators = room
-                        .operators
-                        .iter()
-                        .map(|operator| TradeOperator {
-                            name: operator.name.clone(),
-                            elite: operator.elite,
-                            buff_ids: instances
-                                .resolve_trade_buff_ids(&operator.name, operator.tier()),
-                            tags: instances.tags_for(&operator.name, operator.tier()),
-                            compiled_atoms: Arc::from([]),
-                        })
-                        .collect::<Vec<_>>();
-                    let valid_rule =
-                        match_witch_group_shortcut(&operators, table, level)?.is_some();
+                    .map(|operator| TradeOperator {
+                        name: operator.name.clone(),
+                        elite: operator.elite,
+                        buff_ids: instances.resolve_trade_buff_ids(&operator.name, operator.tier()),
+                        tags: instances.tags_for(&operator.name, operator.tier()),
+                        compiled_atoms: Arc::from([]),
+                    })
+                    .collect::<Vec<_>>();
+                let valid_rule = match_witch_group_shortcut(&operators, table, level)?.is_some();
+                check!("trade_witch_admission", {
                     if !valid_room || !valid_rule {
                         return Err(Error::msg(format!(
                             "assert-invariants witch_tequila_admission failed in shift {} room {}",
@@ -625,8 +628,8 @@ pub(super) fn collect_mechanism_issues(
                             room.room_id.0,
                         )));
                     }
-                }
-            });
+                });
+            }
         }
         check!("karlan_source", {
             let final_layout = final_layout.as_ref().map_err(|error| {
@@ -697,9 +700,6 @@ pub(super) fn collect_mechanism_issues(
             }
         });
         check!("control_recovery", {
-            let mood = mood
-                .as_ref()
-                .map_err(|error| Error::msg(format!("cannot evaluate mood model: {error}")))?;
             let control_ops = control
                 .iter()
                 .map(|op| (op.name.clone(), op.elite))
@@ -721,9 +721,6 @@ pub(super) fn collect_mechanism_issues(
             }
         });
         check!("control_recovery_values", {
-            let mood = mood
-                .as_ref()
-                .map_err(|error| Error::msg(format!("cannot evaluate mood model: {error}")))?;
             let control_ops = control
                 .iter()
                 .map(|op| (op.name.clone(), op.elite))

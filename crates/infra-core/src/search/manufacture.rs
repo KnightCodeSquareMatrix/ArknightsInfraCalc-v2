@@ -291,7 +291,7 @@ fn search_manufacture_single_recipe(
         .as_ref()
         .and_then(|name| sub.entries.iter().position(|e| e.name == *name));
     if options.must_include_name.is_some() && must_idx.is_none() {
-        return Err(crate::error::Error::msg(format!(
+        return Err(crate::error::Error::no_candidate(format!(
             "manufacture pool missing must-include operator {:?}",
             options.must_include_name
         )));

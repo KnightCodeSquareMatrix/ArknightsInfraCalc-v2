@@ -86,22 +86,32 @@ pub(crate) struct TradeSegmentCache {
 }
 
 impl TradeSegmentCache {
-    fn build(file: TradeSegmentFile) -> Self {
+    fn build(file: TradeSegmentFile) -> Result<Self> {
         let mut by_id = HashMap::new();
         for (i, seg) in file.segments.iter().enumerate() {
-            by_id.insert(seg.id.clone(), i);
+            if by_id.insert(seg.id.clone(), i).is_some() {
+                return Err(Error::msg(format!(
+                    "duplicate trade segment id {:?}",
+                    seg.id
+                )));
+            }
         }
         let mut priority_order: Vec<_> = (0..file.segments.len()).collect();
-        // Stable sorting retains file order when priorities tie. Keep segments
-        // in file order so duplicate-id lookup semantics are unchanged as well.
+        // Stable sorting retains file order when priorities tie.
         priority_order.sort_by_key(|&index| std::cmp::Reverse(file.segments[index].priority));
-        let roles = file.roles.into_iter().map(|r| (r.id.clone(), r)).collect();
-        Self {
+        let mut roles = HashMap::new();
+        for role in file.roles {
+            if roles.contains_key(&role.id) {
+                return Err(Error::msg(format!("duplicate trade role id {:?}", role.id)));
+            }
+            roles.insert(role.id.clone(), role);
+        }
+        Ok(Self {
             segments: file.segments,
             priority_order,
             by_id,
             roles,
-        }
+        })
     }
 
     pub(crate) fn segment(&self, id: &str) -> Option<&TradeSegmentDef> {
@@ -134,7 +144,7 @@ pub(crate) fn parse_trade_segments_cache_from_bytes(bytes: &[u8]) -> Result<Trad
     let raw = std::str::from_utf8(bytes)
         .map_err(|err| Error::msg(format!("trade_segments utf8: {err}")))?;
     let file: TradeSegmentFile = serde_json::from_str(raw)?;
-    Ok(TradeSegmentCache::build(file))
+    TradeSegmentCache::build(file)
 }
 
 pub(crate) fn validate_trade_segments_against_shortcuts(
@@ -187,7 +197,7 @@ pub(crate) fn try_trade_segment_cache() -> Result<&'static TradeSegmentCache> {
     }
     let path = default_segments_path()?;
     let file = load_trade_segments(&path)?;
-    let segments_cache = TradeSegmentCache::build(file);
+    let segments_cache = TradeSegmentCache::build(file)?;
 
     let local_shortcuts = if let Some(existing) = existing_trade_shortcut_cache() {
         validate_trade_segments_against_shortcuts(&segments_cache, existing)?;

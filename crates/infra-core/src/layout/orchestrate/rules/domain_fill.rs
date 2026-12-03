@@ -141,39 +141,34 @@ fn complete_manufacture_role(
     if required.len() != 1 {
         return Ok(false);
     }
-    let pool = match crate::pool::build_manufacture_pool(
+    let pool = crate::pool::build_manufacture_pool(
         &ctx.operbox.manufacture_roster(ctx.instances),
         ctx.instances,
         ctx.table,
-    ) {
-        Ok(pool) => pool,
-        Err(Error::Cancelled) => return Err(Error::Cancelled),
-        Err(_) => return Ok(false),
-    };
+    )?;
 
     let mut candidate_excluded = used.clone();
     for name in &required {
         candidate_excluded.remove(name);
     }
     let candidate_pool = crate::pool::filter_manufacture_pool(&pool, &candidate_excluded);
+    if !optional_receiver && candidate_pool.entry(&required[0]).is_none() {
+        return Ok(false);
+    }
     // 挂件是临时可兑现的环境，受益者必须由普通完整组合搜索选出。
     // 清掉本房预选成员，避免未入选的受益者残留在基内人数等结算事实中。
     let mut search_assignment = assignment.clone();
     if optional_receiver {
         search_assignment.set_room(room.id.clone(), Vec::new());
     }
-    let candidate_layout = match crate::layout::resolve_layout_snapshot(
+    let candidate_layout = crate::layout::resolve_layout_snapshot(
         ctx.blueprint,
         &search_assignment,
         Some(ctx.instances),
         Some(ctx.table),
         ctx.mood,
         None,
-    ) {
-        Ok(layout) => layout,
-        Err(Error::Cancelled) => return Err(Error::Cancelled),
-        Err(_) => return Ok(false),
-    };
+    )?;
     let candidate_options = crate::search::ManuSearchOptions {
         level: room.level,
         operator_capacity: room.operator_capacity(),
@@ -193,8 +188,8 @@ fn complete_manufacture_role(
         &candidate_options,
     ) {
         Ok(report) => report,
-        Err(Error::Cancelled) => return Err(Error::Cancelled),
-        Err(_) => return Ok(false),
+        Err(Error::NoCandidate(_)) => return Ok(false),
+        Err(err) => return Err(err),
     };
     let candidate = candidate_report.best;
     if candidate.names.len() != room.operator_capacity() {
@@ -246,30 +241,21 @@ fn select_power_role(
     if required.len() != 1 {
         return Ok(None);
     }
-    let pool =
-        match crate::pool::build_power_pool_with_fillers(ctx.operbox, ctx.instances, ctx.table) {
-            Ok(pool) => pool,
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(_) => return Ok(None),
-        };
+    let pool = crate::pool::build_power_pool_with_fillers(ctx.operbox, ctx.instances, ctx.table)?;
     let mut excluded = used.clone();
     excluded.remove(&required[0].name);
     let pool = crate::pool::filter_power_pool(&pool, &excluded);
     let mut search_assignment = assignment.clone();
     search_assignment.set_room(room.id.clone(), Vec::new());
-    let layout = match crate::layout::resolve_layout_snapshot(
+    let layout = crate::layout::resolve_layout_snapshot(
         ctx.blueprint,
         &search_assignment,
         Some(ctx.instances),
         Some(ctx.table),
         ctx.mood,
         None,
-    ) {
-        Ok(layout) => layout,
-        Err(Error::Cancelled) => return Err(Error::Cancelled),
-        Err(_) => return Ok(None),
-    };
-    let report = match crate::search::search_power_assignment(
+    )?;
+    let report = crate::search::search_power_assignment(
         &pool,
         ctx.table,
         &crate::search::PowerSearchOptions {
@@ -279,11 +265,7 @@ fn select_power_role(
             layout,
             cancel: ctx.cancel.clone(),
         },
-    ) {
-        Ok(report) => report,
-        Err(Error::Cancelled) => return Err(Error::Cancelled),
-        Err(_) => return Ok(None),
-    };
+    )?;
     Ok(report
         .assignments
         .first()
@@ -309,15 +291,11 @@ fn complete_trade_role(
         .iter()
         .map(|op| op.name.clone())
         .collect();
-    let pool = match crate::pool::build_trade_pool(
+    let pool = crate::pool::build_trade_pool(
         &ctx.operbox.trade_roster(ctx.instances),
         ctx.instances,
         ctx.table,
-    ) {
-        Ok(pool) => pool,
-        Err(Error::Cancelled) => return Err(Error::Cancelled),
-        Err(_) => return Ok(false),
-    };
+    )?;
     let mut search_assignment = assignment.clone();
     let mut search_used = used.clone();
     if optional_receiver {
@@ -326,18 +304,14 @@ fn complete_trade_role(
             search_used.remove(name);
         }
     }
-    let layout = match crate::layout::resolve_layout_snapshot(
+    let layout = crate::layout::resolve_layout_snapshot(
         ctx.blueprint,
         &search_assignment,
         Some(ctx.instances),
         Some(ctx.table),
         ctx.mood,
         None,
-    ) {
-        Ok(layout) => layout,
-        Err(Error::Cancelled) => return Err(Error::Cancelled),
-        Err(_) => return Ok(false),
-    };
+    )?;
     let options = crate::search::TradeMetaPickOptions {
         trade_level: room.level,
         operator_capacity: room.operator_capacity(),

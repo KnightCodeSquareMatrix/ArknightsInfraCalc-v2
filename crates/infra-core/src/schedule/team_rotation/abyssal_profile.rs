@@ -268,8 +268,13 @@ pub(super) fn solve_abyssal_profile_main(
             );
             let mut result = match result {
                 Ok(result) => result,
-                Err(Error::Cancelled) => return Err(Error::Cancelled),
-                Err(_) => continue,
+                Err(
+                    Error::NoCandidate(_)
+                    | Error::ControlRotationRequiredAnchorsExceedCapacity { .. }
+                    | Error::OptionalRotationPlacementInfeasible { .. }
+                    | Error::ManufactureAnchoredCompletionInfeasible { .. },
+                ) => continue,
+                Err(error) => return Err(error),
             };
             result.plan.resolve_actual_producer_dependencies(
                 blueprint,

@@ -267,6 +267,9 @@ pub fn collect_final_rotation_issues(
     cancel: &crate::cancel::CancelToken,
 ) -> Result<Vec<RotationIssue>> {
     cancel.check()?;
+    crate::trade::segment::ensure_trade_segments_loaded()?;
+    crate::support_facility::ensure_default_registry_loaded()?;
+    let mood_model = default_mood_model()?;
     let mut issues = Vec::new();
     let facts = FinalInvariantFacts::new(blueprint, report);
     macro_rules! check {
@@ -276,7 +279,13 @@ pub fn collect_final_rotation_issues(
                 Ok(())
             })() {
                 Ok(()) => {}
-                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(
+                    error @ (Error::Cancelled
+                    | Error::Io(_)
+                    | Error::Json(_)
+                    | Error::Csv(_)
+                    | Error::Unsupported(_)),
+                ) => return Err(error),
                 Err(error) => {
                     issues.push(RotationIssue {
                         rule: $name,
@@ -450,7 +459,6 @@ pub fn collect_final_rotation_issues(
             .map_err(|error| Error::msg(format!("assert-invariants {error}")))?;
     });
     check!("action_ready", {
-        let mood_model = default_mood_model()?;
         fiammetta_events::validate_actions(&report.shifts, &mood_model, blueprint, instances)
             .map_err(|error| Error::msg(format!("assert-invariants {error}")))?;
     });
@@ -655,18 +663,16 @@ pub fn collect_final_rotation_issues(
             )));
         }
     });
-    check!("mechanisms", {
-        super::invariants_rules::collect_mechanism_issues(
-            blueprint,
-            operbox,
-            instances,
-            table,
-            report,
-            &facts,
-            cancel,
-            &mut issues,
-        )?;
-    });
+    super::invariants_rules::collect_mechanism_issues(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        &facts,
+        cancel,
+        &mut issues,
+    )?;
     Ok(issues)
 }
 

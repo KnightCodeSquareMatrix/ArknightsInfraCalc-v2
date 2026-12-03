@@ -58,6 +58,12 @@ pub fn pick_trade_role_hit_requiring(
     additional_required: &[String],
 ) -> Result<TradeSearchHit> {
     search_opts.cancel.check()?;
+    let cache = try_trade_segment_cache()?;
+    let shortcuts = trade_shortcut_cache_result()?;
+    let role = cache
+        .role(role_id)
+        .ok_or_else(|| crate::error::Error::msg(format!("unknown trade role {role_id}")))?;
+
     let sub = filter_trade_pool(pool, used);
     let operator_capacity = search_opts.operator_capacity.clamp(1, 3);
     if sub.entries.len() < operator_capacity {
@@ -68,12 +74,6 @@ pub fn pick_trade_role_hit_requiring(
     }
     let mut opts = search_opts;
     opts.top_k = top_k;
-
-    let cache = try_trade_segment_cache()?;
-    let shortcuts = trade_shortcut_cache_result()?;
-    let role = cache
-        .role(role_id)
-        .ok_or_else(|| crate::error::Error::msg(format!("unknown trade role {role_id}")))?;
 
     for step in &role.pick_steps {
         opts.cancel.check()?;

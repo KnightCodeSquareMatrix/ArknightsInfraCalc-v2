@@ -253,9 +253,26 @@ pub(super) fn apply_profile_fiammetta_rotation(
             else {
                 continue;
             };
-            let Some(room_kind) = blueprint.room(&room_id).map(|room| room.kind) else {
+            let Some(blueprint_room) = blueprint.room(&room_id) else {
                 continue;
             };
+            let room_kind = blueprint_room.kind;
+            let is_supported_core_room = match (room_kind, target) {
+                (FacilityKind::TradePost, "但书" | "可露希尔") => matches!(
+                    blueprint_room.product,
+                    Some(crate::layout::RoomProduct::Trade {
+                        order: crate::trade::input::TradeOrderKind::Gold
+                    })
+                ),
+                (FacilityKind::Factory, "清流") => matches!(
+                    blueprint_room.product,
+                    Some(crate::layout::RoomProduct::Factory { .. })
+                ),
+                _ => false,
+            };
+            if !is_supported_core_room {
+                continue;
+            }
             if room_kind == FacilityKind::Factory
                 && (originium_pair.matches_room(&room_id)
                     || candidate_shifts.iter().any(|shift| {
@@ -330,11 +347,11 @@ pub(super) fn apply_profile_fiammetta_rotation(
                 };
                 match refill {
                     Ok(_) => {}
-                    Err(Error::Cancelled) => return Err(Error::Cancelled),
-                    Err(_) => {
+                    Err(Error::NoCandidate(_)) => {
                         failed = true;
                         break;
                     }
+                    Err(error) => return Err(error),
                 }
             }
             if failed
@@ -409,7 +426,7 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
                 .room(&room.room_id)
                 .is_some_and(|blueprint_room| {
                     blueprint_room.kind == FacilityKind::TradePost
-                        && blueprint_room.level == 3
+                        && crate::trade::legality::witch_core_station_ok(blueprint_room)
                         && room
                             .operators
                             .iter()
@@ -449,8 +466,8 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
             &mut assignment,
         ) {
             Ok(score) => ranked_tailors.push((tailor, score)),
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(_) => {}
+            Err(Error::NoCandidate(_)) => {}
+            Err(error) => return Err(error),
         }
     }
     ranked_tailors.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));

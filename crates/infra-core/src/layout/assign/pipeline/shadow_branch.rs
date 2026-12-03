@@ -106,6 +106,7 @@ pub(super) fn apply_shadow_trade_manufacture_pair(
         (Err(Error::NoCandidate(_)), Ok(manu)) => manu,
         (Ok(_), Err(error)) | (Err(error), Ok(_)) => return Err(error),
         (Err(Error::NoCandidate(_)), Err(Error::NoCandidate(_))) => return Ok(None),
+        (Err(Error::NoCandidate(_)), Err(error)) => return Err(error),
         (Err(error), Err(_)) => return Err(error),
     };
     Ok(Some(winner.state))
@@ -489,11 +490,9 @@ fn pick_shadow_manufacture(
     };
     match pick_manu_hit(&candidate_pool, run.table, options.clone(), used, top_k) {
         Ok(hit) => Ok(hit),
-        Err(Error::Cancelled) => Err(Error::Cancelled),
-        Err(_) => match pick_manu_hit(pool, run.table, options, used, top_k) {
+        Err(Error::NoCandidate(_)) => match pick_manu_hit(pool, run.table, options, used, top_k) {
             Ok(hit) => Ok(hit),
-            Err(Error::Cancelled) => Err(Error::Cancelled),
-            Err(_) => pick_capacity_manu_hit(
+            Err(Error::NoCandidate(_)) => pick_capacity_manu_hit(
                 pool,
                 run.table,
                 layout,
@@ -502,7 +501,9 @@ fn pick_shadow_manufacture(
                 used,
                 room_level,
             ),
+            Err(error) => Err(error),
         },
+        Err(error) => Err(error),
     }
 }
 
