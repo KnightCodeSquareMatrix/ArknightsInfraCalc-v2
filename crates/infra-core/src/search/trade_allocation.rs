@@ -253,7 +253,7 @@ pub(crate) fn search_trade_allocation(
     request: &TradeAllocationRequest,
 ) -> Result<TradeAllocationResult> {
     request.cancel.check()?;
-    crate::trade::segment::ensure_trade_segments_loaded()?;
+    crate::trade::segment::ensure_trade_segments_loaded_for_table(table)?;
     let mut stage = crate::profile::start_solver_stage("search", "trade_allocation");
     let mut perf = crate::profile::start_search_perf(crate::profile::SearchOperation::Trade);
     let memo_key_started = Instant::now();

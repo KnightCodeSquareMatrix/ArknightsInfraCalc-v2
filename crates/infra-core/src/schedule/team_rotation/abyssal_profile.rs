@@ -16,7 +16,7 @@ use crate::mood::{
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
-use super::super::base_rotation::evaluate_base_assignment_efficiencies_with_model;
+use super::super::base_rotation::evaluate_base_assignment_efficiencies_with_model_and_cancel;
 use super::super::rotation_types::{DormRestPlan, TimedRotationProfile};
 use super::*;
 
@@ -295,7 +295,7 @@ pub(super) fn solve_abyssal_profile_main(
             ) {
                 continue;
             }
-            let scores = evaluate_base_assignment_efficiencies_with_model(
+            let scores = evaluate_base_assignment_efficiencies_with_model_and_cancel(
                 blueprint,
                 &result.assignment,
                 instances,
@@ -303,6 +303,7 @@ pub(super) fn solve_abyssal_profile_main(
                 7.0,
                 operbox.durin_dorm_planning_count(instances).into(),
                 options.mood_model.as_deref(),
+                &options.cancel,
             )?;
             let stable = sorted_assignment_names(&result.assignment);
             let replace = best.as_ref().is_none_or(|(_, best_score, best_stable)| {

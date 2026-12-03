@@ -76,8 +76,12 @@ impl SupportRegistry {
         }
 
         let started = Instant::now();
-        let registry = Self::parse_and_validate_from_bytes(SUPPORT_SKILL_REGISTRY_RAW.as_bytes())?;
-        let _ = DEFAULT_SUPPORT_REGISTRY.set(registry);
+        let bytes = SUPPORT_SKILL_REGISTRY_RAW.as_bytes();
+        let registry = Self::parse_and_validate_from_bytes(bytes)?;
+        let fp = crate::runtime::sha256_bytes_hex(bytes);
+        if DEFAULT_SUPPORT_REGISTRY.set(registry).is_ok() {
+            crate::runtime::record_published_support_fingerprint_locked(fp);
+        }
         crate::profile::record_support_registry_parse(started.elapsed());
         Ok(DEFAULT_SUPPORT_REGISTRY
             .get()

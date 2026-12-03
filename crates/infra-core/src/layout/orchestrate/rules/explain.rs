@@ -8,7 +8,7 @@ use crate::layout::shift::AssignShiftMode;
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
-use super::catalog::default_rule_catalog;
+use super::catalog::default_rule_catalog_for_table;
 use super::compile::try_admit_rule;
 use super::schema::{
     RuleCompileContext, SystemExplainEntry, SystemExplainReason, SystemExplainReport,
@@ -27,7 +27,7 @@ pub(crate) fn explain_orchestration_rules(
     seed: &BaseAssignment,
     skip_system_ids: &HashSet<String>,
 ) -> Result<SystemExplainReport> {
-    let catalog = default_rule_catalog()?;
+    let catalog = default_rule_catalog_for_table(table)?;
     let mut rules: Vec<_> = catalog.rules.iter().collect();
     rules.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
 

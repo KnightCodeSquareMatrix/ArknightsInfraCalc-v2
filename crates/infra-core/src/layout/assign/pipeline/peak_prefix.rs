@@ -259,7 +259,7 @@ fn finish_peak_prefix_candidate<'a>(
                 trade_millis,
                 manufacture_millis,
                 run.options.trade_manufacture_weights,
-            ) as f64
+            )? as f64
         }
     };
     Ok(Some(PeakPrefixCandidate {

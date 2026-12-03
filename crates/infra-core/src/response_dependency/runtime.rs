@@ -39,6 +39,7 @@ pub(crate) fn parse_and_validate_producer_rule_catalog_from_bytes(
     Ok(catalog)
 }
 
+#[allow(dead_code)]
 pub(crate) fn is_producer_rule_catalog_initialized() -> bool {
     PRODUCER_RULE_CATALOG.get().is_some()
 }
@@ -47,6 +48,7 @@ pub(crate) fn get_producer_rule_catalog() -> Option<&'static ProducerRuleCatalog
     PRODUCER_RULE_CATALOG.get()
 }
 
+#[allow(dead_code)]
 pub(crate) fn load_and_validate_default_producer_rule_catalog(
     table: &SkillTable,
 ) -> Result<ProducerRuleCatalog> {
@@ -84,8 +86,16 @@ pub fn producer_rule_catalog(table: &SkillTable) -> Result<&'static ProducerRule
         if let Some(catalog) = PRODUCER_RULE_CATALOG.get() {
             catalog
         } else {
-            let catalog = load_and_validate_default_producer_rule_catalog(table)?;
-            let _ = PRODUCER_RULE_CATALOG.set(catalog);
+            let path = default_producer_rules_path()?;
+            let bytes = std::fs::read(&path)?;
+            let label = path.display().to_string();
+            let catalog =
+                parse_and_validate_producer_rule_catalog_from_bytes(&bytes, table, &label)?;
+            let fp = crate::runtime::sha256_bytes_hex(&bytes);
+            if PRODUCER_RULE_CATALOG.set(catalog).is_ok() {
+                crate::runtime::record_published_producer_fingerprint_locked(fp);
+                let _ = table.default_producer_validation.set(Ok(()));
+            }
             PRODUCER_RULE_CATALOG
                 .get()
                 .expect("producer rule catalog initialized under registry lock")

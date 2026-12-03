@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
+use crate::cancel::CancelToken;
 use crate::efficiency::Efficiency;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{
     resolve_base, BaseAssignment, BaseBlueprint, FacilityKind, RoomId, RoomProduct,
 };
 use crate::manufacture::input::ManuRoomInput;
-use crate::manufacture::solve_manufacture_with_shift_with_model;
+use crate::manufacture::solve_manufacture_with_shift_with_model_and_cancel;
 use crate::mood::{resolve_mood_model, MoodModel};
 use crate::power::try_aggregate_power_efficiency;
 use crate::power::{solve_power, PowerRoomInput};
@@ -47,6 +48,30 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
     durin_plan: Option<u8>,
     mood_model: Option<&MoodModel>,
 ) -> Result<ShiftEfficiencies> {
+    evaluate_base_assignment_efficiencies_with_model_and_cancel(
+        blueprint,
+        assignment,
+        instances,
+        table,
+        shift_hours,
+        durin_plan,
+        mood_model,
+        &CancelToken::none(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_base_assignment_efficiencies_with_model_and_cancel(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    shift_hours: f64,
+    durin_plan: Option<u8>,
+    mood_model: Option<&MoodModel>,
+    cancel: &CancelToken,
+) -> Result<ShiftEfficiencies> {
+    cancel.check()?;
     if let Some(model) = mood_model {
         model.validate()?;
     }
@@ -70,6 +95,7 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
     let mut room_lines: Vec<RoomEfficiencyLine> = Vec::new();
 
     for room in &resolved.trade_rooms {
+        cancel.check()?;
         let mut line = RoomEfficiencyLine {
             room_id: room.id.0.clone(),
             operator_count: room.operators.len(),
@@ -110,10 +136,18 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
             line.trade_equivalent_efficiency = snapshot.trade_equivalent_trade_efficiency;
             line.gold_equivalent_efficiency = snapshot.trade_equivalent_gold_efficiency;
             line.combined_output_value = snapshot.trade_combined_output_value;
+            let station_millis = i128::from(snapshot.trade_occupancy_efficiency.millis())
+                + i128::from(snapshot.trade_control_efficiency.millis());
             line.station_efficiency =
-                snapshot.trade_occupancy_efficiency + snapshot.trade_control_efficiency;
-            line.equivalent_efficiency =
-                snapshot.trade_total_efficiency - Efficiency::ONE - line.station_efficiency;
+                Efficiency::try_from_millis(station_millis).map_err(|err| {
+                    Error::msg(format!("room {} station_efficiency: {err}", room.id.0))
+                })?;
+            let eq_millis = i128::from(snapshot.trade_total_efficiency.millis())
+                - i128::from(Efficiency::ONE.millis())
+                - station_millis;
+            line.equivalent_efficiency = Efficiency::try_from_millis(eq_millis).map_err(|err| {
+                Error::msg(format!("room {} equivalent_efficiency: {err}", room.id.0))
+            })?;
         } else if !room.operators.is_empty() {
             let input = TradeRoomInput {
                 level: room.level,
@@ -152,16 +186,25 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
             line.trade_equivalent_skill_efficiency = result.efficiency.equivalent_skill_efficiency;
             line.trade_equivalent_efficiency = result.efficiency.trade_equivalent_efficiency;
             line.gold_equivalent_efficiency = result.efficiency.gold_equivalent_efficiency;
-            line.station_efficiency = result.efficiency.paper.occupancy_efficiency
-                + result.efficiency.paper.control_efficiency;
+            let station_millis = i128::from(result.efficiency.paper.occupancy_efficiency.millis())
+                + i128::from(result.efficiency.paper.control_efficiency.millis());
+            line.station_efficiency =
+                Efficiency::try_from_millis(station_millis).map_err(|err| {
+                    Error::msg(format!("room {} station_efficiency: {err}", room.id.0))
+                })?;
             line.order_multiplier = result.efficiency.production_basis.unit_output_multiplier;
-            line.equivalent_efficiency =
-                result.efficiency.total_efficiency - Efficiency::ONE - line.station_efficiency;
+            let eq_millis = i128::from(result.efficiency.total_efficiency.millis())
+                - i128::from(Efficiency::ONE.millis())
+                - station_millis;
+            line.equivalent_efficiency = Efficiency::try_from_millis(eq_millis).map_err(|err| {
+                Error::msg(format!("room {} equivalent_efficiency: {err}", room.id.0))
+            })?;
         }
         room_lines.push(line);
     }
 
     for room in &resolved.manu_rooms {
+        cancel.check()?;
         let mut line = RoomEfficiencyLine {
             room_id: room.id.0.clone(),
             operator_count: room.operators.len(),
@@ -190,12 +233,20 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
             line.manufacture_unit_output_per_day = snapshot.manufacture_unit_output_per_day;
             line.manufacture_output_per_day = snapshot.manufacture_output_per_day;
             line.manufacture_storage_limit = snapshot.manufacture_storage_limit;
+            let station_millis = i128::from(snapshot.manufacture_occupancy_efficiency.millis())
+                + i128::from(snapshot.manufacture_global_efficiency.millis());
             line.station_efficiency =
-                snapshot.manufacture_occupancy_efficiency + snapshot.manufacture_global_efficiency;
+                Efficiency::try_from_millis(station_millis).map_err(|err| {
+                    Error::msg(format!("room {} station_efficiency: {err}", room.id.0))
+                })?;
             line.total_efficiency = snapshot.manufacture_final_efficiency;
             line.final_efficiency = snapshot.manufacture_final_efficiency;
-            line.equivalent_efficiency =
-                line.manufacture_efficiency - Efficiency::ONE - line.station_efficiency;
+            let eq_millis = i128::from(line.manufacture_efficiency.millis())
+                - i128::from(Efficiency::ONE.millis())
+                - station_millis;
+            line.equivalent_efficiency = Efficiency::try_from_millis(eq_millis).map_err(|err| {
+                Error::msg(format!("room {} equivalent_efficiency: {err}", room.id.0))
+            })?;
         } else if !room.operators.is_empty() {
             let input = ManuRoomInput {
                 level: room.level,
@@ -204,8 +255,13 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
                 mood: full_mood,
                 layout: Arc::new(room.layout.clone()),
             };
-            let result =
-                solve_manufacture_with_shift_with_model(&input, table, shift_hours, Some(model))?;
+            let result = solve_manufacture_with_shift_with_model_and_cancel(
+                &input,
+                table,
+                shift_hours,
+                Some(model),
+                cancel,
+            )?;
             manufacture_efficiency = manufacture_efficiency.try_add(result.final_efficiency)?;
             line.manufacture_efficiency = result.final_efficiency;
             line.manufacture_skill_efficiency = result.skill_efficiency;
@@ -215,16 +271,26 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
             line.manufacture_unit_output_per_day = result.unit_output_per_day;
             line.manufacture_output_per_day = result.output_per_day;
             line.manufacture_storage_limit = result.storage_limit;
-            line.station_efficiency = result.occupancy_efficiency + result.global_efficiency;
+            let station_millis = i128::from(result.occupancy_efficiency.millis())
+                + i128::from(result.global_efficiency.millis());
+            line.station_efficiency =
+                Efficiency::try_from_millis(station_millis).map_err(|err| {
+                    Error::msg(format!("room {} station_efficiency: {err}", room.id.0))
+                })?;
             line.total_efficiency = result.final_efficiency;
             line.final_efficiency = result.final_efficiency;
-            line.equivalent_efficiency =
-                result.final_efficiency - Efficiency::ONE - line.station_efficiency;
+            let eq_millis = i128::from(result.final_efficiency.millis())
+                - i128::from(Efficiency::ONE.millis())
+                - station_millis;
+            line.equivalent_efficiency = Efficiency::try_from_millis(eq_millis).map_err(|err| {
+                Error::msg(format!("room {} equivalent_efficiency: {err}", room.id.0))
+            })?;
         }
         room_lines.push(line);
     }
 
     for room in &resolved.power_rooms {
+        cancel.check()?;
         let mut line = RoomEfficiencyLine {
             room_id: room.id.0.clone(),
             operator_count: 1,
@@ -242,7 +308,10 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
         power_increments.push(efficiency);
         line.power_efficiency = efficiency;
         line.power_skill_efficiency = result.skill_efficiency;
-        line.operator_efficiency = result.skill_efficiency + result.ramp_efficiency;
+        let op_eff_millis = i128::from(result.skill_efficiency.millis())
+            + i128::from(result.ramp_efficiency.millis());
+        line.operator_efficiency = Efficiency::try_from_millis(op_eff_millis)
+            .map_err(|err| Error::msg(format!("room {} operator_efficiency: {err}", room.id.0)))?;
         line.total_efficiency = efficiency;
         line.final_efficiency = efficiency;
         line.equivalent_efficiency = line.operator_efficiency;
@@ -252,6 +321,7 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
     // 回收站：空站也出一行（基础效率照常转化）。不并入贸易/制造/发电三个域汇总，
     // 也不进 daily；`order_multiplier` 必须显式设为 1，否则默认 0 会被序列化。
     for room in blueprint.rooms_of(FacilityKind::Recycle) {
+        cancel.check()?;
         let evaluated = evaluate_recycle(
             room.level,
             assignment.operators_in(&room.id),

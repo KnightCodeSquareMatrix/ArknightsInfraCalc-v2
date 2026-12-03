@@ -321,7 +321,7 @@ pub(super) fn collect_final_rotation_issues_with_model(
     cancel: &crate::cancel::CancelToken,
 ) -> Result<Vec<RotationIssue>> {
     cancel.check()?;
-    crate::trade::segment::ensure_trade_segments_loaded()?;
+    crate::trade::segment::ensure_trade_segments_loaded_for_table(table)?;
     crate::support_facility::ensure_default_registry_loaded()?;
     if let Some(model) = mood_model {
         model.validate()?;
@@ -757,16 +757,23 @@ pub(super) fn collect_final_rotation_issues_with_model(
         }
     });
     check!("weighting", {
-        let cycle_hours = *facts
+        let _cycle_hours = *facts
             .cycle_hours
             .as_ref()
             .map_err(|msg| Error::msg(msg.clone()))?;
+        let all_shift_hours: Vec<f64> = report
+            .shifts
+            .iter()
+            .map(|shift| shift.duration_hours)
+            .collect();
         for shift in &report.shifts {
             let scores = &shift.efficiencies;
-            let trade = scores.try_weighted_trade_for_cycle(shift.duration_hours, cycle_hours)?;
-            let manufacture =
-                scores.try_weighted_manufacture_for_cycle(shift.duration_hours, cycle_hours)?;
-            let power = scores.try_weighted_power_for_cycle(shift.duration_hours, cycle_hours)?;
+            let trade =
+                scores.try_weighted_trade_for_shifts(shift.duration_hours, &all_shift_hours)?;
+            let manufacture = scores
+                .try_weighted_manufacture_for_shifts(shift.duration_hours, &all_shift_hours)?;
+            let power =
+                scores.try_weighted_power_for_shifts(shift.duration_hours, &all_shift_hours)?;
             check!("shift_weighting", {
                 if (
                     shift.weighted_trade,

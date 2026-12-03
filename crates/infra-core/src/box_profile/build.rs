@@ -15,8 +15,8 @@ use crate::skill_table::SkillTable;
 use crate::tier::PromotionTier;
 
 use super::eval::{
-    default_schedule_export_path, run_schedule_eval_probe_from_schedule_with_model,
-    run_schedule_eval_probe_with_model,
+    default_schedule_export_path, run_schedule_eval_probe_from_schedule_with_model_and_cancel,
+    run_schedule_eval_probe_with_model_and_cancel,
 };
 use super::probe::LayoutProbe;
 
@@ -260,13 +260,14 @@ pub fn build_box_profile_from_metrics(
     }
     if options.baseline_schedule.is_none() && options.baseline_operbox.is_none() {
         if let Some(snapshot) = options.baseline_snapshot.as_deref() {
-            let baseline = run_schedule_eval_probe_from_schedule_with_model(
+            let baseline = run_schedule_eval_probe_from_schedule_with_model_and_cancel(
                 blueprint,
                 &snapshot.operbox,
                 instances,
                 table,
                 &snapshot.schedule,
                 options.mood_model.as_deref(),
+                &options.cancel,
             )?;
             return Ok(assemble_box_profile(
                 current,
@@ -291,13 +292,14 @@ pub fn build_box_profile_from_metrics(
     let baseline_operbox = OperBox::load(&full_e2_path)?;
     let baseline_label = format!("{} (full_e2)", schedule_path.display());
 
-    let baseline = run_schedule_eval_probe_with_model(
+    let baseline = run_schedule_eval_probe_with_model_and_cancel(
         blueprint,
         &baseline_operbox,
         instances,
         table,
         &schedule_path,
         options.mood_model.as_deref(),
+        &options.cancel,
     )?;
 
     Ok(assemble_box_profile(

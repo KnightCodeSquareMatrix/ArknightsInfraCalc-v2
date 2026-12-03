@@ -97,6 +97,7 @@ pub fn solve_manufacture_with_shift(
     solve_manufacture_with_shift_view(&input.as_view(), table, shift_hours)
 }
 
+#[allow(dead_code)]
 pub(crate) fn solve_manufacture_with_shift_with_model(
     input: &ManuRoomInput,
     table: &SkillTable,
@@ -222,7 +223,7 @@ fn solve_manufacture_without_ramp_with_shift<const FULL: bool>(
         })
         .collect::<Result<SmallVec<[(&str, f64); 5]>>>()?;
 
-    let mut boundaries: SmallVec<[f64; 8]> = SmallVec::from_slice(&[0.0, shift_hours]);
+    let mut boundaries = vec![0.0, shift_hours];
     for (operator, &(_, drain)) in input.operators.iter().zip(&drains) {
         if drain == 0.0 {
             continue;
@@ -234,13 +235,11 @@ fn solve_manufacture_without_ramp_with_shift<const FULL: bool>(
             drain,
             shift_hours,
             model.mood_cap,
-            false,
             &mut boundaries,
             cancel,
         )?;
     }
-    boundaries.sort_by(f64::total_cmp);
-    boundaries.dedup_by(|left, right| (*left - *right).abs() < 1e-9);
+    sort_boundaries(&mut boundaries);
 
     let mut base = 0.0;
     let mut occupancy = 0.0;
@@ -255,7 +254,7 @@ fn solve_manufacture_without_ramp_with_shift<const FULL: bool>(
         if duration <= 0.0 {
             continue;
         }
-        let elapsed = (window[0] + window[1]) / 2.0;
+        let elapsed = warm_interval_sample(window[0], window[1]);
         let mut gaps: SmallVec<[(&str, f64); 5]> = SmallVec::with_capacity(drains.len());
         for &(name, drain) in &drains {
             let delta = drain * elapsed;
@@ -432,7 +431,6 @@ fn push_reachable_operator_mood_gap_breakpoints(
     drain: f64,
     hours: f64,
     mood_cap: f64,
-    include_cap_bounds: bool,
     boundaries: &mut impl Extend<f64>,
     cancel: &CancelToken,
 ) -> Result<()> {
@@ -454,12 +452,16 @@ fn push_reachable_operator_mood_gap_breakpoints(
     } else {
         (end_gap, start_gap)
     };
-    if include_cap_bounds {
-        for bound in [0.0, mood_cap] {
-            let elapsed = (bound - start_gap) / drain;
-            if elapsed.is_finite() && elapsed > 0.0 && elapsed < hours {
-                boundaries.extend([elapsed]);
-            }
+    if drain > 0.0 && start_gap < mood_cap && raw_end > mood_cap {
+        let elapsed = (mood_cap - start_gap) / drain;
+        if elapsed.is_finite() && elapsed > 0.0 && elapsed < hours {
+            boundaries.extend([elapsed]);
+        }
+    }
+    if drain < 0.0 && start_gap > 0.0 && raw_end < 0.0 {
+        let elapsed = (0.0 - start_gap) / drain;
+        if elapsed.is_finite() && elapsed > 0.0 && elapsed < hours {
+            boundaries.extend([elapsed]);
         }
     }
     if high_gap <= low_gap {
@@ -785,7 +787,6 @@ fn warm_mood_timeline<'a>(
                 drain,
                 hours,
                 model.mood_cap,
-                true,
                 boundaries,
                 cancel,
             )?;

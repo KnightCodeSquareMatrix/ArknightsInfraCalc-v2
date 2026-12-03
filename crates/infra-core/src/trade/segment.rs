@@ -17,8 +17,8 @@ use crate::trade::input::{TradeOperator, TradeOperatorRef};
 use crate::trade::shortcut::{
     is_blackkey_closure_station_refs, is_docus_syracusa_station_refs,
     is_penguin_exusiai_lemuen_station_refs, is_penguin_texangel_e2_station_refs,
-    is_penguin_texlap_e0_station_refs, is_vina_lungmen_station_refs, load_trade_shortcuts_cache,
-    TradeShortcutCache, TradeShortcutMatch,
+    is_penguin_texlap_e0_station_refs, is_vina_lungmen_station_refs, TradeShortcutCache,
+    TradeShortcutMatch,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,6 +77,7 @@ pub struct RolePickStep {
     pub only_if_producer: Option<bool>,
 }
 
+#[derive(Clone)]
 pub(crate) struct TradeSegmentCache {
     segments: Vec<TradeSegmentDef>,
     priority_order: Vec<usize>,
@@ -128,6 +129,7 @@ impl TradeSegmentCache {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct TradeRegistrySnapshot {
     pub(crate) shortcuts: TradeShortcutCache,
     pub(crate) segments: TradeSegmentCache,
@@ -208,18 +210,49 @@ pub(crate) fn validate_trade_segments_against_table(
     Ok(())
 }
 
+pub(crate) fn validate_trade_segments_for_table_cached(
+    segments: &TradeSegmentCache,
+    table: &SkillTable,
+) -> Result<()> {
+    table
+        .default_trade_segment_validation
+        .get_or_init(|| {
+            validate_trade_segments_against_table(segments, table).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|msg| Error::msg(msg.clone()))
+        .map(|_| ())
+}
+
+#[allow(dead_code)]
 pub(crate) fn is_trade_registry_initialized() -> bool {
     TRADE_REGISTRY_CACHE.get().is_some()
 }
 
-pub(crate) fn load_and_validate_default_trade_registries(
-) -> Result<(TradeShortcutCache, TradeSegmentCache)> {
-    let path = default_segments_path()?;
-    let file = load_trade_segments(&path)?;
-    let segments_cache = TradeSegmentCache::build(file)?;
-    let shortcuts = load_trade_shortcuts_cache()?;
+pub(crate) fn get_trade_registry_cache() -> Option<&'static TradeRegistrySnapshot> {
+    TRADE_REGISTRY_CACHE.get()
+}
+
+pub(crate) fn prepare_default_trade_registries_with_table_locked(
+    table: Option<&SkillTable>,
+) -> Result<(TradeShortcutCache, TradeSegmentCache, String)> {
+    let seg_path = default_segments_path()?;
+    let seg_bytes = std::fs::read(&seg_path)?;
+    let segments_cache = parse_trade_segments_cache_from_bytes(&seg_bytes)?;
+    let shortcut_path = crate::trade::shortcut::default_shortcuts_path()?;
+    let shortcut_bytes = std::fs::read(&shortcut_path)?;
+    let shortcuts =
+        crate::trade::shortcut::parse_trade_shortcuts_cache_from_bytes(&shortcut_bytes)?;
     validate_trade_segments_against_shortcuts(&segments_cache, &shortcuts)?;
-    Ok((shortcuts, segments_cache))
+    match table {
+        Some(t) => validate_trade_segments_against_table(&segments_cache, t)?,
+        None => {
+            let tmp_table = SkillTable::load(&crate::skill_table::default_skill_table_path()?)?;
+            validate_trade_segments_against_table(&segments_cache, &tmp_table)?;
+        }
+    }
+    let fp = crate::runtime::trade_registries_fingerprint(&seg_bytes, &shortcut_bytes);
+    Ok((shortcuts, segments_cache, fp))
 }
 
 pub(crate) fn publish_trade_registries_locked(
@@ -234,31 +267,62 @@ pub(crate) fn publish_trade_registries_locked(
         .map_err(|_| Error::msg("trade registry cache already initialized"))
 }
 
-pub(crate) fn try_trade_registry_cache_locked() -> Result<&'static TradeRegistrySnapshot> {
+pub(crate) fn try_trade_registry_cache_with_table_locked(
+    table: Option<&SkillTable>,
+) -> Result<&'static TradeRegistrySnapshot> {
     if let Some(snapshot) = TRADE_REGISTRY_CACHE.get() {
+        if let Some(t) = table {
+            validate_trade_segments_for_table_cached(&snapshot.segments, t)?;
+        }
         return Ok(snapshot);
     }
-    let (shortcuts, segments_cache) = load_and_validate_default_trade_registries()?;
+    let (shortcuts, segments_cache, fp) =
+        prepare_default_trade_registries_with_table_locked(table)?;
     publish_trade_registries_locked(shortcuts, segments_cache)?;
+    crate::runtime::record_published_trade_fingerprint_locked(fp);
+    if let Some(t) = table {
+        let _ = t.default_trade_segment_validation.set(Ok(()));
+    }
     Ok(TRADE_REGISTRY_CACHE
         .get()
         .expect("trade registry cache initialized under registry lock"))
 }
 
 pub(crate) fn try_trade_registry_cache() -> Result<&'static TradeRegistrySnapshot> {
+    try_trade_registry_cache_with_table(None)
+}
+
+pub(crate) fn try_trade_registry_cache_for_table(
+    table: &SkillTable,
+) -> Result<&'static TradeRegistrySnapshot> {
+    try_trade_registry_cache_with_table(Some(table))
+}
+
+fn try_trade_registry_cache_with_table(
+    table: Option<&SkillTable>,
+) -> Result<&'static TradeRegistrySnapshot> {
     if let Some(snapshot) = TRADE_REGISTRY_CACHE.get() {
+        if let Some(t) = table {
+            validate_trade_segments_for_table_cached(&snapshot.segments, t)?;
+        }
         return Ok(snapshot);
     }
     let _guard = crate::runtime::lock_registry_init();
-    try_trade_registry_cache_locked()
+    try_trade_registry_cache_with_table_locked(table)
 }
 
 pub(crate) fn try_trade_shortcut_cache() -> Result<&'static TradeShortcutCache> {
     Ok(&try_trade_registry_cache()?.shortcuts)
 }
 
-pub(crate) fn ensure_trade_segments_loaded() -> Result<()> {
-    try_trade_registry_cache().map(|_| ())
+pub(crate) fn try_trade_shortcut_cache_for_table(
+    table: &SkillTable,
+) -> Result<&'static TradeShortcutCache> {
+    Ok(&try_trade_registry_cache_for_table(table)?.shortcuts)
+}
+
+pub(crate) fn ensure_trade_segments_loaded_for_table(table: &SkillTable) -> Result<()> {
+    try_trade_registry_cache_for_table(table).map(|_| ())
 }
 
 pub fn segment_producer_active(
@@ -321,7 +385,7 @@ pub(crate) fn match_registered_trade_segment_refs(
     table: &SkillTable,
     inject: &GlobalInjectManifest,
 ) -> Result<Option<TradeShortcutMatch>> {
-    let registry = try_trade_registry_cache()?;
+    let registry = try_trade_registry_cache_for_table(table)?;
     for seg in registry.segments.segments_by_priority() {
         let consumer = SegmentConsumerKind::parse(&seg.consumer).ok_or_else(|| {
             Error::msg(format!(

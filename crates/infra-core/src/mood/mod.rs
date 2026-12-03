@@ -753,7 +753,7 @@ impl MoodModel {
                 .iter()
                 .filter_map(DormRecoverySkill::provided_pool_recovery),
         );
-        let mut dorm_self_by_op: BTreeMap<&str, BTreeMap<&str, (f64, f64)>> = BTreeMap::new();
+        let mut dorm_self_by_op: BTreeMap<&str, BTreeMap<&str, (f64, f64, f64)>> = BTreeMap::new();
         for s in self
             .dorm_recovery_skills
             .iter()
@@ -761,36 +761,47 @@ impl MoodModel {
         {
             let self_val = if s.is_self() { s.value } else { 0.0 };
             let self_delta = s.self_delta.unwrap_or(0.0);
-            let pos = self_val + self_delta.max(0.0);
+            let self_delta_pos = self_delta.max(0.0);
             let neg = (-self_delta).max(0.0);
-            if !pos.is_finite() {
-                return Err(Error::msg(format!(
-                    "mood_model.dorm_recovery_skills: combined self recovery overflow for {}",
-                    s.name
-                )));
-            }
             let by_kind = dorm_self_by_op.entry(s.name.as_str()).or_default();
-            let entry = by_kind.entry(s.kind.as_str()).or_insert((0.0, 0.0));
-            entry.0 = entry.0.max(pos);
-            entry.1 = entry.1.max(neg);
+            let entry = by_kind.entry(s.kind.as_str()).or_insert((0.0, 0.0, 0.0));
+            entry.0 = entry.0.max(self_val);
+            entry.1 = entry.1.max(self_delta_pos);
+            entry.2 = entry.2.max(neg);
         }
-        let mut max_dorm_self_pos = 0.0_f64;
         let mut max_dorm_self_neg = 0.0_f64;
+        let mut max_dorm_recovery = conservative_nonneg_upper_bound(&[
+            max_dorm_base,
+            max_dorm_group,
+            max_dorm_single,
+            max_dorm_pool,
+        ])
+        .ok_or_else(|| Error::msg("mood_model: combined dorm recovery exceeds finite range"))?;
         for by_kind in dorm_self_by_op.values() {
-            let op_pos_terms: Vec<f64> = by_kind.values().map(|(pos, _)| *pos).collect();
-            let op_neg_terms: Vec<f64> = by_kind.values().map(|(_, neg)| *neg).collect();
-            let op_pos = conservative_nonneg_upper_bound(&op_pos_terms).ok_or_else(|| {
+            let mut op_pos_terms = Vec::with_capacity(by_kind.len() * 2);
+            let mut op_neg_terms = Vec::with_capacity(by_kind.len());
+            for &(self_val, self_delta_pos, neg) in by_kind.values() {
+                if self_val > 0.0 {
+                    op_pos_terms.push(self_val);
+                }
+                if self_delta_pos > 0.0 {
+                    op_pos_terms.push(self_delta_pos);
+                }
+                if neg > 0.0 {
+                    op_neg_terms.push(neg);
+                }
+            }
+            let _op_pos = conservative_nonneg_upper_bound(&op_pos_terms).ok_or_else(|| {
                 Error::msg("mood_model: per-operator dorm recovery exceeds finite range")
             })?;
             let op_neg = conservative_nonneg_upper_bound(&op_neg_terms).ok_or_else(|| {
                 Error::msg("mood_model: per-operator dorm recovery exceeds finite range")
             })?;
-            let mut combined_op_terms = vec![
-                max_dorm_base,
-                max_dorm_group,
-                max_dorm_single,
-                max_dorm_pool,
-            ];
+            let mut combined_op_terms = Vec::with_capacity(4 + op_pos_terms.len());
+            combined_op_terms.push(max_dorm_base);
+            combined_op_terms.push(max_dorm_group);
+            combined_op_terms.push(max_dorm_single);
+            combined_op_terms.push(max_dorm_pool);
             combined_op_terms.extend_from_slice(&op_pos_terms);
             let combined_op =
                 conservative_nonneg_upper_bound(&combined_op_terms).ok_or_else(|| {
@@ -801,17 +812,16 @@ impl MoodModel {
                     "mood_model: combined dorm recovery exceeds finite range",
                 ));
             }
-            max_dorm_self_pos = max_dorm_self_pos.max(op_pos);
+            let mut combined_with_control_terms = combined_op_terms;
+            combined_with_control_terms.push(max_control_uniform);
+            if conservative_nonneg_upper_bound(&combined_with_control_terms).is_none() {
+                return Err(Error::msg(
+                    "mood_model: combined dorm recovery exceeds finite range",
+                ));
+            }
+            max_dorm_recovery = max_dorm_recovery.max(combined_op);
             max_dorm_self_neg = max_dorm_self_neg.max(op_neg);
         }
-        let max_dorm_recovery = conservative_nonneg_upper_bound(&[
-            max_dorm_base,
-            max_dorm_group,
-            max_dorm_single,
-            max_dorm_pool,
-            max_dorm_self_pos,
-        ])
-        .ok_or_else(|| Error::msg("mood_model: combined dorm recovery exceeds finite range"))?;
         if !(max_dorm_base - max_dorm_self_neg).is_finite()
             || !(max_dorm_recovery - max_dorm_self_neg).is_finite()
             || conservative_nonneg_upper_bound(&[max_dorm_recovery, max_control_uniform]).is_none()
@@ -1312,7 +1322,10 @@ pub fn default_mood_model() -> Result<&'static MoodModel> {
         return Ok(model);
     }
     let model = MoodModel::load_default()?;
-    let _ = DEFAULT_MOOD_MODEL.set(model);
+    let fp = crate::runtime::canonical_mood_fingerprint(&model);
+    if DEFAULT_MOOD_MODEL.set(model).is_ok() {
+        crate::runtime::record_published_mood_fingerprint_locked(fp);
+    }
     Ok(DEFAULT_MOOD_MODEL
         .get()
         .expect("default mood model initialized under registry lock"))

@@ -32,7 +32,7 @@ use crate::runtime::SolverCoreData;
 use crate::schedule::{
     assert_auto_rotation_invariants_with_model_and_cancel,
     assert_final_rotation_invariants_for_request_with_model_and_cancel,
-    average_assignment_production, evaluate_base_assignment_efficiencies_with_model,
+    average_assignment_production, evaluate_base_assignment_efficiencies_with_model_and_cancel,
     schedule_auto_rotation, schedule_timed_rotation_request, AutoRotationReport,
     AutoRotationTiming, DailyTotals, RotationRequest, ShiftEfficiencies, TeamLabel,
     TeamRotationReport, TimedRotationProfile, TimedRotationRequest,
@@ -297,6 +297,7 @@ pub fn execute_validated_solve(
     cancel: &CancelToken,
 ) -> Result<SolveResponse> {
     cancel.check()?;
+    core.ensure_valid()?;
     let resources = PlanAppResources::from(core);
     let outcome = execute_plan_with_resources(
         resources,
@@ -736,7 +737,7 @@ fn execute_auto_with_resources(
         .iter()
         .zip(timing.shift_hours)
         .map(|(assignment, hours)| {
-            evaluate_base_assignment_efficiencies_with_model(
+            evaluate_base_assignment_efficiencies_with_model_and_cancel(
                 input.blueprint,
                 assignment,
                 resources.instances,
@@ -744,6 +745,7 @@ fn execute_auto_with_resources(
                 hours,
                 Some(durin),
                 resources.mood_model,
+                cancel,
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -985,7 +987,6 @@ fn project_timed_rotation(rotation: &TeamRotationReport) -> Result<ContractSolve
 }
 
 fn project_auto_rotation(auto: &AutoExecution) -> Result<ContractSolveRotation> {
-    let total_hours: f64 = auto.shift_hours.iter().sum();
     let assignments = [&auto.report.main_assignment, &auto.report.backup_assignment];
     let shifts = assignments
         .iter()
@@ -1001,13 +1002,13 @@ fn project_auto_rotation(auto: &AutoExecution) -> Result<ContractSolveRotation> 
                 assignment: serde_json::to_value(assignment)?,
                 efficiencies: project_shift_efficiencies(efficiencies),
                 weighted_trade: efficiencies
-                    .try_weighted_trade_for_cycle(duration_hours, total_hours)?
+                    .try_weighted_trade_for_shifts(duration_hours, &auto.shift_hours)?
                     .as_f64(),
                 weighted_manufacture: efficiencies
-                    .try_weighted_manufacture_for_cycle(duration_hours, total_hours)?
+                    .try_weighted_manufacture_for_shifts(duration_hours, &auto.shift_hours)?
                     .as_f64(),
                 weighted_power: efficiencies
-                    .try_weighted_power_for_cycle(duration_hours, total_hours)?
+                    .try_weighted_power_for_shifts(duration_hours, &auto.shift_hours)?
                     .as_f64(),
             })
         })

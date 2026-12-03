@@ -24,6 +24,7 @@ pub struct SkillTable {
     skills: Vec<SkillDef>,
     // Only for the process-frozen default producer catalog and this immutable table.
     pub(crate) default_producer_validation: OnceLock<std::result::Result<(), String>>,
+    pub(crate) default_trade_segment_validation: OnceLock<std::result::Result<(), String>>,
     compiled_atoms: Vec<Arc<[CompiledAtom]>>,
     operator_atoms: Arc<Mutex<HashMap<Vec<String>, Arc<[CompiledAtom]>>>>,
     manufacture_atoms: Arc<Mutex<HashMap<Vec<String>, Arc<[CompiledAtom]>>>>,
@@ -146,6 +147,7 @@ impl SkillTable {
             by_id,
             skills: file.skills,
             default_producer_validation: OnceLock::new(),
+            default_trade_segment_validation: OnceLock::new(),
             compiled_atoms,
             operator_atoms: Arc::new(Mutex::new(HashMap::new())),
             manufacture_atoms: Arc::new(Mutex::new(HashMap::new())),

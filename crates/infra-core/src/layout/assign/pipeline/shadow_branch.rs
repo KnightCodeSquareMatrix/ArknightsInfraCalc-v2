@@ -516,7 +516,7 @@ fn settle_shadow_branch(mut branch_run: AssignmentRun<'_>) -> Result<ShadowBranc
         trade_millis,
         manufacture_millis,
         branch_run.options.trade_manufacture_weights,
-    );
+    )?;
     Ok(ShadowBranch {
         state: branch_run.state,
         score_millis,

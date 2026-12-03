@@ -8,7 +8,7 @@ use crate::layout::LayoutContext;
 use crate::pool::{filter_trade_pool, TradePool};
 use crate::skill_table::SkillTable;
 use crate::trade::segment::{
-    segment_producer_active, try_trade_registry_cache, RolePickStep, TradeSegmentCache,
+    segment_producer_active, try_trade_registry_cache_for_table, RolePickStep, TradeSegmentCache,
     TradeSegmentDef,
 };
 use crate::trade::shortcut::TradeShortcutCache;
@@ -58,7 +58,7 @@ pub fn pick_trade_role_hit_requiring(
     additional_required: &[String],
 ) -> Result<TradeSearchHit> {
     search_opts.cancel.check()?;
-    let registry = try_trade_registry_cache()?;
+    let registry = try_trade_registry_cache_for_table(table)?;
     let cache = &registry.segments;
     let shortcuts = &registry.shortcuts;
     let role = cache

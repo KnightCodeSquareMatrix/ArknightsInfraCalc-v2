@@ -32,7 +32,7 @@ pub(super) fn collect_mechanism_issues(
     issues: &mut Vec<RotationIssue>,
 ) -> Result<()> {
     cancel.check()?;
-    crate::trade::segment::ensure_trade_segments_loaded()?;
+    crate::trade::segment::ensure_trade_segments_loaded_for_table(table)?;
     crate::support_facility::ensure_default_registry_loaded()?;
     macro_rules! check {
         ($name:literal, $body:block) => {

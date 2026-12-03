@@ -272,7 +272,7 @@ fn search_trade_single_order(
     mut filter: SearchTripleFilter,
 ) -> Result<TradeSearchReport> {
     options.cancel.check()?;
-    crate::trade::segment::ensure_trade_segments_loaded()?;
+    crate::trade::segment::ensure_trade_segments_loaded_for_table(table)?;
     let leaf_started = Instant::now();
     let mut perf = crate::profile::start_search_perf(crate::profile::SearchOperation::Trade);
     let memo_key_started = Instant::now();

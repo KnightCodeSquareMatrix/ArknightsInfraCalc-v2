@@ -203,6 +203,7 @@ pub(crate) fn is_standalone_roster_initialized() -> bool {
     ROSTER_CACHE.get().is_some()
 }
 
+#[allow(dead_code)]
 pub(crate) fn load_default_standalone_roster() -> Result<(StandaloneRoster, String)> {
     let path = data_path("standalone_roster.json")?;
     let label = path.display().to_string();
@@ -239,7 +240,11 @@ fn try_load_standalone_roster() -> Result<&'static StandaloneRoster> {
         let label = path.display().to_string();
         let bytes = std::fs::read(&path)?;
         let roster = parse_standalone_roster_from_bytes(&bytes, &label)?;
+        let fp = crate::runtime::sha256_bytes_hex(&bytes);
         let newly_set = ROSTER_CACHE.set(roster).is_ok();
+        if newly_set {
+            crate::runtime::record_published_roster_fingerprint_locked(fp);
+        }
         let roster_ref = ROSTER_CACHE
             .get()
             .expect("standalone roster initialized under registry lock");

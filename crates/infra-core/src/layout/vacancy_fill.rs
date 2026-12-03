@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::pool::{
     build_control_pool, build_manufacture_pool, build_power_pool, build_trade_pool,
@@ -430,6 +430,9 @@ fn auto_room_baseline_and_gain(
                 registry,
             )?
             .skill_speed_bonus_pct;
+            if !score.is_finite() {
+                return Err(Error::msg("non-finite office score in vacancy fill"));
+            }
             if score > 1e-9 {
                 Ok(Some((score, 0.0)))
             } else {
@@ -492,7 +495,14 @@ fn auto_room_baseline_and_gain(
                 )
                 .map(|r| r.skill_speed_bonus_pct)
             };
-            let delta = eval_meeting(&cand_ops)? - eval_meeting(&dummy_ops)?;
+            let after_score = eval_meeting(&cand_ops)?;
+            let before_score = eval_meeting(&dummy_ops)?;
+            let delta = after_score - before_score;
+            if !after_score.is_finite() || !before_score.is_finite() || !delta.is_finite() {
+                return Err(Error::msg(
+                    "non-finite meeting room efficiency delta in vacancy fill",
+                ));
+            }
             if delta > 1e-9 {
                 Ok(Some((delta, 0.0)))
             } else {
@@ -521,7 +531,7 @@ fn auto_room_baseline_and_gain(
             let before =
                 crate::control::solve_control_with_layout(&before_ops, mood, layout, table);
             let after = crate::control::solve_control_with_layout(&after_ops, mood, layout, table);
-            let flat_score = |res: &crate::control::ControlCenterResult| {
+            let flat_score = |res: &crate::control::ControlCenterResult| -> Result<f64> {
                 let mut total = res.inject.trade_eff_pct()
                     + res.inject.manu_eff_for(crate::types::RecipeKind::Gold)
                     + res
@@ -534,29 +544,61 @@ fn auto_room_baseline_and_gain(
                 if layout.meeting_room_count > 0 {
                     total += res.meeting_speed_pct;
                 }
-                total
+                if !total.is_finite() {
+                    return Err(Error::msg(
+                        "non-finite control center flat score in vacancy fill",
+                    ));
+                }
+                Ok(total)
             };
-            let eff_delta = flat_score(&after) - flat_score(&before);
+            let after_flat = flat_score(&after)?;
+            let before_flat = flat_score(&before)?;
+            let eff_delta = after_flat - before_flat;
+            if !eff_delta.is_finite() {
+                return Err(Error::msg(
+                    "non-finite control center efficiency delta in vacancy fill",
+                ));
+            }
             let before_pairs: Vec<_> = members
                 .iter()
-                .map(|op| (op.name.clone(), op.elite))
+                .map(|op| (op.name.as_str(), op.elite))
                 .collect();
             let mut after_pairs = before_pairs.clone();
-            after_pairs.push((candidate.name.clone(), candidate.elite));
-            let mood_total = |pairs: &[(String, u8)]| {
-                [
+            after_pairs.push((candidate.name.as_str(), candidate.elite));
+            let mood_total = |pairs: &[(&str, u8)]| -> Result<f64> {
+                let mut terms = smallvec::SmallVec::<[f64; 18]>::new();
+                for fac in [
                     FacilityKind::ControlCenter,
                     FacilityKind::Factory,
                     FacilityKind::TradePost,
                     FacilityKind::PowerPlant,
                     FacilityKind::Office,
                     FacilityKind::MeetingRoom,
-                ]
-                .into_iter()
-                .map(|fac| model.control_uniform_recovery_for_facility(fac, pairs))
-                .sum::<f64>()
+                ] {
+                    let fac_terms =
+                        model.try_control_uniform_recovery_terms_for_facility_refs(fac, pairs)?;
+                    let fac_sum = crate::mood::conservative_nonneg_sum(fac_terms.into_iter());
+                    if !fac_sum.is_finite() {
+                        return Err(Error::msg(
+                            "non-finite control facility recovery in vacancy fill",
+                        ));
+                    }
+                    terms.extend(fac_terms);
+                }
+                let total = crate::mood::conservative_nonneg_sum(terms.into_iter());
+                if !total.is_finite() {
+                    return Err(Error::msg(
+                        "non-finite total control recovery in vacancy fill",
+                    ));
+                }
+                Ok(total)
             };
-            let mood_delta = mood_total(&after_pairs) - mood_total(&before_pairs);
+            let after_mood = mood_total(&after_pairs)?;
+            let before_mood = mood_total(&before_pairs)?;
+            let mood_delta = after_mood - before_mood;
+            if !mood_delta.is_finite() {
+                return Err(Error::msg("non-finite control mood delta in vacancy fill"));
+            }
             if eff_delta > 1e-9 || mood_delta > 1e-9 {
                 Ok(Some((eff_delta.max(0.0), mood_delta.max(0.0))))
             } else {

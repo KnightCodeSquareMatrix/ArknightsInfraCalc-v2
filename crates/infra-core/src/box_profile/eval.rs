@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::cancel::CancelToken;
 use crate::efficiency::Efficiency;
 use crate::error::{Error, Result};
 use crate::export::maa::{assignment_from_maa_plan, load_maa_schedule, MaaScheduleImport};
@@ -16,8 +17,9 @@ use crate::manufacture::solver::{ManuProdBreakdown, ManuStorageBreakdown};
 use crate::operbox::OperBox;
 use crate::pool::{build_manufacture_pool, build_trade_pool};
 use crate::schedule::{
-    evaluate_base_assignment_efficiencies, evaluate_base_assignment_efficiencies_with_model,
-    DailyTotals, RoomEfficiencyLine, ShiftEfficiencies, TeamRotationReport, TeamShiftResult,
+    evaluate_base_assignment_efficiencies,
+    evaluate_base_assignment_efficiencies_with_model_and_cancel, DailyTotals, RoomEfficiencyLine,
+    ShiftEfficiencies, TeamRotationReport, TeamShiftResult,
 };
 use crate::search::{
     ManuEfficiencyBreakdown, ManuSearchHit, ManuSearchReport, TradeEfficiencyBreakdown,
@@ -73,6 +75,7 @@ pub fn run_schedule_eval_probe(
     run_schedule_eval_probe_with_model(blueprint, operbox, instances, table, schedule_path, None)
 }
 
+#[allow(dead_code)]
 pub(crate) fn run_schedule_eval_probe_with_model(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
@@ -81,9 +84,30 @@ pub(crate) fn run_schedule_eval_probe_with_model(
     schedule_path: &Path,
     mood_model: Option<&crate::mood::MoodModel>,
 ) -> Result<LayoutProbe> {
+    run_schedule_eval_probe_with_model_and_cancel(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        schedule_path,
+        mood_model,
+        &CancelToken::none(),
+    )
+}
+
+pub(crate) fn run_schedule_eval_probe_with_model_and_cancel(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    schedule_path: &Path,
+    mood_model: Option<&crate::mood::MoodModel>,
+    cancel: &CancelToken,
+) -> Result<LayoutProbe> {
+    cancel.check()?;
     let schedule = load_maa_schedule(schedule_path)?;
-    run_schedule_eval_probe_from_schedule_with_model(
-        blueprint, operbox, instances, table, &schedule, mood_model,
+    run_schedule_eval_probe_from_schedule_with_model_and_cancel(
+        blueprint, operbox, instances, table, &schedule, mood_model, cancel,
     )
 }
 
@@ -95,11 +119,18 @@ pub fn run_schedule_eval_probe_from_schedule(
     table: &SkillTable,
     schedule: &MaaScheduleImport,
 ) -> Result<LayoutProbe> {
-    run_schedule_eval_probe_from_schedule_with_model(
-        blueprint, operbox, instances, table, schedule, None,
+    run_schedule_eval_probe_from_schedule_with_model_and_cancel(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        schedule,
+        None,
+        &CancelToken::none(),
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn run_schedule_eval_probe_from_schedule_with_model(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
@@ -108,6 +139,27 @@ pub(crate) fn run_schedule_eval_probe_from_schedule_with_model(
     schedule: &MaaScheduleImport,
     mood_model: Option<&crate::mood::MoodModel>,
 ) -> Result<LayoutProbe> {
+    run_schedule_eval_probe_from_schedule_with_model_and_cancel(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        schedule,
+        mood_model,
+        &CancelToken::none(),
+    )
+}
+
+pub(crate) fn run_schedule_eval_probe_from_schedule_with_model_and_cancel(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    schedule: &MaaScheduleImport,
+    mood_model: Option<&crate::mood::MoodModel>,
+    cancel: &CancelToken,
+) -> Result<LayoutProbe> {
+    cancel.check()?;
     if schedule.plans.is_empty() {
         return Err(Error::msg("schedule_export: no plans"));
     }
@@ -117,8 +169,9 @@ pub(crate) fn run_schedule_eval_probe_from_schedule_with_model(
     let mut shift_scores = Vec::with_capacity(schedule.plans.len());
     let mut reference_state = None;
     for (index, (plan, &hours)) in schedule.plans.iter().zip(SHIFT_HOURS.iter()).enumerate() {
+        cancel.check()?;
         let assignment = assignment_from_maa_plan(plan, operbox);
-        let scores = evaluate_base_assignment_efficiencies_with_model(
+        let scores = evaluate_base_assignment_efficiencies_with_model_and_cancel(
             blueprint,
             &assignment,
             instances,
@@ -126,6 +179,7 @@ pub(crate) fn run_schedule_eval_probe_from_schedule_with_model(
             hours,
             Some(durin_plan),
             mood_model,
+            cancel,
         )?;
         if index == ref_index {
             reference_state = Some((assignment, scores.clone()));
@@ -208,11 +262,12 @@ pub fn trade_report_from_shift_efficiencies(
         }
     }
 
-    let gold_line = aggregate_trade_hits(&gold_samples, TradeOrderKind::Gold);
-    let originium_line = aggregate_trade_hits(&originium_samples, TradeOrderKind::Originium);
-    let best = best_sample
-        .map(|(order, sample)| trade_hit_from_single_sample(&sample, order))
-        .unwrap_or_else(empty_trade_hit);
+    let gold_line = aggregate_trade_hits(&gold_samples, TradeOrderKind::Gold)?;
+    let originium_line = aggregate_trade_hits(&originium_samples, TradeOrderKind::Originium)?;
+    let best = match best_sample {
+        Some((order, sample)) => trade_hit_from_single_sample(&sample, order)?,
+        None => empty_trade_hit(),
+    };
 
     Ok(TradeSearchReport {
         order_mode: TradeSearchOrderMode::default(),
@@ -259,6 +314,8 @@ pub fn manu_report_from_shift_efficiencies(
     let scenario = blueprint.manu_line_scenario();
     let mut gold_hits = Vec::new();
     let mut br_hits = Vec::new();
+    let mut originium_hits = Vec::new();
+    let mut other_hits = Vec::new();
 
     for room in &blueprint.rooms {
         if room.kind != FacilityKind::Factory {
@@ -275,23 +332,29 @@ pub fn manu_report_from_shift_efficiencies(
             .get(room.id.0.as_str())
             .copied()
             .ok_or_else(|| Error::msg(format!("missing room efficiency line for {}", room.id.0)))?;
-        let hit = manu_hit_from_room_line(recipe, operators, line);
+        let hit = manu_hit_from_room_line(recipe, operators, line)?;
         match recipe {
             RecipeKind::Gold => gold_hits.push(hit),
             RecipeKind::BattleRecord => br_hits.push(hit),
-            _ => {}
+            RecipeKind::Originium => originium_hits.push(hit),
+            RecipeKind::All => other_hits.push(hit),
         }
     }
 
     let gold_line = average_manu_hit(&gold_hits)?;
     let br_line = average_manu_hit(&br_hits)?;
-    let (breakdown, final_efficiency) = aggregate_actual_manu_groups(&gold_hits, &br_hits)?;
+    let originium_line = average_manu_hit(&originium_hits)?;
+    let (breakdown, final_efficiency) =
+        aggregate_actual_manu_groups(&[&gold_hits, &br_hits, &originium_hits, &other_hits])?;
     debug_assert_eq!(breakdown.final_efficiency, final_efficiency);
 
-    let best_names = if gold_hits.len() + br_hits.len() == 1 {
+    let total_occupied = gold_hits.len() + br_hits.len() + originium_hits.len() + other_hits.len();
+    let best_names = if total_occupied == 1 {
         gold_hits
             .first()
             .or_else(|| br_hits.first())
+            .or_else(|| originium_hits.first())
+            .or_else(|| other_hits.first())
             .map(|h| h.names.clone())
             .unwrap_or_default()
     } else {
@@ -318,7 +381,10 @@ pub fn manu_report_from_shift_efficiencies(
                 .as_ref()
                 .map(|hit| hit.final_efficiency)
                 .unwrap_or_default(),
-            originium: Efficiency::ZERO,
+            originium: originium_line
+                .as_ref()
+                .map(|hit| hit.final_efficiency)
+                .unwrap_or_default(),
         },
         storage: ManuStorageBreakdown {
             gold: gold_line
@@ -329,7 +395,10 @@ pub fn manu_report_from_shift_efficiencies(
                 .as_ref()
                 .map(|hit| hit.breakdown.storage_limit)
                 .unwrap_or_default(),
-            originium: 0,
+            originium: originium_line
+                .as_ref()
+                .map(|hit| hit.breakdown.storage_limit)
+                .unwrap_or_default(),
         },
         breakdown,
     };
@@ -448,15 +517,24 @@ fn compare_trade_representative(a: &TradeRoomSample<'_>, b: &TradeRoomSample<'_>
         .then_with(|| a.room_id.cmp(b.room_id))
 }
 
-fn trade_breakdown_from_room_line(line: &RoomEfficiencyLine) -> TradeEfficiencyBreakdown {
-    TradeEfficiencyBreakdown {
+fn trade_breakdown_from_room_line(line: &RoomEfficiencyLine) -> Result<TradeEfficiencyBreakdown> {
+    let occupancy_millis =
+        i128::from(line.station_efficiency.millis()) - i128::from(line.global_efficiency.millis());
+    let occupancy_efficiency = Efficiency::try_from_millis(occupancy_millis)
+        .map_err(|err| Error::msg(format!("room {} occupancy_efficiency: {err}", line.room_id)))?;
+    let total_millis = i128::from(line.equivalent_efficiency.millis())
+        + i128::from(Efficiency::ONE.millis())
+        + i128::from(line.station_efficiency.millis());
+    let total_efficiency = Efficiency::try_from_millis(total_millis)
+        .map_err(|err| Error::msg(format!("room {} total_efficiency: {err}", line.room_id)))?;
+    Ok(TradeEfficiencyBreakdown {
         base_efficiency: line.base_efficiency,
-        occupancy_efficiency: line.station_efficiency - line.global_efficiency,
+        occupancy_efficiency,
         skill_efficiency: line.trade_skill_efficiency,
         control_efficiency: line.global_efficiency,
         global_efficiency: line.global_efficiency,
         paper_efficiency: line.total_efficiency,
-        total_efficiency: line.equivalent_efficiency + Efficiency::ONE + line.station_efficiency,
+        total_efficiency,
         mechanic_equivalent_efficiency: line.mechanic_equivalent_efficiency,
         unit_output_multiplier: line.order_multiplier,
         final_efficiency: line.trade_efficiency,
@@ -470,20 +548,20 @@ fn trade_breakdown_from_room_line(line: &RoomEfficiencyLine) -> TradeEfficiencyB
         gold_consumption_per_day: line.gold_consumption_per_day,
         originium_shards_per_day: line.originium_shards_per_day,
         rule_id: line.trade_rule_id.clone(),
-    }
+    })
 }
 
 fn trade_hit_from_single_sample(
     sample: &TradeRoomSample<'_>,
     order: TradeOrderKind,
-) -> TradeSearchHit {
+) -> Result<TradeSearchHit> {
     let names: Vec<_> = sample.operators.iter().map(|o| o.name.clone()).collect();
     let (gold_names, originium_names) = if order == TradeOrderKind::Gold {
         (names.clone(), vec![])
     } else {
         (vec![], names.clone())
     };
-    TradeSearchHit {
+    Ok(TradeSearchHit {
         names,
         gold_names,
         originium_names,
@@ -493,22 +571,25 @@ fn trade_hit_from_single_sample(
         unit_trade_per_day: sample.line.unit_trade_per_day,
         unit_gold_per_day: sample.line.unit_gold_per_day,
         unit_originium_per_day: sample.line.unit_originium_per_day,
-        breakdown: Some(trade_breakdown_from_room_line(sample.line)),
-    }
+        breakdown: Some(trade_breakdown_from_room_line(sample.line)?),
+    })
 }
 
 fn aggregate_trade_hits(
     samples: &[TradeRoomSample<'_>],
     order: TradeOrderKind,
-) -> Option<TradeSearchHit> {
-    let representative = samples
+) -> Result<Option<TradeSearchHit>> {
+    let Some(representative) = samples
         .iter()
-        .min_by(|a, b| compare_trade_representative(a, b))?;
+        .min_by(|a, b| compare_trade_representative(a, b))
+    else {
+        return Ok(None);
+    };
     let count_f64 = samples.len() as f64;
     let breakdowns: Vec<_> = samples
         .iter()
         .map(|sample| trade_breakdown_from_room_line(sample.line))
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let average_efficiency = |value: fn(&TradeEfficiencyBreakdown) -> Efficiency| {
         Efficiency::average(breakdowns.iter().map(value)).expect("non-empty trade samples")
     };
@@ -553,7 +634,7 @@ fn aggregate_trade_hits(
     } else {
         (vec![], names.clone())
     };
-    Some(TradeSearchHit {
+    Ok(Some(TradeSearchHit {
         names,
         gold_names,
         originium_names,
@@ -564,22 +645,29 @@ fn aggregate_trade_hits(
         unit_gold_per_day: breakdown.unit_gold_per_day,
         unit_originium_per_day,
         breakdown: Some(breakdown),
-    })
+    }))
 }
 
 fn manu_hit_from_room_line(
     recipe: RecipeKind,
     operators: &[AssignedOperator],
     line: &RoomEfficiencyLine,
-) -> ManuSearchHit {
+) -> Result<ManuSearchHit> {
     let names: Vec<_> = operators.iter().map(|o| o.name.clone()).collect();
     let final_efficiency = line.manufacture_efficiency;
     let base_efficiency = line.base_efficiency;
     let skill_efficiency = line.manufacture_skill_efficiency;
     // FiammettaOnly 续段整数舍入可能导致 0.001 误差，统一按恒等余项推算 global_efficiency，
     // 确保 ManuEfficiencyBreakdown::aggregate_lines 保持精确闭合。
-    let global_efficiency = final_efficiency - base_efficiency - skill_efficiency;
-    let occupancy_efficiency = line.station_efficiency - line.global_efficiency;
+    let global_millis = i128::from(final_efficiency.millis())
+        - i128::from(base_efficiency.millis())
+        - i128::from(skill_efficiency.millis());
+    let global_efficiency = Efficiency::try_from_millis(global_millis)
+        .map_err(|err| Error::msg(format!("room {} global_efficiency: {err}", line.room_id)))?;
+    let occupancy_millis =
+        i128::from(line.station_efficiency.millis()) - i128::from(line.global_efficiency.millis());
+    let occupancy_efficiency = Efficiency::try_from_millis(occupancy_millis)
+        .map_err(|err| Error::msg(format!("room {} occupancy_efficiency: {err}", line.room_id)))?;
     let mut per_station = ManuProdBreakdown::default();
     let mut storage = ManuStorageBreakdown::default();
     match recipe {
@@ -603,7 +691,7 @@ fn manu_hit_from_room_line(
         RecipeKind::Originium => "originium",
         RecipeKind::All => "all",
     };
-    ManuSearchHit {
+    Ok(ManuSearchHit {
         names: names.clone(),
         gold_names: if recipe == RecipeKind::Gold {
             names.clone()
@@ -629,7 +717,7 @@ fn manu_hit_from_room_line(
             unit_output_per_day: line.manufacture_unit_output_per_day,
             output_per_day: line.manufacture_output_per_day,
         },
-    }
+    })
 }
 
 fn round_i128_div(sum: i128, count: i128) -> Result<i128> {
@@ -647,8 +735,7 @@ fn round_i128_div(sum: i128, count: i128) -> Result<i128> {
 }
 
 fn aggregate_actual_manu_groups(
-    gold_hits: &[ManuSearchHit],
-    br_hits: &[ManuSearchHit],
+    groups: &[&[ManuSearchHit]],
 ) -> Result<(ManuEfficiencyBreakdown, Efficiency)> {
     let mut base_millis: i128 = 0;
     let mut occupancy_millis: i128 = 0;
@@ -657,12 +744,22 @@ fn aggregate_actual_manu_groups(
     let mut storage_limit: i128 = 0;
     let mut output_per_day: f64 = 0.0;
 
-    for hit in gold_hits.iter().chain(br_hits.iter()) {
-        base_millis += i128::from(hit.breakdown.base_efficiency.millis());
-        occupancy_millis += i128::from(hit.breakdown.occupancy_efficiency.millis());
-        skill_millis += i128::from(hit.breakdown.skill_efficiency.millis());
-        final_millis += i128::from(hit.final_efficiency.millis());
-        storage_limit += i128::from(hit.breakdown.storage_limit);
+    for hit in groups.iter().flat_map(|group| group.iter()) {
+        base_millis = base_millis
+            .checked_add(i128::from(hit.breakdown.base_efficiency.millis()))
+            .ok_or_else(|| Error::msg("manufacture report base_efficiency overflow"))?;
+        occupancy_millis = occupancy_millis
+            .checked_add(i128::from(hit.breakdown.occupancy_efficiency.millis()))
+            .ok_or_else(|| Error::msg("manufacture report occupancy_efficiency overflow"))?;
+        skill_millis = skill_millis
+            .checked_add(i128::from(hit.breakdown.skill_efficiency.millis()))
+            .ok_or_else(|| Error::msg("manufacture report skill_efficiency overflow"))?;
+        final_millis = final_millis
+            .checked_add(i128::from(hit.final_efficiency.millis()))
+            .ok_or_else(|| Error::msg("manufacture report final_efficiency overflow"))?;
+        storage_limit = storage_limit
+            .checked_add(i128::from(hit.breakdown.storage_limit))
+            .ok_or_else(|| Error::msg("manufacture report storage_limit overflow"))?;
         output_per_day += hit.breakdown.output_per_day;
     }
 
@@ -670,7 +767,11 @@ fn aggregate_actual_manu_groups(
     let occupancy_efficiency = Efficiency::try_from_millis(occupancy_millis)?;
     let skill_efficiency = Efficiency::try_from_millis(skill_millis)?;
     let final_efficiency = Efficiency::try_from_millis(final_millis)?;
-    let global_efficiency = Efficiency::try_from_millis(final_millis - base_millis - skill_millis)?;
+    let global_millis = final_millis
+        .checked_sub(base_millis)
+        .and_then(|v| v.checked_sub(skill_millis))
+        .ok_or_else(|| Error::msg("manufacture report global_efficiency overflow"))?;
+    let global_efficiency = Efficiency::try_from_millis(global_millis)?;
     if !output_per_day.is_finite() {
         return Err(Error::msg("manufacture report output_per_day overflow"));
     }

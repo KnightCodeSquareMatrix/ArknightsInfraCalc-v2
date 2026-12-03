@@ -53,7 +53,7 @@ pub(crate) fn query_trade_meta_then_plain_with_cancel<U: BlockedNameLookup + ?Si
     cancel: &crate::cancel::CancelToken,
 ) -> Result<TradeSearchHit> {
     cancel.check()?;
-    crate::trade::segment::ensure_trade_segments_loaded()?;
+    crate::trade::segment::ensure_trade_segments_loaded_for_table(table)?;
     if order == TradeOrderKind::Originium
         && required_names
             .iter()

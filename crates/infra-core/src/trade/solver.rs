@@ -219,7 +219,7 @@ fn solve_trade_with_shift_inner<'a, 'layout, T>(
     ) -> T,
 ) -> Result<T> {
     crate::profile::record_trade_solve();
-    crate::trade::segment::ensure_trade_segments_loaded()?;
+    crate::trade::segment::ensure_trade_segments_loaded_for_table(table)?;
     if input.active_order_kind == TradeOrderKind::Originium && input.level < 3 {
         return Err(crate::error::Error::msg(
             "originium trade orders require a level-3 trade post",

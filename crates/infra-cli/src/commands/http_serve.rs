@@ -39,7 +39,11 @@ const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CLIENT_JOB_KEY_BYTES: usize = 256;
 const MAX_TASK_ID_BYTES: usize = 128;
 const PROTOCOL_VERSION: u32 = 1;
-const MAX_TERMINAL_JOBS: usize = 1024;
+const DEFAULT_MAX_RETAINED_JOBS: usize = 16_384;
+const DEFAULT_MAX_SPOOL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const DEFAULT_MAX_UNSPOOL_RAM_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_IN_MEMORY_RESULTS: usize = 64;
+const MAX_IN_MEMORY_RESULT_BYTES: usize = 32 * 1024 * 1024;
 
 mod solver_build_info {
     include!(concat!(env!("OUT_DIR"), "/solver_build_info.rs"));
@@ -51,6 +55,10 @@ struct HttpServeConfig {
     port: u16,
     bind: Option<String>,
     data_dir: Option<PathBuf>,
+    job_spool_dir: Option<PathBuf>,
+    max_retained_jobs: usize,
+    max_spool_bytes: u64,
+    max_unspooled_ram_bytes: u64,
     slow_concurrency: usize,
     slow_threads: usize,
     slow_wait_limit: usize,
@@ -73,6 +81,13 @@ impl HttpServeConfig {
             port: env_parse("INFRA_HTTP_PORT")?.unwrap_or(8787),
             bind: env_string("INFRA_HTTP_BIND"),
             data_dir: env_string("ARKNIGHTS_INFRA_DATA_DIR").map(PathBuf::from),
+            job_spool_dir: env_string("INFRA_HTTP_JOB_SPOOL_DIR").map(PathBuf::from),
+            max_retained_jobs: env_parse("INFRA_HTTP_MAX_RETAINED_JOBS")?
+                .unwrap_or(DEFAULT_MAX_RETAINED_JOBS),
+            max_spool_bytes: env_parse("INFRA_HTTP_MAX_SPOOL_BYTES")?
+                .unwrap_or(DEFAULT_MAX_SPOOL_BYTES),
+            max_unspooled_ram_bytes: env_parse("INFRA_HTTP_MAX_UNSPOOL_RAM_BYTES")?
+                .unwrap_or(DEFAULT_MAX_UNSPOOL_RAM_BYTES),
             slow_concurrency: env_parse("INFRA_SLOW_CONCURRENCY")?.unwrap_or(1),
             slow_threads: env_parse("INFRA_SLOW_THREADS")?.unwrap_or(default_slow_threads),
             slow_wait_limit: env_parse("INFRA_SLOW_WAIT_LIMIT")?.unwrap_or(8),
@@ -105,6 +120,18 @@ impl HttpServeConfig {
                 "--data-dir" => {
                     cfg.data_dir = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
                 }
+                "--job-spool-dir" => {
+                    cfg.job_spool_dir = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+                }
+                "--max-retained-jobs" => {
+                    cfg.max_retained_jobs = parse_arg(args, &mut i, flag)?;
+                }
+                "--max-spool-bytes" => {
+                    cfg.max_spool_bytes = parse_arg(args, &mut i, flag)?;
+                }
+                "--max-unspooled-ram-bytes" => {
+                    cfg.max_unspooled_ram_bytes = parse_arg(args, &mut i, flag)?;
+                }
                 "--slow-concurrency" => {
                     cfg.slow_concurrency = parse_arg(args, &mut i, flag)?;
                 }
@@ -135,6 +162,14 @@ impl HttpServeConfig {
             }
         }
 
+        if cfg.max_retained_jobs == 0
+            || cfg.max_spool_bytes == 0
+            || cfg.max_unspooled_ram_bytes == 0
+        {
+            return Err(Error::msg(
+                "--max-retained-jobs, --max-spool-bytes, and --max-unspooled-ram-bytes must be >= 1",
+            ));
+        }
         if cfg.slow_concurrency == 0 || cfg.slow_threads == 0 {
             return Err(Error::msg(
                 "--slow-concurrency and --slow-threads must be >= 1",
@@ -241,6 +276,7 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
     let addr = config.socket_addr()?;
     let lifecycle_log = env::var_os("INFRA_HTTP_LIFECYCLE_LOG").is_some_and(|v| v == "1");
     let boot_id = generate_boot_id();
+    let spool_dir = Arc::new(JobSpoolDir::new(config.job_spool_dir.clone(), &boot_id));
 
     let state = Arc::new(HttpAppState {
         core: Arc::new(core),
@@ -255,6 +291,10 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
         header_data_fingerprint,
         header_git_commit,
         boot_id,
+        spool_dir,
+        max_retained_jobs: config.max_retained_jobs,
+        max_spool_bytes: config.max_spool_bytes,
+        max_unspooled_ram_bytes: config.max_unspooled_ram_bytes,
         jobs: Mutex::new(JobRegistry::default()),
         active_sync_cancels: Mutex::new(HashMap::new()),
         next_sync_seq: AtomicU64::new(1),
@@ -292,6 +332,7 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
             .await
             .map_err(|err| Error::msg(format!("http server error: {err}")));
         state.inflight.wait_idle().await;
+        state.spool_dir.cleanup();
         serve_result
     })
 }
@@ -468,6 +509,97 @@ impl InflightTracker {
     }
 }
 
+struct JobSpoolDir {
+    root: Option<PathBuf>,
+    remove_root_on_drop: bool,
+    created_files: Mutex<Vec<PathBuf>>,
+    writable: AtomicBool,
+}
+
+impl JobSpoolDir {
+    fn new(configured: Option<PathBuf>, boot_id: &str) -> Self {
+        let (path, remove_root_on_drop) = match configured {
+            Some(dir) => {
+                let pre_existed = dir.exists();
+                (dir, !pre_existed)
+            }
+            None => (
+                env::temp_dir().join(format!(
+                    "arkinfra-http-jobs-{}-{boot_id}",
+                    std::process::id()
+                )),
+                true,
+            ),
+        };
+        match fs::create_dir_all(&path) {
+            Ok(()) => Self {
+                root: Some(path),
+                remove_root_on_drop,
+                created_files: Mutex::new(Vec::new()),
+                writable: AtomicBool::new(true),
+            },
+            Err(err) => {
+                eprintln!(
+                    "warning: failed to create job spool dir {}: {err}; falling back to bounded RAM retention",
+                    path.display()
+                );
+                Self {
+                    root: None,
+                    remove_root_on_drop: false,
+                    created_files: Mutex::new(Vec::new()),
+                    writable: AtomicBool::new(false),
+                }
+            }
+        }
+    }
+
+    fn is_writable(&self) -> bool {
+        self.root.is_some() && self.writable.load(Ordering::Acquire)
+    }
+
+    fn write_result_atomic(&self, job_id: &str, json_bytes: &[u8]) -> std::io::Result<PathBuf> {
+        let Some(root) = self.root.as_ref() else {
+            return Err(std::io::Error::other("job spool directory unavailable"));
+        };
+        let tmp_path = root.join(format!("{job_id}.json.tmp"));
+        let final_path = root.join(format!("{job_id}.json"));
+        if let Err(err) = fs::write(&tmp_path, json_bytes) {
+            let _ = fs::remove_file(&tmp_path);
+            self.writable.store(false, Ordering::Release);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            self.writable.store(false, Ordering::Release);
+            return Err(err);
+        }
+        let mut files = lock_unpoison(&self.created_files);
+        files.push(final_path.clone());
+        Ok(final_path)
+    }
+
+    fn cleanup(&self) {
+        let paths = {
+            let mut files = lock_unpoison(&self.created_files);
+            std::mem::take(&mut *files)
+        };
+        for path in paths {
+            let _ = fs::remove_file(path);
+        }
+        if self.remove_root_on_drop {
+            if let Some(root) = self.root.as_ref() {
+                let _ = fs::remove_dir_all(root);
+            }
+        }
+    }
+}
+
+impl Drop for JobSpoolDir {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 struct HttpAppState {
     core: Arc<SolverCoreData>,
     slow: LaneCoordinator,
@@ -481,6 +613,10 @@ struct HttpAppState {
     header_data_fingerprint: HeaderValue,
     header_git_commit: HeaderValue,
     boot_id: String,
+    spool_dir: Arc<JobSpoolDir>,
+    max_retained_jobs: usize,
+    max_spool_bytes: u64,
+    max_unspooled_ram_bytes: u64,
     jobs: Mutex<JobRegistry>,
     active_sync_cancels: Mutex<HashMap<u64, CancelToken>>,
     next_sync_seq: AtomicU64,
@@ -769,7 +905,13 @@ struct JobRegistry {
     by_id: HashMap<Arc<str>, Arc<JobEntry>>,
     id_by_key: HashMap<(Arc<str>, u64), Arc<str>>,
     active_job_ids: HashSet<Arc<str>>,
-    terminal_jobs: VecDeque<Arc<str>>,
+    ram_lru: VecDeque<(Arc<str>, usize)>,
+    ram_result_bytes: usize,
+    spool_bytes: u64,
+    spooled_count: usize,
+    unspooled_ram_bytes: u64,
+    unspooled_count: usize,
+    reserved_spool_slots: usize,
 }
 
 struct JobEntry {
@@ -779,8 +921,7 @@ struct JobEntry {
     attempt: u64,
     cancel: CancelToken,
     cancel_notify: Notify,
-    has_result: AtomicBool,
-    result_claimed: AtomicBool,
+    spool_slot_held: AtomicBool,
     snapshot: Mutex<JobSnapshot>,
 }
 
@@ -790,27 +931,64 @@ struct JobSnapshot {
     cancel_requested: bool,
     terminal_recorded: bool,
     result: Option<SolveResponse>,
+    result_bytes: usize,
+    spooled_file: Option<PathBuf>,
     error: Option<ApiErrorResponse>,
     elapsed_ms: Option<u64>,
 }
 
-impl JobEntry {
-    fn to_status_response(&self) -> JobStatusResponse {
-        let guard = lock_unpoison(&self.snapshot);
-        if guard.status == ContractJobState::Succeeded && guard.result.is_some() {
-            self.result_claimed.store(true, Ordering::Release);
+async fn build_job_status_response(
+    entry: &JobEntry,
+) -> std::result::Result<JobStatusResponse, ApiFailure> {
+    let (status, result, spooled_file, error, elapsed_ms) = {
+        let guard = lock_unpoison(&entry.snapshot);
+        (
+            guard.status,
+            guard.result.clone(),
+            guard.spooled_file.clone(),
+            guard.error.clone(),
+            guard.elapsed_ms,
+        )
+    };
+    let result = match (result, spooled_file) {
+        (Some(res), _) => Some(res),
+        (None, Some(path)) => {
+            let loaded = tokio::task::spawn_blocking(move || -> Result<SolveResponse, Error> {
+                let bytes = fs::read(&path)?;
+                let parsed: SolveResponse = serde_json::from_slice(&bytes)?;
+                Ok(parsed)
+            })
+            .await
+            .map_err(|_| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "SPOOL_READ_FAILED",
+                    "failed to join spool reader task",
+                    true,
+                )
+            })?
+            .map_err(|err| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "SPOOL_READ_FAILED",
+                    format!("failed to load spooled job result: {err}"),
+                    false,
+                )
+            })?;
+            Some(loaded)
         }
-        JobStatusResponse {
-            job_id: self.job_id.to_string(),
-            task_id: self.task_id.to_string(),
-            client_job_key: self.client_job_key.to_string(),
-            attempt: self.attempt,
-            status: guard.status,
-            result: guard.result.clone(),
-            error: guard.error.clone(),
-            elapsed_ms: guard.elapsed_ms,
-        }
-    }
+        (None, None) => None,
+    };
+    Ok(JobStatusResponse {
+        job_id: entry.job_id.to_string(),
+        task_id: entry.task_id.to_string(),
+        client_job_key: entry.client_job_key.to_string(),
+        attempt: entry.attempt,
+        status,
+        result,
+        error,
+        elapsed_ms,
+    })
 }
 
 struct ApiFailure {
@@ -1460,8 +1638,14 @@ fn external_cancel_cause(snap: &JobSnapshot, state: &HttpAppState) -> Option<Ext
     }
 }
 
+struct PreparedSpoolResult {
+    solve_resp: SolveResponse,
+    result_bytes: usize,
+    spooled_file: Option<PathBuf>,
+}
+
 enum JobExecutionOutcome {
-    Solved(SolveResponse),
+    Solved(PreparedSpoolResult),
     CoreError(Error),
     WorkerPanicked,
     WorkerJoinFailed,
@@ -1475,8 +1659,15 @@ fn finalize_job_snapshot(
     elapsed_ms: u64,
 ) {
     if let Some(cause) = external_cancel_cause(snap, state) {
+        if let JobExecutionOutcome::Solved(prepared) = outcome {
+            if let Some(path) = prepared.spooled_file {
+                let _ = fs::remove_file(path);
+            }
+        }
         snap.status = ContractJobState::Cancelled;
         snap.result = None;
+        snap.result_bytes = 0;
+        snap.spooled_file = None;
         snap.error = Some(ApiErrorResponse {
             code: "CANCELLED".to_string(),
             message: match cause {
@@ -1490,10 +1681,12 @@ fn finalize_job_snapshot(
     }
 
     match outcome {
-        JobExecutionOutcome::Solved(solve_resp) => {
-            if let Some(plan_err) = solve_resp.error.clone() {
+        JobExecutionOutcome::Solved(prepared) => {
+            if let Some(plan_err) = prepared.solve_resp.error.clone() {
                 snap.status = ContractJobState::Failed;
-                snap.result = Some(solve_resp);
+                snap.result = Some(prepared.solve_resp);
+                snap.result_bytes = prepared.result_bytes;
+                snap.spooled_file = prepared.spooled_file;
                 snap.error = Some(ApiErrorResponse {
                     code: "PLAN_FAILED".to_string(),
                     message: plan_err.message,
@@ -1501,13 +1694,17 @@ fn finalize_job_snapshot(
                 });
             } else {
                 snap.status = ContractJobState::Succeeded;
-                snap.result = Some(solve_resp);
+                snap.result = Some(prepared.solve_resp);
+                snap.result_bytes = prepared.result_bytes;
+                snap.spooled_file = prepared.spooled_file;
                 snap.error = None;
             }
         }
         JobExecutionOutcome::CoreError(Error::Cancelled) => {
             snap.status = ContractJobState::Cancelled;
             snap.result = None;
+            snap.result_bytes = 0;
+            snap.spooled_file = None;
             snap.error = Some(ApiErrorResponse {
                 code: "CANCELLED".to_string(),
                 message: "job cancelled".to_string(),
@@ -1517,11 +1714,15 @@ fn finalize_job_snapshot(
         JobExecutionOutcome::CoreError(err) => {
             snap.status = ContractJobState::Failed;
             snap.result = None;
+            snap.result_bytes = 0;
+            snap.spooled_file = None;
             snap.error = Some(map_core_error_to_api(err).body);
         }
         JobExecutionOutcome::WorkerPanicked => {
             snap.status = ContractJobState::Failed;
             snap.result = None;
+            snap.result_bytes = 0;
+            snap.spooled_file = None;
             snap.error = Some(ApiErrorResponse {
                 code: "SOLVER_PANIC".to_string(),
                 message: "solver panicked during job execution".to_string(),
@@ -1531,6 +1732,8 @@ fn finalize_job_snapshot(
         JobExecutionOutcome::WorkerJoinFailed => {
             snap.status = ContractJobState::Failed;
             snap.result = None;
+            snap.result_bytes = 0;
+            snap.spooled_file = None;
             snap.error = Some(ApiErrorResponse {
                 code: "WORKER_JOIN_FAILED".to_string(),
                 message: "job worker failed unexpectedly".to_string(),
@@ -1540,6 +1743,8 @@ fn finalize_job_snapshot(
         JobExecutionOutcome::TimedOut => {
             snap.status = ContractJobState::Failed;
             snap.result = None;
+            snap.result_bytes = 0;
+            snap.spooled_file = None;
             snap.error = Some(ApiErrorResponse {
                 code: "SOLVE_TIMEOUT".to_string(),
                 message: format!("job timed out after {} ms", state.solve_timeout.as_millis()),
@@ -1601,6 +1806,41 @@ async fn submit_job_handler(
             ));
         }
 
+        let spool_available = state.spool_dir.is_writable();
+        let next_reserved = jobs.reserved_spool_slots.saturating_add(1) as u64;
+        let per_slot_spool_est = if jobs.spooled_count > 0 {
+            (jobs.spool_bytes / jobs.spooled_count as u64).max(1024)
+        } else {
+            (state.max_spool_bytes / 16).min(4096)
+        };
+        let projected_spool_bytes = jobs
+            .spool_bytes
+            .saturating_add(next_reserved.saturating_mul(per_slot_spool_est));
+        let per_slot_unspooled_est = if jobs.unspooled_count > 0 {
+            (jobs.unspooled_ram_bytes / jobs.unspooled_count as u64).max(1024)
+        } else {
+            (state.max_unspooled_ram_bytes / 16).min(4096)
+        };
+        let projected_unspooled_bytes = jobs
+            .unspooled_ram_bytes
+            .saturating_add(next_reserved.saturating_mul(per_slot_unspooled_est));
+
+        let retained_full = jobs.by_id.len() >= state.max_retained_jobs;
+        let spool_full = spool_available
+            && (jobs.spool_bytes >= state.max_spool_bytes
+                || projected_spool_bytes > state.max_spool_bytes);
+        let unspooled_full = jobs.unspooled_ram_bytes >= state.max_unspooled_ram_bytes
+            || (!spool_available && projected_unspooled_bytes > state.max_unspooled_ram_bytes);
+
+        if retained_full || spool_full || unspooled_full {
+            return Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "JOB_SPOOL_FULL",
+                "retained job or spool capacity reached",
+                true,
+            ));
+        }
+
         let reservation = state.slow.reserve_queued_slot()?;
         let seq = state.next_job_seq.fetch_add(1, Ordering::Relaxed);
         let job_id: Arc<str> = Arc::from(format!("job-{}-{seq}", state.boot_id));
@@ -1612,17 +1852,19 @@ async fn submit_job_handler(
             attempt,
             cancel: CancelToken::new(),
             cancel_notify: Notify::new(),
-            has_result: AtomicBool::new(false),
-            result_claimed: AtomicBool::new(false),
+            spool_slot_held: AtomicBool::new(true),
             snapshot: Mutex::new(JobSnapshot {
                 status: ContractJobState::Queued,
                 cancel_requested: false,
                 terminal_recorded: false,
                 result: None,
+                result_bytes: 0,
+                spooled_file: None,
                 error: None,
                 elapsed_ms: None,
             }),
         });
+        jobs.reserved_spool_slots += 1;
         jobs.id_by_key.insert(canonical_key, Arc::clone(&job_id));
         jobs.active_job_ids.insert(Arc::clone(&job_id));
         jobs.by_id.insert(job_id, Arc::clone(&entry));
@@ -1771,7 +2013,58 @@ async fn submit_job_handler(
 
         let outcome = tokio::time::timeout(state_bg.solve_timeout, &mut rx).await;
         let exec_outcome = match outcome {
-            Ok(Ok(Ok(Ok(solve_resp)))) => JobExecutionOutcome::Solved(solve_resp),
+            Ok(Ok(Ok(Ok(solve_resp)))) => {
+                let already_cancelled = {
+                    let snap = lock_unpoison(&entry_bg.snapshot);
+                    external_cancel_cause(&snap, &state_bg).is_some()
+                };
+                if already_cancelled {
+                    JobExecutionOutcome::CoreError(Error::Cancelled)
+                } else {
+                    let spool_dir = Arc::clone(&state_bg.spool_dir);
+                    let job_id = Arc::clone(&entry_bg.job_id);
+                    let prepared = tokio::task::spawn_blocking(move || {
+                        match serde_json::to_vec(&solve_resp) {
+                            Ok(bytes) => {
+                                let len = bytes.len();
+                                let spooled_file = if spool_dir.is_writable() {
+                                    match spool_dir.write_result_atomic(&job_id, &bytes) {
+                                        Ok(path) => Some(path),
+                                        Err(err) => {
+                                            eprintln!(
+                                                "warning: failed to spool result for {job_id}: {err}; retaining in RAM"
+                                            );
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                PreparedSpoolResult {
+                                    solve_resp,
+                                    result_bytes: len,
+                                    spooled_file,
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "warning: failed to serialize result for spooling {job_id}: {err}"
+                                );
+                                PreparedSpoolResult {
+                                    solve_resp,
+                                    result_bytes: 0,
+                                    spooled_file: None,
+                                }
+                            }
+                        }
+                    })
+                    .await;
+                    match prepared {
+                        Ok(res) => JobExecutionOutcome::Solved(res),
+                        Err(_) => JobExecutionOutcome::WorkerJoinFailed,
+                    }
+                }
+            }
             Ok(Ok(Ok(Err(err)))) => JobExecutionOutcome::CoreError(err),
             Ok(Ok(Err(_panic))) => JobExecutionOutcome::WorkerPanicked,
             Ok(Err(_)) => JobExecutionOutcome::WorkerJoinFailed,
@@ -1808,42 +2101,48 @@ async fn submit_job_handler(
 }
 
 fn record_terminal_job(state: &HttpAppState, entry: &JobEntry) {
-    let has_result = {
+    let (has_result, result_bytes, has_spooled_file) = {
         let mut snap = lock_unpoison(&entry.snapshot);
         if snap.terminal_recorded {
             return;
         }
         snap.terminal_recorded = true;
-        snap.status == ContractJobState::Succeeded && snap.result.is_some()
+        (
+            snap.result.is_some(),
+            snap.result_bytes,
+            snap.spooled_file.is_some(),
+        )
     };
-    entry.has_result.store(has_result, Ordering::Release);
 
     let mut jobs = lock_unpoison(&state.jobs);
     jobs.active_job_ids.remove(&entry.job_id);
-    jobs.terminal_jobs.push_back(Arc::clone(&entry.job_id));
-    while jobs.terminal_jobs.len() > MAX_TERMINAL_JOBS {
-        let evict_idx = jobs
-            .terminal_jobs
-            .iter()
-            .position(|id| {
-                jobs.by_id.get(id).is_none_or(|old| {
-                    !old.has_result.load(Ordering::Acquire)
-                        || old.result_claimed.load(Ordering::Acquire)
-                })
-            })
-            .unwrap_or(0);
-        let Some(old_id) = jobs.terminal_jobs.remove(evict_idx) else {
-            break;
-        };
-        if let Some(old_entry) = jobs.by_id.remove(&old_id) {
-            let key = (Arc::clone(&old_entry.task_id), old_entry.attempt);
-            if jobs
-                .id_by_key
-                .get(&key)
-                .is_some_and(|mapped_id| mapped_id == &old_id)
+    if entry.spool_slot_held.swap(false, Ordering::AcqRel) {
+        jobs.reserved_spool_slots = jobs.reserved_spool_slots.saturating_sub(1);
+    }
+    if has_result {
+        if has_spooled_file {
+            jobs.spool_bytes = jobs.spool_bytes.saturating_add(result_bytes as u64);
+            jobs.spooled_count += 1;
+            jobs.ram_lru
+                .push_back((Arc::clone(&entry.job_id), result_bytes));
+            jobs.ram_result_bytes = jobs.ram_result_bytes.saturating_add(result_bytes);
+            while jobs.ram_lru.len() > MAX_IN_MEMORY_RESULTS
+                || jobs.ram_result_bytes > MAX_IN_MEMORY_RESULT_BYTES
             {
-                jobs.id_by_key.remove(&key);
+                let Some((old_id, old_bytes)) = jobs.ram_lru.pop_front() else {
+                    break;
+                };
+                jobs.ram_result_bytes = jobs.ram_result_bytes.saturating_sub(old_bytes);
+                if let Some(old_entry) = jobs.by_id.get(&old_id) {
+                    let mut old_snap = lock_unpoison(&old_entry.snapshot);
+                    if old_snap.spooled_file.is_some() {
+                        old_snap.result = None;
+                    }
+                }
             }
+        } else {
+            jobs.unspooled_ram_bytes = jobs.unspooled_ram_bytes.saturating_add(result_bytes as u64);
+            jobs.unspooled_count += 1;
         }
     }
 }
@@ -1864,7 +2163,7 @@ async fn get_job_handler(
             false,
         ));
     };
-    Ok(Json(entry.to_status_response()))
+    Ok(Json(build_job_status_response(&entry).await?))
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -1967,7 +2266,7 @@ async fn delete_job_handler(
         state.log_lifecycle("cancel_set", &format!("job:{id}"));
     }
 
-    Ok(Json(entry.to_status_response()))
+    Ok(Json(build_job_status_response(&entry).await?))
 }
 
 async fn manual_evaluate_handler(
@@ -2173,6 +2472,10 @@ fn solver_executable_sha256() -> Result<String, Error> {
 fn print_http_serve_usage() {
     eprintln!("Usage:");
     eprintln!("  infra-cli http-serve [--host <addr>] [--port <port>] [--bind <addr:port>] [--data-dir <dir>]");
+    eprintln!(
+        "      [--job-spool-dir <dir>] [--max-retained-jobs <n>] [--max-spool-bytes <bytes>]"
+    );
+    eprintln!("      [--max-unspooled-ram-bytes <bytes>]");
     eprintln!("      [--slow-concurrency <n>] [--slow-threads <n>] [--slow-wait-limit <n>]");
     eprintln!("      [--fast-concurrency <n>] [--fast-threads <n>] [--fast-wait-limit <n>]");
     eprintln!("      [--solve-timeout-ms <ms>] [--fast-timeout-ms <ms>] [--perf]");

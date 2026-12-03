@@ -420,6 +420,7 @@ pub fn default_shortcuts_path() -> Result<std::path::PathBuf> {
     data_path("trade_shortcuts.json")
 }
 
+#[derive(Clone)]
 pub(crate) struct TradeShortcutCache {
     entries: Vec<TradeShortcutEntry>,
     by_id: HashMap<String, usize>,
@@ -477,6 +478,7 @@ pub(crate) fn parse_trade_shortcuts_cache_from_bytes(bytes: &[u8]) -> Result<Tra
     Ok(TradeShortcutCache::build(entries))
 }
 
+#[allow(dead_code)]
 pub(crate) fn load_trade_shortcuts_cache() -> Result<TradeShortcutCache> {
     let path = default_shortcuts_path()?;
     let entries = load_trade_shortcuts(&path)?;
@@ -485,4 +487,10 @@ pub(crate) fn load_trade_shortcuts_cache() -> Result<TradeShortcutCache> {
 
 pub(crate) fn trade_shortcut_cache_result() -> Result<&'static TradeShortcutCache> {
     crate::trade::segment::try_trade_shortcut_cache()
+}
+
+pub(crate) fn trade_shortcut_cache_result_for_table(
+    table: &crate::skill_table::SkillTable,
+) -> Result<&'static TradeShortcutCache> {
+    crate::trade::segment::try_trade_shortcut_cache_for_table(table)
 }

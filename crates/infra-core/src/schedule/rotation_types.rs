@@ -153,88 +153,329 @@ impl ShiftEfficiencies {
     ) -> Result<Efficiency> {
         try_weighted_for_cycle(self.power_efficiency, shift_hours, cycle_hours)
     }
+
+    pub fn try_weighted_trade_for_shifts(
+        &self,
+        shift_hours: f64,
+        all_shift_hours: &[f64],
+    ) -> Result<Efficiency> {
+        try_exact_weighted_efficiency(&[(self.trade_efficiency, shift_hours)], all_shift_hours)
+    }
+
+    pub fn try_weighted_manufacture_for_shifts(
+        &self,
+        shift_hours: f64,
+        all_shift_hours: &[f64],
+    ) -> Result<Efficiency> {
+        try_exact_weighted_efficiency(
+            &[(self.manufacture_efficiency, shift_hours)],
+            all_shift_hours,
+        )
+    }
+
+    pub fn try_weighted_power_for_shifts(
+        &self,
+        shift_hours: f64,
+        all_shift_hours: &[f64],
+    ) -> Result<Efficiency> {
+        try_exact_weighted_efficiency(&[(self.power_efficiency, shift_hours)], all_shift_hours)
+    }
 }
 
-const DURATION_WEIGHT_SCALE: f64 = 3_600_000.0;
-
-fn try_duration_weight_ms(hours: f64) -> Result<i128> {
-    if !hours.is_finite() || hours <= 0.0 {
-        return Err(Error::msg(format!(
-            "shift or cycle duration must be finite and positive, got {hours}"
-        )));
-    }
-    let ms = (hours * DURATION_WEIGHT_SCALE).round();
-    if !ms.is_finite() || ms < 1.0 || ms > (i64::MAX as f64) {
-        return Err(Error::msg(format!(
-            "shift or cycle duration out of arithmetic range: {hours}"
-        )));
-    }
-    Ok(ms as i128)
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BigNat {
+    limbs: Vec<u32>,
 }
 
-fn try_round_ratio_i128(numerator: i128, denominator: i128) -> Result<Efficiency> {
-    if denominator <= 0 {
+impl BigNat {
+    fn zero() -> Self {
+        Self { limbs: Vec::new() }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    fn trim(&mut self) {
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+    }
+
+    fn from_u128(mut value: u128) -> Self {
+        let mut limbs = Vec::new();
+        while value > 0 {
+            limbs.push((value & 0xFFFF_FFFF) as u32);
+            value >>= 32;
+        }
+        Self { limbs }
+    }
+
+    fn bit_len(&self) -> usize {
+        match self.limbs.last() {
+            None => 0,
+            Some(&top) => (self.limbs.len() - 1) * 32 + (32 - top.leading_zeros() as usize),
+        }
+    }
+
+    fn bit(&self, idx: usize) -> u32 {
+        let limb_idx = idx / 32;
+        let bit_idx = idx % 32;
+        self.limbs.get(limb_idx).map_or(0, |&w| (w >> bit_idx) & 1)
+    }
+
+    fn set_bit(&mut self, idx: usize) {
+        let limb_idx = idx / 32;
+        let bit_idx = idx % 32;
+        if limb_idx >= self.limbs.len() {
+            self.limbs.resize(limb_idx + 1, 0);
+        }
+        self.limbs[limb_idx] |= 1u32 << bit_idx;
+    }
+
+    fn shl_bits(&self, bits: usize) -> Self {
+        if self.is_zero() || bits == 0 {
+            return self.clone();
+        }
+        let word_shift = bits / 32;
+        let bit_shift = bits % 32;
+        let mut out = vec![0u32; self.limbs.len() + word_shift + 1];
+        if bit_shift == 0 {
+            out[word_shift..word_shift + self.limbs.len()].copy_from_slice(&self.limbs);
+        } else {
+            let mut carry = 0u32;
+            for (i, &w) in self.limbs.iter().enumerate() {
+                out[word_shift + i] = (w << bit_shift) | carry;
+                carry = w >> (32 - bit_shift);
+            }
+            out[word_shift + self.limbs.len()] = carry;
+        }
+        let mut res = Self { limbs: out };
+        res.trim();
+        res
+    }
+
+    fn shl1_with_bit(&mut self, bit0: u32) {
+        let mut carry = bit0 & 1;
+        for w in &mut self.limbs {
+            let next_carry = *w >> 31;
+            *w = (*w << 1) | carry;
+            carry = next_carry;
+        }
+        if carry != 0 {
+            self.limbs.push(carry);
+        }
+        self.trim();
+    }
+
+    fn add_assign(&mut self, rhs: &Self) {
+        let max_len = self.limbs.len().max(rhs.limbs.len());
+        self.limbs.resize(max_len, 0);
+        let mut carry = 0u64;
+        for i in 0..max_len {
+            let a = u64::from(self.limbs[i]);
+            let b = u64::from(rhs.limbs.get(i).copied().unwrap_or(0));
+            let sum = a + b + carry;
+            self.limbs[i] = sum as u32;
+            carry = sum >> 32;
+        }
+        if carry > 0 {
+            self.limbs.push(carry as u32);
+        }
+    }
+
+    fn sub_assign(&mut self, rhs: &Self) {
+        let mut borrow = 0i64;
+        for i in 0..self.limbs.len() {
+            let a = i64::from(self.limbs[i]);
+            let b = i64::from(rhs.limbs.get(i).copied().unwrap_or(0));
+            let mut diff = a - b - borrow;
+            if diff < 0 {
+                diff += 1i64 << 32;
+                borrow = 1;
+            } else {
+                borrow = 0;
+            }
+            self.limbs[i] = diff as u32;
+        }
+        debug_assert_eq!(borrow, 0);
+        self.trim();
+    }
+
+    fn div_rem(&self, divisor: &Self) -> (Self, Self) {
+        debug_assert!(!divisor.is_zero());
+        if self < divisor {
+            return (Self::zero(), self.clone());
+        }
+        let bits = self.bit_len();
+        let mut q = Self::zero();
+        let mut r = Self::zero();
+        for idx in (0..bits).rev() {
+            r.shl1_with_bit(self.bit(idx));
+            if &r >= divisor {
+                r.sub_assign(divisor);
+                q.set_bit(idx);
+            }
+        }
+        q.trim();
+        r.trim();
+        (q, r)
+    }
+
+    fn to_u128(&self) -> Option<u128> {
+        if self.limbs.len() > 4 {
+            return None;
+        }
+        let mut acc = 0u128;
+        for (i, &w) in self.limbs.iter().enumerate() {
+            acc |= u128::from(w) << (i * 32);
+        }
+        Some(acc)
+    }
+}
+
+impl Ord for BigNat {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.limbs
+            .len()
+            .cmp(&other.limbs.len())
+            .then_with(|| self.limbs.iter().rev().cmp(other.limbs.iter().rev()))
+    }
+}
+
+impl PartialOrd for BigNat {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn decompose_positive_f64(value: f64) -> Result<(u64, i32)> {
+    if !value.is_finite() || value <= 0.0 {
         return Err(Error::msg(format!(
-            "efficiency ratio denominator must be positive, got {denominator}"
+            "shift or cycle duration must be finite and positive, got {value}"
         )));
     }
-    let half = denominator / 2;
-    let adjusted = if numerator >= 0 {
-        numerator
-            .checked_add(half)
-            .ok_or_else(|| Error::msg("efficiency ratio rounding overflow"))?
+    let bits = value.to_bits();
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac_bits = bits & ((1u64 << 52) - 1);
+    let (mantissa, exponent) = if exp_bits == 0 {
+        (frac_bits, -1074)
     } else {
-        numerator
-            .checked_sub(half)
-            .ok_or_else(|| Error::msg("efficiency ratio rounding overflow"))?
+        ((1u64 << 52) | frac_bits, exp_bits - 1075)
     };
-    Efficiency::try_from_millis(adjusted / denominator)
+    let tz = mantissa.trailing_zeros() as i32;
+    Ok((mantissa >> tz, exponent + tz))
+}
+
+fn try_exact_weighted_efficiency(
+    terms: &[(Efficiency, f64)],
+    denom_hours: &[f64],
+) -> Result<Efficiency> {
+    if denom_hours.is_empty() {
+        return Err(Error::msg("cycle duration weight must be positive"));
+    }
+    let mut denom_decomposed = Vec::with_capacity(denom_hours.len());
+    let mut min_exp = i32::MAX;
+    for &h in denom_hours {
+        let (m, e) = decompose_positive_f64(h)?;
+        min_exp = min_exp.min(e);
+        denom_decomposed.push((m, e));
+    }
+    let mut num_decomposed = Vec::with_capacity(terms.len());
+    for &(eff, h) in terms {
+        let (m, e) = decompose_positive_f64(h)?;
+        if eff.millis() != 0 {
+            min_exp = min_exp.min(e);
+        }
+        num_decomposed.push((eff.millis(), m, e));
+    }
+
+    let mut den = BigNat::zero();
+    for (m, e) in denom_decomposed {
+        let shift = usize::try_from(e - min_exp)
+            .map_err(|_| Error::msg("cycle duration exponent shift overflow"))?;
+        den.add_assign(&BigNat::from_u128(u128::from(m)).shl_bits(shift));
+    }
+    if den.is_zero() {
+        return Err(Error::msg("cycle duration weight must be positive"));
+    }
+
+    let mut pos_num = BigNat::zero();
+    let mut neg_num = BigNat::zero();
+    for (millis, m, e) in num_decomposed {
+        if millis == 0 {
+            continue;
+        }
+        let shift = usize::try_from(e - min_exp)
+            .map_err(|_| Error::msg("weighted efficiency exponent shift overflow"))?;
+        let prod = u128::from(millis.unsigned_abs()) * u128::from(m);
+        let term = BigNat::from_u128(prod).shl_bits(shift);
+        if millis > 0 {
+            pos_num.add_assign(&term);
+        } else {
+            neg_num.add_assign(&term);
+        }
+    }
+
+    let (is_neg, abs_num) = if neg_num > pos_num {
+        let mut diff = neg_num;
+        diff.sub_assign(&pos_num);
+        (true, diff)
+    } else {
+        let mut diff = pos_num;
+        diff.sub_assign(&neg_num);
+        (false, diff)
+    };
+    let (mut q, rem) = abs_num.div_rem(&den);
+    if rem.shl_bits(1) >= den {
+        q.add_assign(&BigNat::from_u128(1));
+    }
+    let abs_millis = q
+        .to_u128()
+        .and_then(|v| i128::try_from(v).ok())
+        .ok_or_else(|| Error::msg("weighted efficiency out of i128 range"))?;
+    let signed_millis = if is_neg { -abs_millis } else { abs_millis };
+    Efficiency::try_from_millis(signed_millis)
 }
 
 pub(crate) fn try_cycle_weighted_totals<'a>(
     shifts: impl IntoIterator<Item = (f64, &'a ShiftEfficiencies)>,
     cycle_hours: Option<f64>,
 ) -> Result<(Efficiency, Efficiency, Efficiency)> {
-    let mut trade_num: i128 = 0;
-    let mut manu_num: i128 = 0;
-    let mut power_num: i128 = 0;
-    let mut sum_weight: i128 = 0;
+    let mut trade_terms = Vec::new();
+    let mut manu_terms = Vec::new();
+    let mut power_terms = Vec::new();
+    let mut shift_hours = Vec::new();
 
     for (hours, scores) in shifts {
-        let weight = try_duration_weight_ms(hours)?;
-        sum_weight = sum_weight
-            .checked_add(weight)
-            .ok_or_else(|| Error::msg("cycle duration weight overflow"))?;
-        trade_num = i128::from(scores.trade_efficiency.millis())
-            .checked_mul(weight)
-            .and_then(|term| trade_num.checked_add(term))
-            .ok_or_else(|| Error::msg("cycle weighted trade numerator overflow"))?;
-        manu_num = i128::from(scores.manufacture_efficiency.millis())
-            .checked_mul(weight)
-            .and_then(|term| manu_num.checked_add(term))
-            .ok_or_else(|| Error::msg("cycle weighted manufacture numerator overflow"))?;
-        power_num = i128::from(scores.power_efficiency.millis())
-            .checked_mul(weight)
-            .and_then(|term| power_num.checked_add(term))
-            .ok_or_else(|| Error::msg("cycle weighted power numerator overflow"))?;
+        let _ = decompose_positive_f64(hours)?;
+        shift_hours.push(hours);
+        trade_terms.push((scores.trade_efficiency, hours));
+        manu_terms.push((scores.manufacture_efficiency, hours));
+        power_terms.push((scores.power_efficiency, hours));
     }
 
-    let cycle_weight = match cycle_hours {
-        Some(hours) => try_duration_weight_ms(hours)?,
-        None => sum_weight,
+    let explicit_cycle;
+    let denom_slice: &[f64] = match cycle_hours {
+        Some(hours) => {
+            let _ = decompose_positive_f64(hours)?;
+            explicit_cycle = [hours];
+            &explicit_cycle
+        }
+        None => &shift_hours,
     };
-    if cycle_weight <= 0 {
-        return Err(Error::msg("cycle duration weight must be positive"));
-    }
 
     Ok((
-        try_round_ratio_i128(trade_num, cycle_weight)?,
-        try_round_ratio_i128(manu_num, cycle_weight)?,
-        try_round_ratio_i128(power_num, cycle_weight)?,
+        try_exact_weighted_efficiency(&trade_terms, denom_slice)?,
+        try_exact_weighted_efficiency(&manu_terms, denom_slice)?,
+        try_exact_weighted_efficiency(&power_terms, denom_slice)?,
     ))
 }
 
 fn weighted_for_hours(efficiency: Efficiency, hours: f64) -> Efficiency {
+    if hours == 0.0 {
+        return Efficiency::ZERO;
+    }
     try_weighted_for_cycle(efficiency, hours, 24.0).expect("weighted efficiency overflow")
 }
 
@@ -243,9 +484,7 @@ fn try_weighted_for_cycle(
     hours: f64,
     cycle_hours: f64,
 ) -> Result<Efficiency> {
-    let weight = try_duration_weight_ms(hours)?;
-    let cycle_weight = try_duration_weight_ms(cycle_hours)?;
-    efficiency.try_scale_ratio(weight, cycle_weight)
+    try_exact_weighted_efficiency(&[(efficiency, hours)], &[cycle_hours])
 }
 
 // Both ratio terms and the denominator's rounding adjustment must fit in i64

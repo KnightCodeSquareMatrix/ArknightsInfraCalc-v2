@@ -155,7 +155,6 @@ pub(super) fn compute_auto_result(
         return Err(Error::msg("unexpected outcome for auto rotation"));
     };
 
-    let total_hours: f64 = auto.shift_hours.iter().sum();
     let assignments = [&auto.report.main_assignment, &auto.report.backup_assignment];
     let shifts: Vec<_> = assignments
         .iter()
@@ -170,11 +169,11 @@ pub(super) fn compute_auto_result(
                     assignment,
                     efficiencies,
                     weighted_trade: efficiencies
-                        .try_weighted_trade_for_cycle(hours, total_hours)?,
+                        .try_weighted_trade_for_shifts(hours, &auto.shift_hours)?,
                     weighted_manufacture: efficiencies
-                        .try_weighted_manufacture_for_cycle(hours, total_hours)?,
+                        .try_weighted_manufacture_for_shifts(hours, &auto.shift_hours)?,
                     weighted_power: efficiencies
-                        .try_weighted_power_for_cycle(hours, total_hours)?,
+                        .try_weighted_power_for_shifts(hours, &auto.shift_hours)?,
                 })
             },
         )

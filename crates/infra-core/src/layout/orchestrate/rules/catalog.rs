@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::error::{Error, Result};
 use crate::global_resource::GlobalResourceKey;
+use crate::skill_table::SkillTable;
 use crate::trade::segment::TradeSegmentCache;
 
 use super::schema::{GateSpec, RuleCatalog};
@@ -20,23 +20,14 @@ fn parse_rule_catalog_str(raw: &str, label: &str) -> Result<RuleCatalog> {
     Ok(catalog)
 }
 
-fn load_rule_catalog(path: &Path) -> Result<RuleCatalog> {
-    let raw = std::fs::read_to_string(path)?;
-    parse_rule_catalog_str(&raw, &path.display().to_string())
-}
-
 fn default_rule_catalog_path() -> Result<std::path::PathBuf> {
     crate::skill_table::data_path("orchestration_rules.json")
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedRuleCatalogs {
     default_catalog: RuleCatalog,
     auto_catalog: RuleCatalog,
-}
-
-pub(crate) struct PendingRuleCatalogs {
-    default_catalog: Option<RuleCatalog>,
-    auto_catalog: Option<RuleCatalog>,
 }
 
 static DEFAULT_RULE_CATALOG: OnceLock<RuleCatalog> = OnceLock::new();
@@ -179,50 +170,8 @@ pub(super) fn is_rule_catalogs_initialized() -> bool {
     DEFAULT_RULE_CATALOG.get().is_some() || AUTO_ROTATION_RULE_CATALOG.get().is_some()
 }
 
-pub(super) fn prepare_rule_catalogs_for_warmup_locked(
-    trade_segments: &TradeSegmentCache,
-) -> Result<PendingRuleCatalogs> {
-    let mut pending = PendingRuleCatalogs {
-        default_catalog: None,
-        auto_catalog: None,
-    };
-    let default_ref = if let Some(catalog) = DEFAULT_RULE_CATALOG.get() {
-        validate_rule_catalog(catalog, trade_segments)?;
-        Some(catalog)
-    } else {
-        let path = default_rule_catalog_path()?;
-        let catalog = load_rule_catalog(&path)?;
-        validate_rule_catalog(&catalog, trade_segments)?;
-        pending.default_catalog = Some(catalog);
-        None
-    };
-    if AUTO_ROTATION_RULE_CATALOG.get().is_none() {
-        let mut auto_catalog = match default_ref {
-            Some(catalog) => catalog.clone(),
-            None => pending
-                .default_catalog
-                .as_ref()
-                .expect("default catalog prepared")
-                .clone(),
-        };
-        restrict_auto_rotation_catalog(&mut auto_catalog);
-        pending.auto_catalog = Some(auto_catalog);
-    }
-    Ok(pending)
-}
-
-pub(super) fn commit_rule_catalogs_for_warmup_locked(pending: PendingRuleCatalogs) -> Result<()> {
-    if let Some(default_catalog) = pending.default_catalog {
-        DEFAULT_RULE_CATALOG
-            .set(default_catalog)
-            .map_err(|_| Error::msg("default rule catalog already initialized"))?;
-    }
-    if let Some(auto_catalog) = pending.auto_catalog {
-        AUTO_ROTATION_RULE_CATALOG
-            .set(auto_catalog)
-            .map_err(|_| Error::msg("auto rotation rule catalog already initialized"))?;
-    }
-    Ok(())
+pub(super) fn get_default_rule_catalog() -> Option<&'static RuleCatalog> {
+    DEFAULT_RULE_CATALOG.get()
 }
 
 pub(super) fn publish_rule_catalogs_locked(prepared: PreparedRuleCatalogs) -> Result<()> {
@@ -240,26 +189,99 @@ pub(super) fn publish_rule_catalogs_locked(prepared: PreparedRuleCatalogs) -> Re
     Ok(())
 }
 
-fn default_rule_catalog_locked() -> Result<&'static RuleCatalog> {
-    if let Some(catalog) = DEFAULT_RULE_CATALOG.get() {
-        return Ok(catalog);
+fn ensure_trade_and_rule_registries_locked(table: Option<&SkillTable>) -> Result<()> {
+    let existing_trade = crate::trade::segment::get_trade_registry_cache();
+    if let Some(snapshot) = existing_trade {
+        if let Some(t) = table {
+            crate::trade::segment::validate_trade_segments_for_table_cached(&snapshot.segments, t)?;
+        }
     }
-    let trade = crate::trade::segment::try_trade_registry_cache_locked()?;
-    let path = default_rule_catalog_path()?;
-    let catalog = load_rule_catalog(&path)?;
-    validate_rule_catalog(&catalog, &trade.segments)?;
-    let _ = DEFAULT_RULE_CATALOG.set(catalog);
-    Ok(DEFAULT_RULE_CATALOG
-        .get()
-        .expect("rule catalog OnceLock initialized"))
+    if DEFAULT_RULE_CATALOG.get().is_some() && AUTO_ROTATION_RULE_CATALOG.get().is_some() {
+        if existing_trade.is_none() {
+            let _ = crate::trade::segment::try_trade_registry_cache_with_table_locked(table)?;
+        }
+        return Ok(());
+    }
+
+    let pending_trade = if existing_trade.is_none() {
+        Some(crate::trade::segment::prepare_default_trade_registries_with_table_locked(table)?)
+    } else {
+        None
+    };
+    let active_segments = existing_trade
+        .map(|snapshot| &snapshot.segments)
+        .unwrap_or_else(|| {
+            &pending_trade
+                .as_ref()
+                .expect("pending trade registries prepared")
+                .1
+        });
+
+    let mut pending_orch_fp: Option<String> = None;
+    let mut pending_default: Option<RuleCatalog> = None;
+    let mut pending_auto: Option<RuleCatalog> = None;
+    let default_ref = if let Some(catalog) = DEFAULT_RULE_CATALOG.get() {
+        validate_rule_catalog(catalog, active_segments)?;
+        Some(catalog)
+    } else {
+        let path = default_rule_catalog_path()?;
+        let bytes = std::fs::read(&path)?;
+        let label = path.display().to_string();
+        let prepared = parse_rule_catalogs_from_bytes(&bytes, &label)?;
+        validate_rule_catalogs(&prepared, active_segments)?;
+        pending_orch_fp = Some(crate::runtime::sha256_bytes_hex(&bytes));
+        pending_default = Some(prepared.default_catalog);
+        if AUTO_ROTATION_RULE_CATALOG.get().is_none() {
+            pending_auto = Some(prepared.auto_catalog);
+        }
+        None
+    };
+    if AUTO_ROTATION_RULE_CATALOG.get().is_none() && pending_auto.is_none() {
+        let mut auto_catalog = default_ref
+            .expect("default catalog present when pending_auto is None")
+            .clone();
+        restrict_auto_rotation_catalog(&mut auto_catalog);
+        pending_auto = Some(auto_catalog);
+    }
+
+    if let Some((shortcuts, segments, trade_fp)) = pending_trade {
+        crate::trade::segment::publish_trade_registries_locked(shortcuts, segments)?;
+        crate::runtime::record_published_trade_fingerprint_locked(trade_fp);
+        if let Some(t) = table {
+            let _ = t.default_trade_segment_validation.set(Ok(()));
+        }
+    }
+    if let Some(default_catalog) = pending_default {
+        DEFAULT_RULE_CATALOG
+            .set(default_catalog)
+            .map_err(|_| Error::msg("default rule catalog already initialized"))?;
+    }
+    if let Some(auto_catalog) = pending_auto {
+        AUTO_ROTATION_RULE_CATALOG
+            .set(auto_catalog)
+            .map_err(|_| Error::msg("auto rotation rule catalog already initialized"))?;
+    }
+    if let Some(orch_fp) = pending_orch_fp {
+        crate::runtime::record_published_orchestration_fingerprint_locked(orch_fp);
+    }
+    Ok(())
 }
 
-pub(in crate::layout::orchestrate) fn default_rule_catalog() -> Result<&'static RuleCatalog> {
-    if let Some(catalog) = DEFAULT_RULE_CATALOG.get() {
+pub(in crate::layout::orchestrate) fn default_rule_catalog_for_table(
+    table: &SkillTable,
+) -> Result<&'static RuleCatalog> {
+    if let (Some(catalog), Some(snapshot)) = (
+        DEFAULT_RULE_CATALOG.get(),
+        crate::trade::segment::get_trade_registry_cache(),
+    ) {
+        crate::trade::segment::validate_trade_segments_for_table_cached(&snapshot.segments, table)?;
         return Ok(catalog);
     }
     let _guard = crate::runtime::lock_registry_init();
-    default_rule_catalog_locked()
+    ensure_trade_and_rule_registries_locked(Some(table))?;
+    Ok(DEFAULT_RULE_CATALOG
+        .get()
+        .expect("rule catalog OnceLock initialized"))
 }
 
 pub(super) fn auto_rotation_rule_catalog() -> Result<&'static RuleCatalog> {
@@ -267,12 +289,7 @@ pub(super) fn auto_rotation_rule_catalog() -> Result<&'static RuleCatalog> {
         return Ok(catalog);
     }
     let _guard = crate::runtime::lock_registry_init();
-    if let Some(catalog) = AUTO_ROTATION_RULE_CATALOG.get() {
-        return Ok(catalog);
-    }
-    let mut catalog = default_rule_catalog_locked()?.clone();
-    restrict_auto_rotation_catalog(&mut catalog);
-    let _ = AUTO_ROTATION_RULE_CATALOG.set(catalog);
+    ensure_trade_and_rule_registries_locked(None)?;
     Ok(AUTO_ROTATION_RULE_CATALOG
         .get()
         .expect("auto rotation rule catalog OnceLock initialized"))

@@ -14,7 +14,7 @@ const ABYSSAL_TAG: &str = "cc.g.abyssal";
 
 use super::plan::AssignmentPlan;
 use super::rules::{
-    compile_rule_specs, compile_rules, default_rule_catalog, validate_rule_preferences,
+    compile_rule_specs, compile_rules, default_rule_catalog_for_table, validate_rule_preferences,
     CompiledRules, RuleCatalog, RuleCompileContext,
 };
 
@@ -144,7 +144,7 @@ pub(crate) fn build_plan_with_runtime_and_disabled_packs_and_model(
         return Err(Error::msg("trade seed cannot colocate 黑键 and 巫恋"));
     }
 
-    let mut catalog = default_rule_catalog()?.clone();
+    let mut catalog = default_rule_catalog_for_table(table)?.clone();
     validate_rule_preferences(&catalog, preferences)?;
     if seed.auto_rotation {
         super::rules::restrict_auto_rotation_catalog(&mut catalog);

@@ -11,7 +11,7 @@ use crate::trade::input::{
 };
 use crate::trade::order_mechanic::GoldDistribution;
 
-use super::cache::trade_shortcut_cache_result;
+use super::cache::trade_shortcut_cache_result_for_table;
 use super::exclusivity::{
     has_closure, has_docus_buff, has_tailor_alpha, has_tailor_beta, has_witch_e2,
     penguin_bond_excluded, room_has_docus_mechanic, room_has_witch_side_group_refs,
@@ -114,7 +114,7 @@ fn resolve_trade_shortcut_inner(
     check_exclusivity: bool,
 ) -> Result<Option<TradeShortcutMatch>> {
     let _ = Efficiency::try_from_percent_points(order_eff_pre)?;
-    crate::trade::segment::ensure_trade_segments_loaded()?;
+    crate::trade::segment::ensure_trade_segments_loaded_for_table(table)?;
     if check_exclusivity && trade_station_exclusive_violation_refs(ops, table) {
         return Ok(None);
     }
@@ -174,7 +174,7 @@ pub(crate) fn match_blackkey_closure_shortcut_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
 ) -> Result<Option<TradeShortcutMatch>> {
-    let cache = trade_shortcut_cache_result()?;
+    let cache = trade_shortcut_cache_result_for_table(table)?;
     if !is_blackkey_closure_station_refs(ops, table) {
         return Ok(None);
     }
@@ -213,7 +213,7 @@ pub(crate) fn match_penguin_texlap_e0_shortcut_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
 ) -> Result<Option<TradeShortcutMatch>> {
-    let cache = trade_shortcut_cache_result()?;
+    let cache = trade_shortcut_cache_result_for_table(table)?;
     if !is_penguin_texlap_e0_station_refs(ops, table) {
         return Ok(None);
     }
@@ -252,7 +252,7 @@ pub(crate) fn match_penguin_texangel_e2_shortcut_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
 ) -> Result<Option<TradeShortcutMatch>> {
-    let cache = trade_shortcut_cache_result()?;
+    let cache = trade_shortcut_cache_result_for_table(table)?;
     if !is_penguin_texangel_e2_station_refs(ops, table) {
         return Ok(None);
     }
@@ -290,7 +290,7 @@ pub(crate) fn match_penguin_exusiai_lemuen_shortcut_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
 ) -> Result<Option<TradeShortcutMatch>> {
-    let cache = trade_shortcut_cache_result()?;
+    let cache = trade_shortcut_cache_result_for_table(table)?;
     if !is_penguin_exusiai_lemuen_station_refs(ops, table) {
         return Ok(None);
     }
@@ -326,7 +326,7 @@ pub(crate) fn match_vina_lungmen_shortcut_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
 ) -> Result<Option<TradeShortcutMatch>> {
-    let cache = trade_shortcut_cache_result()?;
+    let cache = trade_shortcut_cache_result_for_table(table)?;
     if !is_vina_lungmen_station_refs(ops, table) {
         return Ok(None);
     }
@@ -346,7 +346,7 @@ pub(crate) fn match_docus_solo_shortcut_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
 ) -> Result<Option<TradeShortcutMatch>> {
-    let cache = trade_shortcut_cache_result()?;
+    let cache = trade_shortcut_cache_result_for_table(table)?;
     if !is_docus_solo_station_refs(ops, table) {
         return Ok(None);
     }
@@ -401,7 +401,7 @@ pub(crate) fn match_witch_group_shortcut_refs(
     table: &SkillTable,
     trade_level: u8,
 ) -> Result<Option<TradeShortcutMatch>> {
-    let cache = trade_shortcut_cache_result()?;
+    let cache = trade_shortcut_cache_result_for_table(table)?;
     if trade_level != 3 {
         return Ok(None);
     }
@@ -549,7 +549,7 @@ fn match_closure_shortcut(
     order_eff_pre: f64,
     _trade_level: u8,
 ) -> Result<Option<TradeShortcutMatch>> {
-    let cache = trade_shortcut_cache_result()?;
+    let cache = trade_shortcut_cache_result_for_table(table)?;
     if !has_closure(ops, table) {
         return Ok(None);
     }

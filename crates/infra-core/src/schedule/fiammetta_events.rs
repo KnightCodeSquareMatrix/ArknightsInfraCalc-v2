@@ -246,7 +246,7 @@ impl Timeline {
         Ok(Self {
             cap: model.mood_cap,
             recovery_rate: recovery_rate(model).max(0.0),
-            fiammetta_mood: model.mood_cap,
+            fiammetta_mood: start_mood,
             target_moods,
         })
     }
@@ -368,6 +368,9 @@ pub(super) fn validate_actions(
         let eta = try_shift_eta_with_instances(model, blueprint, &shift.assignment, instances)?;
         if let Some(action) = &shift.fiammetta {
             timeline.swap(&action.target, &eta, index)?;
+        }
+        if shifts[index + 1..].iter().all(|s| s.fiammetta.is_none()) {
+            break;
         }
         timeline.try_advance(shift, &eta)?;
     }

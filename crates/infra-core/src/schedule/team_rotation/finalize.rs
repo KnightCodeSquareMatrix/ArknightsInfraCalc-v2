@@ -13,7 +13,7 @@ use crate::notes::annotate_assignment;
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
-use super::super::base_rotation::evaluate_base_assignment_efficiencies_with_model;
+use super::super::base_rotation::evaluate_base_assignment_efficiencies_with_model_and_cancel;
 use super::super::dorm_finalizer;
 use super::super::fiammetta_events;
 use super::super::rotation_scoring::clear_production_efficiencies;
@@ -380,8 +380,13 @@ pub(super) fn finalize_timed_rotation(
     let draft_mood_model = report.mood_model;
     let mut report = report.report;
     let total_started = Instant::now();
-    let cycle_hours =
+    let _cycle_hours =
         validate_rotation_duration_hours(report.shifts.iter().map(|shift| shift.duration_hours))?;
+    let all_shift_hours: Vec<f64> = report
+        .shifts
+        .iter()
+        .map(|shift| shift.duration_hours)
+        .collect();
     let total_before = crate::profile::solver_perf_snapshot();
     let stage_started = Instant::now();
     let stage_before = total_before;
@@ -398,12 +403,13 @@ pub(super) fn finalize_timed_rotation(
                 operbox.durin_dorm_planning_count(instances),
                 target_room,
                 draft_mood_model.as_deref(),
+                cancel,
             ) {
                 Ok(scores) => scores,
                 Err(error) => return Err(error),
             }
         } else {
-            match evaluate_base_assignment_efficiencies_with_model(
+            match evaluate_base_assignment_efficiencies_with_model_and_cancel(
                 blueprint,
                 &shift.assignment,
                 instances,
@@ -411,6 +417,7 @@ pub(super) fn finalize_timed_rotation(
                 shift.duration_hours,
                 Some(operbox.durin_dorm_planning_count(instances)),
                 draft_mood_model.as_deref(),
+                cancel,
             ) {
                 Ok(scores) => scores,
                 Err(error) => return Err(error),
@@ -419,13 +426,13 @@ pub(super) fn finalize_timed_rotation(
         clear_production_efficiencies(blueprint, &mut shift.assignment);
         shift.weighted_trade = shift
             .efficiencies
-            .try_weighted_trade_for_cycle(shift.duration_hours, cycle_hours)?;
+            .try_weighted_trade_for_shifts(shift.duration_hours, &all_shift_hours)?;
         shift.weighted_manufacture = shift
             .efficiencies
-            .try_weighted_manufacture_for_cycle(shift.duration_hours, cycle_hours)?;
+            .try_weighted_manufacture_for_shifts(shift.duration_hours, &all_shift_hours)?;
         shift.weighted_power = shift
             .efficiencies
-            .try_weighted_power_for_cycle(shift.duration_hours, cycle_hours)?;
+            .try_weighted_power_for_shifts(shift.duration_hours, &all_shift_hours)?;
         annotate_assignment(blueprint, &mut shift.assignment);
         print_trade_rotation_debug(
             &format!("finalize shift {} output", shift.index + 1),
@@ -632,6 +639,7 @@ pub(super) fn try_continuation_room_line(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn score_fiammetta_continuation(
     blueprint: &BaseBlueprint,
     assignment: &BaseAssignment,
@@ -640,8 +648,10 @@ pub(super) fn score_fiammetta_continuation(
     durin_plan: u8,
     target_room: Option<&RoomId>,
     mood_model: Option<&MoodModel>,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<ShiftEfficiencies> {
-    let first = evaluate_base_assignment_efficiencies_with_model(
+    cancel.check()?;
+    let first = evaluate_base_assignment_efficiencies_with_model_and_cancel(
         blueprint,
         assignment,
         instances,
@@ -649,8 +659,9 @@ pub(super) fn score_fiammetta_continuation(
         8.0,
         Some(durin_plan),
         mood_model,
+        cancel,
     )?;
-    let total = evaluate_base_assignment_efficiencies_with_model(
+    let total = evaluate_base_assignment_efficiencies_with_model_and_cancel(
         blueprint,
         assignment,
         instances,
@@ -658,6 +669,7 @@ pub(super) fn score_fiammetta_continuation(
         16.0,
         Some(durin_plan),
         mood_model,
+        cancel,
     )?;
     let first_by_room: HashMap<_, _> = first
         .room_lines

@@ -7,10 +7,10 @@
 mod components;
 mod metric;
 
+pub(crate) use components::evaluate_trade_manufacture_weighted_efficiency_millis;
 pub use components::{
     evaluate_control_inject_policy, evaluate_trade_manufacture_weighted_efficiency,
-    evaluate_trade_manufacture_weighted_efficiency_millis, ScoringPolicyId,
-    TradeManuEfficiencyComponents, TradeManufactureEfficiencyWeights,
+    ScoringPolicyId, TradeManuEfficiencyComponents, TradeManufactureEfficiencyWeights,
     TradeManufactureWeightedEfficiencyEvaluation,
 };
 pub use metric::{EffPct, PolicyEvaluation};

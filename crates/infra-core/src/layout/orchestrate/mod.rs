@@ -10,10 +10,10 @@ mod select;
 mod trade_placement;
 pub(crate) use rules::{
     assert_auto_rotation_plan_policy, assert_support_combination_policy,
-    commit_orchestration_rule_catalogs_for_warmup_locked, explain_orchestration_rules,
-    is_orchestration_rule_catalogs_initialized, parse_orchestration_rule_catalogs_from_bytes,
-    prepare_orchestration_rule_catalogs_for_warmup_locked,
-    publish_orchestration_rule_catalogs_locked, validate_orchestration_rule_catalogs,
+    explain_orchestration_rules, is_orchestration_rule_catalogs_initialized,
+    parse_orchestration_rule_catalogs_from_bytes, publish_orchestration_rule_catalogs_locked,
+    validate_orchestration_rule_catalogs, validate_published_orchestration_rule_catalog,
+    PreparedRuleCatalogs,
 };
 pub use rules::{
     SystemExplainEntry, SystemExplainReason, SystemExplainReport, SystemExplainStatus,
