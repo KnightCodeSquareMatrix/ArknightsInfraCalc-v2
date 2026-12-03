@@ -300,18 +300,50 @@ pub fn evaluate_manual_schedule(
     );
 
     let mut per_cycle_schedules = Vec::with_capacity(cycles as usize);
-    let mut maa_lossy_notes = Vec::new();
+    let mut per_cycle_notes = Vec::with_capacity(cycles as usize);
     for cycle in 0..cycles {
         cancel.check()?;
         let (schedule, notes) =
             build_manual_maa_schedule(request, &shift_blueprints, &effective_locks, cycle, cancel)?;
-        if cycle == export_cycle {
-            maa_lossy_notes = notes;
-        }
         per_cycle_schedules.push(schedule);
+        per_cycle_notes.push(notes);
     }
 
     cancel.check()?;
+
+    let mut maa_lossy_notes = Vec::new();
+    let mut seen_notes = HashSet::new();
+    if cycles == 1 {
+        for note in per_cycle_notes.into_iter().next().unwrap_or_default() {
+            if seen_notes.insert(note.clone()) {
+                maa_lossy_notes.push(note);
+            }
+        }
+    } else {
+        let mut common_notes = HashSet::new();
+        for note in &per_cycle_notes[0] {
+            if per_cycle_notes[1..]
+                .iter()
+                .all(|cycle_notes| cycle_notes.iter().any(|candidate| candidate == note))
+            {
+                common_notes.insert(note.clone());
+            }
+        }
+        let cycle_order = std::iter::once(export_cycle as usize)
+            .chain((0..usize::from(cycles)).filter(|&idx| idx != export_cycle as usize));
+        for cycle_idx in cycle_order {
+            for note in &per_cycle_notes[cycle_idx] {
+                let formatted = if common_notes.contains(note) {
+                    note.clone()
+                } else {
+                    format!("周期 {}: {note}", cycle_idx + 1)
+                };
+                if seen_notes.insert(formatted.clone()) {
+                    maa_lossy_notes.push(formatted);
+                }
+            }
+        }
+    }
 
     let maa_plan = per_cycle_schedules[export_cycle as usize].clone();
     let has_distinct_cycles = cycles > 1
@@ -319,10 +351,10 @@ pub fn evaluate_manual_schedule(
             .windows(2)
             .any(|pair| pair[0] != pair[1]);
     let maa_plans_by_cycle = if has_distinct_cycles {
-        maa_lossy_notes.push(
-            "多周期存在差异化宿舍锁，标准 MAA 单周期格式无法同时表达；完整逐周期导出已附于 maa_plans_by_cycle。"
-                .to_string(),
-        );
+        let multi_cycle_note = "多周期存在差异化宿舍锁，标准 MAA 单周期格式无法同时表达；完整逐周期导出已附于 maa_plans_by_cycle。".to_string();
+        if seen_notes.insert(multi_cycle_note.clone()) {
+            maa_lossy_notes.push(multi_cycle_note);
+        }
         Some(per_cycle_schedules)
     } else {
         None

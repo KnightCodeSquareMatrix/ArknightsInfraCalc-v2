@@ -639,10 +639,11 @@ fn run_swap(
             MoodFiammettaMode::Previous => {
                 let r = &world.rooms[r_idx];
                 let previous = r
-                    .op_ids
+                    .slot_op_ids
                     .iter()
-                    .position(|&id| id == o_id)
-                    .and_then(|pos| pos.checked_sub(1).map(|prev| r.op_ids[prev]));
+                    .position(|&slot| slot == Some(o_id))
+                    .and_then(|slot_idx| slot_idx.checked_sub(1))
+                    .and_then(|prev_idx| r.slot_op_ids[prev_idx]);
                 previous.or_else(|| {
                     r.op_ids
                         .iter()
@@ -1255,8 +1256,10 @@ pub(crate) fn simulate_mood_trajectory_impl(
         for (shift_idx, shift_input) in request.shifts.iter().enumerate() {
             cancel.check()?;
             let mut world = world_for_shift(&request.layout, shift_input, shift_idx, &name_to_id)?;
-            let mut t = timeline_boundaries[global_shift_idx];
+            let shift_start = timeline_boundaries[global_shift_idx];
+            let mut t = shift_start;
             let end = timeline_boundaries[global_shift_idx + 1];
+            let mut rem = shift_input.duration_hours;
             global_shift_idx += 1;
             let shift_vars = compute_variables(&catalog, &world, &ops);
             dorm_tracker.sync_world(
@@ -1386,7 +1389,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
             let mut can_merge_next_segment = false;
             let mut iterations = 0usize;
 
-            while t < end {
+            while rem > 0.0 {
                 iterations += 1;
                 if iterations > MAX_ITERATIONS_PER_SHIFT {
                     return Err(Error::msg("Simulation event limit exceeded"));
@@ -1425,7 +1428,6 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 // crossing(s) (`min_dt`) before re-evaluating right-limit rates so downstream
                 // events cancelled by an earlier state change are never emitted spuriously.
                 let mut sub_snap_candidates: Vec<(usize, f64, f64)> = Vec::new();
-                let rem = end - t;
                 for op in &ops {
                     let rate = interval_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
                     if rate == 0.0 {
@@ -1459,8 +1461,14 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         .filter(|&&(_, _, dt)| dt == min_dt)
                         .map(|&(oid, h, _)| (oid, h))
                         .collect();
-                    let t_next = (t + min_dt).min(end);
-                    let dt_actual = t_next - t;
+                    let t_prev = t;
+                    rem = (rem - min_dt).max(0.0);
+                    let t_next = if rem == 0.0 {
+                        end
+                    } else {
+                        (end - rem).clamp(shift_start, end).max(t_prev)
+                    };
+                    let dt_actual = t_next - t_prev;
 
                     if dt_actual > 0.0 {
                         if let Some(last) = points.last_mut() {
@@ -1470,7 +1478,6 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         }
 
                         dorm_tracker = interval_tracker;
-                        let t_prev = t;
                         let boundary_hits = advance_ops_with_snaps(
                             &mut ops,
                             &interval_ledgers,
@@ -1535,6 +1542,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             }
                         }
 
+                        dorm_tracker = interval_tracker;
                         let moods_before_snap = snapshot_moods(&ops);
                         let boundary_hits = advance_ops_with_snaps(
                             &mut ops,
@@ -1637,6 +1645,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         .any(|(oid, _)| ops[oid].mood >= 24.0);
                 if holder_ready_now {
                     pending = false;
+                    can_merge_next_segment = false;
                     if run_swap(
                         &world,
                         &mut ops,
@@ -1662,7 +1671,6 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             moods: snapshot_moods(&ops),
                             rates: BTreeMap::new(),
                         });
-                        can_merge_next_segment = false;
                         cached_interval_ledgers = None;
                         continue;
                     }
@@ -1670,9 +1678,8 @@ pub(crate) fn simulate_mood_trajectory_impl(
 
                 dorm_tracker = interval_tracker;
 
-                let rem_to_end = end - t;
-                let t_step_cap = (t + MAX_STEP).min(end);
-                let max_dt = t_step_cap - t;
+                let rem_to_end = rem;
+                let max_dt = rem_to_end.min(MAX_STEP);
 
                 let mut threshold_candidates: Vec<(usize, f64, f64)> = Vec::new();
                 let mut min_threshold_dt = f64::INFINITY;
@@ -1719,8 +1726,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
 
                 let min_event_dt = min_threshold_dt.min(min_room_cross_dt);
                 let mut snaps: HashMap<usize, f64> = HashMap::new();
-                let (next, dt_advance, same_room_crossing, event_fired) = if min_event_dt <= max_dt
-                {
+                let (dt_advance, same_room_crossing, event_fired) = if min_event_dt <= max_dt {
                     if min_threshold_dt == min_event_dt {
                         for &(oid, h, dt) in &threshold_candidates {
                             if dt == min_event_dt {
@@ -1729,13 +1735,18 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         }
                     }
                     let same_room_crossing = min_room_cross_dt == min_event_dt;
-                    let t_next = (t + min_event_dt).min(t_step_cap);
-                    (t_next, min_event_dt, same_room_crossing, true)
+                    (min_event_dt, same_room_crossing, true)
                 } else {
-                    (t_step_cap, max_dt, false, false)
+                    (max_dt, false, false)
                 };
 
                 let t_prev = t;
+                rem = (rem - dt_advance).max(0.0);
+                let next = if rem == 0.0 {
+                    end
+                } else {
+                    (end - rem).clamp(shift_start, end).max(t_prev)
+                };
                 let boundary_hits =
                     advance_ops_with_snaps(&mut ops, &interval_ledgers, dt_advance, &snaps);
 
@@ -1764,23 +1775,28 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     });
                 }
 
-                push_or_merge_segment(
-                    &mut segments,
-                    can_merge_next_segment,
-                    t_prev,
-                    t,
-                    cycle,
-                    shift_idx,
-                    &rooms_map,
-                    &interval_ledgers,
-                );
-
                 let holder_ready = pending
                     && entry_holders(&world, &ops)
                         .into_iter()
                         .any(|(oid, _)| ops[oid].mood >= 24.0);
-                can_merge_next_segment =
-                    snaps.is_empty() && !same_room_crossing && !had_boundary_hits && !holder_ready;
+                if t > t_prev {
+                    push_or_merge_segment(
+                        &mut segments,
+                        can_merge_next_segment,
+                        t_prev,
+                        t,
+                        cycle,
+                        shift_idx,
+                        &rooms_map,
+                        &interval_ledgers,
+                    );
+                    can_merge_next_segment = snaps.is_empty()
+                        && !same_room_crossing
+                        && !had_boundary_hits
+                        && !holder_ready;
+                } else {
+                    can_merge_next_segment = false;
+                }
 
                 let point_rates =
                     if !snaps.is_empty() || same_room_crossing || had_boundary_hits || holder_ready
@@ -1875,10 +1891,21 @@ pub(crate) fn simulate_mood_trajectory_impl(
         }
     }
 
-    let mut breakpoints = Vec::with_capacity(points.len());
-    for p in &points {
-        if breakpoints.last().is_none_or(|&prev: &f64| p.time > prev) {
-            breakpoints.push(p.time);
+    let mut bp_times: Vec<f64> = Vec::with_capacity(segments.len() * 2 + events.len() + 2);
+    bp_times.push(0.0);
+    bp_times.push(total_hours);
+    for seg in &segments {
+        bp_times.push(seg.start);
+        bp_times.push(seg.end);
+    }
+    for ev in &events {
+        bp_times.push(ev.time);
+    }
+    bp_times.sort_by(f64::total_cmp);
+    let mut breakpoints: Vec<f64> = Vec::with_capacity(bp_times.len());
+    for t in bp_times {
+        if breakpoints.last().is_none_or(|&prev| t > prev) {
+            breakpoints.push(t);
         }
     }
 
