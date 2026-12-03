@@ -10,6 +10,7 @@ pub(crate) const MAX_RATIONAL_BITS: usize = 4_096;
 pub(crate) const MAX_TOTAL_SIMULATION_STEPS: usize = 100_000;
 pub(crate) const MAX_ARITH_BUDGET_OPS: u64 = 50_000_000;
 pub(crate) const MAX_OUTPUT_BUDGET_ITEMS: u64 = 6_000_000;
+pub(crate) const MAX_OUTPUT_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Simulation-wide arithmetic budget, output allocation cap, and rational bit-width cap
 /// to prevent unbounded denominator/step/memory blowup while keeping generous margin for valid multi-day runs.
@@ -18,6 +19,7 @@ pub(crate) struct SimBudget {
     pub(crate) max_rational_bits: usize,
     pub(crate) remaining_arith_ops: u64,
     pub(crate) remaining_output_items: u64,
+    pub(crate) remaining_output_bytes: u64,
 }
 
 impl Default for SimBudget {
@@ -26,6 +28,7 @@ impl Default for SimBudget {
             max_rational_bits: MAX_RATIONAL_BITS,
             remaining_arith_ops: MAX_ARITH_BUDGET_OPS,
             remaining_output_items: MAX_OUTPUT_BUDGET_ITEMS,
+            remaining_output_bytes: MAX_OUTPUT_BUDGET_BYTES,
         }
     }
 }
@@ -43,11 +46,12 @@ impl SimBudget {
     }
 
     #[inline]
-    pub(crate) fn consume_output(&mut self, items: u64) -> Result<()> {
-        if self.remaining_output_items < items {
+    pub(crate) fn consume_output_with_bytes(&mut self, items: u64, bytes: u64) -> Result<()> {
+        if self.remaining_output_items < items || self.remaining_output_bytes < bytes {
             return Err(Error::msg("Mood simulation output size budget exceeded"));
         }
         self.remaining_output_items -= items;
+        self.remaining_output_bytes -= bytes;
         Ok(())
     }
 

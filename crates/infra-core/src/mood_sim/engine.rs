@@ -395,21 +395,70 @@ fn normalize_sim_dorm_locks(
 }
 
 #[inline]
-fn room_snapshot_cost(world: &SimWorld) -> u64 {
-    world.rooms.iter().map(|r| 1 + r.op_ids.len() as u64).sum()
+fn moods_ops_cost(ops: &[SimOp]) -> (u64, u64) {
+    let items = ops.len() as u64;
+    let bytes = ops.iter().map(|o| o.name.len() as u64 + 32).sum();
+    (items, bytes)
 }
 
 #[inline]
-fn event_output_cost(ops_len: usize, room_cost: u64) -> u64 {
-    1 + 2 * (ops_len as u64) + 2 * room_cost
+fn moods_map_cost(moods: &BTreeMap<String, f64>) -> (u64, u64) {
+    let items = moods.len() as u64;
+    let bytes = moods.keys().map(|k| k.len() as u64 + 32).sum();
+    (items, bytes)
 }
 
-fn snapshot_moods(ops: &[SimOp]) -> BTreeMap<String, f64> {
-    ops.iter().map(|o| (o.name.clone(), o.mood)).collect()
+fn snapshot_moods_checked(ops: &[SimOp], budget: &mut SimBudget) -> Result<BTreeMap<String, f64>> {
+    let (items, bytes) = moods_ops_cost(ops);
+    budget.consume_output_with_bytes(items, bytes)?;
+    Ok(ops.iter().map(|o| (o.name.clone(), o.mood)).collect())
 }
 
-fn snapshot_rooms(world: &SimWorld, ops: &[SimOp]) -> BTreeMap<String, Vec<String>> {
-    world
+fn clone_moods_checked(
+    moods: &BTreeMap<String, f64>,
+    budget: &mut SimBudget,
+) -> Result<BTreeMap<String, f64>> {
+    let (items, bytes) = moods_map_cost(moods);
+    budget.consume_output_with_bytes(items, bytes)?;
+    Ok(moods.clone())
+}
+
+#[inline]
+fn rooms_world_cost(world: &SimWorld, ops: &[SimOp]) -> (u64, u64) {
+    let items = world.rooms.iter().map(|r| 1 + r.op_ids.len() as u64).sum();
+    let bytes = world
+        .rooms
+        .iter()
+        .map(|r| {
+            r.id.len() as u64
+                + 48
+                + r.op_ids
+                    .iter()
+                    .map(|&id| ops[id].name.len() as u64 + 24)
+                    .sum::<u64>()
+        })
+        .sum();
+    (items, bytes)
+}
+
+#[inline]
+fn rooms_map_cost(rooms: &BTreeMap<String, Vec<String>>) -> (u64, u64) {
+    let items = rooms.iter().map(|(_, v)| 1 + v.len() as u64).sum();
+    let bytes = rooms
+        .iter()
+        .map(|(id, v)| id.len() as u64 + 48 + v.iter().map(|n| n.len() as u64 + 24).sum::<u64>())
+        .sum();
+    (items, bytes)
+}
+
+fn snapshot_rooms_checked(
+    world: &SimWorld,
+    ops: &[SimOp],
+    budget: &mut SimBudget,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let (items, bytes) = rooms_world_cost(world, ops);
+    budget.consume_output_with_bytes(items, bytes)?;
+    Ok(world
         .rooms
         .iter()
         .map(|r| {
@@ -418,7 +467,31 @@ fn snapshot_rooms(world: &SimWorld, ops: &[SimOp]) -> BTreeMap<String, Vec<Strin
                 r.op_ids.iter().map(|&id| ops[id].name.clone()).collect(),
             )
         })
-        .collect()
+        .collect())
+}
+
+fn clone_rooms_checked(
+    rooms: &BTreeMap<String, Vec<String>>,
+    budget: &mut SimBudget,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let (items, bytes) = rooms_map_cost(rooms);
+    budget.consume_output_with_bytes(items, bytes)?;
+    Ok(rooms.clone())
+}
+
+#[inline]
+fn event_header_cost(
+    operator: &str,
+    target: Option<&str>,
+    room: Option<&str>,
+    reason: Option<&str>,
+) -> (u64, u64) {
+    let bytes = 64
+        + operator.len() as u64
+        + target.map_or(0, |s| s.len() as u64)
+        + room.map_or(0, |s| s.len() as u64)
+        + reason.map_or(0, |s| s.len() as u64);
+    (1, bytes)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -624,12 +697,36 @@ fn evaluate_all_ledgers(
     )
 }
 
-fn ledgers_to_contract(
+#[inline]
+fn ledgers_cost(map: &BTreeMap<String, ExactRateLedger>) -> (u64, u64) {
+    let mut items: u64 = 0;
+    let mut bytes: u64 = 0;
+    for (k, v) in map {
+        items = items.saturating_add(1 + v.ledger.items.len() as u64);
+        bytes = bytes.saturating_add(k.len() as u64 + 64);
+        for item in &v.ledger.items {
+            bytes = bytes.saturating_add(
+                64 + item.rule_id.len() as u64
+                    + item.label.len() as u64
+                    + item.scope.len() as u64
+                    + item.owner.as_ref().map_or(0, |s| s.len() as u64)
+                    + item.skill.as_ref().map_or(0, |s| s.len() as u64),
+            );
+        }
+    }
+    (items, bytes)
+}
+
+fn ledgers_to_contract_checked(
     map: &BTreeMap<String, ExactRateLedger>,
-) -> BTreeMap<String, MoodOperatorRateLedger> {
-    map.iter()
+    budget: &mut SimBudget,
+) -> Result<BTreeMap<String, MoodOperatorRateLedger>> {
+    let (items, bytes) = ledgers_cost(map);
+    budget.consume_output_with_bytes(items, bytes)?;
+    Ok(map
+        .iter()
         .map(|(k, v)| (k.clone(), v.ledger.clone()))
-        .collect()
+        .collect())
 }
 
 fn dir_from_rate(mood_acc: &ExactRational, rate_acc: &ExactRational) -> i8 {
@@ -821,7 +918,6 @@ fn run_swap(
         .iter()
         .flat_map(|r| r.op_ids.iter().copied())
         .collect();
-    let ev_cost = event_output_cost(ops.len(), room_snapshot_cost(world));
 
     for (o_id, r_idx) in entry_holders(world, ops) {
         if swapped.contains(&o_id) || ops[o_id].mood_acc.cmp_u64(24) == Ordering::Less {
@@ -858,8 +954,18 @@ fn run_swap(
         };
 
         let Some(tid) = target_id else {
-            budget.consume_output(ev_cost)?;
-            let moods_snap = snapshot_moods(ops);
+            let room_id = &world.rooms[r_idx].id;
+            let (ev_items, ev_bytes) = event_header_cost(
+                &ops[o_id].name,
+                trimmed_target,
+                Some(room_id.as_str()),
+                Some("entry_target_missing"),
+            );
+            budget.consume_output_with_bytes(ev_items, ev_bytes)?;
+            let moods_snap = snapshot_moods_checked(ops, budget)?;
+            let moods_before = clone_moods_checked(&moods_snap, budget)?;
+            let rooms_before = clone_rooms_checked(rooms_snapshot, budget)?;
+            let rooms_after = clone_rooms_checked(rooms_snapshot, budget)?;
             let seq = events.len();
             events.push(MoodTimelineEvent {
                 seq,
@@ -869,23 +975,34 @@ fn run_swap(
                 kind: MoodEventKind::Skipped,
                 operator: ops[o_id].name.clone(),
                 target: trimmed_target.map(str::to_string),
-                room: Some(world.rooms[r_idx].id.clone()),
+                room: Some(room_id.clone()),
                 reason: Some("entry_target_missing".to_string()),
-                moods_before: moods_snap.clone(),
+                moods_before,
                 moods_after: moods_snap,
-                rooms_before: rooms_snapshot.clone(),
-                rooms_after: rooms_snapshot.clone(),
+                rooms_before,
+                rooms_after,
             });
             continue;
         };
 
-        budget.consume_output(ev_cost)?;
-        let moods_before = snapshot_moods(ops);
+        let room_id = &world.rooms[r_idx].id;
+        let (ev_items, ev_bytes) = event_header_cost(
+            &ops[o_id].name,
+            Some(ops[tid].name.as_str()),
+            Some(room_id.as_str()),
+            None,
+        );
+        budget.consume_output_with_bytes(ev_items, ev_bytes)?;
+        let moods_before = snapshot_moods_checked(ops, budget)?;
         let before_acc = ops[o_id].mood_acc.clone();
         let target_acc = ops[tid].mood_acc.clone();
-        ops[o_id].set_mood_exact(target_acc);
-        ops[tid].set_mood_exact(before_acc);
-        let moods_after = snapshot_moods(ops);
+        let moods_after = {
+            ops[o_id].set_mood_exact(target_acc);
+            ops[tid].set_mood_exact(before_acc);
+            snapshot_moods_checked(ops, budget)?
+        };
+        let rooms_before = clone_rooms_checked(rooms_snapshot, budget)?;
+        let rooms_after = clone_rooms_checked(rooms_snapshot, budget)?;
         swapped.insert(o_id);
         success = true;
         let seq = events.len();
@@ -897,16 +1014,54 @@ fn run_swap(
             kind: MoodEventKind::Entry,
             operator: ops[o_id].name.clone(),
             target: Some(ops[tid].name.clone()),
-            room: Some(world.rooms[r_idx].id.clone()),
+            room: Some(room_id.clone()),
             reason: None,
             moods_before,
             moods_after,
-            rooms_before: rooms_snapshot.clone(),
-            rooms_after: rooms_snapshot.clone(),
+            rooms_before,
+            rooms_after,
         });
     }
 
     Ok(success)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_idle_skipped_event(
+    events: &mut Vec<MoodTimelineEvent>,
+    time: f64,
+    cycle: u8,
+    shift: usize,
+    operator: &str,
+    target: Option<String>,
+    reason: &str,
+    moods_now: &BTreeMap<String, f64>,
+    rooms_now: &BTreeMap<String, Vec<String>>,
+    budget: &mut SimBudget,
+) -> Result<()> {
+    let (ev_items, ev_bytes) = event_header_cost(operator, target.as_deref(), None, Some(reason));
+    budget.consume_output_with_bytes(ev_items, ev_bytes)?;
+    let moods_before = clone_moods_checked(moods_now, budget)?;
+    let moods_after = clone_moods_checked(moods_now, budget)?;
+    let rooms_before = clone_rooms_checked(rooms_now, budget)?;
+    let rooms_after = clone_rooms_checked(rooms_now, budget)?;
+    let seq = events.len();
+    events.push(MoodTimelineEvent {
+        seq,
+        time,
+        cycle,
+        shift,
+        kind: MoodEventKind::Skipped,
+        operator: operator.to_string(),
+        target,
+        room: None,
+        reason: Some(reason.to_string()),
+        moods_before,
+        moods_after,
+        rooms_before,
+        rooms_after,
+    });
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -971,12 +1126,27 @@ fn apply_idle(
 
     for o_id in candidates {
         cancel.check()?;
-        let idle_opt_cost: u64 = 1 + dorm_indices
+        let current_room = locate_room_index(world, o_id).map(|idx| world.rooms[idx].id.clone());
+        let idle_opt_items: u64 = 1 + dorm_indices
             .iter()
             .map(|&idx| 1 + world.rooms[idx].op_ids.len() as u64)
             .sum::<u64>();
-        budget.consume_output(idle_opt_cost)?;
-        let current_room = locate_room_index(world, o_id).map(|idx| world.rooms[idx].id.clone());
+        let idle_opt_bytes: u64 = 64
+            + ops[o_id].name.len() as u64
+            + current_room.as_ref().map_or(0, |s| s.len() as u64)
+            + dorm_indices
+                .iter()
+                .map(|&idx| {
+                    let r = &world.rooms[idx];
+                    r.id.len() as u64
+                        + 48
+                        + r.op_ids
+                            .iter()
+                            .map(|&pid| ops[pid].name.len() as u64 + 24)
+                            .sum::<u64>()
+                })
+                .sum::<u64>();
+        budget.consume_output_with_bytes(idle_opt_items, idle_opt_bytes)?;
         let options: Vec<MoodIdleDormOption> = dorm_indices
             .iter()
             .map(|&r_idx| {
@@ -1011,28 +1181,8 @@ fn apply_idle(
             continue;
         }
 
-        budget.consume_output(event_output_cost(ops.len(), room_snapshot_cost(world)) + 1)?;
-        let rooms_now = snapshot_rooms(world, ops);
-        let moods_now = snapshot_moods(ops);
-        let emit_skipped =
-            |events: &mut Vec<MoodTimelineEvent>, reason: &str, target: Option<String>| {
-                let seq = events.len();
-                events.push(MoodTimelineEvent {
-                    seq,
-                    time,
-                    cycle,
-                    shift,
-                    kind: MoodEventKind::Skipped,
-                    operator: ops[o_id].name.clone(),
-                    target,
-                    room: None,
-                    reason: Some(reason.to_string()),
-                    moods_before: moods_now.clone(),
-                    moods_after: moods_now.clone(),
-                    rooms_before: rooms_now.clone(),
-                    rooms_after: rooms_now.clone(),
-                });
-            };
+        let rooms_now = snapshot_rooms_checked(world, ops, budget)?;
+        let moods_now = snapshot_moods_checked(ops, budget)?;
 
         let explicit_dorm = rule
             .and_then(|r| r.dorm.as_deref())
@@ -1053,7 +1203,18 @@ fn apply_idle(
 
         if let Some(target_dorm_id) = explicit_dorm {
             if dorm_idx.is_none() {
-                emit_skipped(events, "dorm_unavailable", Some(target_dorm_id.to_string()));
+                push_idle_skipped_event(
+                    events,
+                    time,
+                    cycle,
+                    shift,
+                    &ops[o_id].name,
+                    Some(target_dorm_id.to_string()),
+                    "dorm_unavailable",
+                    &moods_now,
+                    &rooms_now,
+                    budget,
+                )?;
                 continue;
             }
         }
@@ -1215,11 +1376,33 @@ fn apply_idle(
             }
 
             let (Some(mid), Some(_)) = (mate_id, dorm_idx) else {
-                emit_skipped(events, "no_candidate", rule_target.map(str::to_string));
+                push_idle_skipped_event(
+                    events,
+                    time,
+                    cycle,
+                    shift,
+                    &ops[o_id].name,
+                    rule_target.map(str::to_string),
+                    "no_candidate",
+                    &moods_now,
+                    &rooms_now,
+                    budget,
+                )?;
                 continue;
             };
             if ops[mid].mood_acc.cmp(&ops[o_id].mood_acc) != Ordering::Greater {
-                emit_skipped(events, "target_not_higher", Some(ops[mid].name.clone()));
+                push_idle_skipped_event(
+                    events,
+                    time,
+                    cycle,
+                    shift,
+                    &ops[o_id].name,
+                    Some(ops[mid].name.clone()),
+                    "target_not_higher",
+                    &moods_now,
+                    &rooms_now,
+                    budget,
+                )?;
                 continue;
             }
         }
@@ -1269,7 +1452,16 @@ fn apply_idle(
             budget,
         )?;
 
-        let rooms_after = snapshot_rooms(world, ops);
+        let target_room_id = &world.rooms[target_dorm_idx].id;
+        let (ev_items, ev_bytes) = event_header_cost(
+            &ops[o_id].name,
+            evicted_name.as_deref(),
+            Some(target_room_id.as_str()),
+            None,
+        );
+        budget.consume_output_with_bytes(ev_items, ev_bytes)?;
+        let moods_before = clone_moods_checked(&moods_now, budget)?;
+        let rooms_after = snapshot_rooms_checked(world, ops, budget)?;
         let seq = events.len();
         events.push(MoodTimelineEvent {
             seq,
@@ -1279,9 +1471,9 @@ fn apply_idle(
             kind: MoodEventKind::Idle,
             operator: ops[o_id].name.clone(),
             target: evicted_name,
-            room: Some(world.rooms[target_dorm_idx].id.clone()),
+            room: Some(target_room_id.clone()),
             reason: None,
-            moods_before: moods_now.clone(),
+            moods_before,
             moods_after: moods_now,
             rooms_before: rooms_now,
             rooms_after,
@@ -1436,7 +1628,8 @@ pub(crate) fn simulate_mood_trajectory_impl(
     if let Some(warn) = fallback_warning {
         warnings.push(warn);
     }
-    budget.consume_output(ops.len() as u64)?;
+    let names_bytes: u64 = ops.iter().map(|o| o.name.len() as u64 + 24).sum();
+    budget.consume_output_with_bytes(ops.len() as u64, names_bytes)?;
     let names: Vec<String> = ops.iter().map(|o| o.name.clone()).collect();
     let mut timeline_boundaries_acc = Vec::with_capacity(total_shifts + 1);
     let mut cursor_acc = ExactRational::ZERO;
@@ -1483,10 +1676,11 @@ pub(crate) fn simulate_mood_trajectory_impl(
     let max_step_rational = ExactRational::new_u64(1, 4);
     let threshold_rationals = THRESHOLDS_U64.map(ExactRational::from_u64);
 
-    budget.consume_output(1 + ops.len() as u64)?;
+    budget.consume_output_with_bytes(1, 64)?;
+    let t0_moods = snapshot_moods_checked(&ops, &mut budget)?;
     points.push(MoodTimelinePoint {
         time: 0.0,
-        moods: snapshot_moods(&ops),
+        moods: t0_moods,
         rates: BTreeMap::new(),
     });
 
@@ -1521,21 +1715,21 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 &mut budget,
             )?;
 
-            let shift_room_cost = room_snapshot_cost(&world);
-            let prev_room_cost: u64 = prev_rooms.iter().map(|(_, v)| 1 + v.len() as u64).sum();
+            let initial_rooms = snapshot_rooms_checked(&world, &ops, &mut budget)?;
+            let moods_snap = snapshot_moods_checked(&ops, &mut budget)?;
             if cycle > 0 || shift_idx > 0 {
-                budget.consume_output(1 + ops.len() as u64)?;
-            }
-            budget.consume_output(1 + 2 * (ops.len() as u64) + prev_room_cost + shift_room_cost)?;
-            let initial_rooms = snapshot_rooms(&world, &ops);
-            let moods_snap = snapshot_moods(&ops);
-            if cycle > 0 || shift_idx > 0 {
+                budget.consume_output_with_bytes(1, 64)?;
+                let point_moods = clone_moods_checked(&moods_snap, &mut budget)?;
                 points.push(MoodTimelinePoint {
                     time: t,
-                    moods: moods_snap.clone(),
+                    moods: point_moods,
                     rates: BTreeMap::new(),
                 });
             }
+            budget.consume_output_with_bytes(1, 64)?;
+            let moods_before = clone_moods_checked(&moods_snap, &mut budget)?;
+            let rooms_before = std::mem::take(&mut prev_rooms);
+            let rooms_after = clone_rooms_checked(&initial_rooms, &mut budget)?;
             let seq = events.len();
             events.push(MoodTimelineEvent {
                 seq,
@@ -1547,10 +1741,10 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 target: None,
                 room: None,
                 reason: None,
-                moods_before: moods_snap.clone(),
+                moods_before,
                 moods_after: moods_snap,
-                rooms_before: prev_rooms.clone(),
-                rooms_after: initial_rooms.clone(),
+                rooms_before,
+                rooms_after,
             });
 
             let has_fiammetta_target = shift_input
@@ -1585,8 +1779,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 let pre_swap_moods = if has_empty_last {
                     BTreeMap::new()
                 } else {
-                    budget.consume_output(ops.len() as u64)?;
-                    snapshot_moods(&ops)
+                    snapshot_moods_checked(&ops, &mut budget)?
                 };
                 let success = run_swap(
                     &world,
@@ -1602,14 +1795,14 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     &mut budget,
                 )?;
                 if success {
-                    budget.consume_output(pre_swap_rates.len() as u64)?;
-                    let pre_swap_contract = ledgers_to_contract(&pre_swap_rates);
+                    let pre_swap_contract =
+                        ledgers_to_contract_checked(&pre_swap_rates, &mut budget)?;
                     if has_empty_last {
                         if let Some(last) = points.last_mut() {
                             last.rates = pre_swap_contract;
                         }
                     } else {
-                        budget.consume_output(1)?;
+                        budget.consume_output_with_bytes(1, 64)?;
                         points.push(MoodTimelinePoint {
                             time: t,
                             moods: pre_swap_moods,
@@ -1627,10 +1820,11 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         cancel,
                         &mut budget,
                     )?;
-                    budget.consume_output(1 + ops.len() as u64)?;
+                    budget.consume_output_with_bytes(1, 64)?;
+                    let post_swap_moods = snapshot_moods_checked(&ops, &mut budget)?;
                     points.push(MoodTimelinePoint {
                         time: t,
-                        moods: snapshot_moods(&ops),
+                        moods: post_swap_moods,
                         rates: BTreeMap::new(),
                     });
                 }
@@ -1658,9 +1852,8 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 )?;
             }
 
-            let rooms_map = snapshot_rooms(&world, &ops);
-            let rooms_map_cost = room_snapshot_cost(&world);
-            prev_rooms = rooms_map.clone();
+            let rooms_map = snapshot_rooms_checked(&world, &ops, &mut budget)?;
+            prev_rooms = clone_rooms_checked(&rooms_map, &mut budget)?;
 
             let mut cached_interval_ledgers: Option<BTreeMap<String, ExactRateLedger>> = None;
             let mut last_seg_exact_rates: Option<BTreeMap<String, ExactRateLedger>> = None;
@@ -1714,8 +1907,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 // Attach exact point-evaluated rates at `t` to current boundary point.
                 if let Some(last) = points.last_mut() {
                     if last.time == t && last.rates.is_empty() {
-                        budget.consume_output(point_ledgers.len() as u64)?;
-                        last.rates = ledgers_to_contract(&point_ledgers);
+                        last.rates = ledgers_to_contract_checked(&point_ledgers, &mut budget)?;
                     }
                 }
 
@@ -1752,10 +1944,11 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             cancel,
                             &mut budget,
                         )?;
-                        budget.consume_output(1 + ops.len() as u64)?;
+                        budget.consume_output_with_bytes(1, 64)?;
+                        let post_swap_moods = snapshot_moods_checked(&ops, &mut budget)?;
                         points.push(MoodTimelinePoint {
                             time: t,
-                            moods: snapshot_moods(&ops),
+                            moods: post_swap_moods,
                             rates: BTreeMap::new(),
                         });
                         cached_interval_ledgers = None;
@@ -1944,15 +2137,17 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 t = next_t;
 
                 let had_boundary_hits = !boundary_hits.is_empty();
-                if had_boundary_hits {
-                    let ev_cost = event_output_cost(ops.len(), rooms_map_cost);
-                    budget.consume_output(ev_cost.saturating_mul(boundary_hits.len() as u64))?;
-                }
-                budget.consume_output(1 + ops.len() as u64)?;
-                let moods_at_t = snapshot_moods(&ops);
+                let moods_at_t = snapshot_moods_checked(&ops, &mut budget)?;
                 for (oid, kind) in boundary_hits {
                     let room_id =
                         locate_room_index(&world, oid).map(|idx| world.rooms[idx].id.clone());
+                    let (ev_items, ev_bytes) =
+                        event_header_cost(&ops[oid].name, None, room_id.as_deref(), None);
+                    budget.consume_output_with_bytes(ev_items, ev_bytes)?;
+                    let moods_before = clone_moods_checked(&moods_at_t, &mut budget)?;
+                    let moods_after = clone_moods_checked(&moods_at_t, &mut budget)?;
+                    let rooms_before = clone_rooms_checked(&rooms_map, &mut budget)?;
+                    let rooms_after = clone_rooms_checked(&rooms_map, &mut budget)?;
                     let seq = events.len();
                     events.push(MoodTimelineEvent {
                         seq,
@@ -1964,10 +2159,10 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         target: None,
                         room: room_id,
                         reason: None,
-                        moods_before: moods_at_t.clone(),
-                        moods_after: moods_at_t.clone(),
-                        rooms_before: rooms_map.clone(),
-                        rooms_after: rooms_map.clone(),
+                        moods_before,
+                        moods_after,
+                        rooms_before,
+                        rooms_after,
                     });
                 }
 
@@ -1999,15 +2194,17 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         false
                     };
                     if !merged {
-                        budget
-                            .consume_output(1 + interval_ledgers.len() as u64 + rooms_map_cost)?;
+                        budget.consume_output_with_bytes(1, 64)?;
+                        let seg_rooms = clone_rooms_checked(&rooms_map, &mut budget)?;
+                        let seg_rates =
+                            ledgers_to_contract_checked(&interval_ledgers, &mut budget)?;
                         segments.push(MoodTimelineSegment {
                             start: t_prev,
                             end: t,
                             cycle,
                             shift: shift_idx,
-                            rooms: rooms_map.clone(),
-                            rates: ledgers_to_contract(&interval_ledgers),
+                            rooms: seg_rooms,
+                            rates: seg_rates,
                         });
                         last_seg_exact_rates = Some(interval_ledgers.clone());
                     }
@@ -2044,11 +2241,12 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     } else {
                         interval_ledgers.clone()
                     };
-                budget.consume_output(point_rates.len() as u64)?;
+                budget.consume_output_with_bytes(1, 64)?;
+                let point_contract = ledgers_to_contract_checked(&point_rates, &mut budget)?;
                 points.push(MoodTimelinePoint {
                     time: t,
                     moods: moods_at_t,
-                    rates: ledgers_to_contract(&point_rates),
+                    rates: point_contract,
                 });
 
                 if holder_ready {
@@ -2077,10 +2275,11 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             cancel,
                             &mut budget,
                         )?;
-                        budget.consume_output(1 + ops.len() as u64)?;
+                        budget.consume_output_with_bytes(1, 64)?;
+                        let post_swap_moods = snapshot_moods_checked(&ops, &mut budget)?;
                         points.push(MoodTimelinePoint {
                             time: t,
-                            moods: snapshot_moods(&ops),
+                            moods: post_swap_moods,
                             rates: BTreeMap::new(),
                         });
                     }
@@ -2112,14 +2311,12 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     &mut budget,
                 )?;
                 if let Some(last) = points.last_mut() {
-                    budget.consume_output(end_ledgers.len() as u64)?;
-                    last.rates = ledgers_to_contract(&end_ledgers);
+                    last.rates = ledgers_to_contract_checked(&end_ledgers, &mut budget)?;
                 }
             }
             last_world = Some(world);
         }
-        budget.consume_output(ops.len() as u64)?;
-        cycle_ends.push(snapshot_moods(&ops));
+        cycle_ends.push(snapshot_moods_checked(&ops, &mut budget)?);
     }
 
     cancel.check()?;
@@ -2144,8 +2341,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
             &mut budget,
         )?;
         if let Some(last) = points.last_mut() {
-            budget.consume_output(final_ledgers.len() as u64)?;
-            last.rates = ledgers_to_contract(&final_ledgers);
+            last.rates = ledgers_to_contract_checked(&final_ledgers, &mut budget)?;
         }
     }
 

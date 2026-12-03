@@ -861,6 +861,21 @@ pub fn build_manual_maa_schedule(
             None => (vec![(None, None); shift_count], false),
         };
 
+    let mut locks_by_shift: HashMap<usize, BTreeSet<String>> = HashMap::new();
+    for (idx, (c, s, op)) in effective_locks
+        .range((cycle, 0, String::new())..)
+        .enumerate()
+    {
+        if *c != cycle {
+            break;
+        }
+        if (idx & 255) == 0 {
+            cancel.check()?;
+        }
+        locks_by_shift.entry(*s).or_default().insert(op.clone());
+    }
+    let empty_locks = BTreeSet::new();
+
     for (shift_index, shift) in request.shifts.iter().enumerate() {
         cancel.check()?;
         let bp = &shift_blueprints[shift_index];
@@ -916,12 +931,12 @@ pub fn build_manual_maa_schedule(
             },
         };
 
+        let locked_in_shift = locks_by_shift.get(&shift_index).unwrap_or(&empty_locks);
         let (rooms, shift_had_lock) = build_manual_maa_rooms(
             bp,
             shift,
             shift_index,
-            cycle,
-            effective_locks,
+            locked_in_shift,
             imported_plan,
             baseline_plan,
             &mut lossy_notes,
@@ -1214,17 +1229,77 @@ fn extract_imported_groups(
     map
 }
 
-fn trimmed_slot_slice<'a>(
+fn trimmed_slot_slice_checked<'a>(
     slots: impl IntoIterator<Item = Option<&'a str>>,
-) -> Vec<Option<&'a str>> {
-    let mut out: Vec<Option<&'a str>> = slots
-        .into_iter()
-        .map(|opt| opt.map(str::trim).filter(|s| !s.is_empty()))
-        .collect();
+    cancel: &CancelToken,
+) -> Result<Vec<Option<&'a str>>> {
+    let mut out = Vec::new();
+    for (idx, opt) in slots.into_iter().enumerate() {
+        if (idx & 255) == 0 {
+            cancel.check()?;
+        }
+        out.push(opt.map(str::trim).filter(|s| !s.is_empty()));
+    }
     while out.last().is_some_and(Option::is_none) {
         out.pop();
     }
-    out
+    Ok(out)
+}
+
+fn scan_occupied_slots(
+    raw_slots: &[Option<String>],
+    capacity: usize,
+    room_id: &str,
+    shift_index: usize,
+    cancel: &CancelToken,
+) -> Result<Vec<(usize, String)>> {
+    let mut occupied_entries: Vec<(usize, String)> = Vec::with_capacity(capacity);
+    for (idx, opt) in raw_slots.iter().enumerate() {
+        if (idx & 255) == 0 {
+            cancel.check()?;
+        }
+        if let Some(trimmed) = opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if occupied_entries.len() >= capacity {
+                return Err(Error::msg(format!(
+                    "shift {} room {} capacity {} exceeded: got >= {}",
+                    shift_index + 1,
+                    room_id,
+                    capacity,
+                    capacity + 1
+                )));
+            }
+            occupied_entries.push((idx, trimmed.to_string()));
+        }
+    }
+    Ok(occupied_entries)
+}
+
+fn occupied_entries_equal_trimmed(
+    occupied: &[(usize, String)],
+    trimmed: &[Option<&str>],
+    cancel: &CancelToken,
+) -> Result<bool> {
+    let Some(&(last_idx, _)) = occupied.last() else {
+        return Ok(trimmed.is_empty());
+    };
+    if trimmed.len() != last_idx + 1 {
+        return Ok(false);
+    }
+    for (idx, name) in occupied {
+        if trimmed.get(*idx).copied().flatten() != Some(name.as_str()) {
+            return Ok(false);
+        }
+    }
+    let mut some_count = 0usize;
+    for (idx, slot) in trimmed.iter().enumerate() {
+        if (idx & 255) == 0 {
+            cancel.check()?;
+        }
+        if slot.is_some() {
+            some_count += 1;
+        }
+    }
+    Ok(some_count == occupied.len())
 }
 
 struct ImportedGroupMatch {
@@ -1239,58 +1314,76 @@ fn match_imported_group(
     imported_groups: &HashMap<String, Vec<Option<String>>>,
     baseline_operators: Option<&[Option<ContractMaaOperatorEntry>]>,
     baseline_uses_groups: Option<bool>,
-    raw_slots: &[Option<String>],
+    occupied_entries: &[(usize, String)],
     capacity: usize,
-) -> Option<ImportedGroupMatch> {
+    cancel: &CancelToken,
+) -> Result<Option<ImportedGroupMatch>> {
     let group_names: Vec<&str> = imp_operators
         .iter()
         .filter_map(|opt| opt.as_ref().map(entry_name))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    let current_slots = trimmed_slot_slice(raw_slots.iter().map(|opt| opt.as_deref()));
     if group_names.is_empty() {
-        return current_slots.is_empty().then(|| ImportedGroupMatch {
+        return Ok(occupied_entries.is_empty().then(|| ImportedGroupMatch {
             selected_slots: Vec::new(),
             candidate_occupied_slots: HashSet::new(),
             candidate_members: Vec::new(),
             has_unknown_group: false,
-        });
+        }));
     }
     let cand_groups: Vec<&Vec<Option<String>>> = group_names
         .iter()
         .filter_map(|gname| imported_groups.get(*gname))
         .collect();
     if cand_groups.is_empty() {
-        return None;
+        return Ok(None);
     }
     let has_unknown_group = cand_groups.len() != group_names.len();
     let expected_slots: Vec<Option<&str>> = if let Some(base_ops) = baseline_operators {
         if baseline_uses_groups != Some(true) {
-            let base_slots = trimmed_slot_slice(
+            let base_slots = trimmed_slot_slice_checked(
                 base_ops
                     .iter()
                     .take(capacity)
                     .map(|opt| opt.as_ref().map(entry_name)),
-            );
-            let matches_any_candidate = cand_groups.iter().any(|members| {
-                trimmed_slot_slice(members.iter().take(capacity).map(|opt| opt.as_deref()))
-                    == base_slots
-            });
+                cancel,
+            )?;
+            let mut matches_any_candidate = false;
+            for members in &cand_groups {
+                if trimmed_slot_slice_checked(
+                    members.iter().take(capacity).map(|opt| opt.as_deref()),
+                    cancel,
+                )? == base_slots
+                {
+                    matches_any_candidate = true;
+                    break;
+                }
+            }
             if !matches_any_candidate {
-                return None;
+                return Ok(None);
             }
             base_slots
         } else {
-            let first_group = cand_groups.first().copied()?;
-            trimmed_slot_slice(first_group.iter().take(capacity).map(|opt| opt.as_deref()))
+            let Some(first_group) = cand_groups.first().copied() else {
+                return Ok(None);
+            };
+            trimmed_slot_slice_checked(
+                first_group.iter().take(capacity).map(|opt| opt.as_deref()),
+                cancel,
+            )?
         }
     } else {
-        let first_group = cand_groups.first().copied()?;
-        trimmed_slot_slice(first_group.iter().take(capacity).map(|opt| opt.as_deref()))
+        let Some(first_group) = cand_groups.first().copied() else {
+            return Ok(None);
+        };
+        trimmed_slot_slice_checked(
+            first_group.iter().take(capacity).map(|opt| opt.as_deref()),
+            cancel,
+        )?
     };
-    if expected_slots != current_slots {
-        return None;
+    if !occupied_entries_equal_trimmed(occupied_entries, &expected_slots, cancel)? {
+        return Ok(None);
     }
     let mut candidate_occupied_slots = HashSet::new();
     for members in &cand_groups {
@@ -1300,7 +1393,7 @@ fn match_imported_group(
             }
         }
     }
-    Some(ImportedGroupMatch {
+    Ok(Some(ImportedGroupMatch {
         selected_slots: expected_slots
             .into_iter()
             .map(|opt| opt.map(str::to_string))
@@ -1308,7 +1401,7 @@ fn match_imported_group(
         candidate_occupied_slots,
         candidate_members: cand_groups.into_iter().cloned().collect(),
         has_unknown_group,
-    })
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1316,8 +1409,7 @@ fn build_manual_maa_rooms(
     blueprint: &BaseBlueprint,
     shift: &crate::contracts::ManualShiftInput,
     shift_index: usize,
-    cycle: u8,
-    effective_locks: &BTreeSet<(u8, usize, String)>,
+    locked_in_shift: &BTreeSet<String>,
     imported_plan: Option<&ImportedMaaPlan>,
     baseline_plan: Option<&ImportedMaaPlan>,
     lossy_notes: &mut Vec<String>,
@@ -1326,19 +1418,22 @@ fn build_manual_maa_rooms(
     let mut rooms = ContractMaaRooms::default();
     let mut had_lock = false;
     let imported_groups = extract_imported_groups(imported_plan);
-    let locked_in_shift: BTreeSet<String> = effective_locks
-        .iter()
-        .filter(|(c, s, _)| *c == cycle && *s == shift_index)
-        .map(|(_, _, op)| op.clone())
-        .collect();
     let mut locked_dorm_by_op: HashMap<String, String> = HashMap::new();
     if !locked_in_shift.is_empty() {
-        for room in &blueprint.rooms {
+        let mut scan = 0usize;
+        for (room_idx, room) in blueprint.rooms.iter().enumerate() {
+            if (room_idx & 63) == 0 {
+                cancel.check()?;
+            }
             if room.kind != FacilityKind::Dormitory {
                 continue;
             }
             if let Some(assignment) = shift.rooms.get(&room.id.0) {
                 for opt in &assignment.operators {
+                    if (scan & 255) == 0 {
+                        cancel.check()?;
+                    }
+                    scan += 1;
                     if let Some(name) = opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         if locked_in_shift.contains(name) {
                             locked_dorm_by_op.insert(name.to_string(), room.id.0.clone());
@@ -1356,12 +1451,14 @@ fn build_manual_maa_rooms(
         if room.kind == FacilityKind::Recycle {
             let recycle_idx = *group_indices.get("recycle").unwrap_or(&0);
             group_indices.insert("recycle", recycle_idx + 1);
-            let has_ops = assignment.is_some_and(|a| {
-                a.operators
-                    .iter()
-                    .flatten()
-                    .any(|name| !name.trim().is_empty())
-            });
+            let capacity = room.operator_capacity();
+            let occupied_entries = match assignment {
+                Some(a) => {
+                    scan_occupied_slots(&a.operators, capacity, &room.id.0, shift_index, cancel)?
+                }
+                None => Vec::new(),
+            };
+            let has_ops = !occupied_entries.is_empty();
             let has_meta = assignment.is_some_and(|a| {
                 a.autofill == Some(true)
                     || a.autofill_slots.as_ref().is_some_and(|s| !s.is_empty())
@@ -1379,9 +1476,10 @@ fn build_manual_maa_rooms(
                 let slot = build_recycle_slot(
                     &room.id.0,
                     shift_index,
-                    room.operator_capacity(),
+                    capacity,
                     assignment,
-                    &locked_in_shift,
+                    occupied_entries,
+                    locked_in_shift,
                     imported_slot,
                     baseline_slot,
                     &imported_groups,
@@ -1390,15 +1488,26 @@ fn build_manual_maa_rooms(
                 )?;
                 rooms.recycle = Some(vec![slot]);
             } else {
-                if let Some(imp) = imported_slot.filter(|imp| imp.use_operator_groups != Some(true))
-                {
-                    collect_lost_detailed_slot_notes(
-                        &imp.operators,
-                        &HashSet::new(),
-                        &room.id.0,
-                        shift_index,
-                        lossy_notes,
-                    );
+                if let Some(imp) = imported_slot {
+                    if imp.use_operator_groups != Some(true) {
+                        collect_lost_detailed_slot_notes(
+                            &imp.operators,
+                            &HashSet::new(),
+                            &room.id.0,
+                            shift_index,
+                            lossy_notes,
+                        );
+                    }
+                    let lost_fields = collect_recycle_lost_fields(imp);
+                    if !lost_fields.is_empty() {
+                        lossy_notes.push(format!(
+                            "班次 {} {} 当班未启用或已清空导出，原导入 recycle[{}] 的以下配置未保留：{}。",
+                            shift_index + 1,
+                            room.id.0,
+                            recycle_idx,
+                            lost_fields.join("、")
+                        ));
+                    }
                 }
                 if shift.empty_recycle == Some(true) {
                     rooms.recycle = Some(Vec::new());
@@ -1446,6 +1555,8 @@ fn build_manual_maa_rooms(
                         }
                         None => Some(Vec::new()),
                     };
+                let trainer_empty = resolved.trainer.is_none();
+                let trainee_empty = resolved.trainee.is_none();
                 let operators_a = merge_candidates(
                     resolved.trainer,
                     imported_training.and_then(|t| t.operators_a.as_deref()),
@@ -1454,6 +1565,36 @@ fn build_manual_maa_rooms(
                     resolved.trainee,
                     imported_training.and_then(|t| t.operators_b.as_deref()),
                 );
+                if let Some(imp) = imported_training {
+                    let mut dropped_fields: Vec<&'static str> = Vec::new();
+                    if trainer_empty
+                        && imp
+                            .operators_a
+                            .as_ref()
+                            .is_some_and(|v| v.iter().any(|s| !s.trim().is_empty()))
+                    {
+                        dropped_fields.push("operatorsA");
+                    }
+                    if trainee_empty
+                        && imp
+                            .operators_b
+                            .as_ref()
+                            .is_some_and(|v| v.iter().any(|s| !s.trim().is_empty()))
+                    {
+                        dropped_fields.push("operatorsB");
+                    }
+                    if explicit_skip == Some(false) && imp.skip == Some(true) {
+                        dropped_fields.push("skip");
+                    }
+                    if !dropped_fields.is_empty() {
+                        lossy_notes.push(format!(
+                            "班次 {} {} 因对应槽位已清空或覆写，原导入 training[0] 的以下配置未保留：{}。",
+                            shift_index + 1,
+                            room.id.0,
+                            dropped_fields.join("、")
+                        ));
+                    }
+                }
                 if !filtered_training_locked.is_empty() {
                     lossy_notes.push(format!(
                         "班次 {} {} 的候补名单（operatorsA/operatorsB）包含当班宿舍锁定干员（{}），已从导出候补名单中移除以防冲突。",
@@ -1468,6 +1609,17 @@ fn build_manual_maa_rooms(
                     skip: effective_skip,
                 }]);
             } else if imported_plan.is_some_and(|p| p.rooms.training.is_some()) {
+                if let Some(imp) = imported_training {
+                    let lost_fields = collect_training_lost_fields(imp);
+                    if !lost_fields.is_empty() {
+                        lossy_notes.push(format!(
+                            "班次 {} {} 当班未启用或已清空导出，原导入 training[0] 的以下配置未保留：{}。",
+                            shift_index + 1,
+                            room.id.0,
+                            lost_fields.join("、")
+                        ));
+                    }
+                }
                 rooms.training = Some(Vec::new());
             }
             continue;
@@ -1486,9 +1638,7 @@ fn build_manual_maa_rooms(
             room,
             assignment,
             shift_index,
-            cycle,
-            effective_locks,
-            &locked_in_shift,
+            locked_in_shift,
             &locked_dorm_by_op,
             imported_slot,
             baseline_slot,
@@ -1740,7 +1890,9 @@ fn collect_unmapped_standard_room_config_note(
     if imp_slot.sort == Some(false) {
         lost_fields.push("sort");
     }
-    if imp_slot.autofill == Some(true) {
+    if imp_slot.autofill == Some(true)
+        || (group_key == "dormitory" && imp_slot.autofill == Some(false))
+    {
         lost_fields.push("autofill");
     }
     if imp_slot
@@ -1769,12 +1921,7 @@ fn collect_unmapped_standard_room_config_note(
     );
 }
 
-fn collect_unmapped_recycle_room_config_note(
-    imp_slot: &ImportedMaaRecycleSlot,
-    imp_room_idx: usize,
-    shift_index: usize,
-    lossy_notes: &mut Vec<String>,
-) {
+fn collect_recycle_lost_fields(imp_slot: &ImportedMaaRecycleSlot) -> Vec<&'static str> {
     let mut lost_fields: Vec<&'static str> = Vec::new();
     if imp_slot
         .operators
@@ -1803,6 +1950,16 @@ fn collect_unmapped_recycle_room_config_note(
     if imp_slot.use_operator_groups == Some(true) {
         lost_fields.push("use_operator_groups");
     }
+    lost_fields
+}
+
+fn collect_unmapped_recycle_room_config_note(
+    imp_slot: &ImportedMaaRecycleSlot,
+    imp_room_idx: usize,
+    shift_index: usize,
+    lossy_notes: &mut Vec<String>,
+) {
+    let lost_fields = collect_recycle_lost_fields(imp_slot);
     push_unmapped_room_config_note(
         "recycle",
         imp_room_idx,
@@ -1812,12 +1969,7 @@ fn collect_unmapped_recycle_room_config_note(
     );
 }
 
-fn collect_unmapped_training_room_config_note(
-    imp_slot: &ImportedMaaTrainingSlot,
-    imp_room_idx: usize,
-    shift_index: usize,
-    lossy_notes: &mut Vec<String>,
-) {
+fn collect_training_lost_fields(imp_slot: &ImportedMaaTrainingSlot) -> Vec<&'static str> {
     let mut lost_fields: Vec<&'static str> = Vec::new();
     if imp_slot
         .operators_a
@@ -1836,6 +1988,16 @@ fn collect_unmapped_training_room_config_note(
     if imp_slot.skip == Some(true) {
         lost_fields.push("skip");
     }
+    lost_fields
+}
+
+fn collect_unmapped_training_room_config_note(
+    imp_slot: &ImportedMaaTrainingSlot,
+    imp_room_idx: usize,
+    shift_index: usize,
+    lossy_notes: &mut Vec<String>,
+) {
+    let lost_fields = collect_training_lost_fields(imp_slot);
     push_unmapped_room_config_note(
         "training",
         imp_room_idx,
@@ -1891,8 +2053,6 @@ fn build_standard_room_slot(
     room: &crate::layout::RoomBlueprint,
     assignment: Option<&ManualRoomAssignmentInput>,
     shift_index: usize,
-    cycle: u8,
-    effective_locks: &BTreeSet<(u8, usize, String)>,
     locked_in_shift: &BTreeSet<String>,
     locked_dorm_by_op: &HashMap<String, String>,
     imported_slot: Option<&ImportedMaaRoomSlot>,
@@ -1903,24 +2063,8 @@ fn build_standard_room_slot(
 ) -> Result<(ContractMaaRoomSlot, bool)> {
     let capacity = manual_room_capacity(room);
     let raw_slots = assignment.map(|a| a.operators.as_slice()).unwrap_or(&[]);
-    let mut occupied_entries: Vec<(usize, String)> = Vec::with_capacity(capacity);
-    for (idx, opt) in raw_slots.iter().enumerate() {
-        if (idx & 255) == 0 {
-            cancel.check()?;
-        }
-        if let Some(trimmed) = opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if occupied_entries.len() >= capacity {
-                return Err(Error::msg(format!(
-                    "shift {} room {} capacity {} exceeded: got >= {}",
-                    shift_index + 1,
-                    room.id.0,
-                    capacity,
-                    capacity + 1
-                )));
-            }
-            occupied_entries.push((idx, trimmed.to_string()));
-        }
-    }
+    let occupied_entries =
+        scan_occupied_slots(raw_slots, capacity, &room.id.0, shift_index, cancel)?;
     let primary_names: Vec<String> = occupied_entries
         .iter()
         .map(|(_, name)| name.clone())
@@ -1931,7 +2075,7 @@ fn build_standard_room_slot(
         primary_names
             .iter()
             .map(String::as_str)
-            .filter(|name| effective_locks.contains(&(cycle, shift_index, (*name).to_string())))
+            .filter(|name| locked_in_shift.contains(*name))
             .collect()
     } else {
         Vec::new()
@@ -1943,30 +2087,29 @@ fn build_standard_room_slot(
         .and_then(|a| a.use_groups)
         .unwrap_or(imp_uses_groups);
 
-    let matched_group: Option<ImportedGroupMatch> = imported_slot.and_then(|imp| {
-        if imp.use_operator_groups == Some(true) {
-            match_imported_group(
-                &imp.operators,
-                imported_groups,
-                baseline_slot.map(|b| b.operators.as_slice()),
-                baseline_slot.and_then(|b| b.use_operator_groups),
-                raw_slots,
-                capacity,
-            )
-        } else {
-            None
+    let matched_group: Option<ImportedGroupMatch> = match imported_slot {
+        Some(imp) if imp.use_operator_groups == Some(true) => match_imported_group(
+            &imp.operators,
+            imported_groups,
+            baseline_slot.map(|b| b.operators.as_slice()),
+            baseline_slot.and_then(|b| b.use_operator_groups),
+            &occupied_entries,
+            capacity,
+            cancel,
+        )?,
+        _ => None,
+    };
+    let imported_matches = match imported_slot {
+        Some(imp) if imp.use_operator_groups == Some(true) => matched_group.is_some(),
+        Some(imp) => {
+            let imp_slots = trimmed_slot_slice_checked(
+                imp.operators.iter().map(|opt| opt.as_ref().map(entry_name)),
+                cancel,
+            )?;
+            occupied_entries_equal_trimmed(&occupied_entries, &imp_slots, cancel)?
         }
-    });
-    let imported_matches = imported_slot.is_some_and(|imp| {
-        if imp.use_operator_groups == Some(true) {
-            matched_group.is_some()
-        } else {
-            let imp_slots =
-                trimmed_slot_slice(imp.operators.iter().map(|opt| opt.as_ref().map(entry_name)));
-            let current_slots = trimmed_slot_slice(raw_slots.iter().map(|opt| opt.as_deref()));
-            imp_slots == current_slots
-        }
-    });
+        None => false,
+    };
 
     let raw_autofill_slots: Vec<usize> = {
         let source_slots: Vec<usize> =
@@ -1980,17 +2123,21 @@ fn build_standard_room_slot(
             } else {
                 Vec::new()
             };
-        let mut valid: Vec<usize> = source_slots
-            .into_iter()
-            .filter(|&raw_idx| {
-                raw_idx < capacity
-                    && raw_slots
-                        .get(raw_idx)
-                        .and_then(|o| o.as_deref())
-                        .map(str::trim)
-                        .is_none_or(str::is_empty)
-            })
-            .collect();
+        let mut valid: Vec<usize> = Vec::new();
+        for (idx, raw_idx) in source_slots.into_iter().enumerate() {
+            if (idx & 255) == 0 {
+                cancel.check()?;
+            }
+            if raw_idx < capacity
+                && raw_slots
+                    .get(raw_idx)
+                    .and_then(|o| o.as_deref())
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+            {
+                valid.push(raw_idx);
+            }
+        }
         valid.sort_unstable();
         valid.dedup();
         valid
@@ -2090,7 +2237,7 @@ fn build_standard_room_slot(
             let remap = (0..capacity).map(Some).collect();
             (ops_vec.clone(), ops_vec, remap)
         } else {
-            let mut remap = vec![None; raw_slots.len().max(capacity)];
+            let mut remap = vec![None; capacity];
             let mut used: HashSet<usize> = (0..ops_vec.len()).collect();
             for &raw_idx in &raw_autofill_slots {
                 if raw_idx >= ops_vec.len() && raw_idx < capacity && used.insert(raw_idx) {
@@ -2147,7 +2294,7 @@ fn build_standard_room_slot(
         for &af_idx in af_slots {
             if let Some(Some(entry)) = physical_slots.get(af_idx) {
                 let name = entry_name(entry);
-                if is_dorm && effective_locks.contains(&(cycle, shift_index, name.to_string())) {
+                if is_dorm && locked_in_shift.contains(name) {
                     return Err(Error::msg(format!(
                         "internal error: locked operator {name} overlaps autofill_slot {af_idx} in {}",
                         room.id.0
@@ -2201,6 +2348,7 @@ fn build_recycle_slot(
     shift_index: usize,
     capacity: usize,
     assignment: Option<&ManualRoomAssignmentInput>,
+    occupied_entries: Vec<(usize, String)>,
     locked_in_shift: &BTreeSet<String>,
     imported_slot: Option<&ImportedMaaRecycleSlot>,
     baseline_slot: Option<&ImportedMaaRecycleSlot>,
@@ -2208,55 +2356,34 @@ fn build_recycle_slot(
     lossy_notes: &mut Vec<String>,
     cancel: &CancelToken,
 ) -> Result<ContractMaaRecycleSlot> {
-    let raw_slots = assignment.map(|a| a.operators.as_slice()).unwrap_or(&[]);
-    let mut occupied_entries: Vec<(usize, String)> = Vec::with_capacity(capacity);
-    for (idx, opt) in raw_slots.iter().enumerate() {
-        if (idx & 255) == 0 {
-            cancel.check()?;
-        }
-        if let Some(trimmed) = opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if occupied_entries.len() >= capacity {
-                return Err(Error::msg(format!(
-                    "shift {} room {} capacity {} exceeded: got >= {}",
-                    shift_index + 1,
-                    room_id,
-                    capacity,
-                    capacity + 1
-                )));
-            }
-            occupied_entries.push((idx, trimmed.to_string()));
-        }
-    }
-
     let imp_uses_groups = imported_slot.is_some_and(|imp| imp.use_operator_groups == Some(true));
     let want_groups = assignment
         .and_then(|a| a.use_groups)
         .unwrap_or(imp_uses_groups);
 
-    let matched_group: Option<ImportedGroupMatch> = imported_slot.and_then(|imp| {
-        if imp.use_operator_groups == Some(true) {
-            match_imported_group(
-                &imp.operators,
-                imported_groups,
-                baseline_slot.map(|b| b.operators.as_slice()),
-                baseline_slot.and_then(|b| b.use_operator_groups),
-                raw_slots,
-                capacity,
-            )
-        } else {
-            None
+    let matched_group: Option<ImportedGroupMatch> = match imported_slot {
+        Some(imp) if imp.use_operator_groups == Some(true) => match_imported_group(
+            &imp.operators,
+            imported_groups,
+            baseline_slot.map(|b| b.operators.as_slice()),
+            baseline_slot.and_then(|b| b.use_operator_groups),
+            &occupied_entries,
+            capacity,
+            cancel,
+        )?,
+        _ => None,
+    };
+    let imported_matches = match imported_slot {
+        Some(imp) if imp.use_operator_groups == Some(true) => matched_group.is_some(),
+        Some(imp) => {
+            let imp_slots = trimmed_slot_slice_checked(
+                imp.operators.iter().map(|opt| opt.as_ref().map(entry_name)),
+                cancel,
+            )?;
+            occupied_entries_equal_trimmed(&occupied_entries, &imp_slots, cancel)?
         }
-    });
-    let imported_matches = imported_slot.is_some_and(|imp| {
-        if imp.use_operator_groups == Some(true) {
-            matched_group.is_some()
-        } else {
-            let imp_slots =
-                trimmed_slot_slice(imp.operators.iter().map(|opt| opt.as_ref().map(entry_name)));
-            let current_slots = trimmed_slot_slice(raw_slots.iter().map(|opt| opt.as_deref()));
-            imp_slots == current_slots
-        }
-    });
+        None => false,
+    };
 
     let group_dorm_lock_conflict = !locked_in_shift.is_empty()
         && matched_group.as_ref().is_some_and(|m| {

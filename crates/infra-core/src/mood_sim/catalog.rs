@@ -3199,19 +3199,38 @@ fn compute_ledger_inner_exact(
 
             let base_entries_len = entries.len();
             let mut boost_entries: Vec<RawEntry> = Vec::new();
-            for &owner_id in &room.op_ids {
-                cancel.check()?;
-                for s in active_skills_of_kind(&ops[owner_id], "dorm_meta", mode) {
+            let mut recover_index_built = false;
+            let mut by_owner_group: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+            let mut by_owner: HashMap<&str, Vec<usize>> = HashMap::new();
+            let mut room_active_ops: Option<HashSet<&str>> = None;
+
+            for (r_pos, &owner_id) in room.op_ids.iter().enumerate() {
+                if (r_pos & 63) == 0 {
                     cancel.check()?;
+                }
+                for (s_pos, s) in active_skills_of_kind(&ops[owner_id], "dorm_meta", mode)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if (s_pos & 63) == 0 {
+                        cancel.check()?;
+                    }
+                    budget.consume(1)?;
                     if !condition_met(catalog, s, world, ops, owner_id, op_id, room, mode) {
                         continue;
                     }
                     let Some(boost_provider) = &s.boost_provider else {
                         continue;
                     };
-                    if !room.op_ids.iter().any(|&oid| {
-                        &ops[oid].name == boost_provider && is_op_active(&ops[oid], mode)
-                    }) {
+                    let active_set = room_active_ops.get_or_insert_with(|| {
+                        room.op_ids
+                            .iter()
+                            .copied()
+                            .filter(|&oid| is_op_active(&ops[oid], mode))
+                            .map(|oid| ops[oid].name.as_str())
+                            .collect()
+                    });
+                    if !active_set.contains(boost_provider.as_str()) {
                         continue;
                     }
                     let Some((amount_f64, amount_acc)) = scaled_value_exact(
@@ -3223,18 +3242,51 @@ fn compute_ledger_inner_exact(
                     if amount_acc.signum() <= 0 {
                         continue;
                     }
-                    for e in &entries[..base_entries_len] {
-                        if e.side == MoodRateSide::Recover
-                            && e.owner.as_deref() == Some(boost_provider.as_str())
-                            && s.boost_group.as_deref().is_none_or(|bg| bg == e.group)
-                        {
+                    if !recover_index_built {
+                        for (entry_idx, e) in entries[..base_entries_len].iter().enumerate() {
+                            if (entry_idx & 63) == 0 {
+                                cancel.check()?;
+                            }
                             budget.consume(1)?;
-                            boost_entries.push(RawEntry {
-                                value: amount_f64,
-                                value_acc: amount_acc.clone(),
-                                ..e.clone()
-                            });
+                            if e.side != MoodRateSide::Recover {
+                                continue;
+                            }
+                            let Some(owner_name) = e.owner.as_deref() else {
+                                continue;
+                            };
+                            by_owner.entry(owner_name).or_default().push(entry_idx);
+                            by_owner_group
+                                .entry((owner_name, e.group.as_str()))
+                                .or_default()
+                                .push(entry_idx);
                         }
+                        recover_index_built = true;
+                    }
+                    let matched_indices: &[usize] = match s.boost_group.as_deref() {
+                        Some(bg) => by_owner_group
+                            .get(&(boost_provider.as_str(), bg))
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        None => by_owner
+                            .get(boost_provider.as_str())
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                    };
+                    if matched_indices.is_empty() {
+                        continue;
+                    }
+                    budget.consume(matched_indices.len() as u64)?;
+                    boost_entries.reserve(matched_indices.len());
+                    for (m_pos, &entry_idx) in matched_indices.iter().enumerate() {
+                        if (m_pos & 63) == 0 {
+                            cancel.check()?;
+                        }
+                        let e = &entries[entry_idx];
+                        boost_entries.push(RawEntry {
+                            value: amount_f64,
+                            value_acc: amount_acc.clone(),
+                            ..e.clone()
+                        });
                     }
                 }
             }
@@ -3248,15 +3300,26 @@ fn compute_ledger_inner_exact(
                     .filter(|&oid| mood_lt(&ops[oid], 24.0, mode))
                     .collect();
                 if !recipients.is_empty() && recipients.contains(&op_id) {
-                    push_f64_entry(
+                    let pool_exact = ExactRational::from_f64(pool_skill.value)?;
+                    let count_exact = ExactRational::from_u64(recipients.len() as u64);
+                    let share_acc = pool_exact.div_checked(&count_exact, cancel, budget)?;
+                    let share_f64 = share_acc.to_f64_checked(cancel, budget)?;
+                    if !share_f64.is_finite() {
+                        return Err(Error::msg(format!(
+                            "Non-finite dorm_pool mood rate value for {}: {share_f64}",
+                            op.name
+                        )));
+                    }
+                    push_entry_exact(
                         &mut entries,
                         MoodRateSide::Recover,
                         "dorm_pool",
-                        pool_skill.value / (recipients.len() as f64),
+                        share_f64,
+                        share_acc,
                         None,
                         Some(pool_skill),
                         None,
-                    )?;
+                    );
                 }
             }
         }

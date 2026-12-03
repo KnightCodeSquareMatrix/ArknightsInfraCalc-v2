@@ -611,13 +611,12 @@ pub(crate) fn normalize_dorm_locks_for_rooms(
                 if !dorm_ids.contains(room_id.as_str()) {
                     continue;
                 }
-                for raw_name in assignment.operators.iter().flatten() {
+                for opt in &assignment.operators {
                     if (slot_scan & 255) == 0 {
                         cancel.check()?;
                     }
                     slot_scan += 1;
-                    let trimmed = raw_name.trim();
-                    if !trimmed.is_empty() {
+                    if let Some(trimmed) = opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         ops_set.insert(trimmed);
                     }
                 }
