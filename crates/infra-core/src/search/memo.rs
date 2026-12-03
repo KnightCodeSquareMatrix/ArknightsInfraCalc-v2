@@ -14,6 +14,10 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::layout::{LayoutContext, SharedLayout};
+use crate::mood::{
+    ControlFactionRecovery, ControlGlobalRecovery, ControlPairRecovery, ControlSmileyRecovery,
+    DormRecoverySkill, MoodClearEntry, MoodModel, OperatorMoodSkill,
+};
 use crate::pool::{ManuPool, TradePool};
 use crate::skill_table::SkillTable;
 use crate::trade::input::{TradeOrderKind, TradeSearchOrderMode};
@@ -86,6 +90,7 @@ struct MemoState {
     manufacture: HashMap<Vec<u8>, ManuSearchReport>,
     layouts: ExactIntern<LayoutContext>,
     atoms: ExactIntern<[CompiledAtom]>,
+    mood_models: ExactIntern<MoodModel>,
 }
 
 /// 保活所有首次见到的 Arc，防止指针复用，也让 Arc::make_mut 分配新实例。
@@ -152,6 +157,76 @@ impl MemoState {
             atoms.len(),
         );
         self.atoms.intern(atoms, pointer, encode)
+    }
+
+    fn mood_model_id(&mut self, model: &Arc<MoodModel>) -> Result<usize> {
+        let pointer = (Arc::as_ptr(model) as usize, 0);
+        self.mood_models.intern(model, pointer, |model| {
+            encode(&DeterministicMoodModelKey::from_model(model))
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct DeterministicMoodModelKey<'a> {
+    mood_cap: f64,
+    base_drain_per_hour: f64,
+    full_control_reduction: f64,
+    rest_threshold: f64,
+    facility_occupancy_reduction: BTreeMap<&'a str, BTreeMap<&'a str, f64>>,
+    dorm_recovery_by_level: BTreeMap<&'a str, f64>,
+    mood_clear_self: &'a [MoodClearEntry],
+    operator_mood_skills: &'a [OperatorMoodSkill],
+    control_global_recovery: &'a [ControlGlobalRecovery],
+    control_pair_recovery: &'a [ControlPairRecovery],
+    control_smiley_recovery: Option<&'a ControlSmileyRecovery>,
+    control_faction_recovery: &'a [ControlFactionRecovery],
+    dorm_recovery_skills: &'a [DormRecoverySkill],
+}
+
+impl<'a> DeterministicMoodModelKey<'a> {
+    fn from_model(model: &'a MoodModel) -> Self {
+        let MoodModel {
+            mood_cap,
+            base_drain_per_hour,
+            full_control_reduction,
+            rest_threshold,
+            facility_occupancy_reduction,
+            dorm_recovery_by_level,
+            mood_clear_self,
+            operator_mood_skills,
+            control_global_recovery,
+            control_pair_recovery,
+            control_smiley_recovery,
+            control_faction_recovery,
+            dorm_recovery_skills,
+        } = model;
+        Self {
+            mood_cap: *mood_cap,
+            base_drain_per_hour: *base_drain_per_hour,
+            full_control_reduction: *full_control_reduction,
+            rest_threshold: *rest_threshold,
+            facility_occupancy_reduction: facility_occupancy_reduction
+                .iter()
+                .map(|(facility, by_occ)| {
+                    (
+                        facility.as_str(),
+                        by_occ.iter().map(|(occ, v)| (occ.as_str(), *v)).collect(),
+                    )
+                })
+                .collect(),
+            dorm_recovery_by_level: dorm_recovery_by_level
+                .iter()
+                .map(|(level, v)| (level.as_str(), *v))
+                .collect(),
+            mood_clear_self,
+            operator_mood_skills,
+            control_global_recovery,
+            control_pair_recovery,
+            control_smiley_recovery: control_smiley_recovery.as_ref(),
+            control_faction_recovery,
+            dorm_recovery_skills,
+        }
     }
 }
 
@@ -479,6 +554,7 @@ struct ManuOptionsKey<'a> {
     shift_hours: Option<f64>,
     must_include_name: Option<&'a str>,
     full_pool: bool,
+    mood_model_id: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -522,6 +598,12 @@ pub(crate) fn manu_key(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let layout = memo.layout_id(&options.layout)?;
+        let mood_model_id = options
+            .mood_model
+            .as_ref()
+            .map(|model| memo.mood_model_id(model))
+            .transpose()?;
         // 与贸易相同：skipped 不参与叶搜索或成功报告。
         encode(&ManuKey {
             table_identity: table.identity(),
@@ -532,10 +614,11 @@ pub(crate) fn manu_key(
                 recipe_mode: options.recipe_mode,
                 mood: options.mood,
                 top_k: options.top_k,
-                layout: memo.layout_id(&options.layout)?,
+                layout,
                 shift_hours: options.shift_hours,
                 must_include_name: options.must_include_name.as_deref(),
                 full_pool: options.full_pool,
+                mood_model_id,
             },
             recipe,
         })

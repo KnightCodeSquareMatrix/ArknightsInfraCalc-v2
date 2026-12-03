@@ -142,6 +142,9 @@ pub(crate) fn assert_auto_rotation_invariants_with_model_and_cancel(
         }
     }
     let model = crate::mood::resolve_mood_model(mood_model)?;
+    if mood_model.is_some() {
+        model.validate()?;
+    }
     let period = report.timing.shift_hours[0].min(report.timing.shift_hours[1]);
     if report.fiammetta.enabled != fiammetta_enabled
         || report.fiammetta.available
@@ -513,6 +516,9 @@ pub(super) fn auto_work_duration_issues_with_model(
 ) -> Result<Vec<String>> {
     cancel.check()?;
     let model = crate::mood::resolve_mood_model(mood_model)?;
+    if mood_model.is_some() {
+        model.validate()?;
+    }
     let mut issues = Vec::new();
     let assignments = [&report.main_assignment, &report.backup_assignment];
     // 当前唯一外站心情项是深海人数加耗：逐房取人数最多的真实名单，构造可共存混搭。

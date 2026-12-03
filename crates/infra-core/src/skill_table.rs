@@ -29,6 +29,24 @@ pub struct SkillTable {
     manufacture_atoms: Arc<Mutex<HashMap<Vec<String>, Arc<[CompiledAtom]>>>>,
 }
 
+const LEGACY_UNMODELED_CONTROL_BINDINGS: &[(&str, &str)] = &[
+    ("老鲤@tier_0", "control_allCost_condChar[000]"),
+    ("焰影苇草@tier_up", "control_dorm_rec[000]"),
+    ("红隼@tier_0", "control_dorm_rec[001]"),
+    ("红隼@tier_up", "control_dorm_rec[001]"),
+    ("妮芙@tier_up", "control_dorm_rec[002]"),
+    ("电弧@tier_up", "control_dorm_rec_tag[001]"),
+    ("吽@tier_up", "control_mp_cost&faction2[000]"),
+    ("陈@tier_0", "control_mp_cost&faction[000]"),
+    ("陈@tier_up", "control_mp_cost&faction[000]"),
+    ("早露@tier_0", "control_mp_cost&faction[020]"),
+    ("早露@tier_up", "control_mp_cost&faction[020]"),
+];
+
+pub(crate) fn is_legacy_unmodeled_control_binding(instance_key: &str, buff_id: &str) -> bool {
+    LEGACY_UNMODELED_CONTROL_BINDINGS.contains(&(instance_key, buff_id))
+}
+
 impl SkillTable {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
@@ -245,17 +263,28 @@ impl SkillTable {
 
     pub fn validate_operator_refs(&self, instances: &OperatorInstances) -> Vec<String> {
         let mut warnings = Vec::new();
-        for (_key, inst) in instances.iter() {
-            for bid in inst
-                .trade_buff_ids()
-                .into_iter()
-                .chain(inst.recycle_buff_ids())
-            {
-                if !self.by_id.contains_key(bid) {
-                    warnings.push(format!(
-                        "{} references unknown skill_table id {}",
-                        inst.name, bid
-                    ));
+        for (key, inst) in instances.iter() {
+            for (facility, buff_ids) in [
+                ("trade", inst.trade_buff_ids()),
+                ("recycle", inst.recycle_buff_ids()),
+                ("manufacture", inst.manufacture_buff_ids()),
+                ("power", inst.power_buff_ids()),
+                ("control", inst.control_buff_ids()),
+            ] {
+                for bid in buff_ids {
+                    match self.get(bid) {
+                        Some(skill) if skill.facility == facility => {}
+                        Some(skill) => warnings.push(format!(
+                            "{key} ({facility}) references skill_table id {bid} for wrong facility {}",
+                            skill.facility
+                        )),
+                        None if facility == "control"
+                            && is_legacy_unmodeled_control_binding(key.as_str(), bid) => {}
+                        None => warnings.push(format!(
+                            "{} references unknown skill_table id {}",
+                            inst.name, bid
+                        )),
+                    }
                 }
             }
         }

@@ -114,6 +114,37 @@ pub fn run_user_rotation_probe_with_request_and_preferences(
     support_combinations_enable: bool,
     fiammetta_candidates_out: Option<std::path::PathBuf>,
 ) -> Result<LayoutProbe> {
+    run_user_rotation_probe_with_request_and_preferences_with_model(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        top_k,
+        rotation_request,
+        system_preferences,
+        fiammetta_enable,
+        support_combinations_enable,
+        fiammetta_candidates_out,
+        None,
+        &crate::cancel::CancelToken::none(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_user_rotation_probe_with_request_and_preferences_with_model(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    top_k: usize,
+    rotation_request: TimedRotationRequest,
+    system_preferences: &HashMap<String, String>,
+    fiammetta_enable: bool,
+    support_combinations_enable: bool,
+    fiammetta_candidates_out: Option<std::path::PathBuf>,
+    mood_model: Option<&crate::mood::MoodModel>,
+    cancel: &crate::cancel::CancelToken,
+) -> Result<LayoutProbe> {
     let rotation = schedule_timed_rotation_request(
         blueprint,
         operbox,
@@ -125,6 +156,8 @@ pub fn run_user_rotation_probe_with_request_and_preferences(
             fiammetta_enable,
             support_combinations_enable,
             fiammetta_candidates_out,
+            mood_model: mood_model.cloned().map(Arc::new),
+            cancel: cancel.clone(),
             ..AssignBaseOptions::default()
         },
         rotation_request,

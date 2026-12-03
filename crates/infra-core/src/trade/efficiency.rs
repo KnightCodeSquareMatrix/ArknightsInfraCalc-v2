@@ -17,23 +17,25 @@ pub struct PaperTradeEfficiency {
 }
 
 impl PaperTradeEfficiency {
-    pub(crate) fn from_percent_points(
+    pub(crate) fn try_from_percent_points(
         occupancy_bonus_pct: f64,
         operator_skill_bonus_pct: f64,
         control_bonus_pct: f64,
-    ) -> Self {
-        let occupancy_efficiency = Efficiency::from_percent_points(occupancy_bonus_pct);
-        let base_efficiency = Efficiency::ONE + occupancy_efficiency;
-        let skill_efficiency = Efficiency::from_percent_points(operator_skill_bonus_pct);
-        let control_efficiency = Efficiency::from_percent_points(control_bonus_pct);
-        let paper_efficiency = base_efficiency + control_efficiency + skill_efficiency;
-        Self {
+    ) -> crate::error::Result<Self> {
+        let occupancy_efficiency = Efficiency::try_from_percent_points(occupancy_bonus_pct)?;
+        let base_efficiency = Efficiency::ONE.try_add(occupancy_efficiency)?;
+        let skill_efficiency = Efficiency::try_from_percent_points(operator_skill_bonus_pct)?;
+        let control_efficiency = Efficiency::try_from_percent_points(control_bonus_pct)?;
+        let paper_efficiency = base_efficiency
+            .try_add(control_efficiency)?
+            .try_add(skill_efficiency)?;
+        Ok(Self {
             base_efficiency,
             control_efficiency,
             occupancy_efficiency,
             skill_efficiency,
             paper_efficiency,
-        }
+        })
     }
 }
 
@@ -79,29 +81,51 @@ impl TradeEfficiency {
         rule_id: Option<String>,
         apply_paper_efficiency: bool,
     ) -> Self {
+        Self::try_new(
+            paper,
+            reference_unit_output_per_day,
+            enhanced_unit_output_per_day,
+            gold_unit_output_per_day,
+            rule_id,
+            apply_paper_efficiency,
+        )
+        .expect("trade efficiency overflow")
+    }
+
+    pub(crate) fn try_new(
+        paper: PaperTradeEfficiency,
+        reference_unit_output_per_day: f64,
+        enhanced_unit_output_per_day: f64,
+        gold_unit_output_per_day: f64,
+        rule_id: Option<String>,
+        apply_paper_efficiency: bool,
+    ) -> crate::error::Result<Self> {
         let unit_output_multiplier = if reference_unit_output_per_day > 0.0 {
-            Efficiency::from_decimal(enhanced_unit_output_per_day / reference_unit_output_per_day)
+            Efficiency::try_from_decimal(
+                enhanced_unit_output_per_day / reference_unit_output_per_day,
+            )?
         } else {
             Efficiency::ONE
         };
-        let gold_output_multiplier = Efficiency::from_decimal(gold_unit_output_per_day / 10_000.0);
+        let gold_output_multiplier =
+            Efficiency::try_from_decimal(gold_unit_output_per_day / 10_000.0)?;
         let paper_factor = if apply_paper_efficiency {
             paper.paper_efficiency
         } else {
             Efficiency::ONE
         };
         let total_efficiency = paper_factor;
-        let final_efficiency = total_efficiency * unit_output_multiplier;
-        let non_skill_efficiency = paper.base_efficiency + paper.control_efficiency;
-        let equivalent_skill_efficiency = final_efficiency - non_skill_efficiency;
+        let final_efficiency = total_efficiency.try_multiply(unit_output_multiplier)?;
+        let non_skill_efficiency = paper.base_efficiency.try_add(paper.control_efficiency)?;
+        let equivalent_skill_efficiency = final_efficiency.try_sub(non_skill_efficiency)?;
+        let gold_term = total_efficiency.try_multiply(gold_output_multiplier)?;
         let gold_equivalent_efficiency = if gold_unit_output_per_day > 0.0 {
-            total_efficiency * gold_output_multiplier
+            gold_term
         } else {
             Efficiency::ZERO
         };
-        let combined_output_value =
-            total_efficiency * unit_output_multiplier + total_efficiency * gold_output_multiplier;
-        Self {
+        let combined_output_value = final_efficiency.try_add(gold_term)?;
+        Ok(Self {
             paper,
             production_basis: TradeProductionBasis {
                 rule_id,
@@ -120,6 +144,6 @@ impl TradeEfficiency {
             gold_equivalent_efficiency,
             combined_output_value,
             applies_paper_efficiency: apply_paper_efficiency,
-        }
+        })
     }
 }

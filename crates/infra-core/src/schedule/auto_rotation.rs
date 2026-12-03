@@ -264,6 +264,9 @@ pub fn schedule_auto_rotation(
     options.skip_standalone_control = true;
     options.shift_hours = timing.shift_hours[0];
     let model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;
+    if options.mood_model.is_some() {
+        model.validate()?;
+    }
     options.mood = model.mood_cap;
     let source = operbox.excluding(&["菲亚梅塔".to_string()].into_iter().collect());
     let operbox = source.with_auto_roster_eta_with_model(

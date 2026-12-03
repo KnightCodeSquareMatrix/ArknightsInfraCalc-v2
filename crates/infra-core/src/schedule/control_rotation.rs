@@ -596,6 +596,28 @@ pub(crate) fn validate_control_mood_runtime_config(
     model: &crate::mood::MoodModel,
 ) -> Result<()> {
     model.validate()?;
+    for (key, inst) in instances.iter() {
+        for bid in inst.control_buff_ids() {
+            match table.get(bid) {
+                Some(skill) if skill.facility == "control" => {}
+                Some(skill) => {
+                    return Err(Error::msg(format!(
+                        "assert-invariants control_mood_projection: {key} control buff {bid} has wrong facility {}",
+                        skill.facility
+                    )));
+                }
+                None if crate::skill_table::is_legacy_unmodeled_control_binding(
+                    key.as_str(),
+                    bid,
+                ) => {}
+                None => {
+                    return Err(Error::msg(format!(
+                        "assert-invariants control_mood_projection: {key} references unknown control buff {bid}"
+                    )));
+                }
+            }
+        }
+    }
     validate_control_pair_recovery_config(instances, table, model)?;
     for id in DELEGATED_CONTROL_MOOD_BUFFS {
         if table

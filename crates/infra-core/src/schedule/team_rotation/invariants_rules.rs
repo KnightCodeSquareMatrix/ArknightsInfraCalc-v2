@@ -176,7 +176,8 @@ pub(super) fn collect_mechanism_issues(
                 )));
             }
         });
-        let prepared_gold_flow = prepare_gold_flow_final_state(blueprint, shift, instances, table)?;
+        let prepared_gold_flow =
+            prepare_gold_flow_final_state(blueprint, shift, instances, table, mood.mood_cap)?;
         check!("gold_flow", {
             assert_gold_flow_final_state(
                 blueprint,
@@ -185,6 +186,7 @@ pub(super) fn collect_mechanism_issues(
                 table,
                 facts,
                 &prepared_gold_flow,
+                mood.mood_cap,
             )?;
         });
         check!("gold_flow_geometry", {
@@ -429,13 +431,13 @@ pub(super) fn collect_mechanism_issues(
             &shift.assignment,
             instances,
             table,
-            24.0,
+            mood.mood_cap,
             Some(operbox.durin_dorm_planning_count(instances)),
         )?;
         let control_result = solve_control(
             &ControlRoomInput {
                 operators,
-                mood: 24.0,
+                mood: mood.mood_cap,
                 layout: layout.clone(),
             },
             table,
@@ -456,7 +458,7 @@ pub(super) fn collect_mechanism_issues(
             &shift.assignment,
             Some(instances),
             Some(table),
-            24.0,
+            mood.mood_cap,
             Some(operbox.durin_dorm_planning_count(instances)),
         )?;
         check!("cuisine", {

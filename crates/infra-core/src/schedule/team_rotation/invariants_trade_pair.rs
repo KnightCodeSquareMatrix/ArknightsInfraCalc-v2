@@ -33,6 +33,7 @@ pub(super) fn prepare_rotation_trade_final_facts(
     instances: &OperatorInstances,
     table: &SkillTable,
     report: &TeamRotationReport,
+    full_mood: f64,
 ) -> Result<Vec<TradeFinalFactOutcome>> {
     let mut outcomes = Vec::with_capacity(report.shifts.len());
     for shift in &report.shifts {
@@ -52,6 +53,7 @@ pub(super) fn prepare_rotation_trade_final_facts(
                     table,
                     &shift.assignment,
                     8.0,
+                    full_mood,
                 )?,
                 direct_trade_final_facts(
                     blueprint,
@@ -60,6 +62,7 @@ pub(super) fn prepare_rotation_trade_final_facts(
                     table,
                     &shift.assignment,
                     16.0,
+                    full_mood,
                 )?,
             ) {
                 (TradeFinalFactOutcome::Issue(message), _)
@@ -103,6 +106,7 @@ pub(super) fn prepare_rotation_trade_final_facts(
                 table,
                 &shift.assignment,
                 shift.duration_hours,
+                full_mood,
             )?
         };
         outcomes.push(outcome);
@@ -192,6 +196,7 @@ pub(super) fn direct_trade_final_facts(
     table: &SkillTable,
     assignment: &BaseAssignment,
     shift_hours: f64,
+    full_mood: f64,
 ) -> Result<TradeFinalFactOutcome> {
     let mut clean = assignment.clone();
     clear_production_efficiencies(blueprint, &mut clean);
@@ -201,7 +206,7 @@ pub(super) fn direct_trade_final_facts(
         &clean,
         Some(instances),
         Some(table),
-        24.0,
+        full_mood,
         Some(durin_plan),
     )?;
     let mut facts = HashMap::new();
@@ -214,7 +219,7 @@ pub(super) fn direct_trade_final_facts(
                 level: room.level,
                 operators: room.operators.clone(),
                 order_count: None,
-                mood: 24.0,
+                mood: full_mood,
                 gold_production_lines: Some(gold_production_lines),
                 durin_virtual_lines: None,
                 human_fireworks: None,
@@ -718,13 +723,14 @@ pub(super) fn prepare_gold_flow_final_state(
     shift: &TeamShiftResult,
     instances: &OperatorInstances,
     table: &SkillTable,
+    full_mood: f64,
 ) -> Result<PreparedGoldFlowFinalState> {
     let resolved = resolve_base(
         blueprint,
         &shift.assignment,
         Some(instances),
         Some(table),
-        24.0,
+        full_mood,
         None,
     )?;
     let mut solved_trade_rooms = HashMap::new();
@@ -755,7 +761,7 @@ pub(super) fn prepare_gold_flow_final_state(
                 level: room.level,
                 operators: room.operators.clone(),
                 order_count: None,
-                mood: 24.0,
+                mood: full_mood,
                 gold_production_lines: Some(blueprint.gold_manu_line_count()),
                 durin_virtual_lines: None,
                 human_fireworks: None,
@@ -784,6 +790,7 @@ pub(super) fn assert_gold_flow_final_state(
     table: &SkillTable,
     facts: &FinalInvariantFacts<'_>,
     prepared: &PreparedGoldFlowFinalState,
+    full_mood: f64,
 ) -> Result<u8> {
     let assignment = &shift.assignment;
     let shift_index = shift.index;
@@ -902,7 +909,7 @@ pub(super) fn assert_gold_flow_final_state(
             level: room.level,
             operators: room.operators.clone(),
             order_count: None,
-            mood: 24.0,
+            mood: full_mood,
             gold_production_lines: Some(blueprint.gold_manu_line_count()),
             durin_virtual_lines: None,
             human_fireworks: None,

@@ -179,6 +179,7 @@ fn complete_manufacture_role(
         recipe_mode: crate::manufacture::ManuSearchRecipeMode::Single(recipe),
         must_include_name: (!optional_receiver).then(|| required[0].clone()),
         full_pool: true,
+        mood_model: ctx.mood_model.cloned().map(Arc::new),
         cancel: ctx.cancel.clone(),
         ..crate::search::ManuSearchOptions::default()
     };

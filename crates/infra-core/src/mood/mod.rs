@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::layout::FacilityKind;
@@ -44,7 +44,7 @@ pub fn facility_key(kind: FacilityKind) -> Option<&'static str> {
 }
 
 /// 干员工作心情技能条目（消耗侧）。`drain_delta` 原样保留游戏符号（负=减免）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OperatorMoodSkill {
     /// 同 slot 的高档替换低档；不同 slot 的自身消耗同时生效。
     #[serde(default)]
@@ -68,7 +68,7 @@ pub struct OperatorMoodSkill {
 }
 
 /// 「消除自身心情消耗影响」类（槐琥/令）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MoodClearEntry {
     pub name: String,
     pub facility: String,
@@ -79,7 +79,7 @@ pub struct MoodClearEntry {
 }
 
 /// 中枢全局回复（玛恩纳/维什戴尔/重岳）：取最高不叠加，`covers` 列出受益设施键。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ControlGlobalRecovery {
     pub name: String,
     #[serde(default)]
@@ -98,7 +98,7 @@ pub struct ControlGlobalRecovery {
 }
 
 /// Recovery limited to a source and partner actually sharing a control room.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ControlPairRecovery {
     pub source: String,
     pub partner: String,
@@ -117,7 +117,7 @@ pub struct ControlGlobalRecoverySummary {
     pub faction_recovery_value: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ControlSmileyProvider {
     pub name: String,
     #[serde(default)]
@@ -125,14 +125,14 @@ pub struct ControlSmileyProvider {
 }
 
 /// 中枢笑脸类回复：每名在岗提供者贡献固定值，可叠加。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ControlSmileyRecovery {
     pub per_provider: f64,
     #[serde(default)]
     pub providers: Vec<ControlSmileyProvider>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ControlFactionRecovery {
     pub id: String,
     pub providers: Vec<String>,
@@ -146,7 +146,7 @@ fn default_faction_recovery_per_member() -> f64 {
 }
 
 /// 宿舍回复技能。`kind` ∈ {self, single, group, pool}。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DormRecoverySkill {
     pub name: String,
     #[serde(default)]
@@ -323,7 +323,7 @@ impl MoodModel {
         Self::load(&crate::skill_table::data_path("mood_model.json")?)
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if !self.mood_cap.is_finite() || self.mood_cap <= 0.0 {
             return Err(Error::msg("mood_model.mood_cap must be finite and > 0"));
         }
@@ -342,7 +342,44 @@ impl MoodModel {
                 "mood_model.rest_threshold must be >= 0 and < mood_cap",
             ));
         }
+        for (facility, by_occupancy) in &self.facility_occupancy_reduction {
+            for (occupancy, &value) in by_occupancy {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(Error::msg(format!(
+                        "mood_model.facility_occupancy_reduction: invalid reduction for {facility}.{occupancy}"
+                    )));
+                }
+            }
+        }
+        for (level, &value) in &self.dorm_recovery_by_level {
+            if level.parse::<u8>().is_err() || !value.is_finite() || value < 0.0 {
+                return Err(Error::msg(format!(
+                    "mood_model.dorm_recovery_by_level: invalid recovery for level {level}"
+                )));
+            }
+        }
+        for entry in &self.operator_mood_skills {
+            if !entry.drain_delta.is_finite() {
+                return Err(Error::msg(format!(
+                    "mood_model.operator_mood_skills: non-finite drain_delta for {}",
+                    entry.name
+                )));
+            }
+        }
+        for entry in &self.dorm_recovery_skills {
+            if !entry.value.is_finite()
+                || entry.value < 0.0
+                || entry.also_group.is_some_and(|v| !v.is_finite() || v < 0.0)
+                || entry.self_delta.is_some_and(|v| !v.is_finite())
+            {
+                return Err(Error::msg(format!(
+                    "mood_model.dorm_recovery_skills: invalid recovery value for {}",
+                    entry.name
+                )));
+            }
+        }
         let mut pair_tiers = HashSet::new();
+        let mut pair_sum = 0.0_f64;
         for entry in &self.control_pair_recovery {
             if entry.source.trim().is_empty()
                 || entry.partner.trim().is_empty()
@@ -359,6 +396,12 @@ impl MoodModel {
             if !pair_tiers.insert((&entry.source, &entry.partner, entry.elite)) {
                 return Err(Error::msg(
                     "mood_model.control_pair_recovery: duplicate source/partner/elite",
+                ));
+            }
+            pair_sum += entry.value;
+            if !pair_sum.is_finite() {
+                return Err(Error::msg(
+                    "mood_model.control_pair_recovery: non-finite total recovery",
                 ));
             }
         }
@@ -388,10 +431,43 @@ impl MoodModel {
                 )));
             }
         }
+        let mut max_global = 0.0_f64;
+        for entry in &self.control_global_recovery {
+            if entry.name.trim().is_empty()
+                || entry.elite > 2
+                || !entry.value.is_finite()
+                || entry.value < 0.0
+                || !entry.bonus_value.is_finite()
+                || entry.bonus_value < 0.0
+            {
+                return Err(Error::msg(format!(
+                    "mood_model.control_global_recovery: invalid entry for {}",
+                    entry.name
+                )));
+            }
+            let combined = entry.value + entry.bonus_value;
+            if !combined.is_finite() {
+                return Err(Error::msg(format!(
+                    "mood_model.control_global_recovery: combined recovery overflow for {}",
+                    entry.name
+                )));
+            }
+            max_global = max_global.max(combined);
+        }
+        let mut max_faction = 0.0_f64;
         for entry in &self.control_faction_recovery {
             if !entry.per_member.is_finite() || entry.per_member < 0.0 {
                 return Err(Error::msg(format!(
                     "mood_model.control_faction_recovery: invalid per_member for {}",
+                    entry.id
+                )));
+            }
+            let entry_max =
+                (entry.providers.len() as f64) * (entry.members.len() as f64) * entry.per_member;
+            max_faction += entry_max;
+            if !entry_max.is_finite() || !max_faction.is_finite() {
+                return Err(Error::msg(format!(
+                    "mood_model.control_faction_recovery: recovery overflow for {}",
                     entry.id
                 )));
             }
@@ -434,13 +510,29 @@ impl MoodModel {
                 "mood_model.control_smiley_recovery: invalid per_provider",
             ));
         }
-        if smiley
-            .providers
-            .iter()
-            .any(|provider| provider.name == "三角初华")
-        {
+        let mut smiley_providers = HashSet::new();
+        for provider in &smiley.providers {
+            if provider.name.trim().is_empty() || provider.elite > 2 {
+                return Err(Error::msg(
+                    "mood_model.control_smiley_recovery: invalid provider",
+                ));
+            }
+            if provider.name == "三角初华" {
+                return Err(Error::msg(
+                    "mood_model.control_smiley_recovery: dorm recovery treated as control smiley",
+                ));
+            }
+            if !smiley_providers.insert(provider.name.as_str()) {
+                return Err(Error::msg(format!(
+                    "mood_model.control_smiley_recovery: duplicate provider {}",
+                    provider.name
+                )));
+            }
+        }
+        let max_smiley = smiley.per_provider * (smiley.providers.len() as f64);
+        if !max_smiley.is_finite() || !(max_global + max_smiley + max_faction).is_finite() {
             return Err(Error::msg(
-                "mood_model.control_smiley_recovery: dorm recovery treated as control smiley",
+                "mood_model: combined control recovery exceeds finite range",
             ));
         }
         let witness = ["灰烬", "战车", "闪击", "医生", "双月"].map(|name| (name.to_string(), 0));

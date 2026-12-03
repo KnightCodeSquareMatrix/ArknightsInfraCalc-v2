@@ -534,8 +534,14 @@ pub(super) fn collect_final_rotation_issues_with_model(
             assert_main_backup_24_24_final_state(blueprint, instances, report, &facts, mood_model)?;
         }
     });
-    let trade_final_facts =
-        prepare_rotation_trade_final_facts(blueprint, operbox, instances, table, report)?;
+    let trade_final_facts = prepare_rotation_trade_final_facts(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        mood_model.mood_cap,
+    )?;
     check!("trade", {
         assert_rotation_trade_final_efficiency_from_facts(
             blueprint,

@@ -139,6 +139,9 @@ pub(crate) fn execute_timed_rotation_request(
     request: super::rotation_types::TimedRotationRequest,
 ) -> Result<TeamRotationReport> {
     let _memo_scope = crate::search::ensure_search_memo_scope();
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
     request.validate_duration_input()?;
     let request = request.preserve_named_timing();
     let started = Instant::now();

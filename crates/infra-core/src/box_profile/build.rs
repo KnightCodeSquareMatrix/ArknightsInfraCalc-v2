@@ -189,11 +189,14 @@ pub fn build_box_profile(
     options: &BoxProfileOptions,
 ) -> Result<BoxProfile> {
     options.cancel.check()?;
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
     // current：用户练度 → solver 排班；baseline：公孙固定编制 + 顶配练度 eval。
     let rotation_request = options
         .rotation_request
         .unwrap_or(TimedRotationRequest::Named(options.rotation_profile));
-    let current = super::probe::run_user_rotation_probe_with_request_and_preferences(
+    let current = super::probe::run_user_rotation_probe_with_request_and_preferences_with_model(
         blueprint,
         operbox,
         instances,
@@ -204,6 +207,8 @@ pub fn build_box_profile(
         options.fiammetta_enable,
         options.support_combinations_enable,
         None,
+        options.mood_model.as_deref(),
+        &options.cancel,
     )?;
     build_box_profile_from_current_probe(
         &current,

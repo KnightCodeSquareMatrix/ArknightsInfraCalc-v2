@@ -291,6 +291,27 @@ impl OperatorInstance {
             .unwrap_or_default()
     }
 
+    pub fn manufacture_buff_ids(&self) -> Vec<&str> {
+        self.facilities
+            .get("manufacture")
+            .map(|f| f.buff_ids.iter().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn power_buff_ids(&self) -> Vec<&str> {
+        self.facilities
+            .get("power")
+            .map(|f| f.buff_ids.iter().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn control_buff_ids(&self) -> Vec<&str> {
+        self.facilities
+            .get("control")
+            .map(|f| f.buff_ids.iter().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
     pub fn recycle_buff_ids(&self) -> Vec<&str> {
         self.facilities
             .get("recycle")

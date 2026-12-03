@@ -344,8 +344,9 @@ pub(super) fn collect_recycle_rotation_issues(
     for shift in &report.shifts {
         for room in &rooms {
             let operators = shift.assignment.operators_in(&room.id);
+            let over_capacity = operators.len() > room.operator_capacity();
             check!("recycle_capacity", {
-                if operators.len() > room.operator_capacity() {
+                if over_capacity {
                     return Err(Error::msg(format!(
                         "assert-invariants recycle_capacity failed in shift {} room {}",
                         shift.index + 1,
@@ -540,33 +541,39 @@ pub(super) fn collect_recycle_rotation_issues(
                     }
                 }
             }
-            let expected =
-                crate::recycle::evaluate_recycle(room.level, operators, instances, table)?;
-            check!("recycle_efficiency", {
-                if verified_unlock_mismatch {
-                    return Err(Error::msg(
-                        "recycle_skill_unlock: verified E2 upgrade mismatch",
-                    ));
+            if over_capacity {
+                for operator in operators {
+                    crate::recycle::recycle_skill_efficiency(instances, table, operator)?;
                 }
-                let lines: Vec<_> = shift
-                    .efficiencies
-                    .room_lines
-                    .iter()
-                    .filter(|line| line.room_id == room.id.0)
-                    .collect();
-                if lines.len() != 1
-                    || lines[0].operator_count != operators.len()
-                    || lines[0].base_efficiency != expected.base_efficiency
-                    || lines[0].operator_efficiency != expected.operator_efficiency
-                    || lines[0].total_efficiency != expected.total_efficiency
-                {
-                    return Err(Error::msg(format!(
-                        "assert-invariants recycle_efficiency failed in shift {} room {}",
-                        shift.index + 1,
-                        room.id.0
-                    )));
-                }
-            });
+            } else {
+                let expected =
+                    crate::recycle::evaluate_recycle(room.level, operators, instances, table)?;
+                check!("recycle_efficiency", {
+                    if verified_unlock_mismatch {
+                        return Err(Error::msg(
+                            "recycle_skill_unlock: verified E2 upgrade mismatch",
+                        ));
+                    }
+                    let lines: Vec<_> = shift
+                        .efficiencies
+                        .room_lines
+                        .iter()
+                        .filter(|line| line.room_id == room.id.0)
+                        .collect();
+                    if lines.len() != 1
+                        || lines[0].operator_count != operators.len()
+                        || lines[0].base_efficiency != expected.base_efficiency
+                        || lines[0].operator_efficiency != expected.operator_efficiency
+                        || lines[0].total_efficiency != expected.total_efficiency
+                    {
+                        return Err(Error::msg(format!(
+                            "assert-invariants recycle_efficiency failed in shift {} room {}",
+                            shift.index + 1,
+                            room.id.0
+                        )));
+                    }
+                });
+            }
         }
     }
     Ok(issues)

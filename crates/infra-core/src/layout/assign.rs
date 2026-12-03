@@ -326,6 +326,9 @@ pub fn assign_shift_with_plan(
     seed: &BaseAssignment,
 ) -> Result<AssignShiftResult> {
     let _memo_scope = crate::search::ensure_search_memo_scope();
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
     let admitted = operbox.with_roster_eta_with_model(
         blueprint,
         instances,
@@ -856,6 +859,9 @@ where
 {
     let _memo_scope = crate::search::ensure_search_memo_scope();
     blueprint.validate()?;
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
     let admitted = operbox.with_roster_eta_with_model(
         blueprint,
         instances,

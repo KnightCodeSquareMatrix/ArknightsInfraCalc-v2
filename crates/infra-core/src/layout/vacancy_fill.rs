@@ -355,7 +355,7 @@ fn auto_room_baseline_and_gain(
             let mut cand_ops = base_ops;
             cand_ops.push(to_manu_op(candidate));
             let eval_manu = |ops| {
-                crate::manufacture::solve_manufacture_with_shift(
+                crate::manufacture::solve_manufacture_with_shift_with_model(
                     &crate::manufacture::ManuRoomInput {
                         level: room.level,
                         operators: ops,
@@ -365,6 +365,7 @@ fn auto_room_baseline_and_gain(
                     },
                     table,
                     shift_hours,
+                    Some(mood_model),
                 )
                 .map(|res| (res.final_efficiency.as_f64(), res.storage_limit as f64))
             };

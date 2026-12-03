@@ -331,6 +331,9 @@ pub fn execute_plan_with_resources(
     cancel: &CancelToken,
 ) -> Result<AppSolveOutcome> {
     cancel.check()?;
+    if let Some(model) = resources.mood_model {
+        model.validate()?;
+    }
     let _memo_scope = crate::search::ensure_search_memo_scope();
     let _trace = crate::profile::ensure_solver_perf_trace(input.layout_label, input.operbox_label);
 

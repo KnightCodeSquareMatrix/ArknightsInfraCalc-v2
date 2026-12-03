@@ -69,6 +69,11 @@ impl Efficiency {
 
     /// 两个千分效率相乘，并在结果处四舍五入到三位小数。
     pub fn multiply(self, rhs: Self) -> Self {
+        self.try_multiply(rhs)
+            .expect("efficiency multiplication overflow")
+    }
+
+    pub(crate) fn try_multiply(self, rhs: Self) -> crate::error::Result<Self> {
         let product = i64::from(self.0) * i64::from(rhs.0);
         let scale = i64::from(Self::SCALE);
         let rounded = if product >= 0 {
@@ -76,7 +81,23 @@ impl Efficiency {
         } else {
             (product - scale / 2) / scale
         };
-        Self(i32::try_from(rounded).expect("efficiency multiplication overflow"))
+        i32::try_from(rounded)
+            .map(Self)
+            .map_err(|_| crate::error::Error::msg("efficiency multiplication overflow"))
+    }
+
+    pub(crate) fn try_add(self, rhs: Self) -> crate::error::Result<Self> {
+        self.0
+            .checked_add(rhs.0)
+            .map(Self)
+            .ok_or_else(|| crate::error::Error::msg("efficiency addition overflow"))
+    }
+
+    pub(crate) fn try_sub(self, rhs: Self) -> crate::error::Result<Self> {
+        self.0
+            .checked_sub(rhs.0)
+            .map(Self)
+            .ok_or_else(|| crate::error::Error::msg("efficiency subtraction overflow"))
     }
 
     pub fn scale_ratio(self, numerator: i64, denominator: i64) -> Self {
