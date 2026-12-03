@@ -162,6 +162,7 @@ pub(crate) struct SimRoom {
     pub(crate) capacity: usize,
     pub(crate) recipe: Option<String>,
     pub(crate) op_ids: Vec<usize>,
+    pub(crate) slot_op_ids: Vec<Option<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -305,6 +306,18 @@ impl ResolvedCatalog {
             }
         }
 
+        // Align `赫拉格`「挣脱」: `dorm_group` for all dorm operators EXCEPT self (`owner_id != op_id`).
+        if let Some(s) = catalog.skills.get_mut("dorm_rec_all&oneself_011#1") {
+            s.kind = "dorm_group".to_string();
+            s.condition = Some(MoodSimCondition {
+                name: "_cond_exclude_self".to_string(),
+                args: Vec::new(),
+            });
+        }
+
+        // `夕`「不以物喜」仅作用于控制中枢内部，不随玛恩纳「公事公办」向外扩散。
+        catalog.spread.remove("control_mp_cost&bd1");
+
         // Align recipe-gated skills declared in `mood_model.operator_mood_skills` (e.g. 阿罗玛 `gold`).
         for mm_skill in &core.mood_model.operator_mood_skills {
             let Some(recipe) = mm_skill.recipe.as_deref() else {
@@ -324,6 +337,49 @@ impl ResolvedCatalog {
                                 name: "_cond_active_recipe".to_string(),
                                 args: vec![MoodSimCondArg::Text(recipe.to_string())],
                             });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Align recipe-gated MoodDrainDelta skills from `SkillTable` + `OperatorInstances`
+        // for all operators (e.g. 卡达 `Vlog` `battle_record` omitted from `operator_mood_skills`).
+        for (key, inst) in core.instances.iter() {
+            let op_name = key.rsplit_once('@').map(|(n, _)| n).unwrap_or(&inst.name);
+            let Some(op_sids) = catalog.operators.get(op_name) else {
+                continue;
+            };
+            for (fac_key, binding) in &inst.facilities {
+                let target_fac = mm_facility_to_sim(fac_key);
+                for buff_id in &binding.buff_ids {
+                    let Some(skill_def) = core.table.get(buff_id) else {
+                        continue;
+                    };
+                    for atom in &skill_def.atoms {
+                        if let (
+                            Some(Condition::ActiveRecipe { kind }),
+                            Action::MoodDrainDelta { .. },
+                        ) = (&atom.condition, &atom.action)
+                        {
+                            let target_title = normalize_skill_title(&skill_def.skill_name);
+                            let recipe_str = recipe_kind_to_str(*kind);
+                            for sid in op_sids {
+                                if let Some(s) = catalog.skills.get_mut(sid) {
+                                    if s.condition.is_none()
+                                        && normalize_skill_title(&s.name) == target_title
+                                        && (s.facility_types.is_empty()
+                                            || s.facility_types.iter().any(|ft| ft == target_fac))
+                                    {
+                                        s.condition = Some(MoodSimCondition {
+                                            name: "_cond_active_recipe".to_string(),
+                                            args: vec![MoodSimCondArg::Text(
+                                                recipe_str.to_string(),
+                                            )],
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -492,21 +548,53 @@ impl ResolvedCatalog {
                     .or_default()
                     .push(sid.clone());
                 let mut unlock_elite = s.elite;
+                let mut unlock_level = 1u32;
                 if unlock_elite == 0 {
                     let inst_fac = mm_facility_to_inst(&s.facility);
                     let t0_opt = instances.get(op_name, PromotionTier::Tier0);
                     let tu_opt = instances.get(op_name, PromotionTier::TierUp);
                     let t0_missing = t0_opt.is_none_or(|i| !i.facilities.contains_key(inst_fac));
                     let tu_has = tu_opt.is_some_and(|i| i.facilities.contains_key(inst_fac));
+                    let is_platform =
+                        tu_opt.is_some_and(|i| i.tags.iter().any(|t| t == "cc.g.platform"));
                     if t0_missing && tu_has {
-                        unlock_elite = 1;
+                        if is_platform {
+                            unlock_level = 30;
+                        } else if is_e1_tier_up_operator(op_name) {
+                            unlock_elite = 1;
+                        } else {
+                            unlock_elite = 2;
+                        }
+                    } else if is_platform {
+                        let target_title = normalize_skill_title(&s.skill);
+                        let t0_has_title = t0_opt
+                            .and_then(|i| i.facilities.get(inst_fac))
+                            .is_some_and(|b| {
+                                b.buff_ids.iter().any(|bid| {
+                                    table.get(bid).is_some_and(|sd| {
+                                        normalize_skill_title(&sd.skill_name) == target_title
+                                    })
+                                })
+                            });
+                        let tu_has_title = tu_opt
+                            .and_then(|i| i.facilities.get(inst_fac))
+                            .is_some_and(|b| {
+                                b.buff_ids.iter().any(|bid| {
+                                    table.get(bid).is_some_and(|sd| {
+                                        normalize_skill_title(&sd.skill_name) == target_title
+                                    })
+                                })
+                            });
+                        if !t0_has_title && tu_has_title {
+                            unlock_level = 30;
+                        }
                     }
                 }
                 equips.entry(op_name.to_string()).or_default().insert(
                     sid.clone(),
                     MoodSimEquip {
                         unlock_elite,
-                        unlock_level: 1,
+                        unlock_level,
                         replaces: prev_id.take(),
                     },
                 );
@@ -769,7 +857,7 @@ impl ResolvedCatalog {
                 known_operators.insert(p.name.clone());
                 let base = format!("mm_cc_smiley_{idx}");
                 // `夕`「不以物喜」仅作用于控制中枢内部，不在玛恩纳「公事公办」的扩散列表内。
-                if p.name != "夕" {
+                if crate::mood::is_control_smiley_spread_eligible(&p.name) {
                     spread.insert(base.clone());
                 }
                 let sid = format!("{base}#1");
@@ -926,16 +1014,21 @@ impl ResolvedCatalog {
         }
 
         // Map `dorm_recovery_skills`
-        let mut dorm_by_op_kind: HashMap<(&str, &str), Vec<&crate::mood::DormRecoverySkill>> =
+        let mut dorm_by_op_chain: HashMap<(&str, &str), Vec<&crate::mood::DormRecoverySkill>> =
             HashMap::new();
         for d in &model.dorm_recovery_skills {
             known_operators.insert(d.name.clone());
-            dorm_by_op_kind
-                .entry((d.name.as_str(), d.kind.as_str()))
+            let chain_key = if d.kind == "single" {
+                "single"
+            } else {
+                "non_single"
+            };
+            dorm_by_op_chain
+                .entry((d.name.as_str(), chain_key))
                 .or_default()
                 .push(d);
         }
-        for ((op_name, kind_str), mut group) in dorm_by_op_kind {
+        for ((op_name, chain_key), mut group) in dorm_by_op_chain {
             group.sort_by(|a, b| {
                 a.elite
                     .cmp(&b.elite)
@@ -950,17 +1043,21 @@ impl ResolvedCatalog {
                     let tu_opt = instances.get(op_name, PromotionTier::TierUp);
                     let t0_missing = t0_opt.is_none_or(|i| !i.facilities.contains_key("dorm"));
                     let tu_has = tu_opt.is_some_and(|i| i.facilities.contains_key("dorm"));
+                    let is_platform =
+                        tu_opt.is_some_and(|i| i.tags.iter().any(|t| t == "cc.g.platform"));
                     if t0_missing && tu_has {
-                        let is_platform =
-                            tu_opt.is_some_and(|i| i.tags.iter().any(|t| t == "cc.g.platform"));
                         if is_platform {
                             unlock_level = 30;
-                        } else {
+                        } else if is_e1_tier_up_operator(op_name) {
                             unlock_elite = 1;
+                        } else {
+                            unlock_elite = 2;
                         }
+                    } else if op_name == "杜林" && d.skill == "嗜睡" {
+                        unlock_level = 30;
                     }
                 }
-                let base = format!("mm_dorm_{op_name}_{kind_str}_{idx}");
+                let base = format!("mm_dorm_{op_name}_{chain_key}_{idx}");
                 let sid = format!("{base}#1");
                 let sim_kind = match d.kind.as_str() {
                     "single" => "dorm_single",
@@ -968,6 +1065,16 @@ impl ResolvedCatalog {
                     _ => "dorm_self",
                 }
                 .to_string();
+                let condition = if d.note.as_deref().is_some_and(|n| n.contains("除自身以外"))
+                    || d.skill == "挣脱"
+                {
+                    Some(MoodSimCondition {
+                        name: "_cond_exclude_self".to_string(),
+                        args: Vec::new(),
+                    })
+                } else {
+                    None
+                };
                 skills.insert(
                     sid.clone(),
                     MoodSimSkill {
@@ -977,7 +1084,7 @@ impl ResolvedCatalog {
                         value: d.value,
                         facility_types: Vec::new(),
                         target_faction: None,
-                        condition: None,
+                        condition,
                         exclusive: d.no_external,
                         pool: d.is_pool(),
                         untranslated: false,
@@ -1047,7 +1154,7 @@ impl ResolvedCatalog {
                         gsid,
                         MoodSimEquip {
                             unlock_elite,
-                            unlock_level: 1,
+                            unlock_level,
                             replaces: prev.clone(),
                         },
                     );
@@ -1089,7 +1196,7 @@ impl ResolvedCatalog {
                         ssid,
                         MoodSimEquip {
                             unlock_elite,
-                            unlock_level: 1,
+                            unlock_level,
                             replaces: prev.clone(),
                         },
                     );
@@ -1584,6 +1691,14 @@ impl ResolvedCatalog {
             skills: active_skills,
         })
     }
+}
+
+fn is_e1_tier_up_operator(name: &str) -> bool {
+    // 3★/4★干员在两档模型中的 `tier_up` 对应精一解锁（5★/6★保守默认精二解锁）。
+    matches!(
+        name,
+        "克洛丝" | "卡缇" | "米格鲁" | "暗索" | "末药" | "桃金娘" | "流星" | "艾丝黛尔"
+    )
 }
 
 fn tag_to_faction(tag: &str) -> Option<&'static str> {
@@ -2096,7 +2211,7 @@ pub(crate) fn compute_basis(
             .rooms
             .iter()
             .find(|r| r.room_type == "office")
-            .map(|r| f64::from(r.level))
+            .map(|r| f64::from(r.level.saturating_sub(1)))
             .unwrap_or(0.0),
         Some("sui_non_dorm") => {
             let mut count = 0usize;
@@ -2267,6 +2382,7 @@ fn condition_met(
             let list = first_arg_list(cond);
             list.iter().any(|n| n == &target.name)
         }
+        "_cond_exclude_self" => owner_id != target_id,
         "_cond_self_full_mood" => mood_ge(owner, 24.0, mode),
         "_cond_no_abyssal_outside_dorm" => {
             compute_basis(

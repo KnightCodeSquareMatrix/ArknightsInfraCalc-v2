@@ -27,6 +27,11 @@ use serde::{Deserialize, Deserializer};
 use crate::error::{Error, Result};
 use crate::layout::FacilityKind;
 
+pub(crate) fn is_control_smiley_spread_eligible(provider_name: &str) -> bool {
+    // `夕`「不以物喜」仅作用于控制中枢内部，不随玛恩纳「公事公办」向生产/功能设施扩散。
+    provider_name != "夕"
+}
+
 /// 把引擎的 `FacilityKind` 映射到 mood_model.json 的设施键；无心情建模的设施返回 `None`。
 pub fn facility_key(kind: FacilityKind) -> Option<&'static str> {
     match kind {
@@ -165,6 +170,8 @@ pub struct DormRecoverySkill {
     pub no_external: bool,
     #[serde(default)]
     pub skill: String,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 impl DormRecoverySkill {
@@ -605,11 +612,6 @@ impl MoodModel {
                     )));
                 }
             }
-            let skill_bases: HashSet<&str> = sim
-                .skills
-                .keys()
-                .map(|id| id.split('#').next().unwrap_or(id.as_str()))
-                .collect();
             for (op_name, skill_ids) in &sim.operators {
                 for sid in skill_ids {
                     if !sim.skills.contains_key(sid) {
@@ -620,18 +622,71 @@ impl MoodModel {
                 }
             }
             for (op_name, eq_map) in &sim.equips {
+                let op_sids: HashSet<&str> = sim
+                    .operators
+                    .get(op_name)
+                    .map(|list| list.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                let op_bases: HashSet<&str> = op_sids
+                    .iter()
+                    .map(|id| id.split('#').next().unwrap_or(*id))
+                    .collect();
+                let mut replace_edges: HashMap<&str, Vec<&str>> = HashMap::new();
                 for (sid, eq) in eq_map {
                     if !sim.skills.contains_key(sid) {
                         return Err(Error::msg(format!(
                             "mood_model.simulation_catalog.equips.{op_name} references missing skill '{sid}'"
                         )));
                     }
+                    if !op_sids.contains(sid.as_str()) {
+                        return Err(Error::msg(format!(
+                            "mood_model.simulation_catalog.equips.{op_name} references unassigned skill '{sid}'"
+                        )));
+                    }
                     if let Some(rep) = &eq.replaces {
+                        let sid_base = sid.split('#').next().unwrap_or(sid.as_str());
                         let rep_base = rep.split('#').next().unwrap_or(rep.as_str());
-                        if !sim.skills.contains_key(rep) && !skill_bases.contains(rep_base) {
+                        if !op_sids.contains(rep.as_str()) && !op_bases.contains(rep_base) {
                             return Err(Error::msg(format!(
-                                "mood_model.simulation_catalog.equips.{op_name}.{sid} replaces missing skill '{rep}'"
+                                "mood_model.simulation_catalog.equips.{op_name}.{sid} replaces missing operator skill '{rep}'"
                             )));
+                        }
+                        if rep == sid || rep_base == sid_base {
+                            return Err(Error::msg(format!(
+                                "mood_model.simulation_catalog.equips.{op_name}.{sid} has self-referential replaces '{rep}'"
+                            )));
+                        }
+                        replace_edges.entry(sid_base).or_default().push(rep_base);
+                    }
+                }
+                let mut visit_state: HashMap<&str, u8> = HashMap::new();
+                for &start in replace_edges.keys() {
+                    if visit_state.contains_key(start) {
+                        continue;
+                    }
+                    let mut stack: Vec<(&str, usize)> = vec![(start, 0)];
+                    visit_state.insert(start, 1);
+                    while let Some((node, idx)) = stack.last_mut() {
+                        let next_opt = replace_edges
+                            .get(*node)
+                            .and_then(|neighbors| neighbors.get(*idx).copied());
+                        if let Some(next_node) = next_opt {
+                            *idx += 1;
+                            match visit_state.get(next_node).copied() {
+                                Some(1) => {
+                                    return Err(Error::msg(format!(
+                                        "mood_model.simulation_catalog.equips.{op_name} contains cyclic replaces chain involving '{next_node}'"
+                                    )));
+                                }
+                                Some(_) => {}
+                                None => {
+                                    visit_state.insert(next_node, 1);
+                                    stack.push((next_node, 0));
+                                }
+                            }
+                        } else {
+                            visit_state.insert(*node, 2);
+                            stack.pop();
                         }
                     }
                 }
@@ -762,21 +817,18 @@ impl MoodModel {
         let Some(smiley) = &self.control_smiley_recovery else {
             return 0.0;
         };
-        let provider_count = smiley
-            .providers
-            .iter()
-            .filter(|provider| {
-                control_operators
-                    .iter()
-                    .any(|&(name, elite)| name == provider.name && elite >= provider.elite)
-            })
-            .count();
-        if provider_count == 0 {
-            return 0.0;
-        }
-        let total = smiley.per_provider * provider_count as f64;
+        let active_providers = smiley.providers.iter().filter(|provider| {
+            control_operators
+                .iter()
+                .any(|&(name, elite)| name == provider.name && elite >= provider.elite)
+        });
         if facility == FacilityKind::ControlCenter {
-            return total;
+            let provider_count = active_providers.count();
+            return if provider_count == 0 {
+                0.0
+            } else {
+                smiley.per_provider * provider_count as f64
+            };
         }
         if !matches!(
             facility,
@@ -794,11 +846,13 @@ impl MoodModel {
                     .iter()
                     .any(|&(name, elite)| name == entry.name && elite >= entry.elite)
         });
-        if spread {
-            total
-        } else {
-            0.0
+        if !spread {
+            return 0.0;
         }
+        let spread_count = active_providers
+            .filter(|provider| is_control_smiley_spread_eligible(&provider.name))
+            .count();
+        smiley.per_provider * spread_count as f64
     }
 
     /// 当前进驻人数减免（仅 trade/factory；1/2/3 人对应 0/0.05/0.1）。

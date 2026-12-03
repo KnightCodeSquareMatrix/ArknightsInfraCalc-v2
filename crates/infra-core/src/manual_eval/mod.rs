@@ -68,7 +68,7 @@ pub fn evaluate_manual_schedule(
         if !shift.duration_hours.is_finite()
             || shift.duration_hours <= 0.0
             || shift.duration_hours > MAX_SHIFT_DURATION_HOURS
-            || shift.duration_hours < MIN_SHIFT_DURATION_HOURS - 1e-9
+            || shift.duration_hours < MIN_SHIFT_DURATION_HOURS
         {
             return Err(Error::msg(format!(
                 "shift {} duration_hours must be finite, >= 1 minute and <= {MAX_SHIFT_DURATION_HOURS}",

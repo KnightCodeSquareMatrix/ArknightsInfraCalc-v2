@@ -14,8 +14,8 @@ pub(crate) mod catalog;
 mod engine;
 
 use catalog::{
-    compute_ledger, compute_variables, contract_room_product_to_recipe, ResolvedCatalog, SimOp,
-    SimRoom, SimWorld, MONSTER_CUISINE,
+    compute_ledger_with_mode, compute_variables, contract_room_product_to_recipe, EvalBoundaryMode,
+    ResolvedCatalog, SimOp, SimRoom, SimWorld, MONSTER_CUISINE,
 };
 
 /// Simulate full multi-cycle mood trajectory with deterministic event ordering and rate ledgers.
@@ -57,24 +57,31 @@ pub fn evaluate_mood_rates_snapshot(
     }
 
     for r in &request.layout.rooms {
-        let names: Vec<String> = request
+        let slots: Vec<Option<String>> = request
             .rooms
             .get(&r.id)
             .map(|list| {
                 list.iter()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+                    .map(|s| {
+                        let trimmed = s.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    })
                     .collect()
             })
             .unwrap_or_default();
+        let occupied_count = slots.iter().filter(|s| s.is_some()).count();
         let capacity = engine::room_capacity_from_blueprint(r.kind, r.level, r.dorm_beds);
-        if names.len() > capacity {
+        if occupied_count > capacity {
             return Err(Error::msg(format!("Room capacity exceeded: {}", r.id)));
         }
 
-        let mut op_ids = Vec::with_capacity(names.len());
-        for name in names {
+        let mut op_ids = Vec::with_capacity(occupied_count);
+        let mut slot_op_ids = Vec::with_capacity(slots.len());
+        for opt_name in slots {
+            let Some(name) = opt_name else {
+                slot_op_ids.push(None);
+                continue;
+            };
             if !assigned.insert(name.clone()) {
                 return Err(Error::msg(format!("Duplicate assignment: {name}")));
             }
@@ -98,6 +105,7 @@ pub fn evaluate_mood_rates_snapshot(
             sim_op.mood = mood.clamp(0.0, 24.0);
             ops.push(sim_op);
             op_ids.push(id);
+            slot_op_ids.push(Some(id));
         }
 
         let recipe = contract_room_product_to_recipe(r.kind, r.product.as_ref())?;
@@ -108,6 +116,7 @@ pub fn evaluate_mood_rates_snapshot(
             capacity,
             recipe,
             op_ids,
+            slot_op_ids,
         });
     }
 
@@ -123,11 +132,22 @@ pub fn evaluate_mood_rates_snapshot(
 
     let world = SimWorld { rooms, initial };
     let vars = compute_variables(&catalog, &world, &ops);
+    let mut dorm_tracker = engine::DormSingleTracker::default();
+    dorm_tracker.sync_world(&catalog, &world, &ops, &vars, EvalBoundaryMode::ExactPoint);
+    let dorm_locks = dorm_tracker.as_room_locks();
 
     let mut rates = BTreeMap::new();
     for op in &ops {
         cancel.check()?;
-        let ledger = compute_ledger(&catalog, &world, &ops, op.id, &vars);
+        let ledger = compute_ledger_with_mode(
+            &catalog,
+            &world,
+            &ops,
+            op.id,
+            &vars,
+            EvalBoundaryMode::ExactPoint,
+            Some(&dorm_locks),
+        );
         rates.insert(op.name.clone(), ledger);
     }
 

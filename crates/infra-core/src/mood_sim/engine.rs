@@ -118,12 +118,12 @@ pub(crate) fn build_owned_roster_map(
     Ok(map)
 }
 
-fn shift_room_operator_names(
+fn shift_room_operator_slots(
     room_id: &str,
     room_kind: ContractFacilityKind,
     shift: &ManualShiftInput,
     shift_index: usize,
-) -> Result<Vec<String>> {
+) -> Result<Vec<Option<String>>> {
     if room_kind == ContractFacilityKind::TrainingRoom {
         let resolved = crate::manual_eval::resolve_training_room_slots(
             shift.rooms.get(room_id),
@@ -133,10 +133,10 @@ fn shift_room_operator_names(
         )?;
         let mut names = Vec::new();
         if let Some(trainee) = resolved.trainee {
-            names.push(trainee);
+            names.push(Some(trainee));
         }
         if let Some(trainer) = resolved.trainer {
-            names.push(trainer);
+            names.push(Some(trainer));
         }
         return Ok(names);
     }
@@ -147,8 +147,12 @@ fn shift_room_operator_names(
         .map(|a| {
             a.operators
                 .iter()
-                .filter_map(|opt| opt.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-                .map(str::to_string)
+                .map(|opt| {
+                    opt.as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
                 .collect()
         })
         .unwrap_or_default())
@@ -168,7 +172,10 @@ fn prepare_operators(
     // Preserve first-assignment order across shifts and rooms (matches reference `prepare()`).
     for (shift_index, shift) in shifts.iter().enumerate() {
         for room in &layout.rooms {
-            for name in shift_room_operator_names(&room.id, room.kind, shift, shift_index)? {
+            for name in shift_room_operator_slots(&room.id, room.kind, shift, shift_index)?
+                .into_iter()
+                .flatten()
+            {
                 if seen.insert(name.clone()) {
                     ordered_names.push(name);
                 }
@@ -236,13 +243,19 @@ fn world_for_shift(
     let mut assigned = HashSet::new();
     let mut rooms = Vec::with_capacity(layout.rooms.len());
     for r in &layout.rooms {
-        let names = shift_room_operator_names(&r.id, r.kind, shift, shift_index)?;
+        let slots = shift_room_operator_slots(&r.id, r.kind, shift, shift_index)?;
+        let occupied_count = slots.iter().filter(|s| s.is_some()).count();
         let capacity = room_capacity_from_blueprint(r.kind, r.level, r.dorm_beds);
-        if names.len() > capacity {
+        if occupied_count > capacity {
             return Err(Error::msg(format!("Room capacity exceeded: {}", r.id)));
         }
-        let mut op_ids = Vec::with_capacity(names.len());
-        for n in names {
+        let mut op_ids = Vec::with_capacity(occupied_count);
+        let mut slot_op_ids = Vec::with_capacity(slots.len());
+        for opt_n in slots {
+            let Some(n) = opt_n else {
+                slot_op_ids.push(None);
+                continue;
+            };
             if !assigned.insert(n.clone()) {
                 return Err(Error::msg(format!("Duplicate assignment: {n}")));
             }
@@ -250,6 +263,7 @@ fn world_for_shift(
                 .get(&n)
                 .ok_or_else(|| Error::msg(format!("Unknown operator: {n}")))?;
             op_ids.push(oid);
+            slot_op_ids.push(Some(oid));
         }
         let shift_product = shift.rooms.get(&r.id).and_then(|a| a.product.as_ref());
         let recipe = contract_room_product_to_recipe(r.kind, shift_product.or(r.product.as_ref()))?;
@@ -260,6 +274,7 @@ fn world_for_shift(
             capacity,
             recipe,
             op_ids,
+            slot_op_ids,
         });
     }
 
@@ -309,17 +324,17 @@ fn snapshot_rooms(world: &SimWorld, ops: &[SimOp]) -> BTreeMap<String, Vec<Strin
 
 #[derive(Debug, Clone, Default)]
 struct DormRoomLockState {
-    prev_slots: Vec<usize>,
+    prev_slots: Vec<Option<usize>>,
     locked_target: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
-struct DormSingleTracker {
+pub(crate) struct DormSingleTracker {
     rooms: HashMap<String, DormRoomLockState>,
 }
 
 impl DormSingleTracker {
-    fn sync_world(
+    pub(crate) fn sync_world(
         &mut self,
         catalog: &ResolvedCatalog,
         world: &SimWorld,
@@ -334,20 +349,21 @@ impl DormSingleTracker {
             }
             active_dorm_ids.insert(r.id.as_str());
             let state = self.rooms.entry(r.id.clone()).or_default();
-            let same_queue = state.prev_slots == r.op_ids;
 
             let is_active_provider =
                 |oid: usize| !active_skills_of_kind(&ops[oid], "dorm_single", mode).is_empty();
 
             let mut valid_target: Option<usize> = None;
             if let Some(target) = state.locked_target {
-                let target_kept_seat =
-                    r.op_ids.iter().enumerate().any(|(idx, &oid)| {
-                        oid == target && state.prev_slots.get(idx) == Some(&oid)
-                    });
-                let provider_kept_seat = r.op_ids.iter().enumerate().any(|(idx, &oid)| {
-                    is_active_provider(oid)
-                        && (same_queue || state.prev_slots.get(idx) == Some(&oid))
+                let target_kept_seat = r.slot_op_ids.iter().enumerate().any(|(idx, &opt_oid)| {
+                    opt_oid == Some(target)
+                        && state.prev_slots.get(idx).copied().flatten() == Some(target)
+                });
+                let provider_kept_seat = r.slot_op_ids.iter().enumerate().any(|(idx, &opt_oid)| {
+                    opt_oid.is_some_and(|oid| {
+                        is_active_provider(oid)
+                            && state.prev_slots.get(idx).copied().flatten() == Some(oid)
+                    })
                 });
                 if target_kept_seat
                     && provider_kept_seat
@@ -359,15 +375,18 @@ impl DormSingleTracker {
             }
 
             if let Some(target) = valid_target {
-                state.prev_slots = r.op_ids.clone();
+                state.prev_slots = r.slot_op_ids.clone();
                 state.locked_target = Some(target);
                 continue;
             }
 
             let mut present: Vec<usize> = Vec::with_capacity(r.op_ids.len());
             let mut newly_added: Vec<usize> = Vec::with_capacity(r.op_ids.len());
-            for (idx, &oid) in r.op_ids.iter().enumerate() {
-                if state.prev_slots.get(idx) == Some(&oid) {
+            for (idx, &opt_oid) in r.slot_op_ids.iter().enumerate() {
+                let Some(oid) = opt_oid else {
+                    continue;
+                };
+                if state.prev_slots.get(idx).copied().flatten() == Some(oid) {
                     present.push(oid);
                 } else {
                     newly_added.push(oid);
@@ -400,14 +419,14 @@ impl DormSingleTracker {
                 }
             }
 
-            state.prev_slots = r.op_ids.clone();
+            state.prev_slots = r.slot_op_ids.clone();
             state.locked_target = new_lock;
         }
         self.rooms
             .retain(|room_id, _| active_dorm_ids.contains(room_id.as_str()));
     }
 
-    fn as_room_locks(&self) -> HashMap<String, usize> {
+    pub(crate) fn as_room_locks(&self) -> HashMap<String, usize> {
         self.rooms
             .iter()
             .filter_map(|(room_id, state)| state.locked_target.map(|t| (room_id.clone(), t)))
@@ -473,7 +492,7 @@ fn evaluate_open_interval_ledgers(
     ops: &[SimOp],
     point_ledgers: &BTreeMap<String, MoodOperatorRateLedger>,
     dorm_tracker: &DormSingleTracker,
-) -> (BTreeMap<String, MoodOperatorRateLedger>, DormSingleTracker) {
+) -> Result<(BTreeMap<String, MoodOperatorRateLedger>, DormSingleTracker)> {
     let mut dirs: Vec<i8> = ops
         .iter()
         .map(|op| {
@@ -482,7 +501,6 @@ fn evaluate_open_interval_ledgers(
         })
         .collect();
     let mut seen_dirs: Vec<Vec<i8>> = Vec::new();
-    let mut active_tracker = dorm_tracker.clone();
 
     for _iter in 0..8 {
         let mode = EvalBoundaryMode::RightLimit { dirs: &dirs };
@@ -499,7 +517,7 @@ fn evaluate_open_interval_ledgers(
             })
             .collect();
         if next_dirs == dirs {
-            return (ledgers, trial_tracker);
+            return Ok((ledgers, trial_tracker));
         }
         if seen_dirs.contains(&next_dirs) {
             for (i, d) in dirs.iter_mut().enumerate() {
@@ -518,18 +536,44 @@ fn evaluate_open_interval_ledgers(
                 clamped_mode,
                 Some(&final_tracker),
             );
-            return (final_ledgers, final_tracker);
+            let final_dirs: Vec<i8> = ops
+                .iter()
+                .map(|op| {
+                    let rate = final_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
+                    dir_from_rate(op.mood, rate)
+                })
+                .collect();
+            if final_dirs == dirs {
+                return Ok((final_ledgers, final_tracker));
+            }
+            return Err(Error::msg(
+                "Mood right-limit evaluation oscillated without a consistent fixed point",
+            ));
         }
         seen_dirs.push(dirs);
         dirs = next_dirs;
-        active_tracker = trial_tracker;
     }
 
     let mode = EvalBoundaryMode::RightLimit { dirs: &dirs };
-    (
-        evaluate_all_ledgers_with_mode(catalog, world, ops, mode, Some(&active_tracker)),
-        active_tracker,
-    )
+    let mut final_tracker = dorm_tracker.clone();
+    let final_vars = compute_variables_with_mode(catalog, world, ops, mode);
+    final_tracker.sync_world(catalog, world, ops, &final_vars, mode);
+    let final_ledgers =
+        evaluate_all_ledgers_with_mode(catalog, world, ops, mode, Some(&final_tracker));
+    let final_dirs: Vec<i8> = ops
+        .iter()
+        .map(|op| {
+            let rate = final_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
+            dir_from_rate(op.mood, rate)
+        })
+        .collect();
+    if final_dirs == dirs {
+        Ok((final_ledgers, final_tracker))
+    } else {
+        Err(Error::msg(
+            "Mood right-limit evaluation failed to converge to a consistent fixed point",
+        ))
+    }
 }
 
 fn locate_room_index(world: &SimWorld, op_id: usize) -> Option<usize> {
@@ -832,6 +876,11 @@ fn apply_idle(
                             capacity: r.capacity,
                             recipe: r.recipe.clone(),
                             op_ids: r.op_ids.iter().copied().filter(|&q| q != p_id).collect(),
+                            slot_op_ids: r
+                                .slot_op_ids
+                                .iter()
+                                .map(|opt| opt.filter(|&q| q != p_id))
+                                .collect(),
                         })
                         .collect(),
                     initial: world.initial.clone(),
@@ -959,10 +1008,26 @@ fn apply_idle(
             {
                 world.rooms[target_dorm_idx].op_ids[slot] = o_id;
             }
+            if let Some(slot_opt) = world.rooms[target_dorm_idx]
+                .slot_op_ids
+                .iter_mut()
+                .find(|s| **s == Some(mid))
+            {
+                *slot_opt = Some(o_id);
+            }
             removed.insert(mid);
             Some(ops[mid].name.clone())
         } else {
             world.rooms[target_dorm_idx].op_ids.push(o_id);
+            if let Some(empty_slot) = world.rooms[target_dorm_idx]
+                .slot_op_ids
+                .iter_mut()
+                .find(|s| s.is_none())
+            {
+                *empty_slot = Some(o_id);
+            } else {
+                world.rooms[target_dorm_idx].slot_op_ids.push(Some(o_id));
+            }
             None
         };
 
@@ -1133,13 +1198,9 @@ pub(crate) fn simulate_mood_trajectory_impl(
             let mut pending = false;
 
             if request.fiammetta_enabled && rule.enabled {
-                if (t - 0.0).abs() <= EPS && points.last().is_some_and(|p| p.rates.is_empty()) {
-                    let pre_swap_rates =
-                        evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker));
-                    if let Some(last) = points.last_mut() {
-                        last.rates = pre_swap_rates;
-                    }
-                }
+                let pre_swap_moods = snapshot_moods(&ops);
+                let pre_swap_rates =
+                    evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker));
                 let success = run_swap(
                     &world,
                     &mut ops,
@@ -1153,6 +1214,20 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     &mut events,
                 );
                 if success {
+                    if points
+                        .last()
+                        .is_some_and(|p| (p.time - t).abs() <= 1e-12 && p.rates.is_empty())
+                    {
+                        if let Some(last) = points.last_mut() {
+                            last.rates = pre_swap_rates;
+                        }
+                    } else {
+                        points.push(MoodTimelinePoint {
+                            time: t,
+                            moods: pre_swap_moods,
+                            rates: pre_swap_rates,
+                        });
+                    }
                     let post_swap_vars = compute_variables(&catalog, &world, &ops);
                     dorm_tracker.sync_world(
                         &catalog,
@@ -1314,7 +1389,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     &ops,
                     &point_ledgers,
                     &dorm_tracker,
-                );
+                )?;
                 dorm_tracker = interval_tracker;
 
                 let mut next = end;
@@ -1333,12 +1408,14 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         let dt = (op.mood - h) / rate;
                         if dt >= SNAP_GAP {
                             let rem = next - t;
-                            if dt < rem - 1e-12 {
-                                next = t + dt;
-                                snaps.clear();
-                                snaps.insert(op.id, h);
-                            } else if (dt - rem).abs() <= 1e-12 {
-                                snaps.insert(op.id, h);
+                            if dt <= rem {
+                                if dt < rem - 1e-12 {
+                                    next = t + dt;
+                                    snaps.clear();
+                                    snaps.insert(op.id, h);
+                                } else {
+                                    snaps.insert(op.id, h);
+                                }
                             }
                         }
                     }
@@ -1392,9 +1469,9 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         new_mood = h;
                     }
                     op.mood = new_mood;
-                    if prev_mood > EPS && new_mood <= EPS {
+                    if prev_mood > 0.0 && new_mood <= 0.0 {
                         boundary_hits.push((op.id, MoodEventKind::MoodZero));
-                    } else if prev_mood < 24.0 - EPS && new_mood >= 24.0 - EPS {
+                    } else if prev_mood < 24.0 && new_mood >= 24.0 {
                         boundary_hits.push((op.id, MoodEventKind::MoodFull));
                     }
                 }
@@ -1513,6 +1590,20 @@ pub(crate) fn simulate_mood_trajectory_impl(
             }
 
             t = end;
+            if points.last().is_some_and(|p| p.rates.is_empty()) {
+                let end_vars = compute_variables(&catalog, &world, &ops);
+                dorm_tracker.sync_world(
+                    &catalog,
+                    &world,
+                    &ops,
+                    &end_vars,
+                    EvalBoundaryMode::ExactPoint,
+                );
+                let end_ledgers = evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker));
+                if let Some(last) = points.last_mut() {
+                    last.rates = end_ledgers;
+                }
+            }
             last_world = Some(world);
         }
         cycle_ends.push(snapshot_moods(&ops));
