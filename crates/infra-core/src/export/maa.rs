@@ -1548,6 +1548,31 @@ fn manual_room_capacity(room: &crate::layout::RoomBlueprint) -> usize {
     }
 }
 
+pub(crate) fn normalize_occupied_slots<T>(
+    occupied_entries: Vec<(usize, T)>,
+    capacity: usize,
+) -> (Vec<Option<T>>, bool) {
+    let fits_positionally = occupied_entries.iter().all(|(idx, _)| *idx < capacity);
+    if fits_positionally {
+        let max_occ = occupied_entries
+            .iter()
+            .map(|(i, _)| *i + 1)
+            .max()
+            .unwrap_or(0);
+        let mut slots: Vec<Option<T>> = std::iter::repeat_with(|| None).take(max_occ).collect();
+        for (idx, item) in occupied_entries {
+            slots[idx] = Some(item);
+        }
+        (slots, true)
+    } else {
+        let slots = occupied_entries
+            .into_iter()
+            .map(|(_, item)| Some(item))
+            .collect();
+        (slots, false)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_standard_room_slot(
     room: &crate::layout::RoomBlueprint,
@@ -1733,7 +1758,7 @@ fn build_standard_room_slot(
         let remap = (0..capacity).map(Some).collect();
         (ops_vec, phys_vec, remap)
     } else {
-        let mut detailed_entries: Vec<ContractMaaOperatorEntry> =
+        let detailed_entries: Vec<ContractMaaOperatorEntry> =
             if imported_matches && !imp_uses_groups {
                 imported_slot
                     .expect("checked imported_matches")
@@ -1753,22 +1778,16 @@ fn build_standard_room_slot(
         // Only compact leading empty slots when an occupied operator sits at index >= capacity
         // (e.g., 1-bed dorm receiving `[null, "芬"]`), and remap requested `autofill_slots`
         // before unrelated empty positions so explicit autofill targets are never dropped.
-        let fits_positionally = occupied_entries.iter().all(|(idx, _)| *idx < capacity);
+        let positioned_entries: Vec<(usize, ContractMaaOperatorEntry)> = occupied_entries
+            .iter()
+            .zip(detailed_entries)
+            .map(|((idx, _), entry)| (*idx, entry))
+            .collect();
+        let (ops_vec, fits_positionally) = normalize_occupied_slots(positioned_entries, capacity);
         if fits_positionally {
-            let max_occ = occupied_entries
-                .iter()
-                .map(|(i, _)| *i + 1)
-                .max()
-                .unwrap_or(0);
-            let mut ops_vec: Vec<Option<ContractMaaOperatorEntry>> = vec![None; max_occ];
-            for ((idx, _), entry) in occupied_entries.iter().zip(detailed_entries.drain(..)) {
-                ops_vec[*idx] = Some(entry);
-            }
             let remap = (0..capacity).map(Some).collect();
             (ops_vec.clone(), ops_vec, remap)
         } else {
-            let mut ops_vec: Vec<Option<ContractMaaOperatorEntry>> =
-                detailed_entries.into_iter().map(Some).collect();
             let mut remap = vec![None; raw_slots.len().max(capacity)];
             let mut used: HashSet<usize> = (0..ops_vec.len()).collect();
             for &raw_idx in &raw_autofill_slots {
@@ -1783,9 +1802,6 @@ fn build_standard_room_slot(
                 if let Some(free_slot) = (ops_vec.len()..capacity).find(|c| used.insert(*c)) {
                     remap[raw_idx] = Some(free_slot);
                 }
-            }
-            while ops_vec.last().is_some_and(Option::is_none) {
-                ops_vec.pop();
             }
             (ops_vec.clone(), ops_vec, remap)
         }

@@ -27,6 +27,138 @@ const MAX_STEP: f64 = 0.25;
 const THRESHOLDS: [f64; 5] = [0.0, 12.0, 18.0, 20.0, 24.0];
 const MAX_ITERATIONS_PER_SHIFT: usize = 20_000;
 
+/// Error-free double-double accumulator (106-bit significand) used to track in-shift elapsed and
+/// remaining durations so sub-ULP steps never get swallowed by single-`f64` subtraction.
+#[derive(Debug, Clone, Copy)]
+struct DoubleDouble {
+    hi: f64,
+    lo: f64,
+}
+
+impl DoubleDouble {
+    const ZERO: Self = Self { hi: 0.0, lo: 0.0 };
+
+    #[inline]
+    fn two_sum(a: f64, b: f64) -> (f64, f64) {
+        let s = a + b;
+        let v = s - a;
+        let e = (a - (s - v)) + (b - v);
+        (s, e)
+    }
+
+    #[inline]
+    fn new(hi: f64, lo: f64) -> Self {
+        let (s, e) = Self::two_sum(hi, lo);
+        Self { hi: s, lo: e }
+    }
+
+    #[inline]
+    fn from_f64(x: f64) -> Self {
+        Self { hi: x, lo: 0.0 }
+    }
+
+    #[inline]
+    fn add(self, other: Self) -> Self {
+        let (s1, s2) = Self::two_sum(self.hi, other.hi);
+        let (t1, t2) = Self::two_sum(self.lo, other.lo);
+        let (c1, c2) = Self::two_sum(s1, s2 + t1);
+        Self::new(c1, c2 + t2)
+    }
+
+    #[inline]
+    fn add_f64(self, x: f64) -> Self {
+        let (s, e) = Self::two_sum(self.hi, x);
+        Self::new(s, self.lo + e)
+    }
+
+    #[inline]
+    fn sub_f64(self, x: f64) -> Self {
+        self.add_f64(-x)
+    }
+
+    #[inline]
+    fn is_positive(self) -> bool {
+        self.hi > 0.0 || (self.hi == 0.0 && self.lo > 0.0)
+    }
+
+    #[inline]
+    fn cmp_f64(self, x: f64) -> std::cmp::Ordering {
+        let diff = self.sub_f64(x);
+        if diff.hi > 0.0 || (diff.hi == 0.0 && diff.lo > 0.0) {
+            std::cmp::Ordering::Greater
+        } else if diff.hi < 0.0 || (diff.hi == 0.0 && diff.lo < 0.0) {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    }
+
+    #[inline]
+    fn to_f64(self) -> f64 {
+        self.hi + self.lo
+    }
+
+    /// Greatest representable `f64` value `<= self` (for `self > 0`).
+    #[inline]
+    fn floor_f64(self) -> f64 {
+        if self.hi <= 0.0 {
+            return 0.0;
+        }
+        if self.lo >= 0.0 {
+            self.hi
+        } else {
+            f64::from_bits(self.hi.to_bits() - 1)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ShiftClock {
+    shift_start: f64,
+    end: f64,
+    elapsed: DoubleDouble,
+    rem: DoubleDouble,
+}
+
+impl ShiftClock {
+    #[inline]
+    fn new(shift_start: f64, end: f64, duration: f64) -> Self {
+        Self {
+            shift_start,
+            end,
+            elapsed: DoubleDouble::ZERO,
+            rem: DoubleDouble::from_f64(duration),
+        }
+    }
+
+    #[inline]
+    fn has_remaining(&self) -> bool {
+        self.rem.is_positive() && self.rem.floor_f64() > 0.0
+    }
+
+    #[inline]
+    fn contains_dt(&self, dt: f64) -> bool {
+        self.rem.cmp_f64(dt) != std::cmp::Ordering::Less
+    }
+
+    #[inline]
+    fn cap_step(&self, max_step: f64) -> f64 {
+        self.rem.floor_f64().min(max_step)
+    }
+
+    #[inline]
+    fn advance(&mut self, dt: f64, t_prev: f64) -> f64 {
+        self.elapsed = self.elapsed.add_f64(dt);
+        self.rem = self.rem.sub_f64(dt);
+        if !self.has_remaining() {
+            self.rem = DoubleDouble::ZERO;
+            return self.end;
+        }
+        let t_dd = DoubleDouble::from_f64(self.shift_start).add(self.elapsed);
+        t_dd.to_f64().clamp(self.shift_start, self.end).max(t_prev)
+    }
+}
+
 pub(crate) fn contract_facility_to_sim_type(kind: ContractFacilityKind) -> &'static str {
     match kind {
         ContractFacilityKind::ControlCenter => "control_center",
@@ -247,27 +379,28 @@ fn world_for_shift(
     let mut rooms = Vec::with_capacity(layout.rooms.len());
     for r in &layout.rooms {
         let slots = shift_room_operator_slots(&r.id, r.kind, shift, shift_index)?;
-        let occupied_count = slots.iter().filter(|s| s.is_some()).count();
+        let occupied_entries: Vec<(usize, String)> = slots
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, opt)| opt.map(|name| (idx, name)))
+            .collect();
+        let occupied_count = occupied_entries.len();
         let capacity = room_capacity_from_blueprint(r.kind, r.level, r.dorm_beds);
         if occupied_count > capacity {
             return Err(Error::msg(format!("Room capacity exceeded: {}", r.id)));
         }
-        let mut op_ids = Vec::with_capacity(occupied_count);
-        let mut slot_op_ids = Vec::with_capacity(slots.len());
-        for opt_n in slots {
-            let Some(n) = opt_n else {
-                slot_op_ids.push(None);
-                continue;
-            };
+        let mut occupied_ids: Vec<(usize, usize)> = Vec::with_capacity(occupied_count);
+        for (idx, n) in occupied_entries {
             if !assigned.insert(n.clone()) {
                 return Err(Error::msg(format!("Duplicate assignment: {n}")));
             }
             let &oid = name_to_id
                 .get(&n)
                 .ok_or_else(|| Error::msg(format!("Unknown operator: {n}")))?;
-            op_ids.push(oid);
-            slot_op_ids.push(Some(oid));
+            occupied_ids.push((idx, oid));
         }
+        let (slot_op_ids, _) = crate::export::maa::normalize_occupied_slots(occupied_ids, capacity);
+        let op_ids: Vec<usize> = slot_op_ids.iter().flatten().copied().collect();
         let shift_product = shift.rooms.get(&r.id).and_then(|a| a.product.as_ref());
         let recipe = contract_room_product_to_recipe(r.kind, shift_product.or(r.product.as_ref()))?;
         rooms.push(SimRoom {
@@ -1259,7 +1392,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
             let shift_start = timeline_boundaries[global_shift_idx];
             let mut t = shift_start;
             let end = timeline_boundaries[global_shift_idx + 1];
-            let mut rem = shift_input.duration_hours;
+            let mut clock = ShiftClock::new(shift_start, end, shift_input.duration_hours);
             global_shift_idx += 1;
             let shift_vars = compute_variables(&catalog, &world, &ops);
             dorm_tracker.sync_world(
@@ -1389,7 +1522,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
             let mut can_merge_next_segment = false;
             let mut iterations = 0usize;
 
-            while rem > 0.0 {
+            while clock.has_remaining() {
                 iterations += 1;
                 if iterations > MAX_ITERATIONS_PER_SHIFT {
                     return Err(Error::msg("Simulation event limit exceeded"));
@@ -1440,7 +1573,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             continue;
                         }
                         let dt = (op.mood - h) / rate;
-                        if dt < SNAP_GAP && dt <= rem {
+                        if dt < SNAP_GAP && clock.contains_dt(dt) {
                             if best.is_none_or(|(bdt, _)| dt < bdt) {
                                 best = Some((dt, h));
                             }
@@ -1462,12 +1595,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         .map(|&(oid, h, _)| (oid, h))
                         .collect();
                     let t_prev = t;
-                    rem = (rem - min_dt).max(0.0);
-                    let t_next = if rem == 0.0 {
-                        end
-                    } else {
-                        (end - rem).clamp(shift_start, end).max(t_prev)
-                    };
+                    let t_next = clock.advance(min_dt, t_prev);
                     let dt_actual = t_next - t_prev;
 
                     if dt_actual > 0.0 {
@@ -1678,8 +1806,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
 
                 dorm_tracker = interval_tracker;
 
-                let rem_to_end = rem;
-                let max_dt = rem_to_end.min(MAX_STEP);
+                let max_dt = clock.cap_step(MAX_STEP);
 
                 let mut threshold_candidates: Vec<(usize, f64, f64)> = Vec::new();
                 let mut min_threshold_dt = f64::INFINITY;
@@ -1694,7 +1821,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             continue;
                         }
                         let dt = (op.mood - h) / rate;
-                        if dt >= SNAP_GAP && dt <= rem_to_end {
+                        if dt >= SNAP_GAP && clock.contains_dt(dt) {
                             if dt < min_threshold_dt {
                                 min_threshold_dt = dt;
                             }
@@ -1717,7 +1844,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                                 continue;
                             }
                             let dt = (a.mood - b.mood) / dv;
-                            if dt >= SNAP_GAP && dt <= rem_to_end && dt < min_room_cross_dt {
+                            if dt >= SNAP_GAP && clock.contains_dt(dt) && dt < min_room_cross_dt {
                                 min_room_cross_dt = dt;
                             }
                         }
@@ -1741,12 +1868,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 };
 
                 let t_prev = t;
-                rem = (rem - dt_advance).max(0.0);
-                let next = if rem == 0.0 {
-                    end
-                } else {
-                    (end - rem).clamp(shift_start, end).max(t_prev)
-                };
+                let next = clock.advance(dt_advance, t_prev);
                 let boundary_hits =
                     advance_ops_with_snaps(&mut ops, &interval_ledgers, dt_advance, &snaps);
 

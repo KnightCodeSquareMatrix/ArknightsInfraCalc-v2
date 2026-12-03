@@ -314,26 +314,48 @@ pub fn evaluate_manual_schedule(
     let mut maa_lossy_notes = Vec::new();
     let mut seen_notes = HashSet::new();
     if cycles == 1 {
-        for note in per_cycle_notes.into_iter().next().unwrap_or_default() {
+        for (idx, note) in per_cycle_notes
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
+            if (idx & 63) == 0 {
+                cancel.check()?;
+            }
             if seen_notes.insert(note.clone()) {
                 maa_lossy_notes.push(note);
             }
         }
     } else {
-        let mut common_notes = HashSet::new();
-        for note in &per_cycle_notes[0] {
-            if per_cycle_notes[1..]
-                .iter()
-                .all(|cycle_notes| cycle_notes.iter().any(|candidate| candidate == note))
-            {
-                common_notes.insert(note.clone());
+        let total_cycles = usize::from(cycles);
+        let mut note_cycle_counts: HashMap<String, usize> = HashMap::new();
+        for cycle_notes in &mut per_cycle_notes {
+            cancel.check()?;
+            let mut cycle_seen = HashSet::with_capacity(cycle_notes.len());
+            let mut deduped = Vec::with_capacity(cycle_notes.len());
+            for (idx, note) in cycle_notes.drain(..).enumerate() {
+                if (idx & 63) == 0 {
+                    cancel.check()?;
+                }
+                if cycle_seen.insert(note.clone()) {
+                    *note_cycle_counts.entry(note.clone()).or_insert(0) += 1;
+                    deduped.push(note);
+                }
             }
+            *cycle_notes = deduped;
         }
         let cycle_order = std::iter::once(export_cycle as usize)
-            .chain((0..usize::from(cycles)).filter(|&idx| idx != export_cycle as usize));
+            .chain((0..total_cycles).filter(|&idx| idx != export_cycle as usize));
         for cycle_idx in cycle_order {
-            for note in &per_cycle_notes[cycle_idx] {
-                let formatted = if common_notes.contains(note) {
+            cancel.check()?;
+            for (idx, note) in per_cycle_notes[cycle_idx].iter().enumerate() {
+                if (idx & 63) == 0 {
+                    cancel.check()?;
+                }
+                let is_common = note_cycle_counts.get(note).copied().unwrap_or(0) == total_cycles;
+                let formatted = if is_common {
                     note.clone()
                 } else {
                     format!("周期 {}: {note}", cycle_idx + 1)

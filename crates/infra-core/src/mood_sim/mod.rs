@@ -69,19 +69,19 @@ pub fn evaluate_mood_rates_snapshot(
                     .collect()
             })
             .unwrap_or_default();
-        let occupied_count = slots.iter().filter(|s| s.is_some()).count();
+        let occupied_entries: Vec<(usize, String)> = slots
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, opt)| opt.map(|name| (idx, name)))
+            .collect();
+        let occupied_count = occupied_entries.len();
         let capacity = engine::room_capacity_from_blueprint(r.kind, r.level, r.dorm_beds);
         if occupied_count > capacity {
             return Err(Error::msg(format!("Room capacity exceeded: {}", r.id)));
         }
 
-        let mut op_ids = Vec::with_capacity(occupied_count);
-        let mut slot_op_ids = Vec::with_capacity(slots.len());
-        for opt_name in slots {
-            let Some(name) = opt_name else {
-                slot_op_ids.push(None);
-                continue;
-            };
+        let mut occupied_ids: Vec<(usize, usize)> = Vec::with_capacity(occupied_count);
+        for (idx, name) in occupied_entries {
             if !assigned.insert(name.clone()) {
                 return Err(Error::msg(format!("Duplicate assignment: {name}")));
             }
@@ -104,9 +104,10 @@ pub fn evaluate_mood_rates_snapshot(
             }
             sim_op.mood = mood.clamp(0.0, 24.0);
             ops.push(sim_op);
-            op_ids.push(id);
-            slot_op_ids.push(Some(id));
+            occupied_ids.push((idx, id));
         }
+        let (slot_op_ids, _) = crate::export::maa::normalize_occupied_slots(occupied_ids, capacity);
+        let op_ids: Vec<usize> = slot_op_ids.iter().flatten().copied().collect();
 
         let recipe = contract_room_product_to_recipe(r.kind, r.product.as_ref())?;
         rooms.push(SimRoom {
