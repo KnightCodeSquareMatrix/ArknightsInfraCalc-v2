@@ -27,8 +27,32 @@ impl Efficiency {
         Self(scaled as i32)
     }
 
+    pub(crate) fn try_from_decimal(value: f64) -> crate::error::Result<Self> {
+        if !value.is_finite() {
+            return Err(crate::error::Error::msg(format!(
+                "efficiency must be finite, got {value}"
+            )));
+        }
+        let scaled = (value * f64::from(Self::SCALE)).round();
+        if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&scaled) {
+            return Err(crate::error::Error::msg(format!(
+                "efficiency out of range: {value}"
+            )));
+        }
+        Ok(Self(scaled as i32))
+    }
+
     pub(crate) fn from_percent_points(value: f64) -> Self {
         Self::from_decimal(value / 100.0)
+    }
+
+    pub(crate) fn try_from_percent_points(value: f64) -> crate::error::Result<Self> {
+        if !value.is_finite() {
+            return Err(crate::error::Error::msg(format!(
+                "efficiency percent must be finite, got {value}"
+            )));
+        }
+        Self::try_from_decimal(value / 100.0)
     }
 
     pub const fn millis(self) -> i32 {

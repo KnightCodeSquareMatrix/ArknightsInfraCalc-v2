@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{BaseBlueprint, FacilityKind};
-use crate::mood::{default_mood_model, shift_eta_with_instances};
+use crate::mood::{resolve_mood_model, shift_eta_with_instances, MoodModel};
 
 use super::rotation_types::TeamRotationReport;
 
@@ -13,13 +13,24 @@ struct WorkCost {
     cost: f64,
 }
 
+#[allow(dead_code)]
 pub(crate) fn validate_cycle_mood(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
     report: &TeamRotationReport,
     initial_mood: f64,
 ) -> Result<()> {
-    let model = default_mood_model()?;
+    validate_cycle_mood_with_model(blueprint, instances, report, initial_mood, None)
+}
+
+pub(crate) fn validate_cycle_mood_with_model(
+    blueprint: &BaseBlueprint,
+    instances: &OperatorInstances,
+    report: &TeamRotationReport,
+    initial_mood: f64,
+    mood_model: Option<&MoodModel>,
+) -> Result<()> {
+    let model = resolve_mood_model(mood_model)?;
     let count = report.shifts.len();
     if count == 0 || !initial_mood.is_finite() || initial_mood < model.rest_threshold {
         return Err(Error::msg("rotation_cycle_mood invalid initial state"));

@@ -16,8 +16,8 @@ use crate::manufacture::solver::{ManuProdBreakdown, ManuStorageBreakdown};
 use crate::operbox::OperBox;
 use crate::pool::{build_manufacture_pool, build_trade_pool};
 use crate::schedule::{
-    evaluate_base_assignment_efficiencies, DailyTotals, RoomEfficiencyLine, ShiftEfficiencies,
-    TeamRotationReport, TeamShiftResult,
+    evaluate_base_assignment_efficiencies, evaluate_base_assignment_efficiencies_with_model,
+    DailyTotals, RoomEfficiencyLine, ShiftEfficiencies, TeamRotationReport, TeamShiftResult,
 };
 use crate::search::{
     ManuEfficiencyBreakdown, ManuSearchHit, ManuSearchReport, TradeEfficiencyBreakdown,
@@ -70,8 +70,21 @@ pub fn run_schedule_eval_probe(
     table: &SkillTable,
     schedule_path: &Path,
 ) -> Result<LayoutProbe> {
+    run_schedule_eval_probe_with_model(blueprint, operbox, instances, table, schedule_path, None)
+}
+
+pub(crate) fn run_schedule_eval_probe_with_model(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    schedule_path: &Path,
+    mood_model: Option<&crate::mood::MoodModel>,
+) -> Result<LayoutProbe> {
     let schedule = load_maa_schedule(schedule_path)?;
-    run_schedule_eval_probe_from_schedule(blueprint, operbox, instances, table, &schedule)
+    run_schedule_eval_probe_from_schedule_with_model(
+        blueprint, operbox, instances, table, &schedule, mood_model,
+    )
 }
 
 /// 公孙 `MaaScheduleImport` 快照 + 给定 operbox 练度 eval（baseline 侧，无 search）。
@@ -81,6 +94,19 @@ pub fn run_schedule_eval_probe_from_schedule(
     instances: &OperatorInstances,
     table: &SkillTable,
     schedule: &MaaScheduleImport,
+) -> Result<LayoutProbe> {
+    run_schedule_eval_probe_from_schedule_with_model(
+        blueprint, operbox, instances, table, schedule, None,
+    )
+}
+
+pub(crate) fn run_schedule_eval_probe_from_schedule_with_model(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    schedule: &MaaScheduleImport,
+    mood_model: Option<&crate::mood::MoodModel>,
 ) -> Result<LayoutProbe> {
     if schedule.plans.is_empty() {
         return Err(Error::msg("schedule_export: no plans"));
@@ -92,13 +118,14 @@ pub fn run_schedule_eval_probe_from_schedule(
     let mut reference_state = None;
     for (index, (plan, &hours)) in schedule.plans.iter().zip(SHIFT_HOURS.iter()).enumerate() {
         let assignment = assignment_from_maa_plan(plan, operbox);
-        let scores = evaluate_base_assignment_efficiencies(
+        let scores = evaluate_base_assignment_efficiencies_with_model(
             blueprint,
             &assignment,
             instances,
             table,
             hours,
             Some(durin_plan),
+            mood_model,
         )?;
         daily.trade += scores.weighted_trade(hours);
         daily.manufacture += scores.weighted_manufacture(hours);

@@ -121,30 +121,31 @@ fn modeled_candidates(
             })
             .cloned()
             .collect(),
-        FacilityKind::Recycle => roster
-            .names()
-            .filter(|name| {
-                roster.progress(name).is_some_and(|progress| {
-                    crate::recycle::recycle_skill_efficiency(
-                        instances,
-                        table,
-                        &AssignedOperator::from_progress(name.as_str(), progress),
-                    )
-                    .is_ok()
-                })
-            })
-            .cloned()
-            .collect(),
+        FacilityKind::Recycle => {
+            let mut modeled = HashSet::new();
+            for name in roster.names() {
+                let Some(progress) = roster.progress(name) else {
+                    continue;
+                };
+                let operator = AssignedOperator::from_progress(name.as_str(), progress);
+                if !crate::recycle::recycle_skill_efficiency(instances, table, &operator)?.is_zero()
+                {
+                    modeled.insert(name.clone());
+                }
+            }
+            modeled
+        }
         _ => HashSet::new(),
     })
 }
 
-pub(crate) fn ordinary_room_compatible(
+pub(crate) fn ordinary_room_compatible_with_model(
     blueprint: &BaseBlueprint,
     assignment: &BaseAssignment,
     room: &RoomBlueprint,
     instances: &OperatorInstances,
     table: &SkillTable,
+    mood_model: Option<&crate::mood::MoodModel>,
 ) -> bool {
     let members = assignment.operators_in(&room.id);
     if room.kind == FacilityKind::TradePost {
@@ -201,7 +202,7 @@ pub(crate) fn ordinary_room_compatible(
             .iter()
             .map(|operator| (operator.name.clone(), operator.elite))
             .collect::<Vec<_>>();
-        let Ok(model) = crate::mood::default_mood_model() else {
+        let Ok(model) = crate::mood::resolve_mood_model(mood_model) else {
             return false;
         };
         let mut control_layout = crate::layout::LayoutContext::default();
@@ -249,6 +250,7 @@ pub(crate) fn ordinary_room_compatible(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn auto_room_baseline_and_gain(
     blueprint: &BaseBlueprint,
     assignment: &BaseAssignment,
@@ -258,6 +260,7 @@ fn auto_room_baseline_and_gain(
     instances: &OperatorInstances,
     table: &SkillTable,
     registry: &SupportRegistry,
+    mood_model: &crate::mood::MoodModel,
     mood: f64,
     shift_hours: f64,
 ) -> Result<Option<(f64, f64)>> {
@@ -502,7 +505,7 @@ fn auto_room_baseline_and_gain(
             }
         }
         FacilityKind::ControlCenter => {
-            let model = crate::mood::default_mood_model()?;
+            let model = mood_model;
             let to_ctrl = |op: &AssignedOperator| crate::control::ControlOperator {
                 name: op.name.clone(),
                 elite: op.elite,
@@ -561,6 +564,8 @@ fn auto_room_baseline_and_gain(
     }
 }
 
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_workplace_vacancies(
     blueprint: &BaseBlueprint,
     assignment: &mut BaseAssignment,
@@ -569,10 +574,28 @@ pub(crate) fn fill_workplace_vacancies(
     table: &SkillTable,
     plan: Option<&super::AssignmentPlan>,
     cancel: &crate::cancel::CancelToken,
+    admits: impl FnMut(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> bool,
+) -> Result<Vec<(RoomId, AssignedOperator)>> {
+    fill_workplace_vacancies_with_model(
+        blueprint, assignment, candidates, instances, table, plan, None, cancel, admits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_workplace_vacancies_with_model(
+    blueprint: &BaseBlueprint,
+    assignment: &mut BaseAssignment,
+    candidates: &[AssignedOperator],
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    plan: Option<&super::AssignmentPlan>,
+    mood_model: Option<&crate::mood::MoodModel>,
+    cancel: &crate::cancel::CancelToken,
     mut admits: impl FnMut(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> bool,
 ) -> Result<Vec<(RoomId, AssignedOperator)>> {
     cancel.check()?;
     let registry = SupportRegistry::load_default_shared()?;
+    let model = crate::mood::resolve_mood_model(mood_model)?;
     let roster = Roster::from_progress_map(
         candidates
             .iter()
@@ -587,7 +610,7 @@ pub(crate) fn fill_workplace_vacancies(
     let mut occupancy = OccupancyState::from_seed(blueprint, assignment);
     let mut placed = Vec::new();
     if assignment.auto_rotation {
-        let mood = crate::mood::default_mood_model()?.mood_cap;
+        let mood = model.mood_cap;
         let shift_hours = assignment.work_hours.unwrap_or(24.0);
         // 自动轮换：先填普通生产/功能设施，再补中枢余席，每席均按真实效率增量降序竞争上岗。
         let mut rooms: Vec<_> = blueprint
@@ -639,8 +662,14 @@ pub(crate) fn fill_workplace_vacancies(
                     let mut operators = trial.operators_in(&room.id).to_vec();
                     operators.push(candidate.clone());
                     trial.set_room(room.id.clone(), operators);
-                    if !ordinary_room_compatible(blueprint, &trial, room, instances, table)
-                        || !admits(&trial, room, candidate)
+                    if !ordinary_room_compatible_with_model(
+                        blueprint,
+                        &trial,
+                        room,
+                        instances,
+                        table,
+                        Some(model),
+                    ) || !admits(&trial, room, candidate)
                     {
                         continue;
                     }
@@ -653,6 +682,7 @@ pub(crate) fn fill_workplace_vacancies(
                         instances,
                         table,
                         &registry,
+                        model,
                         mood,
                         shift_hours,
                     )?
@@ -707,12 +737,16 @@ pub(crate) fn fill_workplace_vacancies(
                     let mut ops = trial.operators_in(&room.id).to_vec();
                     ops.push((*candidate).clone());
                     trial.set_room(room.id.clone(), ops);
-                    ordinary_room_compatible(blueprint, &trial, room, instances, table)
-                        && plan.is_none_or(|plan| {
-                            plan_admits_workplace_candidate(
-                                blueprint, plan, &trial, room, candidate,
-                            )
-                        })
+                    ordinary_room_compatible_with_model(
+                        blueprint,
+                        &trial,
+                        room,
+                        instances,
+                        table,
+                        Some(model),
+                    ) && plan.is_none_or(|plan| {
+                        plan_admits_workplace_candidate(blueprint, plan, &trial, room, candidate)
+                    })
                 }) else {
                     break;
                 };
@@ -787,8 +821,14 @@ pub(crate) fn fill_workplace_vacancies(
                 let mut operators = trial.operators_in(&room.id).to_vec();
                 operators.push((*candidate).clone());
                 trial.set_room(room.id.clone(), operators);
-                if !ordinary_room_compatible(blueprint, &trial, room, instances, table)
-                    || !admits(&trial, room, candidate)
+                if !ordinary_room_compatible_with_model(
+                    blueprint,
+                    &trial,
+                    room,
+                    instances,
+                    table,
+                    Some(model),
+                ) || !admits(&trial, room, candidate)
                 {
                     continue;
                 }

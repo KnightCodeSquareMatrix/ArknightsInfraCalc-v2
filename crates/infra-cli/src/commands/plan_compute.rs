@@ -160,6 +160,7 @@ fn compute_plan_attempt(
         PlanAppResources {
             instances: resources.instances,
             table: resources.table,
+            mood_model: None,
             training_advice_knowledge: None,
             baseline_snapshot: None,
         },

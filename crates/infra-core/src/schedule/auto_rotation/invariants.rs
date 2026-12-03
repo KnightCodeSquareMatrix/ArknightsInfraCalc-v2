@@ -7,7 +7,9 @@ use crate::layout::{
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
-use super::{continuous_target_drains, AutoControlEffects, AutoRotationReport, FALLBACK_WARNING};
+use super::{
+    continuous_target_drains_with_model, AutoControlEffects, AutoRotationReport, FALLBACK_WARNING,
+};
 
 pub fn assert_auto_rotation_invariants(
     blueprint: &BaseBlueprint,
@@ -35,6 +37,29 @@ pub fn assert_auto_rotation_invariants_with_cancel(
     table: &SkillTable,
     report: &AutoRotationReport,
     fiammetta_enabled: bool,
+    cancel: &CancelToken,
+) -> Result<()> {
+    assert_auto_rotation_invariants_with_model_and_cancel(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        fiammetta_enabled,
+        None,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assert_auto_rotation_invariants_with_model_and_cancel(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    report: &AutoRotationReport,
+    fiammetta_enabled: bool,
+    mood_model: Option<&crate::mood::MoodModel>,
     cancel: &CancelToken,
 ) -> Result<()> {
     cancel.check()?;
@@ -116,7 +141,7 @@ pub fn assert_auto_rotation_invariants_with_cancel(
             return Err(Error::msg("assert-invariants auto_fiammetta_dorm failed"));
         }
     }
-    let model = crate::mood::default_mood_model()?;
+    let model = crate::mood::resolve_mood_model(mood_model)?;
     let period = report.timing.shift_hours[0].min(report.timing.shift_hours[1]);
     if report.fiammetta.enabled != fiammetta_enabled
         || report.fiammetta.available
@@ -134,11 +159,12 @@ pub fn assert_auto_rotation_invariants_with_cancel(
             "assert-invariants auto_fiammetta_exchange_budget failed",
         ));
     }
-    let drains = continuous_target_drains(
+    let drains = continuous_target_drains_with_model(
         blueprint,
         instances,
         [&report.main_assignment, &report.backup_assignment],
         &targets,
+        Some(model),
     )?;
     super::super::fiammetta_events::validate_continuous_exchanges(
         model,
@@ -224,8 +250,12 @@ pub fn assert_auto_rotation_invariants_with_cancel(
         .enumerate()
     {
         cancel.check()?;
-        let admitted =
-            operbox.with_auto_roster_eta(blueprint, instances, report.timing.shift_hours[index])?;
+        let admitted = operbox.with_auto_roster_eta_with_model(
+            blueprint,
+            instances,
+            report.timing.shift_hours[index],
+            Some(model),
+        )?;
         let mut fallback_seen = std::collections::HashSet::new();
         for name in &assignment.fallback_operators {
             if !fallback_seen.insert(name)
@@ -282,12 +312,12 @@ pub fn assert_auto_rotation_invariants_with_cancel(
                 return Err(Error::msg("assert-invariants auto_plan_placement failed"));
             }
         }
-        let model = crate::mood::default_mood_model()?;
         let eta = crate::mood::shift_eta_with_instances(model, blueprint, assignment, instances);
         let options = AssignBaseOptions {
             auto_rotation: true,
             mood: model.mood_cap,
             shift_hours: report.timing.shift_hours[index],
+            mood_model: Some(std::sync::Arc::new(model.clone())),
             cancel: cancel.clone(),
             ..Default::default()
         };
@@ -440,8 +470,12 @@ pub fn assert_auto_rotation_invariants_with_cancel(
     {
         expected_warnings.push(FALLBACK_WARNING.to_string());
     }
-    expected_warnings.extend(auto_work_duration_issues(
-        blueprint, instances, report, cancel,
+    expected_warnings.extend(auto_work_duration_issues_with_model(
+        blueprint,
+        instances,
+        report,
+        Some(model),
+        cancel,
     )?);
     if report.warnings != expected_warnings {
         return Err(Error::msg(
@@ -460,14 +494,25 @@ pub fn assert_auto_rotation_invariants_with_cancel(
 }
 
 /// 显式质量检查以实际两态名单重建完整 ETA，不参与选人。
+#[allow(dead_code)]
 pub(super) fn auto_work_duration_issues(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
     report: &AutoRotationReport,
     cancel: &CancelToken,
 ) -> Result<Vec<String>> {
+    auto_work_duration_issues_with_model(blueprint, instances, report, None, cancel)
+}
+
+pub(super) fn auto_work_duration_issues_with_model(
+    blueprint: &BaseBlueprint,
+    instances: &OperatorInstances,
+    report: &AutoRotationReport,
+    mood_model: Option<&crate::mood::MoodModel>,
+    cancel: &CancelToken,
+) -> Result<Vec<String>> {
     cancel.check()?;
-    let model = crate::mood::default_mood_model()?;
+    let model = crate::mood::resolve_mood_model(mood_model)?;
     let mut issues = Vec::new();
     let assignments = [&report.main_assignment, &report.backup_assignment];
     // 当前唯一外站心情项是深海人数加耗：逐房取人数最多的真实名单，构造可共存混搭。

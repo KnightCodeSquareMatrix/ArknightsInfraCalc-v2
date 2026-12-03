@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{BaseBlueprint, FacilityKind};
-use crate::mood::{default_mood_model, shift_eta_with_instances};
+use crate::mood::{shift_eta_with_instances, MoodModel};
 use crate::operbox::OperBox;
 
 use super::super::fiammetta_events;
@@ -52,14 +52,14 @@ pub(super) fn assert_auxiliary_shift_budgets(
     instances: &OperatorInstances,
     report: &TeamRotationReport,
     facts: &FinalInvariantFacts<'_>,
+    model: &MoodModel,
 ) -> Result<()> {
     if !report.profile.is_ordinary_abc() && report.profile != TimedRotationProfile::Fiammetta8_8_4_4
     {
         return Ok(());
     }
-    let model = default_mood_model()?;
     let bound = auxiliary_bound_names(report);
-    let mut mood = initial_rotation_mood(&model, operbox, report.auxiliary_initial_mood);
+    let mut mood = initial_rotation_mood(model, operbox, report.auxiliary_initial_mood);
     let mut always_working = facts
         .shifts
         .first()
@@ -71,7 +71,7 @@ pub(super) fn assert_auxiliary_shift_budgets(
     for (index, shift) in report.shifts.iter().enumerate() {
         // Validate the committed timeline independently of candidate admission.
         // In particular, never assign a missing dorm occupant during replay.
-        let eta = shift_eta_with_instances(&model, blueprint, &shift.assignment, instances);
+        let eta = shift_eta_with_instances(model, blueprint, &shift.assignment, instances);
         for room in blueprint
             .rooms
             .iter()
@@ -91,7 +91,7 @@ pub(super) fn assert_auxiliary_shift_budgets(
                     })?;
                 let available = mood.get(&operator.name).copied().unwrap_or(model.mood_cap);
                 if !crate::mood::fits_work_budget(
-                    &model,
+                    model,
                     available,
                     operator_eta.drain_per_hour,
                     shift.duration_hours,
@@ -112,7 +112,7 @@ pub(super) fn assert_auxiliary_shift_budgets(
             }
         }
         advance_rotation_mood(
-            &model,
+            model,
             blueprint,
             instances,
             &shift.assignment,
@@ -128,6 +128,7 @@ pub(super) fn assert_main_backup_24_24_final_state(
     instances: &OperatorInstances,
     report: &TeamRotationReport,
     facts: &FinalInvariantFacts<'_>,
+    model: &MoodModel,
 ) -> Result<()> {
     if report.shifts.len() != 2
         || report.assignment_plans.len() != 2
@@ -149,7 +150,6 @@ pub(super) fn assert_main_backup_24_24_final_state(
             "assert-invariants main_backup_24_24_topology failed: requires two owners, teams and states",
         ));
     }
-    let model = default_mood_model()?;
 
     let action_count = report
         .shifts
@@ -210,12 +210,13 @@ pub(super) fn assert_main_backup_24_24_final_state(
                 repeated_shifts.push(repeated);
             }
         }
-        fiammetta_events::validate_actions(&repeated_shifts, &model, blueprint, instances)
-            .map_err(|error| {
+        fiammetta_events::validate_actions(&repeated_shifts, model, blueprint, instances).map_err(
+            |error| {
                 Error::msg(format!(
                     "assert-invariants main_backup_24_24_fiammetta_ready failed: {error}"
                 ))
-            })?;
+            },
+        )?;
     }
     let mut cycle_workers = HashSet::new();
     for ((index, shift), shift_facts) in report.shifts.iter().enumerate().zip(&facts.shifts) {

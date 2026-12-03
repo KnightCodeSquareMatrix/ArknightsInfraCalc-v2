@@ -88,6 +88,11 @@ impl SolverCoreData {
             )));
         }
         let mood_model = MoodModel::from_json_bytes(catalog.bytes("mood_model.json")?)?;
+        crate::schedule::control_rotation::validate_control_mood_runtime_config(
+            &instances,
+            &table,
+            &mood_model,
+        )?;
         let training_advice_knowledge = load_training_advice_knowledge_from_bytes(
             catalog.bytes("training_advice_knowledge.json")?,
             &instances,
@@ -135,8 +140,7 @@ impl SolverCoreData {
             } else {
                 if crate::mood::is_default_mood_model_initialized()
                     || crate::response_dependency::is_producer_rule_catalog_initialized()
-                    || crate::trade::shortcut::is_trade_shortcut_cache_initialized()
-                    || crate::trade::segment::is_trade_segment_cache_initialized()
+                    || crate::trade::segment::is_trade_registry_initialized()
                     || crate::layout::is_orchestration_rule_catalogs_initialized()
                     || crate::pool::is_standalone_roster_initialized()
                 {
@@ -147,8 +151,10 @@ impl SolverCoreData {
                 crate::mood::publish_default_mood_model_locked(mood_model.clone())?;
                 crate::response_dependency::publish_producer_rule_catalog_locked(producer_rules)?;
                 crate::support_facility::publish_default_registry_locked(support_registry)?;
-                crate::trade::shortcut::publish_trade_shortcuts_cache_locked(trade_shortcuts)?;
-                crate::trade::segment::publish_trade_segments_cache_locked(trade_segments)?;
+                crate::trade::segment::publish_trade_registries_locked(
+                    trade_shortcuts,
+                    trade_segments,
+                )?;
                 crate::layout::publish_orchestration_rule_catalogs_locked(rule_catalogs)?;
                 crate::pool::publish_standalone_roster_locked(standalone_roster)?;
                 let _ = PUBLISHED_RUNTIME_FINGERPRINT.set(data_fingerprint.clone());

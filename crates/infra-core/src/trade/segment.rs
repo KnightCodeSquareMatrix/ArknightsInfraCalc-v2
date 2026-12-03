@@ -15,11 +15,10 @@ use crate::global_resource::GlobalInjectManifest;
 use crate::skill_table::{data_path, SkillTable};
 use crate::trade::input::{TradeOperator, TradeOperatorRef};
 use crate::trade::shortcut::{
-    existing_trade_shortcut_cache, is_blackkey_closure_station_refs,
-    is_docus_syracusa_station_refs, is_penguin_exusiai_lemuen_station_refs,
-    is_penguin_texangel_e2_station_refs, is_penguin_texlap_e0_station_refs,
-    is_vina_lungmen_station_refs, load_trade_shortcuts_cache, publish_trade_shortcuts_cache_locked,
-    trade_shortcut_cache_result, TradeShortcutCache, TradeShortcutMatch,
+    is_blackkey_closure_station_refs, is_docus_syracusa_station_refs,
+    is_penguin_exusiai_lemuen_station_refs, is_penguin_texangel_e2_station_refs,
+    is_penguin_texlap_e0_station_refs, is_vina_lungmen_station_refs, load_trade_shortcuts_cache,
+    TradeShortcutCache, TradeShortcutMatch,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -129,7 +128,12 @@ impl TradeSegmentCache {
     }
 }
 
-static TRADE_SEGMENT_CACHE: OnceLock<TradeSegmentCache> = OnceLock::new();
+pub(crate) struct TradeRegistrySnapshot {
+    pub(crate) shortcuts: TradeShortcutCache,
+    pub(crate) segments: TradeSegmentCache,
+}
+
+static TRADE_REGISTRY_CACHE: OnceLock<TradeRegistrySnapshot> = OnceLock::new();
 
 pub fn load_trade_segments(path: &Path) -> Result<TradeSegmentFile> {
     let raw = std::fs::read_to_string(path)?;
@@ -181,54 +185,47 @@ pub(crate) fn validate_trade_segments_against_shortcuts(
     Ok(())
 }
 
-pub(crate) fn is_trade_segment_cache_initialized() -> bool {
-    TRADE_SEGMENT_CACHE.get().is_some()
+pub(crate) fn is_trade_registry_initialized() -> bool {
+    TRADE_REGISTRY_CACHE.get().is_some()
 }
 
-pub(crate) fn publish_trade_segments_cache_locked(cache: TradeSegmentCache) -> Result<()> {
-    TRADE_SEGMENT_CACHE
-        .set(cache)
-        .map_err(|_| Error::msg("trade segment cache already initialized"))
+pub(crate) fn publish_trade_registries_locked(
+    shortcuts: TradeShortcutCache,
+    segments: TradeSegmentCache,
+) -> Result<()> {
+    TRADE_REGISTRY_CACHE
+        .set(TradeRegistrySnapshot {
+            shortcuts,
+            segments,
+        })
+        .map_err(|_| Error::msg("trade registry cache already initialized"))
 }
 
-pub(crate) fn try_trade_segment_cache() -> Result<&'static TradeSegmentCache> {
-    if let Some(cache) = TRADE_SEGMENT_CACHE.get() {
-        return Ok(cache);
+pub(crate) fn try_trade_registry_cache() -> Result<&'static TradeRegistrySnapshot> {
+    if let Some(snapshot) = TRADE_REGISTRY_CACHE.get() {
+        return Ok(snapshot);
+    }
+    let _guard = crate::runtime::lock_registry_init();
+    if let Some(snapshot) = TRADE_REGISTRY_CACHE.get() {
+        return Ok(snapshot);
     }
     let path = default_segments_path()?;
     let file = load_trade_segments(&path)?;
     let segments_cache = TradeSegmentCache::build(file)?;
-
-    let local_shortcuts = if let Some(existing) = existing_trade_shortcut_cache() {
-        validate_trade_segments_against_shortcuts(&segments_cache, existing)?;
-        None
-    } else {
-        let shortcuts = load_trade_shortcuts_cache()?;
-        validate_trade_segments_against_shortcuts(&segments_cache, &shortcuts)?;
-        Some(shortcuts)
-    };
-
-    let _guard = crate::runtime::lock_registry_init();
-    if let Some(cache) = TRADE_SEGMENT_CACHE.get() {
-        return Ok(cache);
-    }
-    if let Some(existing) = existing_trade_shortcut_cache() {
-        validate_trade_segments_against_shortcuts(&segments_cache, existing)?;
-    } else if let Some(shortcuts) = local_shortcuts {
-        publish_trade_shortcuts_cache_locked(shortcuts)?;
-    } else {
-        unreachable!(
-            "existing_trade_shortcut_cache was Some before lock, so OnceLock remains Some"
-        );
-    }
-    publish_trade_segments_cache_locked(segments_cache)?;
-    Ok(TRADE_SEGMENT_CACHE
+    let shortcuts = load_trade_shortcuts_cache()?;
+    validate_trade_segments_against_shortcuts(&segments_cache, &shortcuts)?;
+    publish_trade_registries_locked(shortcuts, segments_cache)?;
+    Ok(TRADE_REGISTRY_CACHE
         .get()
-        .expect("trade segment cache initialized under registry lock"))
+        .expect("trade registry cache initialized under registry lock"))
+}
+
+pub(crate) fn try_trade_shortcut_cache() -> Result<&'static TradeShortcutCache> {
+    Ok(&try_trade_registry_cache()?.shortcuts)
 }
 
 pub(crate) fn ensure_trade_segments_loaded() -> Result<()> {
-    try_trade_segment_cache().map(|_| ())
+    try_trade_registry_cache().map(|_| ())
 }
 
 pub fn segment_producer_active(
@@ -291,8 +288,8 @@ pub(crate) fn match_registered_trade_segment_refs(
     table: &SkillTable,
     inject: &GlobalInjectManifest,
 ) -> Result<Option<TradeShortcutMatch>> {
-    let cache = try_trade_segment_cache()?;
-    for seg in cache.segments_by_priority() {
+    let registry = try_trade_registry_cache()?;
+    for seg in registry.segments.segments_by_priority() {
         let consumer = SegmentConsumerKind::parse(&seg.consumer).ok_or_else(|| {
             Error::msg(format!(
                 "trade segment {:?} references unsupported consumer {:?}",
@@ -312,8 +309,8 @@ pub(crate) fn match_registered_trade_segment_refs(
         } else {
             seg.shortcut_id.as_str()
         };
-        let shortcuts = trade_shortcut_cache_result()?;
-        let entry = shortcuts
+        let entry = registry
+            .shortcuts
             .get_by_id(shortcut_id)
             .ok_or_else(|| {
                 Error::msg(format!(

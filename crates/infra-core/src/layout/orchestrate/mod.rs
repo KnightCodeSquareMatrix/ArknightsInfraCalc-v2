@@ -29,4 +29,6 @@ pub use plan::{
     SystemConstraint,
 };
 pub use select::{build_plan, build_plan_with_runtime};
-pub(crate) use select::{build_plan_with_runtime_and_disabled_packs, guarded_pack_violation};
+pub(crate) use select::{
+    build_plan_with_runtime_and_disabled_packs_and_model, guarded_pack_violation,
+};

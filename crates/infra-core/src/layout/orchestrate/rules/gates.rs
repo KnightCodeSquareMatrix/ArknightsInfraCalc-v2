@@ -32,7 +32,9 @@ pub(super) fn control_prefix_is_legal(
         .iter()
         .map(|op| (op.name.clone(), op.elite))
         .collect();
-    if crate::mood::default_mood_model()?.control_global_recovery_has_conflict(&control) {
+    if crate::mood::resolve_mood_model(ctx.mood_model)?
+        .control_global_recovery_has_conflict(&control)
+    {
         return Ok(false);
     }
     let layout = crate::layout::resolve_control_input_layout(

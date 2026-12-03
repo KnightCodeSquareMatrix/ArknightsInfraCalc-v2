@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{AssignBaseOptions, BaseBlueprint, FacilityKind, TradeRolePreference};
-use crate::mood::default_mood_model;
+use crate::mood::{resolve_mood_model, MoodModel};
 use crate::operbox::OperBox;
 use crate::pool::build_trade_pool;
 use crate::skill_table::SkillTable;
@@ -322,6 +322,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
                 profile,
                 &a_targets,
                 &mut candidate.shifts,
+                options.mood_model.as_deref(),
             )
             .and_then(|_| {
                 if let Some(offset) = input_order_offset {
@@ -410,6 +411,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
                 profile,
                 &relaxed,
                 &mut candidate.shifts,
+                options.mood_model.as_deref(),
             )
             .and_then(|_| {
                 if let Some(offset) = input_order_offset {
@@ -543,6 +545,7 @@ pub(super) fn attach_fiammetta_target_actions(
     profile: TimedRotationProfile,
     targets: &[&str],
     shifts: &mut [TeamShiftResult],
+    mood_model: Option<&MoodModel>,
 ) -> Result<()> {
     if !operbox.owns(FIAMMETTA_NAME) {
         return Err(Error::msg(
@@ -553,7 +556,7 @@ pub(super) fn attach_fiammetta_target_actions(
     if slots.is_empty() || targets.is_empty() {
         return Ok(());
     }
-    let mood_model = default_mood_model()?;
+    let mood_model = resolve_mood_model(mood_model)?;
     let action_budget = slots.len();
     let action_indices = if matches!(
         profile,

@@ -32,6 +32,7 @@ pub use abc_candidates::schedule_abc_rotation_candidates;
 pub(crate) use fiammetta_core::fiammetta_assignment_target_room;
 pub use fiammetta_core::{fiammetta_return_priority, FIAMMETTA_RETURN_PRIORITY};
 pub(crate) use invariants::assert_assignment_identity;
+pub(crate) use invariants::assert_final_rotation_invariants_for_request_with_model_and_cancel;
 pub use invariants::{
     assert_final_rotation_invariants, assert_final_rotation_invariants_for_request,
     assert_final_rotation_invariants_for_request_with_cancel, collect_final_rotation_issues,

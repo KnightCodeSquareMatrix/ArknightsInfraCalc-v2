@@ -1,5 +1,6 @@
 mod auto_rotation;
 mod base_rotation;
+pub(crate) use auto_rotation::assert_auto_rotation_invariants_with_model_and_cancel;
 pub use auto_rotation::{
     assert_auto_rotation_invariants, assert_auto_rotation_invariants_with_cancel,
     schedule_auto_rotation, AutoControlEffects, AutoFiammettaConfig, AutoFiammettaTarget,
@@ -15,6 +16,7 @@ mod rotation_types;
 mod shift_bind;
 mod team_rotation;
 
+pub(crate) use base_rotation::evaluate_base_assignment_efficiencies_with_model;
 pub use base_rotation::{average_assignment_production, evaluate_base_assignment_efficiencies};
 pub use rotation_types::{
     AutoRotationTiming, DailyProduction, DailyTotals, DormRestPlan, DroneAction, FacilityHalf,
@@ -53,6 +55,7 @@ pub use shift_bind::{
     align_shift_binds_in_halves, bound_operator_names, operator_in_shift, resting_shift_index,
     shift_binds_from_plan, team_of_operator, verify_shift_binds,
 };
+pub(crate) use team_rotation::assert_final_rotation_invariants_for_request_with_model_and_cancel;
 pub use team_rotation::{
     assert_final_rotation_invariants, assert_final_rotation_invariants_for_request,
     assert_final_rotation_invariants_for_request_with_cancel, collect_final_rotation_issues,

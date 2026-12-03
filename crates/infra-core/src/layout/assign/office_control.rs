@@ -10,7 +10,6 @@ use crate::layout::{
     AssignedOperator, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, LayoutContext,
     OccupancyState, RoomBlueprint, SeatOrigin, SlotFill,
 };
-use crate::mood::default_mood_model;
 use crate::operbox::OperBox;
 use crate::pool::ControlPool;
 use crate::skill_table::SkillTable;
@@ -320,6 +319,7 @@ fn build_paper_precomputed<'a>(
     excluded: &HashSet<String>,
     fixed_trade: bool,
     registry: &SupportRegistry,
+    mood_model: Option<&crate::mood::MoodModel>,
 ) -> Result<Option<PaperPrecomputed<'a>>> {
     let office_room = bp.rooms_of(FacilityKind::Office).into_iter().next();
     let locked = office_room.and_then(|r| a.operators_in(&r.id).first());
@@ -356,7 +356,7 @@ fn build_paper_precomputed<'a>(
             })
             .collect()
     };
-    let model = default_mood_model()?;
+    let model = crate::mood::resolve_mood_model(mood_model)?;
     let variable: HashSet<_> = registry
         .entries
         .iter()
@@ -828,6 +828,7 @@ pub(super) fn choose_with_occupancy(
         excluded,
         fixed_trade,
         &registry,
+        options.mood_model.as_deref(),
     )?;
     let mut completion_cache = HashMap::new();
     let mut best: Option<([i64; 4], Choice)> = None;

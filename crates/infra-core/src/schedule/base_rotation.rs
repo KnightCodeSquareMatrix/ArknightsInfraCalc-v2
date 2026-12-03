@@ -7,7 +7,8 @@ use crate::layout::{
     resolve_base, BaseAssignment, BaseBlueprint, FacilityKind, RoomId, RoomProduct,
 };
 use crate::manufacture::input::ManuRoomInput;
-use crate::manufacture::solve_manufacture_with_shift;
+use crate::manufacture::solve_manufacture_with_shift_with_model;
+use crate::mood::{resolve_mood_model, MoodModel};
 use crate::power::aggregate_power_efficiency;
 use crate::power::{solve_power, PowerRoomInput};
 use crate::recycle::evaluate_recycle;
@@ -26,6 +27,32 @@ pub fn evaluate_base_assignment_efficiencies(
     shift_hours: f64,
     durin_plan: Option<u8>,
 ) -> Result<ShiftEfficiencies> {
+    evaluate_base_assignment_efficiencies_with_model(
+        blueprint,
+        assignment,
+        instances,
+        table,
+        shift_hours,
+        durin_plan,
+        None,
+    )
+}
+
+pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    shift_hours: f64,
+    durin_plan: Option<u8>,
+    mood_model: Option<&MoodModel>,
+) -> Result<ShiftEfficiencies> {
+    let model = resolve_mood_model(mood_model)?;
+    let full_mood = if mood_model.is_some() {
+        model.mood_cap
+    } else {
+        24.0
+    };
     let mut evaluation_assignment = assignment.clone();
     evaluation_assignment.work_hours = Some(shift_hours);
     let resolved = resolve_base(
@@ -33,7 +60,7 @@ pub fn evaluate_base_assignment_efficiencies(
         &evaluation_assignment,
         Some(instances),
         Some(table),
-        24.0,
+        full_mood,
         durin_plan,
     )?;
 
@@ -55,7 +82,7 @@ pub fn evaluate_base_assignment_efficiencies(
                 room,
                 resolved.gold_manu_line_count(),
                 evaluation_assignment.auto_rotation,
-                24.0,
+                full_mood,
                 shift_hours,
                 durin_plan,
                 assignment.operators_in(&room.id),
@@ -92,7 +119,7 @@ pub fn evaluate_base_assignment_efficiencies(
                 level: room.level,
                 operators: room.operators.clone(),
                 order_count: None,
-                mood: 24.0,
+                mood: full_mood,
                 gold_production_lines: Some(resolved.gold_manu_line_count()),
                 durin_virtual_lines: None,
                 human_fireworks: None,
@@ -146,7 +173,7 @@ pub fn evaluate_base_assignment_efficiencies(
                 table,
                 room,
                 evaluation_assignment.auto_rotation,
-                24.0,
+                full_mood,
                 shift_hours,
                 durin_plan,
                 assignment.operators_in(&room.id),
@@ -172,10 +199,11 @@ pub fn evaluate_base_assignment_efficiencies(
                 level: room.level,
                 operators: room.operators.clone(),
                 active_recipe: room.recipe,
-                mood: 24.0,
+                mood: full_mood,
                 layout: Arc::new(room.layout.clone()),
             };
-            let result = solve_manufacture_with_shift(&input, table, shift_hours)?;
+            let result =
+                solve_manufacture_with_shift_with_model(&input, table, shift_hours, Some(model))?;
             manufacture_efficiency += result.final_efficiency;
             line.manufacture_efficiency = result.final_efficiency;
             line.manufacture_skill_efficiency = result.skill_efficiency;

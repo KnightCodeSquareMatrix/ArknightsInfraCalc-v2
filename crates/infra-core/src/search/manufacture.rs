@@ -14,9 +14,10 @@ use crate::manufacture::input::{
     ManuOperator, ManuOperatorRef, ManuRoomInput, ManuRoomView, ManuSearchRecipeMode,
 };
 use crate::manufacture::solver::{
-    solve_manufacture_light_fast, solve_manufacture_light_view, solve_manufacture_view,
-    solve_manufacture_with_shift_view, solve_manufacture_without_ramp_with_shift_light,
-    ManuProdBreakdown, ManuStorageBreakdown,
+    solve_manufacture_light_fast, solve_manufacture_light_view_with_model,
+    solve_manufacture_view_with_model, solve_manufacture_with_shift_view_with_model,
+    solve_manufacture_without_ramp_with_shift_light_with_model, ManuProdBreakdown,
+    ManuStorageBreakdown,
 };
 use crate::pool::{
     filter_general_manufacture_search_pool, filter_standalone_exact_with, ManuPool,
@@ -120,6 +121,7 @@ pub struct ManuSearchOptions {
     pub shift_hours: Option<f64>,
     pub must_include_name: Option<String>,
     pub full_pool: bool,
+    pub mood_model: Option<Arc<crate::mood::MoodModel>>,
     pub cancel: crate::cancel::CancelToken,
 }
 
@@ -135,6 +137,7 @@ impl Default for ManuSearchOptions {
             shift_hours: None,
             must_include_name: None,
             full_pool: false,
+            mood_model: None,
             cancel: crate::cancel::CancelToken::none(),
         }
     }
@@ -397,17 +400,23 @@ fn search_manufacture_single_recipe(
                 if let Some(hours) = shift_hours.filter(|&h| has_mood_gap && h > 0.0) {
                     let limit_depends_on_mood_gap = has_limit_from_mood_gap
                         || (has_state_write_from_mood_gap && has_limit_from_state);
-                    solve_manufacture_without_ramp_with_shift_light(
+                    solve_manufacture_without_ramp_with_shift_light_with_model(
                         &base,
                         table,
                         hours,
                         limit_depends_on_mood_gap,
+                        options.mood_model.as_deref(),
                     )
                 } else {
                     solve_manufacture_light_fast(&base, table)
                 }
             } else {
-                solve_manufacture_light_view(&base, table, shift_hours)
+                solve_manufacture_light_view_with_model(
+                    &base,
+                    table,
+                    shift_hours,
+                    options.mood_model.as_deref(),
+                )
             };
             let (final_efficiency, storage_limit) = match eval_result {
                 Ok(pair) => pair,
@@ -479,10 +488,16 @@ fn search_manufacture_single_recipe(
             mood: options.mood,
             layout: &layout,
         };
-        let hit = evaluate_manufacture_room_view_with_shift(&base, table, recipe, shift_hours)?
-            .ok_or_else(|| {
-                crate::error::Error::msg("lazy manufacture hit could not be re-evaluated")
-            })?;
+        let hit = evaluate_manufacture_room_view_with_shift(
+            &base,
+            table,
+            recipe,
+            shift_hours,
+            options.mood_model.as_deref(),
+        )?
+        .ok_or_else(|| {
+            crate::error::Error::msg("lazy manufacture hit could not be re-evaluated")
+        })?;
         assert_eq!(
             hit.final_efficiency, light.eff,
             "lazy re-evaluation drifted"
@@ -787,13 +802,20 @@ pub(crate) fn compare_manufacture_hits(a: &ManuSearchHit, b: &ManuSearchHit) -> 
         .then_with(|| a.names.cmp(&b.names))
 }
 
-pub(crate) fn evaluate_manufacture_room(
+pub(crate) fn evaluate_manufacture_room_with_model(
     input: &ManuRoomInput,
     table: &SkillTable,
     recipe: RecipeKind,
     shift_hours: f64,
+    mood_model: Option<&crate::mood::MoodModel>,
 ) -> Result<Option<ManuSearchHit>> {
-    evaluate_manufacture_room_view_with_shift(&input.as_view(), table, recipe, Some(shift_hours))
+    evaluate_manufacture_room_view_with_shift(
+        &input.as_view(),
+        table,
+        recipe,
+        Some(shift_hours),
+        mood_model,
+    )
 }
 
 fn evaluate_manufacture_room_view_with_shift(
@@ -801,6 +823,7 @@ fn evaluate_manufacture_room_view_with_shift(
     table: &SkillTable,
     recipe: RecipeKind,
     shift_hours: Option<f64>,
+    mood_model: Option<&crate::mood::MoodModel>,
 ) -> Result<Option<ManuSearchHit>> {
     if !manufacture_peer_refs_compatible(&base.operators, table) {
         return Ok(None);
@@ -813,8 +836,10 @@ fn evaluate_manufacture_room_view_with_shift(
     let mut room = base.clone();
     room.active_recipe = recipe;
     let eval_result = match shift_hours {
-        Some(hours) => solve_manufacture_with_shift_view(&room, table, hours),
-        None => solve_manufacture_view(&room, table),
+        Some(hours) => {
+            solve_manufacture_with_shift_view_with_model(&room, table, hours, mood_model)
+        }
+        None => solve_manufacture_view_with_model(&room, table, mood_model),
     };
     let result = match eval_result {
         Ok(res) => res,

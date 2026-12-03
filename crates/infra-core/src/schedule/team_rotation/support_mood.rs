@@ -3,11 +3,11 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{
-    fill_workplace_vacancies, ordinary_workplace, AssignedOperator, BaseAssignment, BaseBlueprint,
-    FacilityKind, RoomId,
+    fill_workplace_vacancies_with_model, ordinary_room_compatible_with_model, ordinary_workplace,
+    AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
 };
 use crate::mood::{
-    default_mood_model, dorm_recovery_rates, shift_eta_with_instances, DormOccupant, MoodModel,
+    dorm_recovery_rates, resolve_mood_model, shift_eta_with_instances, DormOccupant, MoodModel,
 };
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
@@ -72,7 +72,27 @@ pub(super) fn preview_auxiliary_mood_at(
     index: usize,
     initial_mood: f64,
 ) -> Result<HashMap<String, f64>> {
-    let model = default_mood_model()?;
+    preview_auxiliary_mood_at_with_model(
+        blueprint,
+        operbox,
+        instances,
+        shifts,
+        index,
+        initial_mood,
+        None,
+    )
+}
+
+pub(super) fn preview_auxiliary_mood_at_with_model(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    shifts: &[TeamShiftResult],
+    index: usize,
+    initial_mood: f64,
+    mood_model: Option<&MoodModel>,
+) -> Result<HashMap<String, f64>> {
+    let model = resolve_mood_model(mood_model)?;
     let mut mood = initial_rotation_mood(&model, operbox, initial_mood);
     let mut preview = shifts.to_vec();
     // Use the ordinary dorm owner to preview explicit beds without committing state.
@@ -398,6 +418,7 @@ pub(super) struct RotationVacancyCommit {
 }
 
 /// Read-only trial of the existing ordinary fill policy for one shift.
+#[allow(dead_code)]
 pub(super) fn rotation_vacancy_commit(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
@@ -405,6 +426,22 @@ pub(super) fn rotation_vacancy_commit(
     table: &SkillTable,
     report: &TeamRotationReport,
     index: usize,
+    cancel: &crate::cancel::CancelToken,
+) -> Result<Option<RotationVacancyCommit>> {
+    rotation_vacancy_commit_with_model(
+        blueprint, operbox, instances, table, report, index, None, cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rotation_vacancy_commit_with_model(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    report: &TeamRotationReport,
+    index: usize,
+    mood_model: Option<&MoodModel>,
     cancel: &crate::cancel::CancelToken,
 ) -> Result<Option<RotationVacancyCommit>> {
     cancel.check()?;
@@ -498,15 +535,16 @@ pub(super) fn rotation_vacancy_commit(
         .collect();
     let independent_auxiliary = report.profile.is_ordinary_abc()
         || report.profile == TimedRotationProfile::Fiammetta8_8_4_4;
-    let model = default_mood_model()?;
+    let model = resolve_mood_model(mood_model)?;
     let mood = if independent_auxiliary {
-        Some(preview_auxiliary_mood_at(
+        Some(preview_auxiliary_mood_at_with_model(
             blueprint,
             operbox,
             instances,
             &report.shifts,
             index,
             report.auxiliary_initial_mood,
+            Some(model),
         )?)
     } else {
         None
@@ -515,7 +553,7 @@ pub(super) fn rotation_vacancy_commit(
     let budget = mood.as_ref().map(|mood| AuxiliaryShiftBudget {
         blueprint,
         instances,
-        model: &model,
+        model,
         mood,
         hours: report.shifts[index].duration_hours,
         previous: &report.shifts[..index],
@@ -523,13 +561,14 @@ pub(super) fn rotation_vacancy_commit(
         bound: &bound,
     });
     let mut assignment = report.shifts[index].assignment.clone();
-    let placements = fill_workplace_vacancies(
+    let placements = fill_workplace_vacancies_with_model(
         blueprint,
         &mut assignment,
         &candidates,
         instances,
         table,
         Some(plan),
+        Some(model),
         cancel,
         |trial, room, candidate| {
             if !crate::layout::plan_admits_workplace_candidate(
@@ -577,12 +616,13 @@ pub(super) fn rotation_vacancy_commit(
                         let mut operators = next_assignment.operators_in(&spec.id).to_vec();
                         operators.push(added.clone());
                         next_assignment.set_room(spec.id.clone(), operators);
-                        if !crate::layout::ordinary_room_compatible(
+                        if !ordinary_room_compatible_with_model(
                             blueprint,
                             next_assignment,
                             spec,
                             instances,
                             table,
+                            Some(model),
                         ) {
                             return false;
                         }
@@ -617,12 +657,13 @@ pub(super) fn rotation_vacancy_commit(
     }))
 }
 
-pub(super) fn fill_rotation_vacancies(
+pub(super) fn fill_rotation_vacancies_with_model(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     instances: &OperatorInstances,
     table: &SkillTable,
     report: &mut TeamRotationReport,
+    mood_model: Option<&MoodModel>,
     cancel: &crate::cancel::CancelToken,
 ) -> Result<()> {
     for index in 0..report.shifts.len() {
@@ -632,7 +673,9 @@ pub(super) fn fill_rotation_vacancies(
             placements,
             continuation_indices,
             memberships,
-        }) = rotation_vacancy_commit(blueprint, operbox, instances, table, report, index, cancel)?
+        }) = rotation_vacancy_commit_with_model(
+            blueprint, operbox, instances, table, report, index, mood_model, cancel,
+        )?
         else {
             continue;
         };

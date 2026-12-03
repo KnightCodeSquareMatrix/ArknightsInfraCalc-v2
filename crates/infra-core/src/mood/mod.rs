@@ -323,12 +323,19 @@ impl MoodModel {
         Self::load(&crate::skill_table::data_path("mood_model.json")?)
     }
 
-    fn validate(&self) -> Result<()> {
-        if self.mood_cap <= 0.0 {
-            return Err(Error::msg("mood_model.mood_cap must be > 0"));
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !self.mood_cap.is_finite() || self.mood_cap <= 0.0 {
+            return Err(Error::msg("mood_model.mood_cap must be finite and > 0"));
         }
-        if self.base_drain_per_hour <= 0.0 {
-            return Err(Error::msg("mood_model.base_drain_per_hour must be > 0"));
+        if !self.base_drain_per_hour.is_finite() || self.base_drain_per_hour <= 0.0 {
+            return Err(Error::msg(
+                "mood_model.base_drain_per_hour must be finite and > 0",
+            ));
+        }
+        if !self.full_control_reduction.is_finite() || self.full_control_reduction < 0.0 {
+            return Err(Error::msg(
+                "mood_model.full_control_reduction must be finite and >= 0",
+            ));
         }
         if !(0.0..self.mood_cap).contains(&self.rest_threshold) {
             return Err(Error::msg(
@@ -354,6 +361,105 @@ impl MoodModel {
                     "mood_model.control_pair_recovery: duplicate source/partner/elite",
                 ));
             }
+        }
+        if self.control_pair_recovery.len() != 2 {
+            return Err(Error::msg(
+                "mood_model.control_pair_recovery: expected exactly two mappings",
+            ));
+        }
+        for (elite, value, source_buff_id) in [
+            (0u8, 0.05_f64, "control_mp_cost_double[000]"),
+            (2u8, 0.1_f64, "control_mp_cost_double[001]"),
+        ] {
+            let count = self
+                .control_pair_recovery
+                .iter()
+                .filter(|entry| {
+                    entry.source == "魔王"
+                        && entry.partner == "阿米娅"
+                        && entry.elite == elite
+                        && entry.source_buff_id == source_buff_id
+                        && (entry.value - value).abs() <= 1e-9
+                })
+                .count();
+            if count != 1 {
+                return Err(Error::msg(format!(
+                    "mood_model.control_pair_recovery: missing or mismatched mapping for {source_buff_id}"
+                )));
+            }
+        }
+        for entry in &self.control_faction_recovery {
+            if !entry.per_member.is_finite() || entry.per_member < 0.0 {
+                return Err(Error::msg(format!(
+                    "mood_model.control_faction_recovery: invalid per_member for {}",
+                    entry.id
+                )));
+            }
+        }
+        let rainbow = self
+            .control_faction_recovery
+            .iter()
+            .find(|entry| entry.id == "rainbow_six")
+            .ok_or_else(|| {
+                Error::msg("mood_model.control_faction_recovery: missing rainbow_six")
+            })?;
+        let providers: HashSet<_> = rainbow.providers.iter().map(String::as_str).collect();
+        let members: HashSet<_> = rainbow.members.iter().map(String::as_str).collect();
+        if providers != HashSet::from(["灰烬", "战车", "闪击", "霜华"])
+            || members
+                != HashSet::from([
+                    "灰烬",
+                    "战车",
+                    "闪击",
+                    "霜华",
+                    "艾拉",
+                    "医生",
+                    "双月",
+                    "导火索",
+                ])
+            || providers.len() != rainbow.providers.len()
+            || members.len() != rainbow.members.len()
+            || (rainbow.per_member - 0.05).abs() > 1e-9
+        {
+            return Err(Error::msg(
+                "mood_model.control_faction_recovery: rainbow_six contract mismatch",
+            ));
+        }
+        let smiley = self
+            .control_smiley_recovery
+            .as_ref()
+            .ok_or_else(|| Error::msg("mood_model.control_smiley_recovery: missing mapping"))?;
+        if !smiley.per_provider.is_finite() || smiley.per_provider < 0.0 {
+            return Err(Error::msg(
+                "mood_model.control_smiley_recovery: invalid per_provider",
+            ));
+        }
+        if smiley
+            .providers
+            .iter()
+            .any(|provider| provider.name == "三角初华")
+        {
+            return Err(Error::msg(
+                "mood_model.control_smiley_recovery: dorm recovery treated as control smiley",
+            ));
+        }
+        let witness = ["灰烬", "战车", "闪击", "医生", "双月"].map(|name| (name.to_string(), 0));
+        if (self.control_faction_recovery_value(&witness) - 0.75).abs() > 1e-9
+            || self
+                .control_smiley_recovery_value(&[("三角初华".to_string(), 2)])
+                .abs()
+                > 1e-9
+            || self
+                .control_smiley_recovery_for_facility(
+                    FacilityKind::Dormitory,
+                    &[("玛恩纳".to_string(), 2), ("临光".to_string(), 0)],
+                )
+                .abs()
+                > 1e-9
+        {
+            return Err(Error::msg(
+                "mood_model: provider/member or target scope witness failed",
+            ));
         }
         Ok(())
     }
@@ -675,6 +781,13 @@ pub fn default_mood_model() -> Result<&'static MoodModel> {
     Ok(DEFAULT_MOOD_MODEL
         .get()
         .expect("default mood model initialized under registry lock"))
+}
+
+pub(crate) fn resolve_mood_model<'a>(explicit: Option<&'a MoodModel>) -> Result<&'a MoodModel> {
+    match explicit {
+        Some(model) => Ok(model),
+        None => default_mood_model(),
+    }
 }
 
 /// Fixed roster admission: full control occupancy and the operator's own

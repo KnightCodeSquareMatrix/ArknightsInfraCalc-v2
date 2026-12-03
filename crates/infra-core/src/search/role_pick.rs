@@ -8,10 +8,10 @@ use crate::layout::LayoutContext;
 use crate::pool::{filter_trade_pool, TradePool};
 use crate::skill_table::SkillTable;
 use crate::trade::segment::{
-    segment_producer_active, try_trade_segment_cache, RolePickStep, TradeSegmentCache,
+    segment_producer_active, try_trade_registry_cache, RolePickStep, TradeSegmentCache,
     TradeSegmentDef,
 };
-use crate::trade::shortcut::{trade_shortcut_cache_result, TradeShortcutCache};
+use crate::trade::shortcut::TradeShortcutCache;
 
 use super::trade::{
     hit_blackkey_closure_shortcut, hit_closure_shortcut, hit_docus_solo_shortcut,
@@ -58,8 +58,9 @@ pub fn pick_trade_role_hit_requiring(
     additional_required: &[String],
 ) -> Result<TradeSearchHit> {
     search_opts.cancel.check()?;
-    let cache = try_trade_segment_cache()?;
-    let shortcuts = trade_shortcut_cache_result()?;
+    let registry = try_trade_registry_cache()?;
+    let cache = &registry.segments;
+    let shortcuts = &registry.shortcuts;
     let role = cache
         .role(role_id)
         .ok_or_else(|| crate::error::Error::msg(format!("unknown trade role {role_id}")))?;

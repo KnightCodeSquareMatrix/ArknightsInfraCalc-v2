@@ -23,7 +23,7 @@ pub(crate) use control::{
     project_control_inject, search_control_combos_with_eligibility,
 };
 pub(crate) use manufacture::{
-    compare_manufacture_hits, evaluate_manufacture_room, manufacture_peers_compatible,
+    compare_manufacture_hits, evaluate_manufacture_room_with_model, manufacture_peers_compatible,
 };
 pub use manufacture::{
     search_manufacture_triples, ManuEfficiencyBreakdown, ManuSearchHit, ManuSearchOptions,

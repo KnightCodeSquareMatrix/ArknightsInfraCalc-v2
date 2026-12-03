@@ -575,6 +575,41 @@ pub(crate) fn assert_final_control_rotation(
     Ok(())
 }
 
+const DELEGATED_CONTROL_MOOD_BUFFS: [&str; 12] = [
+    "control_mp_cost[000]",
+    "control_mp_cost[001]",
+    "control_mp_cost[002]",
+    "control_mp_cost[003]",
+    "control_mp_cost[004]",
+    "control_mp_cost[005]",
+    "control_mp_cost[006]",
+    "control_mp_cost[009]",
+    "control_mp_cost[011]",
+    "control_mp_cost[013]",
+    "control_mp_cost[014]",
+    "control_mp_cost&faction[900]",
+];
+
+pub(crate) fn validate_control_mood_runtime_config(
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    model: &crate::mood::MoodModel,
+) -> Result<()> {
+    model.validate()?;
+    validate_control_pair_recovery_config(instances, table, model)?;
+    for id in DELEGATED_CONTROL_MOOD_BUFFS {
+        if table
+            .get(id)
+            .is_none_or(|skill| skill.facility != "control" || !skill.atoms.is_empty())
+        {
+            return Err(Error::msg(format!(
+                "assert-invariants control_mood_projection: missing delegated source {id}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Data-contract witnesses for the sources repaired in this change. These run
 /// in the final Rust gate, using the same model and instances as the report.
 pub(crate) fn collect_control_mood_mapping_issues(
@@ -582,6 +617,7 @@ pub(crate) fn collect_control_mood_mapping_issues(
     instances: &OperatorInstances,
     table: &SkillTable,
     report: &TeamRotationReport,
+    mood_model: Option<&crate::mood::MoodModel>,
 ) -> Result<Vec<super::RotationIssue>> {
     let mut issues = Vec::new();
     macro_rules! check {
@@ -607,97 +643,16 @@ pub(crate) fn collect_control_mood_mapping_issues(
             }
         };
     }
-    let model = crate::mood::default_mood_model()?;
-    validate_control_pair_recovery_config(instances, table, &model)?;
-    let rainbow = model
-        .control_faction_recovery
-        .iter()
-        .find(|entry| entry.id == "rainbow_six")
-        .ok_or_else(|| {
-            Error::msg("assert-invariants control_mood_projection: missing rainbow mapping")
-        })?;
-    let providers: HashSet<_> = rainbow.providers.iter().map(String::as_str).collect();
-    let members: HashSet<_> = rainbow.members.iter().map(String::as_str).collect();
-    if providers != HashSet::from(["灰烬", "战车", "闪击", "霜华"])
-        || members
-            != HashSet::from([
-                "灰烬",
-                "战车",
-                "闪击",
-                "霜华",
-                "艾拉",
-                "医生",
-                "双月",
-                "导火索",
-            ])
-        || providers.len() != rainbow.providers.len()
-        || members.len() != rainbow.members.len()
-        || (rainbow.per_member - 0.05).abs() > 1e-9
-    {
-        return Err(Error::msg(
-            "assert-invariants control_mood_projection: provider/member contract mismatch",
-        ));
-    }
-    let smiley = model.control_smiley_recovery.as_ref().ok_or_else(|| {
-        Error::msg("assert-invariants control_mood_projection: missing smiley mapping")
-    })?;
-    if smiley
-        .providers
-        .iter()
-        .any(|provider| provider.name == "三角初华")
-    {
-        return Err(Error::msg(
-            "assert-invariants control_mood_projection: dorm recovery treated as control smiley",
-        ));
-    }
-    let delegated = [
-        "control_mp_cost[000]",
-        "control_mp_cost[001]",
-        "control_mp_cost[002]",
-        "control_mp_cost[003]",
-        "control_mp_cost[004]",
-        "control_mp_cost[005]",
-        "control_mp_cost[006]",
-        "control_mp_cost[009]",
-        "control_mp_cost[011]",
-        "control_mp_cost[013]",
-        "control_mp_cost[014]",
-        "control_mp_cost&faction[900]",
-    ];
-    for id in delegated {
-        if table
-            .get(id)
-            .is_none_or(|skill| skill.facility != "control" || !skill.atoms.is_empty())
-        {
-            return Err(Error::msg(format!(
-                "assert-invariants control_mood_projection: missing delegated source {id}"
-            )));
-        }
-    }
-    let witness = ["灰烬", "战车", "闪击", "医生", "双月"].map(|name| (name.to_string(), 0));
-    if (model.control_faction_recovery_value(&witness) - 0.75).abs() > 1e-9
-        || model
-            .control_smiley_recovery_value(&[("三角初华".to_string(), 2)])
-            .abs()
-            > 1e-9
-        || model
-            .control_smiley_recovery_for_facility(
-                FacilityKind::Dormitory,
-                &[("玛恩纳".to_string(), 2), ("临光".to_string(), 0)],
-            )
-            .abs()
-            > 1e-9
-    {
-        return Err(Error::msg(
-            "assert-invariants control_mood_projection: provider/member or target scope witness failed",
-        ));
-    }
+    let model = crate::mood::resolve_mood_model(mood_model)?;
+    validate_control_mood_runtime_config(instances, table, model)?;
     for shift in &report.shifts {
         for op in shift.assignment.control_operators() {
             if instances
                 .resolve_control_buff_ids(&op.name, op.tier())
                 .iter()
-                .any(|id| delegated.contains(&id.as_str()) && table.get(id).is_none())
+                .any(|id| {
+                    DELEGATED_CONTROL_MOOD_BUFFS.contains(&id.as_str()) && table.get(id).is_none()
+                })
             {
                 return Err(Error::msg(
                     "assert-invariants control_mood_projection: unresolved actual source",
@@ -706,7 +661,7 @@ pub(crate) fn collect_control_mood_mapping_issues(
         }
     }
     check!("control_pair_mapping", {
-        assert_control_pair_recovery_report(blueprint, instances, report, &model)?;
+        assert_control_pair_recovery_report(blueprint, instances, report, model)?;
     });
     check!("control_actual_projection", {
         for shift in &report.shifts {

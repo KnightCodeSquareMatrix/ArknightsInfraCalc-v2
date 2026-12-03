@@ -10,12 +10,12 @@ use crate::layout::{
     RoomProduct, SelectedRuleAlternative, ShiftBind, SystemAnchor,
 };
 use crate::mood::{
-    default_mood_model, dorm_recovery_rates, shift_eta_with_instances, DormOccupant,
+    dorm_recovery_rates, resolve_mood_model, shift_eta_with_instances, DormOccupant, MoodModel,
 };
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
-use super::super::base_rotation::evaluate_base_assignment_efficiencies;
+use super::super::base_rotation::evaluate_base_assignment_efficiencies_with_model;
 use super::super::rotation_types::{DormRestPlan, TimedRotationProfile};
 use super::*;
 
@@ -152,7 +152,12 @@ pub(super) fn solve_abyssal_profile_main(
     table: &SkillTable,
     options: &AssignBaseOptions,
 ) -> Result<ProfileOwnerCandidate> {
-    let admitted = operbox.with_roster_eta(blueprint, instances, 7.0)?;
+    let admitted = operbox.with_roster_eta_with_model(
+        blueprint,
+        instances,
+        7.0,
+        options.mood_model.as_deref(),
+    )?;
     let operbox = &admitted;
     let empty = HashSet::new();
     let Some(producer) = abyssal_control_producer(operbox, instances, &empty) else {
@@ -289,13 +294,14 @@ pub(super) fn solve_abyssal_profile_main(
             ) {
                 continue;
             }
-            let scores = evaluate_base_assignment_efficiencies(
+            let scores = evaluate_base_assignment_efficiencies_with_model(
                 blueprint,
                 &result.assignment,
                 instances,
                 table,
                 7.0,
                 operbox.durin_dorm_planning_count(instances).into(),
+                options.mood_model.as_deref(),
             )?;
             let stable = sorted_assignment_names(&result.assignment);
             let replace = best.as_ref().is_none_or(|(_, best_score, best_stable)| {
@@ -328,10 +334,11 @@ pub(super) fn plan_abyssal_dorm_rest(
     instances: &OperatorInstances,
     main: &BaseAssignment,
     backup: &BaseAssignment,
+    mood_model: Option<&MoodModel>,
     cancel: &crate::cancel::CancelToken,
 ) -> Result<Option<DormRestPlan>> {
     cancel.check()?;
-    let model = default_mood_model()?;
+    let model = resolve_mood_model(mood_model)?;
     let producer = main
         .control_operators()
         .into_iter()
@@ -526,17 +533,19 @@ pub(super) fn schedule_abyssal_7_5_7_5(
         instances,
         &main.assignment,
         &backup.assignment,
+        options.mood_model.as_deref(),
         &options.cancel,
     )?;
     let teams = build_two_team_roster(&main, &backup);
     let states = build_alternating_states(&[7.0, 5.0, 7.0, 5.0], &None, &None, &dorm_rest);
-    let mut report = build_rotation_report_shell(
+    let mut report = build_rotation_report_shell_with_model(
         TimedRotationProfile::Abyssal7_5_7_5,
         blueprint,
         instances,
         vec![main, backup],
         teams,
         states,
+        options.mood_model.clone(),
         started,
     )?;
     if dorm_rest.is_none() {

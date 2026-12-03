@@ -15,7 +15,8 @@ use crate::skill_table::SkillTable;
 use crate::tier::PromotionTier;
 
 use super::eval::{
-    default_schedule_export_path, run_schedule_eval_probe, run_schedule_eval_probe_from_schedule,
+    default_schedule_export_path, run_schedule_eval_probe_from_schedule_with_model,
+    run_schedule_eval_probe_with_model,
 };
 use super::probe::LayoutProbe;
 
@@ -42,6 +43,7 @@ pub struct BoxProfileOptions {
     pub baseline_schedule: Option<PathBuf>,
     /// 启动期已锁定与 `data_fingerprint` 绑定的基线快照；无自定义路径时优先使用。
     pub baseline_snapshot: Option<Arc<BaselineSnapshot>>,
+    pub mood_model: Option<Arc<crate::mood::MoodModel>>,
     pub gap_warn: f64,
     pub gap_critical: f64,
     pub cancel: crate::cancel::CancelToken,
@@ -59,6 +61,7 @@ impl Default for BoxProfileOptions {
             baseline_operbox: None,
             baseline_schedule: None,
             baseline_snapshot: None,
+            mood_model: None,
             gap_warn: 0.08,
             gap_critical: 0.20,
             cancel: crate::cancel::CancelToken::none(),
@@ -249,12 +252,13 @@ pub fn build_box_profile_from_metrics(
     options.cancel.check()?;
     if options.baseline_schedule.is_none() && options.baseline_operbox.is_none() {
         if let Some(snapshot) = options.baseline_snapshot.as_deref() {
-            let baseline = run_schedule_eval_probe_from_schedule(
+            let baseline = run_schedule_eval_probe_from_schedule_with_model(
                 blueprint,
                 &snapshot.operbox,
                 instances,
                 table,
                 &snapshot.schedule,
+                options.mood_model.as_deref(),
             )?;
             return Ok(assemble_box_profile(
                 current,
@@ -279,12 +283,13 @@ pub fn build_box_profile_from_metrics(
     let baseline_operbox = OperBox::load(&full_e2_path)?;
     let baseline_label = format!("{} (full_e2)", schedule_path.display());
 
-    let baseline = run_schedule_eval_probe(
+    let baseline = run_schedule_eval_probe_with_model(
         blueprint,
         &baseline_operbox,
         instances,
         table,
         &schedule_path,
+        options.mood_model.as_deref(),
     )?;
 
     Ok(assemble_box_profile(

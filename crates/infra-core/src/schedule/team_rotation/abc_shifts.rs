@@ -7,7 +7,7 @@ use crate::instances::OperatorInstances;
 use crate::layout::{AssignBaseOptions, AssignedOperator, BaseAssignment, BaseBlueprint, RoomId};
 use crate::skill_table::SkillTable;
 
-use super::super::base_rotation::evaluate_base_assignment_efficiencies;
+use super::super::base_rotation::evaluate_base_assignment_efficiencies_with_model;
 use super::super::rotation_types::{
     ShiftEfficiencies, ShiftTransition, TeamLabel, TeamShiftResult,
 };
@@ -227,13 +227,14 @@ fn assemble_abc_s2_abyssal_shift(
         &mut base_warmup_rooms,
         &scaffold.originium_pair,
     );
-    let score_base = evaluate_base_assignment_efficiencies(
+    let score_base = evaluate_base_assignment_efficiencies_with_model(
         blueprint,
         &base,
         instances,
         table,
         hours,
         Some(scaffold.durin_plan),
+        options.mood_model.as_deref(),
     )?;
 
     // 路径 B: 有深海（S2 短班候选）
@@ -302,13 +303,14 @@ fn assemble_abc_s2_abyssal_shift(
         {
             continue;
         }
-        let score_aby = evaluate_base_assignment_efficiencies(
+        let score_aby = evaluate_base_assignment_efficiencies_with_model(
             blueprint,
             &candidate.assignment,
             instances,
             table,
             hours,
             Some(scaffold.durin_plan),
+            options.mood_model.as_deref(),
         )?;
         let replace = best_abyssal.as_ref().is_none_or(|(_, best, _)| {
             score_aby.manufacture_efficiency > best.manufacture_efficiency
@@ -513,7 +515,7 @@ pub(super) fn assemble_abc_shifts(
         let auxiliary_budget = AuxiliaryShiftBudget {
             blueprint,
             instances,
-            model: scaffold.mood_model,
+            model: &scaffold.mood_model,
             mood: &rotation_mood,
             hours,
             previous: &shifts,

@@ -42,7 +42,11 @@ pub(in crate::layout::orchestrate) fn compile_rules(
     )
 }
 
-fn claim_control_pins_sustain(anchors: &[SystemAnchor], hours: f64) -> bool {
+fn claim_control_pins_sustain(
+    anchors: &[SystemAnchor],
+    hours: f64,
+    mood_model: Option<&crate::mood::MoodModel>,
+) -> bool {
     let pinned: Vec<(String, u8)> = anchors
         .iter()
         .filter(|anchor| anchor.facility == FacilityKind::ControlCenter)
@@ -51,7 +55,7 @@ fn claim_control_pins_sustain(anchors: &[SystemAnchor], hours: f64) -> bool {
     if pinned.is_empty() {
         return true;
     }
-    let Ok(model) = crate::mood::default_mood_model() else {
+    let Ok(model) = crate::mood::resolve_mood_model(mood_model) else {
         return true;
     };
     pinned.iter().all(|(name, elite)| {
@@ -186,9 +190,9 @@ pub(super) fn try_admit_rule<'a>(
                 continue;
             }
             if rule.peak_only
-                && ctx
-                    .sustain_hours
-                    .is_some_and(|hours| !claim_control_pins_sustain(&candidate_anchors, hours))
+                && ctx.sustain_hours.is_some_and(|hours| {
+                    !claim_control_pins_sustain(&candidate_anchors, hours, ctx.mood_model)
+                })
             {
                 continue;
             }

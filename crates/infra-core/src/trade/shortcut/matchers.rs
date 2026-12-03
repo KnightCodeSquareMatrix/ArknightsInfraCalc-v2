@@ -113,6 +113,7 @@ fn resolve_trade_shortcut_inner(
     inject: &GlobalInjectManifest,
     check_exclusivity: bool,
 ) -> Result<Option<TradeShortcutMatch>> {
+    let _ = Efficiency::try_from_percent_points(order_eff_pre)?;
     crate::trade::segment::ensure_trade_segments_loaded()?;
     if check_exclusivity && trade_station_exclusive_violation_refs(ops, table) {
         return Ok(None);
@@ -557,12 +558,15 @@ fn match_closure_shortcut(
         return Ok(None);
     }
     let tiers: Vec<_> = cache.closure_entries().collect();
-    let station_bonus = Efficiency::from_percent_points(order_eff_pre);
+    let station_bonus = Efficiency::try_from_percent_points(order_eff_pre)?;
+    let distance = |entry: &TradeShortcutEntry| -> i64 {
+        (i64::from(station_bonus.millis()) - i64::from(closure_tier(entry).millis())).abs()
+    };
     let best = tiers
         .iter()
-        .min_by_key(|entry| (station_bonus.millis() - closure_tier(entry).millis()).abs())
+        .min_by_key(|entry| distance(entry))
         .ok_or_else(|| crate::error::Error::msg("missing closure entries in trade_shortcuts"))?;
-    if (station_bonus.millis() - closure_tier(best).millis()).abs() > 250 {
+    if distance(best) > 250 {
         return Ok(None);
     }
     Ok(Some(TradeShortcutMatch {

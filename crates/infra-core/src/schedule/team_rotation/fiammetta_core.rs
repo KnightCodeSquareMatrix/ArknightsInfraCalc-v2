@@ -7,7 +7,7 @@ use crate::layout::{
     refill_witch_room_with_tailor, AssignBaseOptions, BaseAssignment, BaseBlueprint, FacilityKind,
     RoomId,
 };
-use crate::mood::default_mood_model;
+use crate::mood::resolve_mood_model;
 use crate::operbox::OperBox;
 use crate::pool::{build_manufacture_pool, build_trade_pool};
 use crate::skill_table::SkillTable;
@@ -368,7 +368,7 @@ pub(super) fn apply_profile_fiammetta_rotation(
             let Some(action_room_id) = action_room_id else {
                 continue;
             };
-            let mood_model = default_mood_model()?;
+            let mood_model = resolve_mood_model(options.mood_model.as_deref())?;
             if !fiammetta_events::try_accept_action(
                 &mut trial,
                 slot,
@@ -447,7 +447,7 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
         return Ok(false);
     }
     let durin_plan = operbox.durin_dorm_planning_count(instances);
-    let mood_model = default_mood_model()?;
+    let mood_model = resolve_mood_model(options.mood_model.as_deref())?;
     let mut ranked_tailors = Vec::new();
     for tailor in tailors {
         options.cancel.check()?;

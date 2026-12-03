@@ -215,20 +215,31 @@ impl OperBox {
         instances: &OperatorInstances,
         hours: f64,
     ) -> Result<Self> {
-        if !self.facility_eta_exclusions.is_empty() {
-            return Ok(self.clone());
-        }
-        self.with_auto_roster_eta(blueprint, instances, hours)
+        self.with_roster_eta_with_model(blueprint, instances, hours, None)
     }
 
-    /// 初始单人试算 policy：满中枢基础减耗、计划满房人数、自身技能；不借未来同房/中枢技能减免。
-    pub(crate) fn with_auto_roster_eta(
+    pub(crate) fn with_roster_eta_with_model(
         &self,
         blueprint: &crate::layout::BaseBlueprint,
         instances: &OperatorInstances,
         hours: f64,
+        mood_model: Option<&crate::mood::MoodModel>,
     ) -> Result<Self> {
-        let model = crate::mood::default_mood_model()?;
+        if !self.facility_eta_exclusions.is_empty() {
+            return Ok(self.clone());
+        }
+        self.with_auto_roster_eta_with_model(blueprint, instances, hours, mood_model)
+    }
+
+    /// 初始单人试算 policy：满中枢基础减耗、计划满房人数、自身技能；不借未来同房/中枢技能减免。
+    pub(crate) fn with_auto_roster_eta_with_model(
+        &self,
+        blueprint: &crate::layout::BaseBlueprint,
+        instances: &OperatorInstances,
+        hours: f64,
+        mood_model: Option<&crate::mood::MoodModel>,
+    ) -> Result<Self> {
+        let model = crate::mood::resolve_mood_model(mood_model)?;
         let mut result = self.clone();
         result.facility_eta_exclusions.clear();
         for room in &blueprint.rooms {

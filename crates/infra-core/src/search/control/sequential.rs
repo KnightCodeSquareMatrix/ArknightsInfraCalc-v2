@@ -787,7 +787,7 @@ pub(super) fn search_control_in_order(
     options.cancel.check()?;
     let observe_control =
         std::env::var_os("ARKNIGHTS_INFRA_OBSERVE_CONTROL").is_some_and(|value| value == "1");
-    let model = crate::mood::default_mood_model()?;
+    let model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;
     let mut excluded_rule_buffs: Option<HashSet<&str>> = None;
     let mut entries = Vec::with_capacity(pool.entries.len());
     for entry in &pool.entries {

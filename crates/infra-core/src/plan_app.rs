@@ -25,15 +25,17 @@ use crate::export::{
 };
 use crate::instances::OperatorInstances;
 use crate::layout::{AssignBaseOptions, BaseBlueprint};
+use crate::mood::MoodModel;
 use crate::operbox::{OperBox, OperBoxEntry};
 use crate::pool::{build_manufacture_pool, build_trade_pool};
 use crate::runtime::SolverCoreData;
 use crate::schedule::{
-    assert_auto_rotation_invariants_with_cancel,
-    assert_final_rotation_invariants_for_request_with_cancel, average_assignment_production,
-    evaluate_base_assignment_efficiencies, schedule_auto_rotation, schedule_timed_rotation_request,
-    AutoRotationReport, AutoRotationTiming, DailyTotals, RotationRequest, ShiftEfficiencies,
-    TeamLabel, TeamRotationReport, TimedRotationProfile, TimedRotationRequest,
+    assert_auto_rotation_invariants_with_model_and_cancel,
+    assert_final_rotation_invariants_for_request_with_model_and_cancel,
+    average_assignment_production, evaluate_base_assignment_efficiencies_with_model,
+    schedule_auto_rotation, schedule_timed_rotation_request, AutoRotationReport,
+    AutoRotationTiming, DailyTotals, RotationRequest, ShiftEfficiencies, TeamLabel,
+    TeamRotationReport, TimedRotationProfile, TimedRotationRequest,
 };
 use crate::skill_table::SkillTable;
 use crate::tier::PromotionTier;
@@ -54,6 +56,7 @@ pub const MAX_OPERBOX_ENTRIES: usize = 1000;
 pub struct PlanAppResources<'a> {
     pub instances: &'a OperatorInstances,
     pub table: &'a SkillTable,
+    pub mood_model: Option<&'a MoodModel>,
     pub training_advice_knowledge: Option<&'a TrainingAdviceKnowledge>,
     pub baseline_snapshot: Option<&'a std::sync::Arc<BaselineSnapshot>>,
 }
@@ -63,6 +66,7 @@ impl<'a> From<&'a SolverCoreData> for PlanAppResources<'a> {
         Self {
             instances: &core.instances,
             table: &core.table,
+            mood_model: Some(&core.mood_model),
             training_advice_knowledge: Some(&core.training_advice_knowledge),
             baseline_snapshot: core.baseline_snapshot.as_ref(),
         }
@@ -376,6 +380,7 @@ fn execute_timed_inner(
         input.operbox,
         resources.instances,
         resources.table,
+        resources.mood_model,
         input.top_k,
         rotation_request,
         input.system_preferences,
@@ -432,13 +437,14 @@ fn execute_timed_inner(
     if input.assert_invariants {
         let stage_started = Instant::now();
         let stage_before = crate::profile::solver_perf_snapshot();
-        let invariant_result = assert_final_rotation_invariants_for_request_with_cancel(
+        let invariant_result = assert_final_rotation_invariants_for_request_with_model_and_cancel(
             input.blueprint,
             input.operbox,
             resources.instances,
             resources.table,
             &current.rotation,
             input.fiammetta_enable,
+            resources.mood_model,
             cancel,
         );
         let stage_after = crate::profile::solver_perf_snapshot();
@@ -475,6 +481,7 @@ fn execute_timed_inner(
                     top_k: input.top_k,
                     baseline_operbox: input.baseline_operbox.map(Path::to_path_buf),
                     baseline_snapshot: resources.baseline_snapshot.cloned(),
+                    mood_model: resources.mood_model.cloned().map(std::sync::Arc::new),
                     rotation_profile: rotation_request.profile(),
                     rotation_request: Some(rotation_request),
                     system_preferences: input.system_preferences.clone(),
@@ -612,6 +619,7 @@ fn run_timed_probe_with_cancel(
     operbox: &OperBox,
     instances: &OperatorInstances,
     table: &SkillTable,
+    mood_model: Option<&MoodModel>,
     top_k: usize,
     rotation_request: TimedRotationRequest,
     system_preferences: &HashMap<String, String>,
@@ -632,6 +640,7 @@ fn run_timed_probe_with_cancel(
             fiammetta_enable,
             support_combinations_enable,
             fiammetta_candidates_out,
+            mood_model: mood_model.cloned().map(std::sync::Arc::new),
             cancel: cancel.clone(),
             ..AssignBaseOptions::default()
         },
@@ -694,6 +703,7 @@ fn execute_auto_with_resources(
             system_preferences: input.system_preferences.clone(),
             fiammetta_enable: input.fiammetta_enable,
             support_combinations_enable: input.support_combinations_enable,
+            mood_model: resources.mood_model.cloned().map(std::sync::Arc::new),
             cancel: cancel.clone(),
             ..AssignBaseOptions::default()
         },
@@ -701,13 +711,14 @@ fn execute_auto_with_resources(
     )?;
     cancel.check()?;
     if input.assert_invariants {
-        assert_auto_rotation_invariants_with_cancel(
+        assert_auto_rotation_invariants_with_model_and_cancel(
             input.blueprint,
             input.operbox,
             resources.instances,
             resources.table,
             &report,
             input.fiammetta_enable,
+            resources.mood_model,
             cancel,
         )?;
     }
@@ -718,13 +729,14 @@ fn execute_auto_with_resources(
         .iter()
         .zip(timing.shift_hours)
         .map(|(assignment, hours)| {
-            evaluate_base_assignment_efficiencies(
+            evaluate_base_assignment_efficiencies_with_model(
                 input.blueprint,
                 assignment,
                 resources.instances,
                 resources.table,
                 hours,
                 Some(durin),
+                resources.mood_model,
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -800,6 +812,7 @@ fn execute_auto_with_resources(
         input.operbox_label,
         &BoxProfileOptions {
             baseline_snapshot: resources.baseline_snapshot.cloned(),
+            mood_model: resources.mood_model.cloned().map(std::sync::Arc::new),
             cancel: cancel.clone(),
             ..BoxProfileOptions::default()
         },

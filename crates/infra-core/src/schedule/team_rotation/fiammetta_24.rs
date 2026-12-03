@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use crate::efficiency::Efficiency;
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{AssignBaseOptions, BaseAssignment, BaseBlueprint, FacilityKind, RoomId};
-use crate::mood::default_mood_model;
+use crate::mood::{resolve_mood_model, MoodModel};
 use crate::operbox::OperBox;
 use crate::pool::build_trade_pool;
 use crate::skill_table::SkillTable;
@@ -110,6 +111,7 @@ pub(super) fn main_backup_24_24_probe_report(
     main: &OwnedRotationAssignment,
     backup: &OwnedRotationAssignment,
     actions: &[Option<FiammettaShiftAction>; 2],
+    mood_model: Option<Arc<MoodModel>>,
 ) -> RotationDraft {
     let make_shift = |index: usize, owner: &OwnedRotationAssignment| TeamShiftResult {
         index,
@@ -158,6 +160,7 @@ pub(super) fn main_backup_24_24_probe_report(
         .collect();
     RotationDraft {
         prepared: false,
+        mood_model,
         report: TeamRotationReport {
             profile: TimedRotationProfile::MainBackup24_24,
             auxiliary_initial_mood: 24.0,
@@ -185,6 +188,7 @@ pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
     main: &OwnedRotationAssignment,
     backup: &OwnedRotationAssignment,
     actions: &[Option<FiammettaShiftAction>; 2],
+    mood_model: Option<&MoodModel>,
     cancel: &crate::cancel::CancelToken,
 ) -> Result<(
     OwnedRotationAssignment,
@@ -206,7 +210,8 @@ pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
             "fiammetta_24_24_candidate requires distinct action targets",
         ));
     }
-    let mut report = main_backup_24_24_probe_report(main, backup, actions);
+    let mut report =
+        main_backup_24_24_probe_report(main, backup, actions, mood_model.cloned().map(Arc::new));
     prepare_rotation_state(
         blueprint,
         operbox,
@@ -224,8 +229,8 @@ pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
             repeated_shifts.push(repeated);
         }
     }
-    let model = default_mood_model()?;
-    fiammetta_events::validate_actions(&repeated_shifts, &model, blueprint, instances)
+    let model = resolve_mood_model(mood_model)?;
+    fiammetta_events::validate_actions(&repeated_shifts, model, blueprint, instances)
         .map_err(|error| Error::FiammettaCandidateUnavailable(error.to_string()))?;
     Ok((
         OwnedRotationAssignment {
@@ -384,6 +389,7 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                     &main,
                     &candidate_backup,
                     &actions,
+                    options.mood_model.as_deref(),
                     &options.cancel,
                 ) {
                     Ok(prepared) => prepared,
@@ -423,6 +429,7 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                 &main,
                 &candidate_backup,
                 &actions,
+                options.mood_model.as_deref(),
                 &options.cancel,
             ) {
                 Ok((prepared_main, prepared_backup, teams)) => {
@@ -490,6 +497,7 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                             &main,
                             &disjoint_backup,
                             &actions,
+                            options.mood_model.as_deref(),
                             &options.cancel,
                         ) {
                             Ok(prepared) => prepared,
@@ -539,6 +547,7 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                             &main,
                             &disjoint_backup,
                             &actions,
+                            options.mood_model.as_deref(),
                             &options.cancel,
                         ) {
                             Ok((prepared_main, prepared_backup, teams)) => {

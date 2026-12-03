@@ -389,11 +389,11 @@ pub(super) fn build_abyssal_s2_candidates(
                 &ABYSSAL_FORBID_SAME_ROOM_MANU_BUFFS,
             ) {
                 Ok(_) => {}
-                Err(Error::Cancelled) => return Err(Error::Cancelled),
-                Err(_) => {
+                Err(Error::NoCandidate(_)) => {
                     ok = false;
                     break;
                 }
+                Err(error) => return Err(error),
             }
         }
         if !ok {

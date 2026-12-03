@@ -61,7 +61,7 @@ pub use shift::AssignShiftMode;
 pub use tier::OperatorTier;
 pub(crate) use vacancy_fill::plan_admits_workplace_candidate;
 pub(crate) use vacancy_fill::{
-    fill_workplace_vacancies, ordinary_room_compatible, ordinary_workplace,
+    fill_workplace_vacancies_with_model, ordinary_room_compatible_with_model, ordinary_workplace,
 };
 pub use workforce::{
     is_elite_operator, is_platform_operator, WorkforceIndex, TAG_DURIN, TAG_ELITE_OPERATOR,

@@ -3,7 +3,7 @@ use crate::instances::OperatorInstances;
 use crate::layout::assignment::{AssignedOperator, BaseAssignment};
 use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId};
 use crate::layout::{OccupancyState, SeatOrigin};
-use crate::mood::default_mood_model;
+use crate::mood::{resolve_mood_model, MoodModel};
 use crate::operbox::OperBox;
 
 const SENXI_DORM_CUISINE_BUFF: &str = "dorm_rec_bd_dungeon[000]";
@@ -22,8 +22,9 @@ pub(super) fn place_system_producers_with_occupancy(
     producers: &[crate::layout::orchestrate::ProducerSlot],
     assignment: &mut BaseAssignment,
     occupancy: &mut OccupancyState,
+    mood_model: Option<&MoodModel>,
 ) -> Result<()> {
-    let mood_model = default_mood_model()?;
+    let mood_model = resolve_mood_model(mood_model)?;
     for producer in producers {
         let name = producer.operator.as_str();
         if occupancy.is_blocked(name, Some(producer.facility), false)

@@ -12,7 +12,7 @@ use crate::manufacture::interpreter::{
     apply_manu_phases, apply_manu_phases_timed, ManuAtomKey, ManuBucketTrace, ManuContext,
     ManuObserver, ManuRampSample, NoManuObserver,
 };
-use crate::mood::{default_mood_model, operator_net_drain_refs, DrainInputsRef};
+use crate::mood::{operator_net_drain_refs, resolve_mood_model, DrainInputsRef, MoodModel};
 use crate::skill_table::SkillTable;
 use crate::types::{Action, CompiledAtom, Condition, Phase, RecipeKind, Selector};
 
@@ -67,7 +67,15 @@ pub(crate) fn solve_manufacture_view(
     input: &ManuRoomView<'_>,
     table: &SkillTable,
 ) -> Result<ManuResult> {
-    solve_manufacture_time_view(input, table, None)
+    solve_manufacture_time_view(input, table, None, None)
+}
+
+pub(crate) fn solve_manufacture_view_with_model(
+    input: &ManuRoomView<'_>,
+    table: &SkillTable,
+    mood_model: Option<&MoodModel>,
+) -> Result<ManuResult> {
+    solve_manufacture_time_view(input, table, None, mood_model)
 }
 
 pub fn solve_manufacture_with_shift(
@@ -78,12 +86,30 @@ pub fn solve_manufacture_with_shift(
     solve_manufacture_with_shift_view(&input.as_view(), table, shift_hours)
 }
 
+pub(crate) fn solve_manufacture_with_shift_with_model(
+    input: &ManuRoomInput,
+    table: &SkillTable,
+    shift_hours: f64,
+    mood_model: Option<&MoodModel>,
+) -> Result<ManuResult> {
+    solve_manufacture_with_shift_view_with_model(&input.as_view(), table, shift_hours, mood_model)
+}
+
 pub(crate) fn solve_manufacture_with_shift_view(
     input: &ManuRoomView<'_>,
     table: &SkillTable,
     shift_hours: f64,
 ) -> Result<ManuResult> {
-    solve_manufacture_time_view(input, table, Some(shift_hours))
+    solve_manufacture_time_view(input, table, Some(shift_hours), None)
+}
+
+pub(crate) fn solve_manufacture_with_shift_view_with_model(
+    input: &ManuRoomView<'_>,
+    table: &SkillTable,
+    shift_hours: f64,
+    mood_model: Option<&MoodModel>,
+) -> Result<ManuResult> {
+    solve_manufacture_time_view(input, table, Some(shift_hours), mood_model)
 }
 
 /// 无暖机保持原心情分段与量化行为；其 atom 热路径关闭定时观察。
@@ -92,12 +118,13 @@ fn solve_manufacture_without_ramp_with_shift<const FULL: bool>(
     table: &SkillTable,
     shift_hours: f64,
     limit_depends_on_mood_gap: bool,
+    mood_model: Option<&MoodModel>,
 ) -> Result<ManuResult> {
     if shift_hours <= 0.0 {
         return solve_manufacture_at_gaps::<FULL>(input, table, &[]);
     }
 
-    let model = default_mood_model()?;
+    let model = resolve_mood_model(mood_model)?;
     let start_gap = (model.mood_cap - input.mood).clamp(0.0, model.mood_cap);
     let room_ops: SmallVec<[(&str, u8); 5]> = input
         .operators
@@ -473,18 +500,23 @@ fn solve_manufacture_time_view(
     input: &ManuRoomView<'_>,
     table: &SkillTable,
     shift_hours: Option<f64>,
+    mood_model: Option<&MoodModel>,
 ) -> Result<ManuResult> {
     with_manufacture_time(input, table, shift_hours, |input, effects| {
         if effects.has_ramp() {
-            return Ok(
-                integrate_manufacture_ramp::<true>(input, table, shift_hours, effects)?
-                    .into_result(input.active_recipe),
-            );
+            return Ok(integrate_manufacture_ramp::<true>(
+                input,
+                table,
+                shift_hours,
+                effects,
+                mood_model,
+            )?
+            .into_result(input.active_recipe));
         }
         if let Some(hours) = shift_hours {
             if effects.mood_gap && hours > 0.0 {
                 return solve_manufacture_without_ramp_with_shift::<true>(
-                    input, table, hours, true,
+                    input, table, hours, true, mood_model,
                 );
             }
         }
@@ -514,8 +546,9 @@ fn warm_mood_timeline<'a>(
     table: &SkillTable,
     hours: f64,
     boundaries: &mut Vec<f64>,
+    mood_model: Option<&MoodModel>,
 ) -> Result<ManuMoodTimeline<'a>> {
-    let model = default_mood_model()?;
+    let model = resolve_mood_model(mood_model)?;
     let start_gap = (model.mood_cap - input.mood).clamp(0.0, model.mood_cap);
     let room_ops: SmallVec<[(&str, u8); 5]> = input
         .operators
@@ -813,6 +846,7 @@ fn integrate_manufacture_ramp<const FULL: bool>(
     table: &SkillTable,
     shift_hours: Option<f64>,
     effects: &ManuTimeEffects,
+    mood_model: Option<&MoodModel>,
 ) -> Result<ManuWarmSummary> {
     let hours = shift_hours.unwrap_or(f64::from(MANU_RAMP_HOURS));
     if hours <= 0.0 {
@@ -869,7 +903,13 @@ fn integrate_manufacture_ramp<const FULL: bool>(
     let mut boundaries = vec![0.0, hours];
     // None保留静态心情合同，但仍在默认20h窗口内积分暖机。
     let timeline = if shift_hours.is_some() && effects.mood_gap {
-        Some(warm_mood_timeline(input, table, hours, &mut boundaries)?)
+        Some(warm_mood_timeline(
+            input,
+            table,
+            hours,
+            &mut boundaries,
+            mood_model,
+        )?)
     } else {
         None
     };
@@ -942,14 +982,30 @@ fn integrate_manufacture_ramp<const FULL: bool>(
 }
 
 /// 轻量与完整结果共享暖机积分；无暖机仍直接提取原上下文。
+#[allow(dead_code)]
 pub(crate) fn solve_manufacture_light_view(
     input: &ManuRoomView<'_>,
     table: &SkillTable,
     shift_hours: Option<f64>,
 ) -> Result<(Efficiency, i32)> {
+    solve_manufacture_light_view_with_model(input, table, shift_hours, None)
+}
+
+pub(crate) fn solve_manufacture_light_view_with_model(
+    input: &ManuRoomView<'_>,
+    table: &SkillTable,
+    shift_hours: Option<f64>,
+    mood_model: Option<&MoodModel>,
+) -> Result<(Efficiency, i32)> {
     with_manufacture_time(input, table, shift_hours, |input, effects| {
         if effects.has_ramp() {
-            let result = integrate_manufacture_ramp::<false>(input, table, shift_hours, effects)?;
+            let result = integrate_manufacture_ramp::<false>(
+                input,
+                table,
+                shift_hours,
+                effects,
+                mood_model,
+            )?;
             return Ok((result.final_efficiency, result.storage_limit));
         }
         if let Some(hours) = shift_hours {
@@ -961,6 +1017,7 @@ pub(crate) fn solve_manufacture_light_view(
                     table,
                     hours,
                     limit_depends_on_mood_gap,
+                    mood_model,
                 )?;
                 return Ok((result.final_efficiency, result.storage_limit));
             }
@@ -987,17 +1044,35 @@ pub(crate) fn solve_manufacture_light_fast(
     ))
 }
 
+#[allow(dead_code)]
 pub(crate) fn solve_manufacture_without_ramp_with_shift_light(
     input: &ManuRoomView<'_>,
     table: &SkillTable,
     shift_hours: f64,
     limit_depends_on_mood_gap: bool,
 ) -> Result<(Efficiency, i32)> {
+    solve_manufacture_without_ramp_with_shift_light_with_model(
+        input,
+        table,
+        shift_hours,
+        limit_depends_on_mood_gap,
+        None,
+    )
+}
+
+pub(crate) fn solve_manufacture_without_ramp_with_shift_light_with_model(
+    input: &ManuRoomView<'_>,
+    table: &SkillTable,
+    shift_hours: f64,
+    limit_depends_on_mood_gap: bool,
+    mood_model: Option<&MoodModel>,
+) -> Result<(Efficiency, i32)> {
     let result = solve_manufacture_without_ramp_with_shift::<false>(
         input,
         table,
         shift_hours,
         limit_depends_on_mood_gap,
+        mood_model,
     )?;
     Ok((result.final_efficiency, result.storage_limit))
 }

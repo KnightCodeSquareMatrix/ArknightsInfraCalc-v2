@@ -44,6 +44,7 @@ pub(crate) fn explain_orchestration_rules(
         shift_hours: seed.work_hours.unwrap_or(24.0),
         sustain_hours: None,
         preferences: &preferences,
+        mood_model: None,
         cancel: &cancel,
     };
 

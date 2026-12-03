@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::efficiency::Efficiency;
@@ -7,12 +8,12 @@ use crate::instances::OperatorInstances;
 use crate::layout::{
     AssignedOperator, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
 };
-use crate::mood::{default_mood_model, shift_eta_with_instances};
+use crate::mood::{resolve_mood_model, shift_eta_with_instances, MoodModel};
 use crate::notes::annotate_assignment;
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
-use super::super::base_rotation::evaluate_base_assignment_efficiencies;
+use super::super::base_rotation::evaluate_base_assignment_efficiencies_with_model;
 use super::super::dorm_finalizer;
 use super::super::fiammetta_events;
 use super::super::rotation_scoring::clear_production_efficiencies;
@@ -178,6 +179,7 @@ pub(super) fn rotation_cycle_rest_warnings(
 pub(super) struct RotationDraft {
     pub(super) report: TeamRotationReport,
     pub(super) prepared: bool,
+    pub(super) mood_model: Option<Arc<MoodModel>>,
 }
 impl std::ops::Deref for RotationDraft {
     type Target = TeamRotationReport;
@@ -243,24 +245,20 @@ pub(super) fn prepare_rotation_state(
         return Ok(());
     }
     let state = report;
+    let draft_mood_model = state.mood_model.clone();
+    let model = resolve_mood_model(draft_mood_model.as_deref())?;
     let report = &mut state.report;
-    let model = default_mood_model()?;
     // Ordinary proposals have no cross-team dependency; confirm them before
     // any new workplace uses their recovery. Specialized candidates validate
     // their promised actions before reaching this boundary.
     if preserve_actions {
-        fiammetta_events::validate_actions(&report.shifts, &model, blueprint, instances)
+        fiammetta_events::validate_actions(&report.shifts, model, blueprint, instances)
             .map_err(|error| Error::FiammettaCandidateUnavailable(error.to_string()))?;
     } else {
         report.warnings.extend(
-            fiammetta_events::retain_ready_actions(
-                &mut report.shifts,
-                &model,
-                blueprint,
-                instances,
-            )
-            .into_iter()
-            .map(|message| format!("{FINAL_INVARIANT_WARNING_PREFIX} {message}")),
+            fiammetta_events::retain_ready_actions(&mut report.shifts, model, blueprint, instances)
+                .into_iter()
+                .map(|message| format!("{FINAL_INVARIANT_WARNING_PREFIX} {message}")),
         );
     }
     for shift in &mut report.shifts {
@@ -288,9 +286,15 @@ pub(super) fn prepare_rotation_state(
             Err(error) => return Err(error),
         }
     }
-    if let Err(error) =
-        fill_rotation_vacancies(blueprint, operbox, instances, table, report, cancel)
-    {
+    if let Err(error) = fill_rotation_vacancies_with_model(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        Some(model),
+        cancel,
+    ) {
         return Err(error);
     }
     for shift in &mut report.shifts {
@@ -308,7 +312,7 @@ pub(super) fn prepare_rotation_state(
         .collect::<Vec<_>>();
     report.warnings.extend(dorm_warnings);
     if preserve_actions {
-        fiammetta_events::validate_actions(&report.shifts, &model, blueprint, instances)
+        fiammetta_events::validate_actions(&report.shifts, model, blueprint, instances)
             .map_err(|error| Error::FiammettaCandidateUnavailable(error.to_string()))?;
     }
     state.prepared = true;
@@ -354,6 +358,7 @@ pub(super) fn finalize_timed_rotation(
     cancel: &crate::cancel::CancelToken,
 ) -> Result<TeamRotationReport> {
     cancel.check()?;
+    let draft_mood_model = report.mood_model;
     let mut report = report.report;
     let total_started = Instant::now();
     let cycle_hours =
@@ -376,18 +381,20 @@ pub(super) fn finalize_timed_rotation(
                 table,
                 operbox.durin_dorm_planning_count(instances),
                 &action.room_id,
+                draft_mood_model.as_deref(),
             ) {
                 Ok(scores) => scores,
                 Err(error) => return Err(error),
             }
         } else {
-            match evaluate_base_assignment_efficiencies(
+            match evaluate_base_assignment_efficiencies_with_model(
                 blueprint,
                 &shift.assignment,
                 instances,
                 table,
                 shift.duration_hours,
                 Some(operbox.durin_dorm_planning_count(instances)),
+                draft_mood_model.as_deref(),
             ) {
                 Ok(scores) => scores,
                 Err(error) => return Err(error),
@@ -458,7 +465,7 @@ pub(super) fn finalize_timed_rotation(
     report
         .warnings
         .extend(rotation_cycle_rest_warnings(blueprint, &report));
-    let issues = collect_final_rotation_issues(
+    let issues = invariants::collect_final_rotation_issues_with_model(
         blueprint,
         operbox,
         instances,
@@ -466,6 +473,7 @@ pub(super) fn finalize_timed_rotation(
         &report,
         initial_mood,
         Some(fiammetta_enable),
+        draft_mood_model.as_deref(),
         cancel,
     )?;
     report.warnings.extend(construction_warnings);
@@ -574,22 +582,25 @@ pub(super) fn score_fiammetta_continuation(
     table: &SkillTable,
     durin_plan: u8,
     target_room: &RoomId,
+    mood_model: Option<&MoodModel>,
 ) -> Result<ShiftEfficiencies> {
-    let first = evaluate_base_assignment_efficiencies(
+    let first = evaluate_base_assignment_efficiencies_with_model(
         blueprint,
         assignment,
         instances,
         table,
         8.0,
         Some(durin_plan),
+        mood_model,
     )?;
-    let total = evaluate_base_assignment_efficiencies(
+    let total = evaluate_base_assignment_efficiencies_with_model(
         blueprint,
         assignment,
         instances,
         table,
         16.0,
         Some(durin_plan),
+        mood_model,
     )?;
     let first_by_room: HashMap<_, _> = first
         .room_lines
@@ -624,6 +635,7 @@ pub(super) fn score_fiammetta_continuation(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(super) fn build_rotation_report_shell(
     profile: TimedRotationProfile,
     blueprint: &BaseBlueprint,
@@ -631,6 +643,22 @@ pub(super) fn build_rotation_report_shell(
     owners: Vec<OwnedRotationAssignment>,
     teams: Vec<TeamAssignment>,
     states: Vec<RotationStateSpec>,
+    started: Instant,
+) -> Result<RotationDraft> {
+    build_rotation_report_shell_with_model(
+        profile, blueprint, instances, owners, teams, states, None, started,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_rotation_report_shell_with_model(
+    profile: TimedRotationProfile,
+    blueprint: &BaseBlueprint,
+    instances: &OperatorInstances,
+    owners: Vec<OwnedRotationAssignment>,
+    teams: Vec<TeamAssignment>,
+    states: Vec<RotationStateSpec>,
+    mood_model: Option<Arc<MoodModel>>,
     started: Instant,
 ) -> Result<RotationDraft> {
     if owners.is_empty() || states.is_empty() {
@@ -669,13 +697,14 @@ pub(super) fn build_rotation_report_shell(
         .collect();
     let peak_plan = assignment_plans[0].clone();
     let peak_mood_eta = Some(shift_eta_with_instances(
-        default_mood_model()?,
+        resolve_mood_model(mood_model.as_deref())?,
         blueprint,
         &owners[0].assignment,
         instances,
     ));
     let report = RotationDraft {
         prepared: false,
+        mood_model,
         report: TeamRotationReport {
             profile,
             auxiliary_initial_mood: 24.0,

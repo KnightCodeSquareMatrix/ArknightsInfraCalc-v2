@@ -11,6 +11,7 @@ use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
 mod invariants;
+pub(crate) use invariants::assert_auto_rotation_invariants_with_model_and_cancel;
 pub use invariants::{
     assert_auto_rotation_invariants, assert_auto_rotation_invariants_with_cancel,
 };
@@ -106,6 +107,7 @@ pub struct AutoFiammettaTarget {
     pub state: &'static str,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn configure_auto_fiammetta(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
@@ -115,10 +117,10 @@ fn configure_auto_fiammetta(
     period: f64,
     assignments: [&BaseAssignment; 2],
     instances: &OperatorInstances,
+    model: &crate::mood::MoodModel,
 ) -> Result<AutoFiammettaConfig> {
     let priority = super::fiammetta_return_priority(blueprint);
     let available = operbox.owns("菲亚梅塔");
-    let model = crate::mood::default_mood_model()?;
     if let Some(dorm_id) = &dorm_room_id {
         let dorm = blueprint
             .room(dorm_id)
@@ -137,7 +139,13 @@ fn configure_auto_fiammetta(
             ));
         }
     }
-    let drains = continuous_target_drains(blueprint, instances, assignments, targets)?;
+    let drains = continuous_target_drains_with_model(
+        blueprint,
+        instances,
+        assignments,
+        targets,
+        Some(model),
+    )?;
     let exchanges = super::fiammetta_events::continuous_exchanges(model, &drains, period)?;
     Ok(AutoFiammettaConfig {
         enabled,
@@ -160,13 +168,24 @@ fn configure_auto_fiammetta(
 
 /// Each room can switch independently. Use the worst actual local/control drain
 /// for each supported target, without imposing new admission on other workers.
+#[allow(dead_code)]
 pub(super) fn continuous_target_drains(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
     assignments: [&BaseAssignment; 2],
     targets: &[(String, RoomId)],
 ) -> Result<Vec<(String, f64)>> {
-    let model = crate::mood::default_mood_model()?;
+    continuous_target_drains_with_model(blueprint, instances, assignments, targets, None)
+}
+
+pub(super) fn continuous_target_drains_with_model(
+    blueprint: &BaseBlueprint,
+    instances: &OperatorInstances,
+    assignments: [&BaseAssignment; 2],
+    targets: &[(String, RoomId)],
+    mood_model: Option<&crate::mood::MoodModel>,
+) -> Result<Vec<(String, f64)>> {
+    let model = crate::mood::resolve_mood_model(mood_model)?;
     let mut drains = vec![0.0_f64; targets.len()];
     for assignment in assignments {
         for control in assignments {
@@ -244,9 +263,15 @@ pub fn schedule_auto_rotation(
     options.registry_sustain_hours = None;
     options.skip_standalone_control = true;
     options.shift_hours = timing.shift_hours[0];
-    options.mood = crate::mood::default_mood_model()?.mood_cap;
+    let model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;
+    options.mood = model.mood_cap;
     let source = operbox.excluding(&["菲亚梅塔".to_string()].into_iter().collect());
-    let operbox = source.with_auto_roster_eta(blueprint, instances, timing.shift_hours[0])?;
+    let operbox = source.with_auto_roster_eta_with_model(
+        blueprint,
+        instances,
+        timing.shift_hours[0],
+        Some(model),
+    )?;
     let mut seed = BaseAssignment::default();
     seed.auto_rotation = true;
     seed.work_hours = Some(options.shift_hours);
@@ -278,8 +303,12 @@ pub fn schedule_auto_rotation(
     let mut backup_options = options.clone();
     backup_options.shift_hours = timing.shift_hours[1];
     backup_options.control_work_hours = Some(timing.shift_hours[1]);
-    let backup_operbox =
-        source.with_auto_roster_eta(blueprint, instances, timing.shift_hours[1])?;
+    let backup_operbox = source.with_auto_roster_eta_with_model(
+        blueprint,
+        instances,
+        timing.shift_hours[1],
+        Some(model),
+    )?;
     let period = timing.shift_hours[0].min(timing.shift_hours[1]);
     let solve_backup =
         |main: &AssignShiftResult, targets: &[(String, RoomId)]| -> Result<AssignShiftResult> {
@@ -361,6 +390,7 @@ pub fn schedule_auto_rotation(
                     period,
                     [&candidate_main.assignment, &candidate_main.assignment],
                     instances,
+                    model,
                 ) {
                     Ok(_) => {}
                     Err(Error::FiammettaCandidateUnavailable(_)) => continue,
@@ -386,6 +416,7 @@ pub fn schedule_auto_rotation(
                     period,
                     [&candidate_main.assignment, &backup.assignment],
                     instances,
+                    model,
                 ) {
                     Ok(_) => {}
                     Err(Error::FiammettaCandidateUnavailable(_)) => continue,
@@ -480,7 +511,6 @@ pub fn schedule_auto_rotation(
         instances,
         table,
     )?;
-    let model = crate::mood::default_mood_model()?;
     let main_eta =
         crate::mood::shift_eta_with_instances(model, blueprint, &main.assignment, instances);
     let backup_eta =
@@ -606,6 +636,7 @@ pub fn schedule_auto_rotation(
             period,
             [&main.assignment, &backup.assignment],
             instances,
+            model,
         )?,
         main_assignment: main.assignment,
         backup_assignment: backup.assignment,
@@ -614,10 +645,11 @@ pub fn schedule_auto_rotation(
     };
     report
         .warnings
-        .extend(invariants::auto_work_duration_issues(
+        .extend(invariants::auto_work_duration_issues_with_model(
             blueprint,
             instances,
             &report,
+            Some(model),
             &options.cancel,
         )?);
     Ok(report)

@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::global_resource::GlobalResourceKey;
 use crate::instances::OperatorInstances;
 use crate::layout::{resolve_layout_snapshot, BaseBlueprint, FacilityKind, RoomId, RoomProduct};
-use crate::mood::default_mood_model;
+use crate::mood::MoodModel;
 use crate::notes::annotate_assignment;
 use crate::operbox::OperBox;
 use crate::pool::build_control_pool_with_fillers;
@@ -27,6 +27,7 @@ pub(super) fn collect_mechanism_issues(
     table: &SkillTable,
     report: &TeamRotationReport,
     facts: &FinalInvariantFacts<'_>,
+    mood: &MoodModel,
     cancel: &crate::cancel::CancelToken,
     issues: &mut Vec<RotationIssue>,
 ) -> Result<()> {
@@ -57,7 +58,6 @@ pub(super) fn collect_mechanism_issues(
         };
     }
     let pool = build_control_pool_with_fillers(operbox, instances, table)?;
-    let mood = default_mood_model()?;
     let peak_gold_flow_selected = report
         .peak_plan
         .selected_rules

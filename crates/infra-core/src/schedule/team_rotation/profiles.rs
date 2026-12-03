@@ -402,7 +402,12 @@ pub(super) fn fill_owner_office_seats(
     if !has_office {
         return Ok(());
     }
-    let admitted = operbox.with_roster_eta(blueprint, instances, shift_hours)?;
+    let admitted = operbox.with_roster_eta_with_model(
+        blueprint,
+        instances,
+        shift_hours,
+        options.mood_model.as_deref(),
+    )?;
     let operbox = &admitted;
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
@@ -740,8 +745,15 @@ pub(super) fn schedule_main_backup_profile(
     };
     let states = build_alternating_states(state_hours, &first_fiammetta, &second_fiammetta, &None);
     let owners = vec![main, backup];
-    let mut report = build_rotation_report_shell(
-        profile, blueprint, instances, owners, teams, states, started,
+    let mut report = build_rotation_report_shell_with_model(
+        profile,
+        blueprint,
+        instances,
+        owners,
+        teams,
+        states,
+        options.mood_model.clone(),
+        started,
     )?;
     report.prepared = selected_fiammetta_actions.is_some();
     if let Some(warning) = originium_pair.warning() {
@@ -863,13 +875,14 @@ pub(super) fn schedule_fiammetta_8_8_4_4(
             raw.shifts[2].resting_team,
         ),
     ];
-    let mut report = build_rotation_report_shell(
+    let mut report = build_rotation_report_shell_with_model(
         TimedRotationProfile::Fiammetta8_8_4_4,
         blueprint,
         instances,
         owners,
         raw.teams.clone(),
         states,
+        options.mood_model.clone(),
         started,
     )?;
     report.runtime_shift_binds = binds;

@@ -77,6 +77,7 @@ pub struct AssignBaseOptions {
     /// Frozen timed-rotation preclaim room.  A shadow production rebuild must
     /// leave this room and its anchored members untouched.
     pub preclaimed_factory_room: Option<crate::layout::RoomId>,
+    pub mood_model: Option<std::sync::Arc<crate::mood::MoodModel>>,
     pub cancel: crate::cancel::CancelToken,
 }
 
@@ -98,6 +99,7 @@ impl Default for AssignBaseOptions {
             dynamic_producer_policy: ScoringPolicyId::ControlInjectRawSumV0,
             trade_manufacture_weights: TradeManufactureEfficiencyWeights::default(),
             preclaimed_factory_room: None,
+            mood_model: None,
             cancel: crate::cancel::CancelToken::none(),
         }
     }
@@ -324,7 +326,12 @@ pub fn assign_shift_with_plan(
     seed: &BaseAssignment,
 ) -> Result<AssignShiftResult> {
     let _memo_scope = crate::search::ensure_search_memo_scope();
-    let admitted = operbox.with_roster_eta(blueprint, instances, options.shift_hours)?;
+    let admitted = operbox.with_roster_eta_with_model(
+        blueprint,
+        instances,
+        options.shift_hours,
+        options.mood_model.as_deref(),
+    )?;
     let operbox = &admitted;
     let enabled = assign_shift_with_preclaimed_plan(
         blueprint,
@@ -380,7 +387,12 @@ pub(crate) fn complete_standalone_assignment(
     options: &AssignBaseOptions,
     result: &mut AssignShiftResult,
 ) -> Result<()> {
-    let admitted = operbox.with_roster_eta(blueprint, instances, options.shift_hours)?;
+    let admitted = operbox.with_roster_eta_with_model(
+        blueprint,
+        instances,
+        options.shift_hours,
+        options.mood_model.as_deref(),
+    )?;
     let operbox = &admitted;
     let mut excluded: HashSet<_> = result.plan.excluded_operators.iter().cloned().collect();
     excluded.extend(
@@ -456,13 +468,14 @@ pub(crate) fn complete_standalone_assignment(
         })
         .collect();
     candidates.sort_by(|left, right| left.name.cmp(&right.name));
-    crate::layout::fill_workplace_vacancies(
+    crate::layout::fill_workplace_vacancies_with_model(
         blueprint,
         &mut result.assignment,
         &candidates,
         instances,
         table,
         Some(&result.plan),
+        options.mood_model.as_deref(),
         &options.cancel,
         |trial, room, candidate| {
             if !operbox.admits_facility(&candidate.name, room.kind) {
@@ -843,7 +856,12 @@ where
 {
     let _memo_scope = crate::search::ensure_search_memo_scope();
     blueprint.validate()?;
-    let admitted = operbox.with_roster_eta(blueprint, instances, options.shift_hours)?;
+    let admitted = operbox.with_roster_eta_with_model(
+        blueprint,
+        instances,
+        options.shift_hours,
+        options.mood_model.as_deref(),
+    )?;
     let operbox = &admitted;
 
     let mut planning_seed = planning_seed.clone();
@@ -861,23 +879,25 @@ where
     loop {
         let stage_started = Instant::now();
         let stage_before = crate::profile::solver_perf_snapshot();
-        let plan_result = crate::layout::orchestrate::build_plan_with_runtime_and_disabled_packs(
-            blueprint,
-            operbox,
-            instances,
-            table,
-            options.mood,
-            &options.system_preferences,
-            &skipped_optional_trade_roles,
-            options.support_combinations_enable,
-            options.registry_sustain_hours,
-            options.control_work_hours,
-            mode,
-            &planning_seed,
-            &skip_system_ids,
-            &mut disabled_conditional_packs,
-            &options.cancel,
-        );
+        let plan_result =
+            crate::layout::orchestrate::build_plan_with_runtime_and_disabled_packs_and_model(
+                blueprint,
+                operbox,
+                instances,
+                table,
+                options.mood,
+                &options.system_preferences,
+                &skipped_optional_trade_roles,
+                options.support_combinations_enable,
+                options.registry_sustain_hours,
+                options.control_work_hours,
+                mode,
+                &planning_seed,
+                &skip_system_ids,
+                &mut disabled_conditional_packs,
+                options.mood_model.as_deref(),
+                &options.cancel,
+            );
         let stage_after = crate::profile::solver_perf_snapshot();
         crate::profile::emit_solver_stage(
             "shift",

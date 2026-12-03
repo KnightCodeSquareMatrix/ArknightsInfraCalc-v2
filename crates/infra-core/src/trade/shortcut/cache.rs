@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
 
 use serde::Deserialize;
 
@@ -190,6 +189,30 @@ const REQUIRED_SHORTCUT_IDS: &[&str] = &[
     "gsl_penguin_exusiai_lemuen",
 ];
 
+pub(super) const MAX_ANCHOR_EFFICIENCY_MILLIS: i32 = i32::MAX / 100;
+
+pub(super) fn min_trade_unit_reference_per_day() -> f64 {
+    crate::trade::efficiency::GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY
+        .min(crate::trade::unit_output::regular_trade_unit_output_per_day(1))
+        .min(crate::trade::order_mechanic::baseline_unit_trade_lv3_originium())
+}
+
+pub(super) fn validate_multiplier_domain(
+    multiplier: f64,
+    field: &str,
+    entry_id: &str,
+) -> std::result::Result<(), String> {
+    let eff = Efficiency::try_from_decimal(multiplier).map_err(|_| {
+        format!("{entry_id} {field} produces out-of-range efficiency multiplier {multiplier}")
+    })?;
+    if eff.millis() < 0 || eff.millis() > MAX_ANCHOR_EFFICIENCY_MILLIS {
+        return Err(format!(
+            "{entry_id} {field} multiplier {multiplier} exceeds representable consumer domain"
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_and_convert_trade_shortcut_entry(
     entry: RawTradeShortcutEntry,
 ) -> std::result::Result<TradeShortcutEntry, String> {
@@ -298,8 +321,7 @@ pub(super) fn validate_and_convert_trade_shortcut_entry(
         ));
     }
     if let Some(rule) = &entry.unit_output {
-        rule.validate()
-            .map_err(|reason| format!("{}: {reason}", entry.id))?;
+        rule.validate(&entry.id)?;
         if entry
             .unit_output_source
             .as_deref()
@@ -318,6 +340,11 @@ pub(super) fn validate_and_convert_trade_shortcut_entry(
                 entry.id
             ));
         }
+        validate_multiplier_domain(
+            gold_anchor / crate::trade::unit_output::GOLD_OUTPUT_REFERENCE_PER_DAY,
+            "unit_gsl_gold_anchor",
+            &entry.id,
+        )?;
     }
     if let Some(trade_anchor) = entry.unit_trade_anchor {
         if !trade_anchor.is_finite() || trade_anchor < 0.0 {
@@ -326,6 +353,11 @@ pub(super) fn validate_and_convert_trade_shortcut_entry(
                 entry.id
             ));
         }
+        validate_multiplier_domain(
+            trade_anchor / min_trade_unit_reference_per_day(),
+            "unit_trade_anchor",
+            &entry.id,
+        )?;
     }
     Ok(TradeShortcutEntry {
         id: entry.id,
@@ -438,17 +470,11 @@ pub(crate) fn required_community_unit_trade_per_day_by_id(
         .ok_or_else(|| crate::error::Error::msg(format!("{id} has no community unit_output")))
 }
 
-static TRADE_SHORTCUT_CACHE: OnceLock<TradeShortcutCache> = OnceLock::new();
-
 pub(crate) fn parse_trade_shortcuts_cache_from_bytes(bytes: &[u8]) -> Result<TradeShortcutCache> {
     let raw = std::str::from_utf8(bytes)
         .map_err(|err| crate::error::Error::msg(format!("trade_shortcuts utf8: {err}")))?;
     let entries = parse_trade_shortcuts_str(raw)?;
     Ok(TradeShortcutCache::build(entries))
-}
-
-pub(crate) fn existing_trade_shortcut_cache() -> Option<&'static TradeShortcutCache> {
-    TRADE_SHORTCUT_CACHE.get()
 }
 
 pub(crate) fn load_trade_shortcuts_cache() -> Result<TradeShortcutCache> {
@@ -457,24 +483,8 @@ pub(crate) fn load_trade_shortcuts_cache() -> Result<TradeShortcutCache> {
     Ok(TradeShortcutCache::build(entries))
 }
 
-pub(crate) fn is_trade_shortcut_cache_initialized() -> bool {
-    TRADE_SHORTCUT_CACHE.get().is_some()
-}
-
-pub(crate) fn publish_trade_shortcuts_cache_locked(cache: TradeShortcutCache) -> Result<()> {
-    TRADE_SHORTCUT_CACHE
-        .set(cache)
-        .map_err(|_| crate::error::Error::msg("trade shortcut cache already initialized"))
-}
-
 pub(crate) fn trade_shortcut_cache_result() -> Result<&'static TradeShortcutCache> {
-    if let Some(cache) = TRADE_SHORTCUT_CACHE.get() {
-        return Ok(cache);
-    }
-    crate::trade::segment::ensure_trade_segments_loaded()?;
-    TRADE_SHORTCUT_CACHE
-        .get()
-        .ok_or_else(|| crate::error::Error::msg("trade shortcut cache was not published"))
+    crate::trade::segment::try_trade_shortcut_cache()
 }
 
 pub(crate) fn ensure_trade_shortcuts_loaded() -> Result<()> {

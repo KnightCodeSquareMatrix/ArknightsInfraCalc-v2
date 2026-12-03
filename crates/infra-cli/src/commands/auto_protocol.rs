@@ -125,6 +125,7 @@ pub(super) fn compute_auto_result(
         PlanAppResources {
             instances: resources.instances,
             table: resources.table,
+            mood_model: None,
             training_advice_knowledge: Some(knowledge),
             baseline_snapshot: None,
         },

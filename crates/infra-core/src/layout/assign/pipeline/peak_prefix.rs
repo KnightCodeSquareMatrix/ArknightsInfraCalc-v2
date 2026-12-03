@@ -288,6 +288,7 @@ pub(super) fn finish_peak_trade_prefix(
         &plan.producers,
         &mut run.state.assignment,
         &mut run.state.occupancy,
+        run.options.mood_model.as_deref(),
     )?;
     run.mark_production_dirty();
     if !run.options.auto_rotation {

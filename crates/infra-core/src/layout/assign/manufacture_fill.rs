@@ -244,7 +244,7 @@ pub(super) fn prune_auto_zero_marginal_manu_hit(
             })
     };
     let eval_ops = |ops: Vec<crate::manufacture::ManuOperator>| -> Result<(f64, i32)> {
-        let solved = crate::manufacture::solve_manufacture_with_shift(
+        let solved = crate::manufacture::solve_manufacture_with_shift_with_model(
             &ManuRoomInput {
                 level: room_level,
                 operators: ops,
@@ -254,6 +254,7 @@ pub(super) fn prune_auto_zero_marginal_manu_hit(
             },
             table,
             hours,
+            options.mood_model.as_deref(),
         )?;
         Ok((solved.final_efficiency.as_f64(), solved.storage_limit))
     };
@@ -358,7 +359,12 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
             )));
         }
         let hours = input.layout.evaluation_hours(options.shift_hours)?;
-        let solved = crate::manufacture::solve_manufacture_with_shift(&input, table, hours)?;
+        let solved = crate::manufacture::solve_manufacture_with_shift_with_model(
+            &input,
+            table,
+            hours,
+            options.mood_model.as_deref(),
+        )?;
         let operators = assignment.operators_in(&room.id).to_vec();
         let eval_context = crate::layout::assignment::SnapshotEvalContext {
             table_identity: table.identity(),
@@ -528,6 +534,7 @@ pub(crate) fn refill_manu_room_with_core(
             recipe_mode: crate::manufacture::ManuSearchRecipeMode::Single(*recipe),
             must_include_name: Some(core.to_string()),
             full_pool: true,
+            mood_model: options.mood_model.clone(),
             cancel: options.cancel.clone(),
             ..ManuSearchOptions::default()
         },
@@ -807,7 +814,12 @@ fn score_manu_entries(
         mood: options.mood,
         layout: Arc::clone(layout),
     };
-    let result = match crate::manufacture::solve_manufacture_with_shift(&input, table, hours) {
+    let result = match crate::manufacture::solve_manufacture_with_shift_with_model(
+        &input,
+        table,
+        hours,
+        options.mood_model.as_deref(),
+    ) {
         Ok(result) => result,
         Err(Error::NoCandidate(_)) => return Ok(None),
         Err(err) => return Err(err),
@@ -908,7 +920,12 @@ pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
         layout: Arc::new(layout.clone()),
     };
     let hours = layout.evaluation_hours(options.shift_hours)?;
-    let result = crate::manufacture::solve_manufacture_with_shift(&input, table, hours)?;
+    let result = crate::manufacture::solve_manufacture_with_shift_with_model(
+        &input,
+        table,
+        hours,
+        options.mood_model.as_deref(),
+    )?;
     let names = entries.iter().map(|entry| entry.name.clone()).collect();
     let mut per_station = crate::manufacture::ManuProdBreakdown::default();
     let mut storage = crate::manufacture::ManuStorageBreakdown::default();
@@ -1014,6 +1031,7 @@ pub(super) fn manu_options(
         layout: Arc::new(layout.clone()),
         recipe_mode: ManuSearchRecipeMode::Single(recipe),
         full_pool: true,
+        mood_model: options.mood_model.clone(),
         cancel: options.cancel.clone(),
         ..ManuSearchOptions::default()
     }

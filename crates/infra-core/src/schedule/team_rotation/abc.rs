@@ -46,7 +46,7 @@ pub(super) struct AbcPeakScaffold {
     pub(super) admitted: OperBox,
     pub(super) durin_plan: u8,
     pub(super) originium_pair: OriginiumPairContext,
-    pub(super) mood_model: &'static MoodModel,
+    pub(super) mood_model: Arc<MoodModel>,
     pub(super) peak: BaseAssignment,
     pub(super) peak_plan: AssignmentPlan,
     pub(super) shift_binds: Vec<RuntimeShiftBind>,
@@ -170,10 +170,11 @@ fn solve_abc_peak_scaffold(
 ) -> Result<AbcPeakScaffold> {
     let mut peak_perf = crate::profile::start_solver_stage("rotation_abc", "peak");
     blueprint.validate()?;
-    let admitted = operbox.with_roster_eta(
+    let admitted = operbox.with_roster_eta_with_model(
         blueprint,
         instances,
         shift_hours[0] + shift_hours[1].max(shift_hours[2]),
+        options.mood_model.as_deref(),
     )?;
     let operbox = &admitted;
 
@@ -260,7 +261,10 @@ fn solve_abc_peak_scaffold(
         .chain(&rotating_anchor_names)
         .cloned()
         .collect();
-    let mood_model = default_mood_model()?;
+    let mood_model = match options.mood_model.as_ref() {
+        Some(model) => Arc::clone(model),
+        None => Arc::new(default_mood_model()?.clone()),
+    };
     let peak_mood_eta = Some(shift_eta_with_instances(
         &mood_model,
         blueprint,
@@ -583,6 +587,7 @@ fn apply_abc_fiammetta_and_finalize_draft(
     shifts.sort_by_key(|shift| shift.index);
     let mut report = RotationDraft {
         prepared: false,
+        mood_model: Some(Arc::clone(&scaffold.mood_model)),
         report: TeamRotationReport {
             profile,
             auxiliary_initial_mood: options.mood,

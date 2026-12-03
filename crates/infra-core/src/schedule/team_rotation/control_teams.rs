@@ -312,24 +312,34 @@ pub(super) fn collect_recycle_rotation_issues(
     instances: &OperatorInstances,
     table: &SkillTable,
     report: &TeamRotationReport,
-) -> Vec<RotationIssue> {
+) -> Result<Vec<RotationIssue>> {
     let mut issues = Vec::new();
     macro_rules! check {
         ($rule:literal, $body:block) => {
-            if let Err(error) = (|| -> Result<()> {
+            match (|| -> Result<()> {
                 $body;
                 Ok(())
             })() {
-                issues.push(RotationIssue {
-                    rule: $rule,
-                    message: error.to_string(),
-                });
+                Ok(()) => {}
+                Err(
+                    error @ (Error::Cancelled
+                    | Error::Io(_)
+                    | Error::Json(_)
+                    | Error::Csv(_)
+                    | Error::Unsupported(_)),
+                ) => return Err(error),
+                Err(error) => {
+                    issues.push(RotationIssue {
+                        rule: $rule,
+                        message: error.to_string(),
+                    });
+                }
             }
         };
     }
     let rooms: Vec<_> = blueprint.rooms_of(FacilityKind::Recycle);
     if rooms.is_empty() {
-        return issues;
+        return Ok(issues);
     }
     for shift in &report.shifts {
         for room in &rooms {
@@ -390,6 +400,67 @@ pub(super) fn collect_recycle_rotation_issues(
                     }
                 }
             });
+            let mut skilled_candidates = Vec::new();
+            if let Some(plan) = report.assignment_plans.get(shift.plan_index) {
+                let support_names: HashSet<_> = plan
+                    .anchors
+                    .iter()
+                    .filter(|anchor| {
+                        anchor.proactive_support && anchor.facility == FacilityKind::Recycle
+                    })
+                    .filter(|anchor| anchor.room_id.as_ref() == Some(&room.id))
+                    .filter(|anchor| operators.iter().any(|op| op.name == anchor.operator))
+                    .map(|anchor| anchor.operator.as_str())
+                    .collect();
+                if !support_names.is_empty() {
+                    let mut protected = HashSet::new();
+                    for owner in &report.assignment_plans {
+                        protected.extend(owner.excluded_operators.iter().map(String::as_str));
+                        protected
+                            .extend(owner.anchors.iter().map(|anchor| anchor.operator.as_str()));
+                        protected.extend(
+                            owner
+                                .rotation_reserves
+                                .iter()
+                                .flat_map(|reserve| reserve.operators.iter().map(String::as_str)),
+                        );
+                    }
+                    protected.extend(
+                        report
+                            .runtime_shift_binds
+                            .iter()
+                            .flat_map(|bind| bind.operators.iter().map(String::as_str)),
+                    );
+                    for state in &report.shifts {
+                        if let Some(rest) = &state.dorm_rest {
+                            protected.extend(dorm_rest_members(rest));
+                        }
+                    }
+                    let occupied = shift.assignment.occupied_operator_names();
+                    for (name, progress) in &operbox.owned {
+                        if occupied.contains(name) || protected.contains(name.as_str()) {
+                            continue;
+                        }
+                        let teams: Vec<_> = report
+                            .teams
+                            .iter()
+                            .filter(|team| team.operators.contains(name))
+                            .collect();
+                        if teams
+                            .iter()
+                            .any(|team| !shift.active_teams.contains(&team.label))
+                        {
+                            continue;
+                        }
+                        let candidate = AssignedOperator::from_progress(name, *progress);
+                        if !crate::recycle::recycle_skill_efficiency(instances, table, &candidate)?
+                            .is_zero()
+                        {
+                            skilled_candidates.push(candidate);
+                        }
+                    }
+                }
+            }
             check!("recycle_support_priority", {
                 let plan = report
                     .assignment_plans
@@ -408,51 +479,8 @@ pub(super) fn collect_recycle_rotation_issues(
                 if support_names.is_empty() {
                     return Ok(());
                 }
-                let mut protected = HashSet::new();
-                for owner in &report.assignment_plans {
-                    protected.extend(owner.excluded_operators.iter().map(String::as_str));
-                    protected.extend(owner.anchors.iter().map(|anchor| anchor.operator.as_str()));
-                    protected.extend(
-                        owner
-                            .rotation_reserves
-                            .iter()
-                            .flat_map(|reserve| reserve.operators.iter().map(String::as_str)),
-                    );
-                }
-                protected.extend(
-                    report
-                        .runtime_shift_binds
-                        .iter()
-                        .flat_map(|bind| bind.operators.iter().map(String::as_str)),
-                );
-                for state in &report.shifts {
-                    if let Some(rest) = &state.dorm_rest {
-                        protected.extend(dorm_rest_members(rest));
-                    }
-                }
-                let occupied = shift.assignment.occupied_operator_names();
-                for (name, progress) in &operbox.owned {
-                    if occupied.contains(name) || protected.contains(name.as_str()) {
-                        continue;
-                    }
-                    let teams: Vec<_> = report
-                        .teams
-                        .iter()
-                        .filter(|team| team.operators.contains(name))
-                        .collect();
-                    if teams
-                        .iter()
-                        .any(|team| !shift.active_teams.contains(&team.label))
-                    {
-                        continue;
-                    }
-                    let candidate = AssignedOperator::from_progress(name, *progress);
-                    if crate::recycle::recycle_skill_efficiency(instances, table, &candidate)?
-                        .is_zero()
-                    {
-                        continue;
-                    }
-                    // 核对真实可用技能人能否替换一名已选无回收技能支持者；不重新选人或修 assignment。
+                // 核对真实可用技能人能否替换一名已选无回收技能支持者；不重新选人或修 assignment。
+                for candidate in &skilled_candidates {
                     for support in &support_names {
                         let mut trial = shift.assignment.clone();
                         let mut members = operators
@@ -463,58 +491,63 @@ pub(super) fn collect_recycle_rotation_issues(
                         members.push(candidate.clone());
                         trial.set_room(room.id.clone(), members);
                         if crate::layout::plan_admits_workplace_candidate(
-                            blueprint, plan, &trial, room, &candidate,
+                            blueprint, plan, &trial, room, candidate,
                         ) {
                             return Err(Error::msg(format!(
                                 "recycle_support_priority: shift {} support {} occupies an available skilled seat for {}",
-                                shift.index + 1, support, name
+                                shift.index + 1, support, candidate.name
                             )));
                         }
                     }
                 }
             });
-            check!("recycle_efficiency", {
-                for operator in operators {
-                    let progress = crate::roster::OperatorProgress::new(
-                        operator.elite,
-                        operator.level,
-                        operator.rarity,
-                    );
-                    let has_verified_upgrade = [
-                        crate::tier::PromotionTier::Tier0,
-                        crate::tier::PromotionTier::TierUp,
-                    ]
-                    .into_iter()
-                    .filter_map(|tier| instances.get(&operator.name, tier))
-                    .filter_map(|instance| instance.facilities.get("recycle"))
-                    .flat_map(|binding| binding.buff_ids.iter())
-                    .any(|buff| {
-                        matches!(
-                            buff.as_str(),
-                            "recycle_spd&cost[001]" | "recycle_spd&cost[011]"
-                        )
-                    });
-                    if has_verified_upgrade {
-                        // 上游固定 buff 的真实 E2 门槛，独立于实例 min_elite 配置。
-                        let expected_buff = if operator.elite >= 2 {
-                            "recycle_spd&cost[011]"
-                        } else {
-                            "recycle_spd&cost[001]"
-                        };
-                        let actual = instances.resolve_recycle_buff_ids(&operator.name, progress);
-                        let expected_efficiency = if operator.elite >= 2 { 0.30 } else { 0.20 };
-                        if actual != [expected_buff]
-                            || crate::recycle::recycle_skill_efficiency(instances, table, operator)?
-                                != Efficiency::from_decimal(expected_efficiency)
-                        {
-                            return Err(Error::msg(
-                                "recycle_skill_unlock: verified E2 upgrade mismatch",
-                            ));
-                        }
+            let mut verified_unlock_mismatch = false;
+            for operator in operators {
+                let progress = crate::roster::OperatorProgress::new(
+                    operator.elite,
+                    operator.level,
+                    operator.rarity,
+                );
+                let has_verified_upgrade = [
+                    crate::tier::PromotionTier::Tier0,
+                    crate::tier::PromotionTier::TierUp,
+                ]
+                .into_iter()
+                .filter_map(|tier| instances.get(&operator.name, tier))
+                .filter_map(|instance| instance.facilities.get("recycle"))
+                .flat_map(|binding| binding.buff_ids.iter())
+                .any(|buff| {
+                    matches!(
+                        buff.as_str(),
+                        "recycle_spd&cost[001]" | "recycle_spd&cost[011]"
+                    )
+                });
+                if has_verified_upgrade {
+                    // 上游固定 buff 的真实 E2 门槛，独立于实例 min_elite 配置。
+                    let expected_buff = if operator.elite >= 2 {
+                        "recycle_spd&cost[011]"
+                    } else {
+                        "recycle_spd&cost[001]"
+                    };
+                    let actual = instances.resolve_recycle_buff_ids(&operator.name, progress);
+                    let expected_efficiency = if operator.elite >= 2 { 0.30 } else { 0.20 };
+                    let actual_efficiency =
+                        crate::recycle::recycle_skill_efficiency(instances, table, operator)?;
+                    if actual != [expected_buff]
+                        || actual_efficiency != Efficiency::from_decimal(expected_efficiency)
+                    {
+                        verified_unlock_mismatch = true;
                     }
                 }
-                let expected =
-                    crate::recycle::evaluate_recycle(room.level, operators, instances, table)?;
+            }
+            let expected =
+                crate::recycle::evaluate_recycle(room.level, operators, instances, table)?;
+            check!("recycle_efficiency", {
+                if verified_unlock_mismatch {
+                    return Err(Error::msg(
+                        "recycle_skill_unlock: verified E2 upgrade mismatch",
+                    ));
+                }
                 let lines: Vec<_> = shift
                     .efficiencies
                     .room_lines
@@ -536,7 +569,7 @@ pub(super) fn collect_recycle_rotation_issues(
             });
         }
     }
-    issues
+    Ok(issues)
 }
 
 pub(super) fn move_control_operator_to_team(

@@ -100,6 +100,45 @@ pub(crate) fn build_plan_with_runtime_and_disabled_packs(
     disabled_conditional_packs: &mut std::collections::HashSet<String>,
     cancel: &crate::cancel::CancelToken,
 ) -> Result<AssignmentPlan> {
+    build_plan_with_runtime_and_disabled_packs_and_model(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        mood,
+        preferences,
+        skipped_optional_trade_roles,
+        support_combinations_enable,
+        registry_sustain_hours,
+        control_work_hours,
+        mode,
+        seed,
+        skip_system_ids,
+        disabled_conditional_packs,
+        None,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_plan_with_runtime_and_disabled_packs_and_model(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    mood: f64,
+    preferences: &std::collections::HashMap<String, String>,
+    skipped_optional_trade_roles: &std::collections::HashSet<(String, String, String)>,
+    support_combinations_enable: bool,
+    registry_sustain_hours: Option<f64>,
+    control_work_hours: Option<f64>,
+    mode: AssignShiftMode,
+    seed: &BaseAssignment,
+    skip_system_ids: &std::collections::HashSet<String>,
+    disabled_conditional_packs: &mut std::collections::HashSet<String>,
+    mood_model: Option<&crate::mood::MoodModel>,
+    cancel: &crate::cancel::CancelToken,
+) -> Result<AssignmentPlan> {
     cancel.check()?;
     if crate::layout::blackkey_witch_same_trade_room(seed, blueprint) {
         return Err(Error::msg("trade seed cannot colocate 黑键 and 巫恋"));
@@ -114,7 +153,7 @@ pub(crate) fn build_plan_with_runtime_and_disabled_packs(
     // Admit each possible fixed Rule member before a concrete alternative is
     // claimed. Removing an unqualified choice does not dismantle a live bind.
     if let Some(hours) = control_work_hours.or(registry_sustain_hours) {
-        let model = crate::mood::default_mood_model()?;
+        let model = crate::mood::resolve_mood_model(mood_model)?;
         for rule in &mut catalog.rules {
             for alternative in &mut rule.alternatives {
                 for role in alternative.roles.iter_mut().chain(
@@ -177,6 +216,7 @@ pub(crate) fn build_plan_with_runtime_and_disabled_packs(
             disabled_conditional_packs,
             registry_sustain_hours,
             control_work_hours,
+            mood_model,
             cancel,
         )?;
         plan.support_combinations_enable = support_combinations_enable;
@@ -233,6 +273,7 @@ fn compile_plan_once(
     disabled_conditional_packs: &std::collections::HashSet<String>,
     registry_sustain_hours: Option<f64>,
     _control_work_hours: Option<f64>,
+    mood_model: Option<&crate::mood::MoodModel>,
     cancel: &crate::cancel::CancelToken,
 ) -> Result<(AssignmentPlan, BaseAssignment)> {
     cancel.check()?;
@@ -250,6 +291,7 @@ fn compile_plan_once(
             shift_hours,
             sustain_hours: None,
             preferences,
+            mood_model,
             cancel,
         },
         seed,
@@ -277,6 +319,7 @@ fn compile_plan_once(
             shift_hours,
             sustain_hours: registry_sustain_hours.filter(|_| mode == AssignShiftMode::Peak),
             preferences,
+            mood_model,
             cancel,
         },
         &compiled.scratch,
@@ -304,6 +347,7 @@ fn compile_plan_once(
             shift_hours,
             sustain_hours: None,
             preferences,
+            mood_model,
             cancel,
         },
         &compiled.scratch,
@@ -366,6 +410,7 @@ fn compile_plan_once(
             shift_hours,
             sustain_hours: None,
             preferences: &std::collections::HashMap::new(),
+            mood_model,
             cancel,
         },
         &compiled.scratch,
@@ -395,6 +440,7 @@ fn compile_plan_once(
                 shift_hours,
                 sustain_hours: None,
                 preferences: &mujica_preferences,
+                mood_model,
                 cancel,
             },
             &compiled.scratch,
