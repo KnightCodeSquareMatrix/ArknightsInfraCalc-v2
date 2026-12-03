@@ -7,7 +7,7 @@ use crate::layout::{
     AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
 };
 use crate::mood::{
-    dorm_recovery_rates, resolve_mood_model, shift_eta_with_instances, DormOccupant, MoodModel,
+    resolve_mood_model, shift_eta_with_instances, try_dorm_recovery_rates, DormOccupant, MoodModel,
 };
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
@@ -28,11 +28,30 @@ pub(super) fn advance_rotation_mood(
     assignment: &BaseAssignment,
     hours: f64,
     mood: &mut HashMap<String, f64>,
-) {
+) -> Result<()> {
+    if !hours.is_finite() || hours < 0.0 {
+        return Err(Error::msg(format!(
+            "rotation mood advance requires finite non-negative hours, got {hours}"
+        )));
+    }
     let eta = shift_eta_with_instances(model, blueprint, assignment, instances);
     for op in eta.per_op {
-        let value = mood.entry(op.name).or_insert(model.mood_cap);
-        *value = (*value - op.drain_per_hour * hours).clamp(0.0, model.mood_cap);
+        if !op.drain_per_hour.is_finite() {
+            return Err(Error::msg(format!(
+                "non-finite mood drain rate for {}",
+                op.name
+            )));
+        }
+        let value = mood.entry(op.name.clone()).or_insert(model.mood_cap);
+        let delta = op.drain_per_hour * hours;
+        let next = *value - delta;
+        if !delta.is_finite() || !next.is_finite() {
+            return Err(Error::msg(format!(
+                "mood drain time-integration overflow for {}",
+                op.name
+            )));
+        }
+        *value = next.clamp(0.0, model.mood_cap);
     }
     for room in blueprint.rooms_of(FacilityKind::Dormitory) {
         let occupants: Vec<_> = assignment
@@ -45,42 +64,42 @@ pub(super) fn advance_rotation_mood(
                     - mood.get(&operator.name).copied().unwrap_or(model.mood_cap),
             })
             .collect();
-        for (name, rate) in dorm_recovery_rates(model, room.dorm_skill_level(), &occupants) {
-            let value = mood.entry(name).or_insert(model.mood_cap);
-            *value = (*value + rate * hours).min(model.mood_cap);
+        for (name, rate) in try_dorm_recovery_rates(model, room.dorm_skill_level(), &occupants)? {
+            if !rate.is_finite() {
+                return Err(Error::msg(format!(
+                    "non-finite dorm recovery rate for {name}"
+                )));
+            }
+            let value = mood.entry(name.clone()).or_insert(model.mood_cap);
+            let delta = rate * hours;
+            let next = *value + delta;
+            if !delta.is_finite() || !next.is_finite() {
+                return Err(Error::msg(format!(
+                    "mood recovery time-integration overflow for {name}"
+                )));
+            }
+            *value = next.min(model.mood_cap);
         }
     }
+    Ok(())
 }
 
 pub(super) fn initial_rotation_mood(
     model: &MoodModel,
     operbox: &OperBox,
     initial_mood: f64,
-) -> HashMap<String, f64> {
-    operbox
+) -> Result<HashMap<String, f64>> {
+    if !initial_mood.is_finite() || !model.mood_cap.is_finite() {
+        return Err(Error::msg(format!(
+            "non-finite initial mood {initial_mood} or cap {}",
+            model.mood_cap
+        )));
+    }
+    Ok(operbox
         .owned
         .keys()
         .map(|name| (name.clone(), initial_mood.clamp(0.0, model.mood_cap)))
-        .collect()
-}
-
-pub(super) fn preview_auxiliary_mood_at(
-    blueprint: &BaseBlueprint,
-    operbox: &OperBox,
-    instances: &OperatorInstances,
-    shifts: &[TeamShiftResult],
-    index: usize,
-    initial_mood: f64,
-) -> Result<HashMap<String, f64>> {
-    preview_auxiliary_mood_at_with_model(
-        blueprint,
-        operbox,
-        instances,
-        shifts,
-        index,
-        initial_mood,
-        None,
-    )
+        .collect())
 }
 
 pub(super) fn preview_auxiliary_mood_at_with_model(
@@ -93,7 +112,7 @@ pub(super) fn preview_auxiliary_mood_at_with_model(
     mood_model: Option<&MoodModel>,
 ) -> Result<HashMap<String, f64>> {
     let model = resolve_mood_model(mood_model)?;
-    let mut mood = initial_rotation_mood(&model, operbox, initial_mood);
+    let mut mood = initial_rotation_mood(&model, operbox, initial_mood)?;
     let mut preview = shifts.to_vec();
     // Use the ordinary dorm owner to preview explicit beds without committing state.
     dorm_finalizer::finalize_dorms(blueprint, operbox, &mut preview)?;
@@ -105,7 +124,7 @@ pub(super) fn preview_auxiliary_mood_at_with_model(
             &shift.assignment,
             shift.duration_hours,
             &mut mood,
-        );
+        )?;
     }
     Ok(mood)
 }

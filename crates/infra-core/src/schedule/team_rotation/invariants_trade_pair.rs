@@ -175,7 +175,7 @@ pub(super) fn assert_rotation_trade_final_efficiency_from_facts(
                     paper_efficiency,
                 )));
             }
-            expected_sum += final_efficiency;
+            expected_sum = expected_sum.try_add(final_efficiency)?;
         }
         if shift.efficiencies.trade_efficiency != expected_sum {
             return Err(Error::msg(format!(

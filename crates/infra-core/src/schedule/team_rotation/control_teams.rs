@@ -545,6 +545,13 @@ pub(super) fn collect_recycle_rotation_issues(
                 for operator in operators {
                     crate::recycle::recycle_skill_efficiency(instances, table, operator)?;
                 }
+                check!("recycle_efficiency", {
+                    if verified_unlock_mismatch {
+                        return Err(Error::msg(
+                            "recycle_skill_unlock: verified E2 upgrade mismatch",
+                        ));
+                    }
+                });
             } else {
                 let expected =
                     crate::recycle::evaluate_recycle(room.level, operators, instances, table)?;

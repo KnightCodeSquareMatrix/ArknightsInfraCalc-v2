@@ -112,7 +112,7 @@ pub(super) fn main_backup_24_24_probe_report(
     backup: &OwnedRotationAssignment,
     actions: &[Option<FiammettaShiftAction>; 2],
     mood_model: Option<Arc<MoodModel>>,
-) -> RotationDraft {
+) -> Result<RotationDraft> {
     let make_shift = |index: usize, owner: &OwnedRotationAssignment| TeamShiftResult {
         index,
         plan_index: index,
@@ -158,12 +158,13 @@ pub(super) fn main_backup_24_24_probe_report(
                 .collect(),
         })
         .collect();
-    RotationDraft {
+    let initial_mood = resolve_mood_model(mood_model.as_deref())?.mood_cap;
+    Ok(RotationDraft {
         prepared: false,
         mood_model,
         report: TeamRotationReport {
             profile: TimedRotationProfile::MainBackup24_24,
-            auxiliary_initial_mood: 24.0,
+            auxiliary_initial_mood: initial_mood,
             peak_plan: main.plan.clone(),
             runtime_shift_binds: assignment_plans
                 .iter()
@@ -177,7 +178,7 @@ pub(super) fn main_backup_24_24_probe_report(
             warnings: Vec::new(),
             elapsed: std::time::Duration::ZERO,
         },
-    }
+    })
 }
 
 pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
@@ -211,7 +212,7 @@ pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
         ));
     }
     let mut report =
-        main_backup_24_24_probe_report(main, backup, actions, mood_model.cloned().map(Arc::new));
+        main_backup_24_24_probe_report(main, backup, actions, mood_model.cloned().map(Arc::new))?;
     prepare_rotation_state(
         blueprint,
         operbox,

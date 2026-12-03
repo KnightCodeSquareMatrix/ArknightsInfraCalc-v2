@@ -47,12 +47,11 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
     durin_plan: Option<u8>,
     mood_model: Option<&MoodModel>,
 ) -> Result<ShiftEfficiencies> {
+    if let Some(model) = mood_model {
+        model.validate()?;
+    }
     let model = resolve_mood_model(mood_model)?;
-    let full_mood = if mood_model.is_some() {
-        model.mood_cap
-    } else {
-        24.0
-    };
+    let full_mood = model.mood_cap;
     let mut evaluation_assignment = assignment.clone();
     evaluation_assignment.work_hours = Some(shift_hours);
     let resolved = resolve_base(
@@ -89,7 +88,7 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
             )
         }) {
             let final_efficiency = snapshot.trade_final_efficiency;
-            trade_efficiency += final_efficiency;
+            trade_efficiency = trade_efficiency.try_add(final_efficiency)?;
             line.trade_efficiency = final_efficiency;
             line.trade_skill_efficiency = snapshot.trade_skill_efficiency;
             line.mechanic_equivalent_efficiency = snapshot.trade_mechanic_equivalent_efficiency;
@@ -127,7 +126,7 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
                 active_order_kind: room.order,
             };
             let result = solve_trade_with_shift(&input, table, shift_hours)?;
-            trade_efficiency += result.efficiency.final_efficiency;
+            trade_efficiency = trade_efficiency.try_add(result.efficiency.final_efficiency)?;
             line.trade_efficiency = result.efficiency.final_efficiency;
             line.trade_skill_efficiency = result.efficiency.paper.skill_efficiency;
             line.mechanic_equivalent_efficiency =
@@ -231,7 +230,7 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
         };
         let input = PowerRoomInput {
             operator: room.operator.clone(),
-            mood: 24.0,
+            mood: full_mood,
             shift_hours,
             layout: room.layout.clone(),
         };

@@ -59,7 +59,7 @@ pub(super) fn assert_auxiliary_shift_budgets(
         return Ok(());
     }
     let bound = auxiliary_bound_names(report);
-    let mut mood = initial_rotation_mood(model, operbox, report.auxiliary_initial_mood);
+    let mut mood = initial_rotation_mood(model, operbox, report.auxiliary_initial_mood)?;
     let mut always_working = facts
         .shifts
         .first()
@@ -118,7 +118,7 @@ pub(super) fn assert_auxiliary_shift_budgets(
             &shift.assignment,
             shift.duration_hours,
             &mut mood,
-        );
+        )?;
     }
     Ok(())
 }

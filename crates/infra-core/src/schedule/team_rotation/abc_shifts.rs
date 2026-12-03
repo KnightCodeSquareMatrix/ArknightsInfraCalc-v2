@@ -486,8 +486,15 @@ pub(super) fn assemble_abc_shifts(
     let mut control_options = options.clone();
     control_options.skip_standalone_control = true;
     let mut warmup_sticky_rooms: HashMap<String, RoomId> = HashMap::new();
-    let mut rotation_mood =
-        preview_auxiliary_mood_at(blueprint, operbox, instances, &[], 0, options.mood)?;
+    let mut rotation_mood = preview_auxiliary_mood_at_with_model(
+        blueprint,
+        operbox,
+        instances,
+        &[],
+        0,
+        options.mood,
+        Some(&scaffold.mood_model),
+    )?;
     let auxiliary_bound: HashSet<_> = peak_plan
         .anchors
         .iter()
@@ -564,13 +571,14 @@ pub(super) fn assemble_abc_shifts(
             )?
         };
         shifts.push(shift);
-        rotation_mood = preview_auxiliary_mood_at(
+        rotation_mood = preview_auxiliary_mood_at_with_model(
             blueprint,
             operbox,
             instances,
             &shifts,
             shifts.len(),
             options.mood,
+            Some(&scaffold.mood_model),
         )?;
         let shift_after = crate::profile::solver_perf_snapshot();
         crate::profile::emit_solver_stage(

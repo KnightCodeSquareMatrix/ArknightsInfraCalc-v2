@@ -96,7 +96,8 @@ pub use manufacture::{
 pub use meeting::evaluate_meeting;
 pub use mood::{
     dorm_recovery_rates, facility_key as mood_facility_key, operator_net_drain, shift_eta,
-    workable_hours, DormOccupant, DrainInputs, MoodModel, OperatorEta, ShiftEta,
+    try_dorm_recovery_rates, try_operator_net_drain, try_workable_hours, workable_hours,
+    DormOccupant, DrainInputs, MoodModel, OperatorEta, ShiftEta,
 };
 pub use notes::Note;
 pub use office::evaluate_office;

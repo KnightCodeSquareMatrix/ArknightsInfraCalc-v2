@@ -10,7 +10,7 @@ use crate::layout::{
     RoomProduct, SelectedRuleAlternative, ShiftBind, SystemAnchor,
 };
 use crate::mood::{
-    dorm_recovery_rates, resolve_mood_model, shift_eta_with_instances, DormOccupant, MoodModel,
+    resolve_mood_model, shift_eta_with_instances, try_dorm_recovery_rates, DormOccupant, MoodModel,
 };
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
@@ -453,8 +453,15 @@ pub(super) fn plan_abyssal_dorm_rest(
                     elite: operator.elite,
                     drain_hint: 0.0,
                 }));
-                let rates = dorm_recovery_rates(&model, dorm.dorm_skill_level(), &occupants);
-                let recovery = rates.get(&producer.name).copied().unwrap_or(0.0) * 5.0;
+                let rates = try_dorm_recovery_rates(&model, dorm.dorm_skill_level(), &occupants)?;
+                let rate = rates.get(&producer.name).copied().unwrap_or(0.0);
+                let recovery = rate * 5.0;
+                if !rate.is_finite() || !recovery.is_finite() {
+                    return Err(Error::msg(format!(
+                        "non-finite dorm recovery for {}",
+                        producer.name
+                    )));
+                }
                 let stable = format!("{}:{}:{}", dorm.id.0, single.0, group.0);
                 let replace = best.as_ref().is_none_or(|(_, best_recovery, best_stable)| {
                     recovery > *best_recovery

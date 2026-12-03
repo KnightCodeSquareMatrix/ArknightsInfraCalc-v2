@@ -32,7 +32,21 @@ pub fn dorm_recovery_rates(
     dorm_level: u8,
     occupants: &[DormOccupant],
 ) -> HashMap<String, f64> {
+    try_dorm_recovery_rates(model, dorm_level, occupants)
+        .expect("dorm recovery rate must be finite")
+}
+
+pub fn try_dorm_recovery_rates(
+    model: &MoodModel,
+    dorm_level: u8,
+    occupants: &[DormOccupant],
+) -> crate::error::Result<HashMap<String, f64>> {
     let base = model.dorm_base_recovery(dorm_level);
+    if !base.is_finite() || base < 0.0 {
+        return Err(crate::error::Error::msg(format!(
+            "invalid dorm base recovery for level {dorm_level}: {base}"
+        )));
+    }
     let n = occupants.len();
     let mut out: HashMap<String, f64> = HashMap::new();
 
@@ -52,6 +66,9 @@ pub fn dorm_recovery_rates(
             group_max = group_max.max(g);
         }
     }
+    if !group_max.is_finite() {
+        return Err(crate::error::Error::msg("non-finite dorm group recovery"));
+    }
 
     // 单回：按进驻顺序锁定受益者，同类多个取最高值的那一个宿管，受益者唯一。
     let single_beneficiary = resolve_single_recovery(occupants, &skills);
@@ -63,23 +80,50 @@ pub fn dorm_recovery_rates(
         .filter(|s| s.is_pool())
         .map(|s| s.value)
         .fold(0.0, f64::max);
+    if !pool_total.is_finite() {
+        return Err(crate::error::Error::msg("non-finite dorm pool recovery"));
+    }
 
     for (i, occ) in occupants.iter().enumerate() {
         // 菲亚梅塔自律：不吃任何外部来源，恒为自身 value。
         if let Some(s) = skills[i].iter().copied().find(|s| s.no_external) {
+            if !s.value.is_finite() {
+                return Err(crate::error::Error::msg(format!(
+                    "non-finite dorm recovery for {}",
+                    occ.name
+                )));
+            }
             out.insert(occ.name.clone(), s.value);
             continue;
         }
 
         let mut rate = base + group_max;
+        if !rate.is_finite() {
+            return Err(crate::error::Error::msg(format!(
+                "dorm recovery overflow for {}",
+                occ.name
+            )));
+        }
 
         // 自回以及各技能附带的自身回复修正；不同类型可以叠加。
         for s in &skills[i] {
             if s.is_self() {
                 rate += s.value;
+                if !rate.is_finite() {
+                    return Err(crate::error::Error::msg(format!(
+                        "dorm self recovery overflow for {}",
+                        occ.name
+                    )));
+                }
             }
             if let Some(sd) = s.self_delta {
                 rate += sd;
+                if !rate.is_finite() {
+                    return Err(crate::error::Error::msg(format!(
+                        "dorm self_delta recovery overflow for {}",
+                        occ.name
+                    )));
+                }
             }
         }
 
@@ -87,6 +131,12 @@ pub fn dorm_recovery_rates(
         if let Some((idx, val)) = single_beneficiary {
             if idx == i {
                 rate += val;
+                if !rate.is_finite() {
+                    return Err(crate::error::Error::msg(format!(
+                        "dorm single recovery overflow for {}",
+                        occ.name
+                    )));
+                }
             }
         }
 
@@ -101,13 +151,19 @@ pub fn dorm_recovery_rates(
             let is_provider = skills[i].iter().any(|s| s.is_pool());
             if !is_provider {
                 rate += pool_total / receivers as f64;
+                if !rate.is_finite() {
+                    return Err(crate::error::Error::msg(format!(
+                        "dorm pool recovery overflow for {}",
+                        occ.name
+                    )));
+                }
             }
         }
 
         out.insert(occ.name.clone(), rate);
     }
 
-    out
+    Ok(out)
 }
 
 /// 按进驻顺序锁定单回受益者，返回 `(occupant_index, recovery_value)`。

@@ -149,6 +149,9 @@ pub fn search_manufacture_triples(
     options: &ManuSearchOptions,
 ) -> Result<ManuSearchReport> {
     options.cancel.check()?;
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
     let _memo_scope = super::ensure_search_memo_scope();
     let mut general_pool = if options.layout.auto_rotation {
         // 自动轮换不硬编码姓名过滤：温蒂/冬时凭物理发电站数同房竞争，迷迭香失去跨站感知后效率为 0 自然落选。

@@ -145,6 +145,7 @@ pub(crate) fn run_user_rotation_probe_with_request_and_preferences_with_model(
     mood_model: Option<&crate::mood::MoodModel>,
     cancel: &crate::cancel::CancelToken,
 ) -> Result<LayoutProbe> {
+    let initial_mood = crate::mood::resolve_mood_model(mood_model)?.mood_cap;
     let rotation = schedule_timed_rotation_request(
         blueprint,
         operbox,
@@ -152,6 +153,7 @@ pub(crate) fn run_user_rotation_probe_with_request_and_preferences_with_model(
         table,
         &AssignBaseOptions {
             top_k,
+            mood: initial_mood,
             system_preferences: system_preferences.clone(),
             fiammetta_enable,
             support_combinations_enable,
@@ -209,6 +211,7 @@ pub fn run_layout_probe(
     table: &SkillTable,
     top_k: usize,
 ) -> Result<LayoutProbe> {
+    let initial_mood = crate::mood::default_mood_model()?.mood_cap;
     let assignment = assign_base_greedy(
         blueprint,
         operbox,
@@ -216,6 +219,7 @@ pub fn run_layout_probe(
         table,
         &AssignBaseOptions {
             top_k,
+            mood: initial_mood,
             ..AssignBaseOptions::default()
         },
     )?;
@@ -225,7 +229,7 @@ pub fn run_layout_probe(
         &assignment,
         Some(instances),
         Some(table),
-        24.0,
+        initial_mood,
         Some(durin_plan),
     )?);
 
@@ -243,6 +247,7 @@ pub fn run_layout_probe(
         table,
         &TradeSearchOptions {
             top_k,
+            mood: initial_mood,
             layout: Arc::clone(&layout),
             gold_production_lines: blueprint.gold_manu_line_count(),
             order_mode: trade_order_mode,
@@ -257,6 +262,7 @@ pub fn run_layout_probe(
         table,
         &ManuSearchOptions {
             top_k,
+            mood: initial_mood,
             layout: Arc::clone(&layout),
             recipe_mode: ManuSearchRecipeMode::Lines(blueprint.manu_line_scenario()),
             ..ManuSearchOptions::default()
@@ -270,6 +276,7 @@ pub fn run_layout_probe(
         table,
         &AssignBaseOptions {
             top_k,
+            mood: initial_mood,
             ..AssignBaseOptions::default()
         },
     )?;

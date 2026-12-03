@@ -12,7 +12,7 @@ use crate::manufacture::interpreter::{
     apply_manu_phases, apply_manu_phases_timed, ManuAtomKey, ManuBucketTrace, ManuContext,
     ManuObserver, ManuRampSample, NoManuObserver,
 };
-use crate::mood::{operator_net_drain_refs, resolve_mood_model, DrainInputsRef, MoodModel};
+use crate::mood::{resolve_mood_model, try_operator_net_drain_refs, DrainInputsRef, MoodModel};
 use crate::skill_table::SkillTable;
 use crate::types::{Action, CompiledAtom, Condition, Phase, RecipeKind, Selector};
 
@@ -143,7 +143,7 @@ fn solve_manufacture_without_ramp_with_shift<const FULL: bool>(
         .operators
         .iter()
         .map(|operator| {
-            let drain = operator_net_drain_refs(
+            let drain = try_operator_net_drain_refs(
                 model,
                 &DrainInputsRef {
                     name: operator.name,
@@ -154,10 +154,10 @@ fn solve_manufacture_without_ramp_with_shift<const FULL: bool>(
                     control_ops,
                     recipe,
                 },
-            );
-            (operator.name, drain)
+            )?;
+            Ok((operator.name, drain))
         })
-        .collect();
+        .collect::<Result<SmallVec<[(&str, f64); 5]>>>()?;
 
     let mut boundaries: SmallVec<[f64; 8]> = SmallVec::from_slice(&[0.0, shift_hours]);
     for (operator, &(_, drain)) in input.operators.iter().zip(&drains) {
@@ -565,7 +565,7 @@ fn warm_mood_timeline<'a>(
     };
     let mut drains = Vec::new();
     for operator in &input.operators {
-        let drain = operator_net_drain_refs(
+        let drain = try_operator_net_drain_refs(
             model,
             &DrainInputsRef {
                 name: operator.name,
@@ -576,7 +576,7 @@ fn warm_mood_timeline<'a>(
                 control_ops,
                 recipe,
             },
-        );
+        )?;
         if !drain.is_finite() {
             return Err(Error::msg("manufacture mood drain must be finite"));
         }

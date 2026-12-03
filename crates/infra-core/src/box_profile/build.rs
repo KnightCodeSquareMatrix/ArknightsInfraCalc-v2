@@ -255,6 +255,9 @@ pub fn build_box_profile_from_metrics(
     options: &BoxProfileOptions,
 ) -> Result<BoxProfile> {
     options.cancel.check()?;
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
     if options.baseline_schedule.is_none() && options.baseline_operbox.is_none() {
         if let Some(snapshot) = options.baseline_snapshot.as_deref() {
             let baseline = run_schedule_eval_probe_from_schedule_with_model(

@@ -93,6 +93,22 @@ fn merge_stepwise(t0: &[String], up: &[String]) -> Vec<String> {
     out
 }
 
+pub(crate) fn is_valid_instance_facility_key(facility: &str) -> bool {
+    matches!(
+        facility,
+        "control"
+            | "dorm"
+            | "manufacture"
+            | "meeting"
+            | "office"
+            | "power"
+            | "recycle"
+            | "trade"
+            | "training"
+            | "workshop"
+    )
+}
+
 impl OperatorInstances {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
@@ -117,6 +133,16 @@ impl OperatorInstances {
         let mut names = Vec::new();
         let mut by_operator: Vec<[Option<usize>; 2]> = Vec::new();
         for (key, instance) in entries {
+            let mut facility_keys: Vec<_> =
+                instance.facilities.keys().map(String::as_str).collect();
+            facility_keys.sort_unstable();
+            for facility in facility_keys {
+                if !is_valid_instance_facility_key(facility) {
+                    return Err(Error::msg(format!(
+                        "operator_instances {key} has unknown facility key {facility}"
+                    )));
+                }
+            }
             if let Some((name, tier)) = key.rsplit_once('@') {
                 let tier_index = match tier {
                     "tier_0" => Some(0),

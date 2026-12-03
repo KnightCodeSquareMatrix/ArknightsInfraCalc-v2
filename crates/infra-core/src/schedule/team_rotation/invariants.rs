@@ -190,13 +190,14 @@ pub fn assert_final_rotation_invariants(
             "assert-invariants unsupported rotation profile fiammetta_witch_12_12: this product mode was removed",
         ));
     }
+    let initial_mood = resolve_mood_model(None)?.mood_cap;
     assert_final_rotation_invariants_with_mood(
         blueprint,
         operbox,
         instances,
         table,
         report,
-        24.0,
+        initial_mood,
         None,
         &crate::cancel::CancelToken::none(),
     )
@@ -259,13 +260,17 @@ pub(crate) fn assert_final_rotation_invariants_for_request_with_model_and_cancel
             "assert-invariants unsupported rotation profile fiammetta_witch_12_12: this product mode was removed",
         ));
     }
+    if let Some(model) = mood_model {
+        model.validate()?;
+    }
+    let initial_mood = resolve_mood_model(mood_model)?.mood_cap;
     assert_final_rotation_invariants_with_mood_and_model(
         blueprint,
         operbox,
         instances,
         table,
         report,
-        24.0,
+        initial_mood,
         Some(fiammetta_enable),
         mood_model,
         cancel,
@@ -318,6 +323,9 @@ pub(super) fn collect_final_rotation_issues_with_model(
     cancel.check()?;
     crate::trade::segment::ensure_trade_segments_loaded()?;
     crate::support_facility::ensure_default_registry_loaded()?;
+    if let Some(model) = mood_model {
+        model.validate()?;
+    }
     let mood_model = resolve_mood_model(mood_model)?;
     let mut issues = Vec::new();
     let facts = FinalInvariantFacts::new(blueprint, report);

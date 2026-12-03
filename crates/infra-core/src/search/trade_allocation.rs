@@ -42,16 +42,17 @@ pub(crate) struct TradeAllocationRequest {
 /// Domain objective: gold first, originium only breaks equal gold scores.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TradeAllocationScore {
-    pub gold: Efficiency,
-    pub originium: Efficiency,
+    pub gold: i128,
+    pub originium: i128,
 }
 
 impl TradeAllocationScore {
     pub fn add_room(mut self, order: TradeOrderKind, efficiency: Efficiency) -> Self {
+        let millis = i128::from(efficiency.millis());
         if order.is_gold() {
-            self.gold += efficiency;
+            self.gold += millis;
         } else {
-            self.originium += efficiency;
+            self.originium += millis;
         }
         self
     }

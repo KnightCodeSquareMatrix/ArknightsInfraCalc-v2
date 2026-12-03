@@ -212,6 +212,19 @@ impl SolverCoreData {
 
     /// Eagerly initialize and validate all internal `OnceLock` registries fail-fast.
     pub fn warmup_once_locks(&self) -> Result<()> {
+        let unresolved_refs = self.table.validate_operator_refs(&self.instances);
+        if !unresolved_refs.is_empty() {
+            return Err(Error::msg(format!(
+                "operator_instances references unknown skill_table ids:\n{}",
+                unresolved_refs.join("\n")
+            )));
+        }
+        self.mood_model.validate()?;
+        crate::schedule::control_rotation::validate_control_mood_runtime_config(
+            &self.instances,
+            &self.table,
+            &self.mood_model,
+        )?;
         let _ = default_mood_model()?;
         let _ = crate::response_dependency::producer_rule_catalog(&self.table)?;
         crate::support_facility::ensure_default_registry_loaded()?;

@@ -785,6 +785,9 @@ pub(super) fn search_control_in_order(
     eligibility: Option<&(dyn Fn(&[String]) -> bool + Sync)>,
 ) -> Result<Vec<ControlSearchHit>> {
     options.cancel.check()?;
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
     let observe_control =
         std::env::var_os("ARKNIGHTS_INFRA_OBSERVE_CONTROL").is_some_and(|value| value == "1");
     let model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;

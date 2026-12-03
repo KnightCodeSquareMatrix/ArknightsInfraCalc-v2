@@ -141,7 +141,15 @@ pub(crate) fn run_schedule_eval_probe_from_schedule_with_model(
         trade_report_from_shift_efficiencies(blueprint, &ref_assignment, &ref_scores)?;
     let manu_report = manu_report_from_shift_efficiencies(blueprint, &ref_assignment, &ref_scores)?;
 
-    probe_shell(operbox, instances, table, trade_report, manu_report, daily)
+    probe_shell(
+        operbox,
+        instances,
+        table,
+        trade_report,
+        manu_report,
+        daily,
+        mood_model,
+    )
 }
 
 pub fn trade_report_from_shift_efficiencies(
@@ -374,7 +382,9 @@ fn probe_shell(
     trade_report: TradeSearchReport,
     manu_report: ManuSearchReport,
     daily: DailyTotals,
+    mood_model: Option<&crate::mood::MoodModel>,
 ) -> Result<LayoutProbe> {
+    let initial_mood = crate::mood::resolve_mood_model(mood_model)?.mood_cap;
     let tier_up_owned = operbox
         .owned
         .values()
@@ -393,7 +403,7 @@ fn probe_shell(
         manu_report,
         rotation: TeamRotationReport {
             profile: crate::schedule::TimedRotationProfile::default(),
-            auxiliary_initial_mood: 24.0,
+            auxiliary_initial_mood: initial_mood,
             peak_plan: AssignmentPlan::empty(),
             assignment_plans: vec![AssignmentPlan::empty()],
             runtime_shift_binds: vec![],
@@ -504,18 +514,13 @@ fn aggregate_trade_hits(
     let representative = samples
         .iter()
         .min_by(|a, b| compare_trade_representative(a, b))?;
-    let count = i64::try_from(samples.len()).expect("trade room count fits i64");
     let count_f64 = samples.len() as f64;
     let breakdowns: Vec<_> = samples
         .iter()
         .map(|sample| trade_breakdown_from_room_line(sample.line))
         .collect();
     let average_efficiency = |value: fn(&TradeEfficiencyBreakdown) -> Efficiency| {
-        breakdowns
-            .iter()
-            .map(value)
-            .sum::<Efficiency>()
-            .scale_ratio(1, count)
+        Efficiency::average(breakdowns.iter().map(value)).expect("non-empty trade samples")
     };
     let average_f64 = |value: fn(&TradeEfficiencyBreakdown) -> f64| {
         breakdowns.iter().map(value).sum::<f64>() / count_f64
@@ -641,13 +646,11 @@ fn average_manu_hit(hits: &[ManuSearchHit]) -> Option<ManuSearchHit> {
     if hits.is_empty() {
         return None;
     }
-    let total: Efficiency = hits.iter().map(|h| h.final_efficiency).sum();
-    let final_efficiency = total.scale_ratio(1, hits.len() as i64);
+    let final_efficiency =
+        Efficiency::average(hits.iter().map(|h| h.final_efficiency)).expect("non-empty manu hits");
     let average_efficiency = |value: fn(&ManuEfficiencyBreakdown) -> Efficiency| {
-        hits.iter()
-            .map(|hit| value(&hit.breakdown))
-            .sum::<Efficiency>()
-            .scale_ratio(1, hits.len() as i64)
+        Efficiency::average(hits.iter().map(|hit| value(&hit.breakdown)))
+            .expect("non-empty manu hits")
     };
     let base_efficiency = average_efficiency(|b| b.base_efficiency);
     let occupancy_efficiency = average_efficiency(|b| b.occupancy_efficiency);

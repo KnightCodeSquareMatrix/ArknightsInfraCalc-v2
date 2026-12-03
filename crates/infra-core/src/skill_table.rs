@@ -264,6 +264,13 @@ impl SkillTable {
     pub fn validate_operator_refs(&self, instances: &OperatorInstances) -> Vec<String> {
         let mut warnings = Vec::new();
         for (key, inst) in instances.iter() {
+            let mut facility_keys: Vec<_> = inst.facilities.keys().map(String::as_str).collect();
+            facility_keys.sort_unstable();
+            for facility in facility_keys {
+                if !crate::instances::is_valid_instance_facility_key(facility) {
+                    warnings.push(format!("{key} has unknown facility key {facility}"));
+                }
+            }
             for (facility, buff_ids) in [
                 ("trade", inst.trade_buff_ids()),
                 ("recycle", inst.recycle_buff_ids()),

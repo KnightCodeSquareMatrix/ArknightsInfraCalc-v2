@@ -17,6 +17,33 @@ impl Efficiency {
         Self(raw)
     }
 
+    pub(crate) fn try_from_millis(millis: i128) -> crate::error::Result<Self> {
+        i32::try_from(millis).map(Self).map_err(|_| {
+            crate::error::Error::msg(format!("efficiency out of range: {millis} millis"))
+        })
+    }
+
+    pub(crate) fn average<I>(iter: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = Self>,
+    {
+        let mut sum: i128 = 0;
+        let mut count: i128 = 0;
+        for value in iter {
+            sum += i128::from(value.0);
+            count += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        let rounded = if sum >= 0 {
+            (sum + count / 2) / count
+        } else {
+            (sum - count / 2) / count
+        };
+        Some(Self(i32::try_from(rounded).expect("mean of i32 fits i32")))
+    }
+
     pub fn from_decimal(value: f64) -> Self {
         assert!(value.is_finite(), "efficiency must be finite");
         let scaled = (value * f64::from(Self::SCALE)).round();

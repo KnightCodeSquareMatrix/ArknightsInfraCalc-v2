@@ -225,10 +225,11 @@ fn search_trade_split_stations(
     let ori_report =
         search_trade_single_order(pool, table, &ori_opts, TradeOrderKind::Originium, filter)?;
 
-    let composite_efficiency = trade_efficiency_sort_key(&gold_report.best)
-        .scale_ratio(i64::from(scenario.gold_order_stations), 1)
-        + trade_efficiency_sort_key(&ori_report.best)
-            .scale_ratio(i64::from(scenario.originium_order_stations), 1);
+    let gold_millis = i128::from(trade_efficiency_sort_key(&gold_report.best).millis())
+        * i128::from(scenario.gold_order_stations);
+    let ori_millis = i128::from(trade_efficiency_sort_key(&ori_report.best).millis())
+        * i128::from(scenario.originium_order_stations);
+    let composite_efficiency = Efficiency::try_from_millis(gold_millis + ori_millis)?;
 
     let best = TradeSearchHit {
         names: vec![],

@@ -696,6 +696,7 @@ pub(super) fn build_rotation_report_shell_with_model(
         .flat_map(shift_binds_from_plan)
         .collect();
     let peak_plan = assignment_plans[0].clone();
+    let initial_mood = resolve_mood_model(mood_model.as_deref())?.mood_cap;
     let peak_mood_eta = Some(shift_eta_with_instances(
         resolve_mood_model(mood_model.as_deref())?,
         blueprint,
@@ -707,7 +708,7 @@ pub(super) fn build_rotation_report_shell_with_model(
         mood_model,
         report: TeamRotationReport {
             profile,
-            auxiliary_initial_mood: 24.0,
+            auxiliary_initial_mood: initial_mood,
             peak_plan,
             assignment_plans,
             runtime_shift_binds,
