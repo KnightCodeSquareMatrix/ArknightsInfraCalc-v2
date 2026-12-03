@@ -5876,6 +5876,20 @@
       "atoms": []
     },
     {
+      "id": "control_clue_cost[010]",
+      "skill_name": "至察",
+      "facility": "control",
+      "tier": "tier_0",
+      "atoms": []
+    },
+    {
+      "id": "control_clue_cost[011]",
+      "skill_name": "断事如神",
+      "facility": "control",
+      "tier": "tier_up",
+      "atoms": []
+    },
+    {
       "id": "control_clue_cost&faction[990]",
       "skill_name": "反抗者",
       "facility": "control",
@@ -7300,6 +7314,82 @@
             "kind": "add_flat_eff",
             "params": {
               "value": 30.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hire_spd_cost[240]",
+      "skill_name": "社会化训练·α",
+      "facility": "office",
+      "tier": "tier_0",
+      "atoms": [
+        {
+          "id": "hire_spd_cost[240]:hire_speed",
+          "phase": "constant",
+          "phase_order": 10,
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 30.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hire_spd_cost[250]",
+      "skill_name": "社会化训练·β",
+      "facility": "office",
+      "tier": "tier_up",
+      "atoms": [
+        {
+          "id": "hire_spd_cost[250]:hire_speed",
+          "phase": "constant",
+          "phase_order": 10,
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 45.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hire_spd&clue2[230]",
+      "skill_name": "内幕",
+      "facility": "office",
+      "tier": "tier_0",
+      "atoms": [
+        {
+          "id": "hire_spd&clue2[230]:hire_speed",
+          "phase": "constant",
+          "phase_order": 10,
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 20.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hire_spd[013]",
+      "skill_name": "前任金牌接线员",
+      "facility": "office",
+      "tier": "tier_up",
+      "atoms": [
+        {
+          "id": "hire_spd[013]:hire_speed",
+          "phase": "constant",
+          "phase_order": 10,
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 45.0
             }
           }
         }

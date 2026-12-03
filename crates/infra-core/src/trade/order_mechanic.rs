@@ -238,17 +238,20 @@ pub fn order_lmd_and_gold(
 }
 
 pub fn eureka_unit_per_slot_per_day(dist: &GoldDistribution) -> (f64, f64) {
-    let mut lmd_rate = 0.0;
-    let mut gold_rate = 0.0;
+    let mut weighted_dur = 0.0;
+    let mut total_p = 0.0;
     for (g, p) in [(2u8, dist.p2), (3, dist.p3), (4, dist.p4)] {
         if p <= 0.0 {
             continue;
         }
-        let dur = tier_params(g).0;
-        lmd_rate += p * (1000.0 / dur);
-        gold_rate += p * (2.0 / dur);
+        weighted_dur += p * tier_params(g).0;
+        total_p += p;
     }
-    (lmd_rate * MINUTES_PER_DAY, gold_rate * MINUTES_PER_DAY)
+    if weighted_dur <= 0.0 || total_p <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let orders_per_day = (MINUTES_PER_DAY * total_p) / weighted_dur;
+    (1000.0 * orders_per_day, 2.0 * orders_per_day)
 }
 
 fn eureka_result(order_eff_total_pct: f64, dist: &GoldDistribution) -> OrderMechanicResult {
