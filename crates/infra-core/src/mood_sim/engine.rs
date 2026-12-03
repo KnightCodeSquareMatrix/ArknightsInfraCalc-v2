@@ -1293,25 +1293,38 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     cancel.check()?;
                 }
 
-                let mut point_ledgers = match cached_interval_ledgers.take() {
-                    Some(l) => l,
-                    None => {
-                        let sync_vars = compute_variables(&catalog, &world, &ops);
-                        dorm_tracker.sync_world(
-                            &catalog,
-                            &world,
-                            &ops,
-                            &sync_vars,
-                            EvalBoundaryMode::ExactPoint,
-                        );
-                        evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker))
-                    }
-                };
+                let (mut point_ledgers, (interval_ledgers, interval_tracker)) =
+                    match cached_interval_ledgers.take() {
+                        Some(l) => (l.clone(), (l, dorm_tracker.clone())),
+                        None => {
+                            let sync_vars = compute_variables(&catalog, &world, &ops);
+                            dorm_tracker.sync_world(
+                                &catalog,
+                                &world,
+                                &ops,
+                                &sync_vars,
+                                EvalBoundaryMode::ExactPoint,
+                            );
+                            let pt =
+                                evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker));
+                            let iv = evaluate_open_interval_ledgers(
+                                &catalog,
+                                &world,
+                                &ops,
+                                &pt,
+                                &dorm_tracker,
+                            )?;
+                            (pt, iv)
+                        }
+                    };
 
+                // Use the consistent right-limit open-interval rates (`interval_ledgers`) to detect
+                // all sub-`SNAP_GAP` threshold/0/24 crossings so no `0 < dt < SNAP_GAP` crossing is
+                // dropped between differing ExactPoint and RightLimit rates.
                 let mut immediate_snaps: Vec<(usize, f64)> = Vec::new();
                 let rem = end - t;
                 for op in &ops {
-                    let rate = point_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
+                    let rate = interval_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
                     if rate == 0.0 {
                         continue;
                     }
@@ -1429,16 +1442,11 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     }
                 }
 
-                // Evaluate open-interval `(t, t_next)` ledgers analytically via right-limit
-                // derivatives so strict thresholds (`<12`, `<18`, `<20`, `>=24`, leaving `0`/`24`)
-                // and dorm_single beneficiary locks resolve exactly without probe step errors.
-                let (interval_ledgers, interval_tracker) = evaluate_open_interval_ledgers(
-                    &catalog,
-                    &world,
-                    &ops,
-                    &point_ledgers,
-                    &dorm_tracker,
-                )?;
+                if snapped {
+                    cached_interval_ledgers = None;
+                    continue;
+                }
+
                 dorm_tracker = interval_tracker;
 
                 let mut next = end;

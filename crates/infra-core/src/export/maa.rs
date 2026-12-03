@@ -781,27 +781,28 @@ pub fn build_manual_maa_schedule(
                             .zip(sched.source_indexes.as_ref())
                             .is_some_and(|(base, indexes)| {
                                 !base.is_empty()
-                                    && indexes.len() == base.len()
-                                    && indexes
-                                        .iter()
-                                        .all(|opt| opt.is_none_or(|si| si < sched.plans.len()))
+                                    && indexes.iter().enumerate().all(|(idx, opt)| {
+                                        opt.is_none_or(|si| {
+                                            si < sched.plans.len() && idx < base.len()
+                                        })
+                                    })
                             });
                     if valid_mapping {
                         let base = sched.baseline_plans.as_deref().expect("checked");
                         let indexes = sched.source_indexes.as_deref().expect("checked");
-                        let overlap = shift_count.min(indexes.len());
                         let mut pairs = Vec::with_capacity(shift_count);
                         let mut mapped_set: HashSet<usize> = HashSet::new();
+                        let mut all_shifts_sourced = true;
                         for i in 0..shift_count {
-                            if i < overlap {
-                                let imp_plan = indexes[i].and_then(|si| {
-                                    mapped_set.insert(si);
-                                    sched.plans.get(si)
-                                });
-                                pairs.push((imp_plan, base.get(i)));
-                            } else {
-                                pairs.push((None, None));
+                            let imp_plan = indexes.get(i).copied().flatten().and_then(|si| {
+                                mapped_set.insert(si);
+                                sched.plans.get(si)
+                            });
+                            if imp_plan.is_none() {
+                                all_shifts_sourced = false;
                             }
+                            let base_plan = imp_plan.and_then(|_| base.get(i));
+                            pairs.push((imp_plan, base_plan));
                         }
                         if shift_count < indexes.len() {
                             lossy_notes.push(format!(
@@ -811,11 +812,16 @@ pub fn build_manual_maa_schedule(
                             ));
                         } else if shift_count > indexes.len() {
                             lossy_notes.push(format!(
-                                "导入基线包含 {} 个班次，当前扩展为 {} 个班次；前 {} 个班次已按 sourceIndexes 保留对应原计划，新增班次无导入来源。",
+                                "导入基线包含 {} 个班次，当前扩展为 {} 个班次；前 {} 个班次已按 sourceIndexes 映射对应原计划，新增班次无导入来源。",
                                 indexes.len(),
                                 shift_count,
                                 indexes.len()
                             ));
+                        } else if !all_shifts_sourced {
+                            lossy_notes.push(
+                                "导入记录中部分班次的 sourceIndexes 为空，对应新增班次无导入来源。"
+                                    .to_string(),
+                            );
                         }
                         if mapped_set.len() < sched.plans.len() {
                             lossy_notes.push(format!(
@@ -823,10 +829,17 @@ pub fn build_manual_maa_schedule(
                                 sched.plans.len(),
                                 sched.plans.len() - mapped_set.len()
                             ));
+                        } else if all_shifts_sourced && shift_count != sched.plans.len() {
+                            lossy_notes.push(format!(
+                                "导入的原始 MAA 排班包含 {} 个计划，当前按 {} 个班次逐班导出，已按实际输出班次数更新 planTimes。",
+                                sched.plans.len(),
+                                shift_count
+                            ));
                         }
-                        let all_mapped =
-                            shift_count == indexes.len() && mapped_set.len() == sched.plans.len();
-                        (pairs, all_mapped)
+                        let can_preserve_plan_times = all_shifts_sourced
+                            && mapped_set.len() == sched.plans.len()
+                            && shift_count == sched.plans.len();
+                        (pairs, can_preserve_plan_times)
                     } else {
                         lossy_notes.push(
                             "导入记录的 sourceIndexes 与 baseline 长度或索引不匹配，无法安全确认各班来源；已跳过逐班原计划元信息与分组保留。"
@@ -1216,6 +1229,8 @@ fn trimmed_slot_slice<'a>(
 struct ImportedGroupMatch {
     selected_slots: Vec<Option<String>>,
     candidate_occupied_slots: HashSet<usize>,
+    candidate_members: Vec<Vec<Option<String>>>,
+    has_unknown_group: bool,
 }
 
 fn match_imported_group(
@@ -1237,6 +1252,8 @@ fn match_imported_group(
         return current_slots.is_empty().then(|| ImportedGroupMatch {
             selected_slots: Vec::new(),
             candidate_occupied_slots: HashSet::new(),
+            candidate_members: Vec::new(),
+            has_unknown_group: false,
         });
     }
     let cand_groups: Vec<&Vec<Option<String>>> = group_names
@@ -1246,6 +1263,7 @@ fn match_imported_group(
     if cand_groups.is_empty() {
         return None;
     }
+    let has_unknown_group = cand_groups.len() != group_names.len();
     let expected_slots: Vec<Option<&str>> = if let Some(base_ops) = baseline_operators {
         if baseline_uses_groups != Some(true) {
             let base_slots = trimmed_slot_slice(
@@ -1274,7 +1292,7 @@ fn match_imported_group(
         return None;
     }
     let mut candidate_occupied_slots = HashSet::new();
-    for members in cand_groups {
+    for members in &cand_groups {
         for (idx, opt) in members.iter().take(capacity).enumerate() {
             if opt.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
                 candidate_occupied_slots.insert(idx);
@@ -1287,6 +1305,8 @@ fn match_imported_group(
             .map(|opt| opt.map(str::to_string))
             .collect(),
         candidate_occupied_slots,
+        candidate_members: cand_groups.into_iter().cloned().collect(),
+        has_unknown_group,
     })
 }
 
@@ -1539,10 +1559,16 @@ fn build_standard_room_slot(
         .collect();
 
     let is_dorm = room.kind == FacilityKind::Dormitory;
-    let has_locked = is_dorm
-        && primary_names
+    let locked_in_room: Vec<&str> = if is_dorm {
+        primary_names
             .iter()
-            .any(|name| effective_locks.contains(&(cycle, shift_index, name.clone())));
+            .map(String::as_str)
+            .filter(|name| effective_locks.contains(&(cycle, shift_index, (*name).to_string())))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let has_locked = !locked_in_room.is_empty();
 
     let imp_uses_groups = imported_slot.is_some_and(|imp| imp.use_operator_groups == Some(true));
     let want_groups = assignment
@@ -1575,16 +1601,18 @@ fn build_standard_room_slot(
     });
 
     let raw_autofill_slots: Vec<usize> = {
-        let mut combined: Vec<usize> = Vec::new();
-        if let Some(slots) = assignment.and_then(|a| a.autofill_slots.as_ref()) {
-            combined.extend(slots.iter().copied());
-        }
-        if assignment.is_none_or(|a| a.autofill != Some(false)) {
-            if let Some(imp_slots) = imported_slot.and_then(|s| s.autofill_slots.as_ref()) {
-                combined.extend(imp_slots.iter().copied());
-            }
-        }
-        let mut valid: Vec<usize> = combined
+        let source_slots: Vec<usize> =
+            if let Some(slots) = assignment.and_then(|a| a.autofill_slots.as_ref()) {
+                slots.clone()
+            } else if assignment.is_none_or(|a| a.autofill != Some(false)) {
+                imported_slot
+                    .and_then(|s| s.autofill_slots.as_ref())
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+        let mut valid: Vec<usize> = source_slots
             .into_iter()
             .filter(|&raw_idx| {
                 raw_idx < capacity
@@ -1605,10 +1633,31 @@ fn build_standard_room_slot(
             .iter()
             .any(|idx| m.candidate_occupied_slots.contains(idx))
     });
-    let preserve_group_refs =
-        want_groups && imp_uses_groups && imported_matches && !group_autofill_conflict;
+    let group_dorm_lock_conflict = has_locked
+        && matched_group.as_ref().is_some_and(|m| {
+            m.has_unknown_group
+                || m.candidate_members.iter().any(|members| {
+                    locked_in_room.iter().any(|locked| {
+                        !members
+                            .iter()
+                            .take(capacity)
+                            .any(|opt| opt.as_deref().map(str::trim) == Some(*locked))
+                    })
+                })
+        });
+    let preserve_group_refs = want_groups
+        && imp_uses_groups
+        && imported_matches
+        && !group_autofill_conflict
+        && !group_dorm_lock_conflict;
     if want_groups && !preserve_group_refs {
-        if group_autofill_conflict {
+        if group_dorm_lock_conflict {
+            lossy_notes.push(format!(
+                "班次 {} {} 的候选分组存在不包含锁定宿舍干员的备选组，无法在保留分组引用的同时满足宿舍锁约束；已退回导出当前具体干员。",
+                shift_index + 1,
+                room.id.0
+            ));
+        } else if group_autofill_conflict {
             lossy_notes.push(format!(
                 "班次 {} {} 的候选分组存在与 autofill_slots 重叠的成员位置，无法同时无损保留分组与槽位自动填充；已退回导出具体干员并保留 autofill_slots。",
                 shift_index + 1,
