@@ -103,6 +103,29 @@ impl HotPathCounters {
     }
 }
 
+/// Isolates a request root from any outer Rayon-parked `HOT_PATH_BATCH` on the same thread
+/// and restores the outer batch (even on unwind) when the request exits.
+pub struct HotPathBatchScopeGuard {
+    previous: Option<HotPathSnapshot>,
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+pub fn start_hot_path_batch_scope() -> HotPathBatchScopeGuard {
+    let previous = HOT_PATH_BATCH.with(|batch| batch.replace(None));
+    HotPathBatchScopeGuard {
+        previous,
+        _thread_bound: PhantomData,
+    }
+}
+
+impl Drop for HotPathBatchScopeGuard {
+    fn drop(&mut self) {
+        HOT_PATH_BATCH.with(|batch| {
+            batch.set(self.previous.take());
+        });
+    }
+}
+
 /// A Rayon task (or serial search) owns plain TLS counts until its guard drops.
 /// Nested batches restore the outer counts without counting inner entries twice.
 /// The guard must drop on the thread where it installed TLS.

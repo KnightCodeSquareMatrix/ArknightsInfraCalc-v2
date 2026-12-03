@@ -4,9 +4,9 @@ mod trace;
 
 pub use counters::{
     hot_path_snapshot, record_exclusive_check, record_shortcut_json_load, record_trade_solve,
-    reset_hot_path_counters, start_hot_path_batch, HotPathBatchGuard, HotPathCounters,
-    HotPathSnapshot, OperationMetrics, ResolvePhase, SearchOperation, SearchPhaseDurations,
-    SolverPerfSnapshot,
+    reset_hot_path_counters, start_hot_path_batch, start_hot_path_batch_scope, HotPathBatchGuard,
+    HotPathBatchScopeGuard, HotPathCounters, HotPathSnapshot, OperationMetrics, ResolvePhase,
+    SearchOperation, SearchPhaseDurations, SolverPerfSnapshot,
 };
 pub use trace::{
     begin_resolve_perf, emit_resolve_stage, emit_solver_stage, emit_solver_stage_metrics,

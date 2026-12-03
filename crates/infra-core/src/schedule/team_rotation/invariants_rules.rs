@@ -27,18 +27,24 @@ pub(super) fn collect_mechanism_issues(
     table: &SkillTable,
     report: &TeamRotationReport,
     facts: &FinalInvariantFacts<'_>,
+    cancel: &crate::cancel::CancelToken,
     issues: &mut Vec<RotationIssue>,
 ) -> Result<()> {
+    cancel.check()?;
     macro_rules! check {
         ($name:literal, $body:block) => {
-            if let Err(error) = (|| -> Result<()> {
+            match (|| -> Result<()> {
                 $body;
                 Ok(())
             })() {
-                issues.push(RotationIssue {
-                    rule: $name,
-                    message: error.to_string(),
-                });
+                Ok(()) => {}
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) => {
+                    issues.push(RotationIssue {
+                        rule: $name,
+                        message: error.to_string(),
+                    });
+                }
             }
         };
     }
@@ -57,6 +63,7 @@ pub(super) fn collect_mechanism_issues(
     });
     let mut split_witness = false;
     for (shift_facts, shift) in facts.shifts.iter().zip(&report.shifts) {
+        cancel.check()?;
         let plan = report.assignment_plans.get(shift.plan_index);
         let gold_flow_selected = plan.and_then(|plan| {
             plan.selected_rules

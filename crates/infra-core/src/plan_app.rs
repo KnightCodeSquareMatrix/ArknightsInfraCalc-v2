@@ -29,7 +29,7 @@ use crate::operbox::{OperBox, OperBoxEntry};
 use crate::pool::{build_manufacture_pool, build_trade_pool};
 use crate::runtime::SolverCoreData;
 use crate::schedule::{
-    assert_auto_rotation_invariants, assert_final_rotation_invariants_for_request,
+    assert_auto_rotation_invariants, assert_final_rotation_invariants_for_request_with_cancel,
     average_assignment_production, evaluate_base_assignment_efficiencies, schedule_auto_rotation,
     schedule_timed_rotation_request, AutoRotationReport, AutoRotationTiming, DailyTotals,
     RotationRequest, ShiftEfficiencies, TeamLabel, TeamRotationReport, TimedRotationProfile,
@@ -430,13 +430,14 @@ fn execute_timed_inner(
     if input.assert_invariants {
         let stage_started = Instant::now();
         let stage_before = crate::profile::solver_perf_snapshot();
-        let invariant_result = assert_final_rotation_invariants_for_request(
+        let invariant_result = assert_final_rotation_invariants_for_request_with_cancel(
             input.blueprint,
             input.operbox,
             resources.instances,
             resources.table,
             &current.rotation,
             input.fiammetta_enable,
+            cancel,
         );
         let stage_after = crate::profile::solver_perf_snapshot();
         crate::profile::emit_solver_stage(

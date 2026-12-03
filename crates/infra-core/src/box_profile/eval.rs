@@ -34,12 +34,7 @@ use super::probe::LayoutProbe;
 pub const SHIFT_HOURS: [f64; 3] = [12.0, 6.0, 6.0];
 
 pub fn default_schedule_export_path() -> Result<PathBuf> {
-    if let Ok(path) = data_path("fixtures/243/schedule_export.json") {
-        if path.exists() {
-            return Ok(path);
-        }
-    }
-    Ok(crate::skill_table::workspace_root()?.join("data/fixtures/243/schedule_export.json"))
+    data_path("fixtures/243/schedule_export.json")
 }
 
 /// Default ABC keeps the historical second-shift probe. Explicit profiles use

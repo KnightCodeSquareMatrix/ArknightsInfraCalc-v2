@@ -889,7 +889,8 @@ where
         let stage_started = Instant::now();
         let stage_before = crate::profile::solver_perf_snapshot();
         let mut variant_stage = crate::profile::start_solver_stage("shift", "trade_plan_variants");
-        let variants = plan.trade_placement_variants(blueprint, &execution_seed);
+        let variants =
+            plan.trade_placement_variants(blueprint, &execution_seed, &options.cancel)?;
         let assignment_result = (|| {
             let mut winner = None;
             let mut first_retry_error = None;

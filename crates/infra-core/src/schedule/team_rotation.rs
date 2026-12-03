@@ -34,7 +34,8 @@ pub use fiammetta_core::{fiammetta_return_priority, FIAMMETTA_RETURN_PRIORITY};
 pub(crate) use invariants::assert_assignment_identity;
 pub use invariants::{
     assert_final_rotation_invariants, assert_final_rotation_invariants_for_request,
-    collect_final_rotation_issues, RotationIssue,
+    assert_final_rotation_invariants_for_request_with_cancel, collect_final_rotation_issues,
+    RotationIssue,
 };
 pub use profiles::operator_team_map;
 #[allow(unused_imports)]

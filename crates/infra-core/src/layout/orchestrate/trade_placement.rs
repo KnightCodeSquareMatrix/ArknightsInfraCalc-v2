@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::cancel::CancelToken;
+use crate::error::Result;
 use crate::layout::{BaseAssignment, BaseBlueprint, FacilityKind, RoomId};
 
 use super::rules::{role_matches_room, roles_with_conditional_pack, RuleCatalog};
@@ -131,12 +133,14 @@ impl AssignmentPlan {
         &self,
         blueprint: &BaseBlueprint,
         seed: &BaseAssignment,
-    ) -> Vec<Self> {
+        cancel: &CancelToken,
+    ) -> Result<Vec<Self>> {
+        cancel.check()?;
         if self.auto_rotation
             || self.mode != crate::layout::AssignShiftMode::Peak
             || self.trade_placement_domains.is_empty()
         {
-            return vec![self.clone()];
+            return Ok(vec![self.clone()]);
         }
         let mut domains = self.trade_placement_domains.clone();
         let seed_names = seed.operator_names();
@@ -200,16 +204,18 @@ impl AssignmentPlan {
             0,
             &mut occupants,
             &mut HashMap::new(),
+            cancel,
             &mut variants,
-        );
+        )?;
         if variants.is_empty() {
-            vec![self.clone()]
+            Ok(vec![self.clone()])
         } else {
-            variants
+            Ok(variants)
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enumerate(
     plan: &AssignmentPlan,
     blueprint: &BaseBlueprint,
@@ -217,8 +223,10 @@ fn enumerate(
     index: usize,
     occupants: &mut HashMap<RoomId, Vec<String>>,
     placed: &mut HashMap<String, RoomId>,
+    cancel: &CancelToken,
     out: &mut Vec<AssignmentPlan>,
-) {
+) -> Result<()> {
+    cancel.check()?;
     if index == domains.len() {
         let mut variant = plan.clone();
         for anchor in &mut variant.anchors {
@@ -249,10 +257,11 @@ fn enumerate(
             }
         }
         out.push(variant);
-        return;
+        return Ok(());
     }
     let domain = &domains[index];
     for room in &domain.rooms {
+        cancel.check()?;
         let names = occupants.get(room).cloned().unwrap_or_default();
         if blueprint
             .room(room)
@@ -283,10 +292,20 @@ fn enumerate(
         for name in &domain.operators {
             placed.insert(name.clone(), room.clone());
         }
-        enumerate(plan, blueprint, domains, index + 1, occupants, placed, out);
+        enumerate(
+            plan,
+            blueprint,
+            domains,
+            index + 1,
+            occupants,
+            placed,
+            cancel,
+            out,
+        )?;
         for name in &domain.operators {
             placed.remove(name);
         }
         occupants.insert(room.clone(), names);
     }
+    Ok(())
 }

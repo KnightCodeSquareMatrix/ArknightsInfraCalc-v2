@@ -224,6 +224,7 @@ pub(super) fn complete_timed_rotation(
         initial_mood,
         fiammetta_enable,
         report,
+        cancel,
     )
 }
 
@@ -350,7 +351,9 @@ pub(super) fn finalize_timed_rotation(
     initial_mood: f64,
     fiammetta_enable: bool,
     report: RotationDraft,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<TeamRotationReport> {
+    cancel.check()?;
     let mut report = report.report;
     let total_started = Instant::now();
     let cycle_hours =
@@ -360,6 +363,7 @@ pub(super) fn finalize_timed_rotation(
     let stage_before = total_before;
     let mut stage_after;
     for shift in &mut report.shifts {
+        cancel.check()?;
         shift.efficiencies = if shift.transition == ShiftTransition::FiammettaOnly {
             let action = shift
                 .fiammetta
@@ -462,7 +466,8 @@ pub(super) fn finalize_timed_rotation(
         &report,
         initial_mood,
         Some(fiammetta_enable),
-    );
+        cancel,
+    )?;
     report.warnings.extend(construction_warnings);
     report.warnings.extend(issues.into_iter().map(|issue| {
         format!(

@@ -38,7 +38,6 @@ use tower_http::limit::RequestBodyLimitLayer;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const PROTOCOL_VERSION: u32 = 1;
 const MAX_TERMINAL_JOBS: usize = 1024;
-const MAX_TERMINAL_JOB_IDENTITIES: usize = 65_536;
 
 mod solver_build_info {
     include!(concat!(env!("OUT_DIR"), "/solver_build_info.rs"));
@@ -219,7 +218,15 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
     let slow_pool = Arc::new(IsolatedLanePool::new("slow", config.slow_threads)?);
     let fast_pool = Arc::new(IsolatedLanePool::new("fast", config.fast_threads)?);
 
-    let executable_sha256 = solver_executable_sha256().unwrap_or_default();
+    let executable_sha256 = solver_executable_sha256()?;
+    if executable_sha256.trim().is_empty() {
+        return Err(Error::msg("solver_executable_sha256 must not be empty"));
+    }
+    let git_commit = solver_build_info::GIT_COMMIT
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::msg("solver_git_commit build metadata must not be empty"))?
+        .to_string();
     let addr = config.socket_addr()?;
     let lifecycle_log = env::var_os("INFRA_HTTP_LIFECYCLE_LOG").is_some_and(|v| v == "1");
     let boot_id = generate_boot_id();
@@ -231,8 +238,11 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
         solve_timeout: Duration::from_millis(config.solve_timeout_ms),
         fast_timeout: Duration::from_millis(config.fast_timeout_ms),
         solver_executable_sha256: executable_sha256,
+        solver_git_commit: git_commit,
         boot_id,
         jobs: Mutex::new(JobRegistry::default()),
+        active_sync_cancels: Mutex::new(HashMap::new()),
+        next_sync_seq: AtomicU64::new(1),
         next_job_seq: AtomicU64::new(1),
         shutting_down: AtomicBool::new(false),
         inflight: InflightTracker::default(),
@@ -297,8 +307,31 @@ async fn shutdown_signal(state: Arc<HttpAppState>) {
     state.slow.semaphore.close();
     state.fast.semaphore.close();
     {
+        let active_sync = lock_unpoison(&state.active_sync_cancels);
+        for token in active_sync.values() {
+            token.cancel();
+        }
+    }
+    let job_entries: Vec<Arc<JobEntry>> = {
         let jobs = lock_unpoison(&state.jobs);
-        for entry in jobs.by_id.values() {
+        jobs.by_id.values().cloned().collect()
+    };
+    for entry in job_entries {
+        let mut snap = lock_unpoison(&entry.snapshot);
+        if !matches!(
+            snap.status,
+            ContractJobState::Succeeded | ContractJobState::Failed | ContractJobState::Cancelled
+        ) {
+            snap.cancel_requested = true;
+            if snap.status == ContractJobState::Queued {
+                snap.status = ContractJobState::Cancelled;
+                snap.result = None;
+                snap.error = Some(ApiErrorResponse {
+                    code: "CANCELLED".to_string(),
+                    message: "job cancelled during server shutdown".to_string(),
+                    retryable: false,
+                });
+            }
             entry.cancel.cancel();
             entry.cancel_notify.notify_waiters();
         }
@@ -320,34 +353,29 @@ async fn attach_solver_identity_headers(
     if let Ok(val) = HeaderValue::from_str(&state.core.data_fingerprint) {
         headers.insert(HeaderName::from_static("x-solver-data-fingerprint"), val);
     }
-    if let Some(commit) = solver_build_info::GIT_COMMIT {
-        if let Ok(val) = HeaderValue::from_str(commit) {
-            headers.insert(HeaderName::from_static("x-solver-git-commit"), val);
-        }
+    if let Ok(val) = HeaderValue::from_str(&state.solver_git_commit) {
+        headers.insert(HeaderName::from_static("x-solver-git-commit"), val);
     }
     response
 }
 
 fn build_router(state: Arc<HttpAppState>) -> Router {
-    let solve_and_job_routes = Router::new()
+    Router::new()
+        .route("/healthz", get(healthz_handler))
+        .route("/v1/capabilities", get(capabilities_handler))
         .route("/v1/solve", post(solve_handler))
         .route("/v1/jobs", post(submit_job_handler))
         .route(
             "/v1/jobs/{id}",
             get(get_job_handler).delete(delete_job_handler),
         )
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            attach_solver_identity_headers,
-        ));
-
-    Router::new()
-        .route("/healthz", get(healthz_handler))
-        .route("/v1/capabilities", get(capabilities_handler))
-        .merge(solve_and_job_routes)
         .route("/v1/manual/evaluate", post(manual_evaluate_handler))
         .route("/v1/mood/simulate", post(mood_simulate_handler))
         .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            attach_solver_identity_headers,
+        ))
         .with_state(state)
 }
 
@@ -423,12 +451,49 @@ struct HttpAppState {
     solve_timeout: Duration,
     fast_timeout: Duration,
     solver_executable_sha256: String,
+    solver_git_commit: String,
     boot_id: String,
     jobs: Mutex<JobRegistry>,
+    active_sync_cancels: Mutex<HashMap<u64, CancelToken>>,
+    next_sync_seq: AtomicU64,
     next_job_seq: AtomicU64,
     shutting_down: AtomicBool,
     inflight: InflightTracker,
     lifecycle_log: bool,
+}
+
+struct SyncCancelGuard {
+    state: Arc<HttpAppState>,
+    seq: u64,
+}
+
+impl Drop for SyncCancelGuard {
+    fn drop(&mut self) {
+        let mut active = lock_unpoison(&self.state.active_sync_cancels);
+        active.remove(&self.seq);
+    }
+}
+
+fn register_sync_cancel(
+    state: &Arc<HttpAppState>,
+    cancel: &CancelToken,
+) -> std::result::Result<SyncCancelGuard, ApiFailure> {
+    let seq = state.next_sync_seq.fetch_add(1, Ordering::Relaxed);
+    let mut active = lock_unpoison(&state.active_sync_cancels);
+    if state.shutting_down.load(Ordering::Acquire) {
+        cancel.cancel();
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "server is shutting down",
+            true,
+        ));
+    }
+    active.insert(seq, cancel.clone());
+    Ok(SyncCancelGuard {
+        state: Arc::clone(state),
+        seq,
+    })
 }
 
 impl HttpAppState {
@@ -675,7 +740,6 @@ struct JobRegistry {
     by_id: HashMap<String, Arc<JobEntry>>,
     id_by_key: HashMap<(String, u64), String>,
     terminal_results: VecDeque<String>,
-    terminal_identities: VecDeque<(String, (String, u64))>,
 }
 
 struct JobEntry {
@@ -812,7 +876,7 @@ async fn capabilities_handler(
             "solve".to_string(),
         ],
         solver_executable_sha256: state.solver_executable_sha256.clone(),
-        solver_git_commit: solver_build_info::GIT_COMMIT.map(str::to_string),
+        solver_git_commit: Some(state.solver_git_commit.clone()),
         solver_built_at: solver_build_info::BUILT_AT.map(str::to_string),
         data_fingerprint: state.core.data_fingerprint.clone(),
         lanes: LanesStatusDto {
@@ -925,6 +989,7 @@ async fn solve_handler(
 
     let lease = state.slow.acquire_permit(None, None).await?;
     let cancel = CancelToken::new();
+    let _sync_cancel_guard = register_sync_cancel(&state, &cancel)?;
     let tag = format!(
         "solve:{}:{}",
         validated.layout_label, validated.operbox_label
@@ -959,6 +1024,15 @@ async fn solve_handler(
                 ));
             }
             Ok(Json(response))
+        }
+        Ok(Ok(Ok(Err(Error::Cancelled)))) if state.shutting_down.load(Ordering::Acquire) => {
+            drop_guard.disarm();
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "request cancelled during server shutdown",
+                true,
+            ))
         }
         Ok(Ok(Ok(Err(error)))) => {
             drop_guard.disarm();
@@ -1095,6 +1169,14 @@ async fn submit_job_handler(
                     }),
                 ));
             }
+        }
+        if state.shutting_down.load(Ordering::Acquire) {
+            return Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "server is shutting down",
+                true,
+            ));
         }
 
         let reservation = state.slow.reserve_queued_slot()?;
@@ -1393,12 +1475,17 @@ async fn submit_job_handler(
 }
 
 fn record_terminal_job(state: &HttpAppState, entry: &JobEntry) {
-    {
+    let has_result = {
         let mut snap = lock_unpoison(&entry.snapshot);
         if snap.terminal_recorded {
             return;
         }
         snap.terminal_recorded = true;
+        snap.result.is_some()
+    };
+
+    if !has_result {
+        return;
     }
 
     let mut evict_result_ids = Vec::new();
@@ -1408,16 +1495,6 @@ fn record_terminal_job(state: &HttpAppState, entry: &JobEntry) {
         while jobs.terminal_results.len() > MAX_TERMINAL_JOBS {
             if let Some(old_id) = jobs.terminal_results.pop_front() {
                 evict_result_ids.push(old_id);
-            }
-        }
-        jobs.terminal_identities
-            .push_back((entry.job_id.clone(), (entry.task_id.clone(), entry.attempt)));
-        while jobs.terminal_identities.len() > MAX_TERMINAL_JOB_IDENTITIES {
-            if let Some((old_id, old_key)) = jobs.terminal_identities.pop_front() {
-                jobs.by_id.remove(&old_id);
-                if jobs.id_by_key.get(&old_key).is_some_and(|id| id == &old_id) {
-                    jobs.id_by_key.remove(&old_key);
-                }
             }
         }
     }
@@ -1571,6 +1648,7 @@ async fn manual_evaluate_handler(
     }
     let lease = state.fast.acquire_permit(None, None).await?;
     let cancel = CancelToken::new();
+    let _sync_cancel_guard = register_sync_cancel(&state, &cancel)?;
     let tag = "manual:evaluate".to_string();
     let mut drop_guard = CancelOnDrop {
         cancel: cancel.clone(),
@@ -1593,6 +1671,15 @@ async fn manual_evaluate_handler(
         Ok(Ok(Ok(Ok(resp)))) => {
             drop_guard.disarm();
             Ok(Json(resp))
+        }
+        Ok(Ok(Ok(Err(Error::Cancelled)))) if state.shutting_down.load(Ordering::Acquire) => {
+            drop_guard.disarm();
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "request cancelled during server shutdown",
+                true,
+            ))
         }
         Ok(Ok(Ok(Err(error)))) => {
             drop_guard.disarm();
@@ -1649,6 +1736,7 @@ async fn mood_simulate_handler(
     }
     let lease = state.fast.acquire_permit(None, None).await?;
     let cancel = CancelToken::new();
+    let _sync_cancel_guard = register_sync_cancel(&state, &cancel)?;
     let tag = "mood:simulate".to_string();
     let mut drop_guard = CancelOnDrop {
         cancel: cancel.clone(),
@@ -1671,6 +1759,15 @@ async fn mood_simulate_handler(
         Ok(Ok(Ok(Ok(resp)))) => {
             drop_guard.disarm();
             Ok(Json(resp))
+        }
+        Ok(Ok(Ok(Err(Error::Cancelled)))) if state.shutting_down.load(Ordering::Acquire) => {
+            drop_guard.disarm();
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "request cancelled during server shutdown",
+                true,
+            ))
         }
         Ok(Ok(Ok(Err(error)))) => {
             drop_guard.disarm();

@@ -19,30 +19,37 @@ use super::super::base_rotation::evaluate_base_assignment_efficiencies;
 use super::super::rotation_types::{DormRestPlan, TimedRotationProfile};
 use super::*;
 
-pub(super) fn choose_four(items: &[String]) -> Vec<Vec<String>> {
+pub(super) fn choose_four(
+    items: &[String],
+    cancel: &crate::cancel::CancelToken,
+) -> Result<Vec<Vec<String>>> {
     fn visit(
         items: &[String],
         start: usize,
         current: &mut Vec<String>,
         out: &mut Vec<Vec<String>>,
-    ) {
+        cancel: &crate::cancel::CancelToken,
+    ) -> Result<()> {
+        cancel.check()?;
         if current.len() == 4 {
             out.push(current.clone());
-            return;
+            return Ok(());
         }
         let needed = 4 - current.len();
         for index in start..=items.len().saturating_sub(needed) {
             current.push(items[index].clone());
-            visit(items, index + 1, current, out);
+            visit(items, index + 1, current, out, cancel)?;
             current.pop();
         }
+        Ok(())
     }
 
+    cancel.check()?;
     let mut out = Vec::new();
     if items.len() >= 4 {
-        visit(items, 0, &mut Vec::new(), &mut out);
+        visit(items, 0, &mut Vec::new(), &mut out, cancel)?;
     }
-    out
+    Ok(out)
 }
 
 pub(super) fn enumerate_capacity_counts(
@@ -50,19 +57,22 @@ pub(super) fn enumerate_capacity_counts(
     capacities: &[usize],
     current: &mut Vec<usize>,
     out: &mut Vec<Vec<usize>>,
-) {
+    cancel: &crate::cancel::CancelToken,
+) -> Result<()> {
+    cancel.check()?;
     if current.len() == capacities.len() {
         if remaining == 0 {
             out.push(current.clone());
         }
-        return;
+        return Ok(());
     }
     let capacity = capacities[current.len()];
     for count in 0..=remaining.min(capacity) {
         current.push(count);
-        enumerate_capacity_counts(remaining - count, capacities, current, out);
+        enumerate_capacity_counts(remaining - count, capacities, current, out, cancel)?;
         current.pop();
     }
+    Ok(())
 }
 
 pub(super) fn augment_abyssal_profile_plan(
@@ -180,14 +190,20 @@ pub(super) fn solve_abyssal_profile_main(
         ));
     }
     let mut distributions = Vec::new();
-    enumerate_capacity_counts(4, &capacities, &mut Vec::new(), &mut distributions);
+    enumerate_capacity_counts(
+        4,
+        &capacities,
+        &mut Vec::new(),
+        &mut distributions,
+        &options.cancel,
+    )?;
     options.cancel.check()?;
     let mut profile_options = options.clone();
     profile_options.shift_hours = 7.0;
     profile_options.skip_standalone_control = true;
     let mut best: Option<(OwnedRotationAssignment, Efficiency, Vec<String>)> = None;
 
-    for group in choose_four(&hunters) {
+    for group in choose_four(&hunters, &options.cancel)? {
         options.cancel.check()?;
         for counts in &distributions {
             options.cancel.check()?;
@@ -307,7 +323,9 @@ pub(super) fn plan_abyssal_dorm_rest(
     instances: &OperatorInstances,
     main: &BaseAssignment,
     backup: &BaseAssignment,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<Option<DormRestPlan>> {
+    cancel.check()?;
     let model = default_mood_model()?;
     let producer = main
         .control_operators()
@@ -382,6 +400,7 @@ pub(super) fn plan_abyssal_dorm_rest(
 
     let mut best: Option<(DormRestPlan, f64, String)> = None;
     for single in &single_managers {
+        cancel.check()?;
         for group in &group_managers {
             if single.0 == group.0 {
                 continue;
@@ -502,6 +521,7 @@ pub(super) fn schedule_abyssal_7_5_7_5(
         instances,
         &main.assignment,
         &backup.assignment,
+        &options.cancel,
     )?;
     let teams = build_two_team_roster(&main, &backup);
     let states = build_alternating_states(&[7.0, 5.0, 7.0, 5.0], &None, &None, &dorm_rest);

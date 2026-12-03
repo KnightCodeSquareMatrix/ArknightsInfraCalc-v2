@@ -14,6 +14,8 @@ use crate::training_advice::{
 
 const DATA_FINGERPRINT_SCOPE: &str = "arkinfra_runtime_data_v1";
 const RUNTIME_CATALOG_FILES: &[&str] = &[
+    "fixtures/243/operbox_full_e2.json",
+    "fixtures/243/schedule_export.json",
     "mood_model.json",
     "operator_instances.json",
     "orchestration_rules.json",
@@ -40,14 +42,6 @@ impl SolverCoreData {
     /// Load all required runtime datasets fail-fast from the configured data directory and warm up OnceLocks.
     pub fn load_default() -> Result<Self> {
         let skill_table_path = default_skill_table_path()?;
-        if let Some(data_dir) = skill_table_path.parent().filter(|dir| {
-            dir.join("operator_instances.json").is_file()
-                && dir.join("mood_model.json").is_file()
-                && dir.join("training_advice_knowledge.json").is_file()
-        }) {
-            return Self::load_from_data_dir(data_dir);
-        }
-
         let instances = OperatorInstances::load(&default_instances_path()?)?;
         let table = SkillTable::load(&skill_table_path)?;
         let mood_model = default_mood_model()?.clone();
@@ -152,20 +146,21 @@ impl IsolatedLanePool {
     }
 
     /// Execute `f` inside this dedicated Rayon pool with fresh request-scoped
-    /// `SearchMemoScopeGuard` and `SolverPerfTraceGuard` plus a `catch_unwind` barrier.
+    /// `SearchMemoScopeGuard`, `HotPathBatchScopeGuard`, and `SolverPerfTraceGuard` plus a `catch_unwind` barrier.
     pub fn install_isolated<R: Send>(
         &self,
         f: impl FnOnce() -> R + Send,
     ) -> std::thread::Result<R> {
         self.pool.install(|| {
             let _memo_scope = crate::search::start_search_memo_scope();
+            let _hot_path_scope = crate::profile::start_hot_path_batch_scope();
             let _trace_scope = crate::profile::start_solver_perf_trace("http", self.lane_name);
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         })
     }
 
     /// Spawn `f` directly onto this dedicated Rayon pool with fresh request-scoped
-    /// TLS memo/trace guards and run `complete` only after `f` and its TLS guards have dropped.
+    /// TLS memo/hot-path/trace guards and run `complete` only after `f` and its TLS guards have dropped.
     pub fn spawn_isolated<R, F, C>(&self, f: F, complete: C)
     where
         R: Send + 'static,
@@ -176,6 +171,7 @@ impl IsolatedLanePool {
         self.pool.spawn(move || {
             let result = {
                 let _memo_scope = crate::search::start_search_memo_scope();
+                let _hot_path_scope = crate::profile::start_hot_path_batch_scope();
                 let _trace_scope = crate::profile::start_solver_perf_trace("http", lane_name);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
             };
@@ -186,54 +182,23 @@ impl IsolatedLanePool {
 
 fn compute_data_dir_fingerprint(data_dir: &Path) -> Result<String> {
     let mut files = BTreeMap::<String, Vec<u8>>::new();
-    collect_data_files_in_dir(data_dir, data_dir, &mut files)?;
-    files.insert(
-        "support_skill_registry.json".to_string(),
-        crate::support_facility::support_registry_source_bytes().to_vec(),
-    );
-    for required in RUNTIME_CATALOG_FILES {
-        if !files.contains_key(*required) {
-            return Err(Error::msg(format!(
-                "data directory {} missing required catalog {required}",
-                data_dir.display()
-            )));
-        }
+    for name in RUNTIME_CATALOG_FILES {
+        let bytes = if *name == "support_skill_registry.json" {
+            crate::support_facility::support_registry_source_bytes().to_vec()
+        } else {
+            let path = data_dir.join(name);
+            if !path.is_file() {
+                return Err(Error::msg(format!(
+                    "data directory {} missing required catalog {name}",
+                    data_dir.display()
+                )));
+            }
+            fs::read(&path)
+                .map_err(|err| Error::msg(format!("read catalog {}: {err}", path.display())))?
+        };
+        files.insert((*name).to_string(), bytes);
     }
     Ok(hash_catalog_entries(&files))
-}
-
-fn collect_data_files_in_dir(
-    root: &Path,
-    dir: &Path,
-    out: &mut BTreeMap<String, Vec<u8>>,
-) -> Result<()> {
-    let entries = fs::read_dir(dir)
-        .map_err(|err| Error::msg(format!("read data dir {}: {err}", dir.display())))?;
-    for entry in entries {
-        let entry = entry
-            .map_err(|err| Error::msg(format!("read data entry in {}: {err}", dir.display())))?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_data_files_in_dir(root, &path, out)?;
-            continue;
-        }
-        let is_catalog = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("csv"));
-        if !is_catalog {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let bytes = fs::read(&path)
-            .map_err(|err| Error::msg(format!("read catalog {}: {err}", path.display())))?;
-        out.insert(rel, bytes);
-    }
-    Ok(())
 }
 
 fn compute_default_data_fingerprint() -> Result<String> {

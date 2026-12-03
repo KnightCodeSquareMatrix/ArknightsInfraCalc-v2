@@ -232,14 +232,14 @@ pub fn build_box_profile_from_metrics(
     options: &BoxProfileOptions,
 ) -> Result<BoxProfile> {
     options.cancel.check()?;
-    let schedule_path = options
-        .baseline_schedule
-        .clone()
-        .unwrap_or_else(|| default_schedule_export_path().expect("schedule_export path"));
-    let full_e2_path = options
-        .baseline_operbox
-        .clone()
-        .unwrap_or_else(|| default_operbox_full_e2_path().expect("baseline operbox path"));
+    let schedule_path = match options.baseline_schedule.clone() {
+        Some(path) => path,
+        None => default_schedule_export_path()?,
+    };
+    let full_e2_path = match options.baseline_operbox.clone() {
+        Some(path) => path,
+        None => default_operbox_full_e2_path()?,
+    };
     let baseline_operbox = OperBox::load(&full_e2_path)?;
     let baseline_label = format!("{} (full_e2)", schedule_path.display());
 

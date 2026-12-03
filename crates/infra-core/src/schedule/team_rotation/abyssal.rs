@@ -333,7 +333,8 @@ pub(super) fn build_abyssal_s2_candidates(
         mutable_manu_rooms.len(),
         &mut Vec::new(),
         &mut count_vectors,
-    );
+        &ctx.options.cancel,
+    )?;
 
     let mut out = Vec::new();
     for counts in count_vectors {
@@ -422,18 +423,21 @@ pub(super) fn enumerate_abyssal_counts(
     room_count: usize,
     current: &mut Vec<usize>,
     out: &mut Vec<Vec<usize>>,
-) {
+    cancel: &crate::cancel::CancelToken,
+) -> Result<()> {
+    cancel.check()?;
     if current.len() == room_count {
         if remaining == 0 {
             out.push(current.clone());
         }
-        return;
+        return Ok(());
     }
     for count in 0..=remaining.min(3) {
         current.push(count);
-        enumerate_abyssal_counts(remaining - count, room_count, current, out);
+        enumerate_abyssal_counts(remaining - count, room_count, current, out, cancel)?;
         current.pop();
     }
+    Ok(())
 }
 
 // ── 深海链短班入口结束 ──

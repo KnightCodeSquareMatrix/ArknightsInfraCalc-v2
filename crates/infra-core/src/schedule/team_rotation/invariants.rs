@@ -191,7 +191,14 @@ pub fn assert_final_rotation_invariants(
         ));
     }
     assert_final_rotation_invariants_with_mood(
-        blueprint, operbox, instances, table, report, 24.0, None,
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        24.0,
+        None,
+        &crate::cancel::CancelToken::none(),
     )
 }
 
@@ -203,6 +210,27 @@ pub fn assert_final_rotation_invariants_for_request(
     report: &TeamRotationReport,
     fiammetta_enable: bool,
 ) -> Result<()> {
+    assert_final_rotation_invariants_for_request_with_cancel(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        fiammetta_enable,
+        &crate::cancel::CancelToken::none(),
+    )
+}
+
+pub fn assert_final_rotation_invariants_for_request_with_cancel(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    report: &TeamRotationReport,
+    fiammetta_enable: bool,
+    cancel: &crate::cancel::CancelToken,
+) -> Result<()> {
+    cancel.check()?;
     if report.profile == TimedRotationProfile::FiammettaWitch12_12 {
         return Err(Error::msg(
             "assert-invariants unsupported rotation profile fiammetta_witch_12_12: this product mode was removed",
@@ -216,6 +244,7 @@ pub fn assert_final_rotation_invariants_for_request(
         report,
         24.0,
         Some(fiammetta_enable),
+        cancel,
     )
 }
 
@@ -235,19 +264,25 @@ pub fn collect_final_rotation_issues(
     report: &TeamRotationReport,
     initial_mood: f64,
     fiammetta_enable: Option<bool>,
-) -> Vec<RotationIssue> {
+    cancel: &crate::cancel::CancelToken,
+) -> Result<Vec<RotationIssue>> {
+    cancel.check()?;
     let mut issues = Vec::new();
     let facts = FinalInvariantFacts::new(blueprint, report);
     macro_rules! check {
         ($name:literal, $body:block) => {
-            if let Err(error) = (|| -> Result<()> {
+            match (|| -> Result<()> {
                 $body;
                 Ok(())
             })() {
-                issues.push(RotationIssue {
-                    rule: $name,
-                    message: error.to_string(),
-                });
+                Ok(()) => {}
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) => {
+                    issues.push(RotationIssue {
+                        rule: $name,
+                        message: error.to_string(),
+                    });
+                }
             }
         };
     }
@@ -276,6 +311,7 @@ pub fn collect_final_rotation_issues(
         validate_abyssal_profile_structure(blueprint, instances, report)?;
     });
     for (pos, shift) in report.shifts.iter().enumerate() {
+        cancel.check()?;
         let shift_facts = &facts.shifts[pos];
         check!("assignment_structure", {
             if !shift_facts.structural_violations.is_empty() {
@@ -510,14 +546,9 @@ pub fn collect_final_rotation_issues(
     });
     check!("ordinary_complete", {
         for index in 0..report.shifts.len() {
+            cancel.check()?;
             if let Some(commit) = rotation_vacancy_commit(
-                blueprint,
-                operbox,
-                instances,
-                table,
-                report,
-                index,
-                &crate::cancel::CancelToken::none(),
+                blueprint, operbox, instances, table, report, index, cancel,
             )? {
                 let room = &commit.placements[0].0;
                 return Err(Error::msg(format!("assert-invariants ordinary_fallback_complete failed in shift {} room {}: a legal vacancy remained after completion", index + 1, room.0)));
@@ -632,10 +663,11 @@ pub fn collect_final_rotation_issues(
             table,
             report,
             &facts,
+            cancel,
             &mut issues,
         )?;
     });
-    issues
+    Ok(issues)
 }
 
 pub(super) fn assert_final_rotation_invariants_with_mood(
@@ -646,6 +678,7 @@ pub(super) fn assert_final_rotation_invariants_with_mood(
     report: &TeamRotationReport,
     initial_mood: f64,
     fiammetta_enable: Option<bool>,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<()> {
     let issues = collect_final_rotation_issues(
         blueprint,
@@ -655,7 +688,8 @@ pub(super) fn assert_final_rotation_invariants_with_mood(
         report,
         initial_mood,
         fiammetta_enable,
-    );
+        cancel,
+    )?;
     let expected_mood_warnings: Vec<_> = issues
         .iter()
         .filter(|issue| issue.rule == "rotation_cycle_mood")

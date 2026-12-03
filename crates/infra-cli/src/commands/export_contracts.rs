@@ -150,6 +150,7 @@ fn build_openapi_document() -> Value {
                     "200": json_response("Solve completed", "SolveResponse"),
                     "400": json_response("Invalid JSON or protocol envelope", "ApiErrorResponse"),
                     "408": json_response("Solve request timed out or cancelled", "ApiErrorResponse"),
+                    "413": payload_too_large_response(),
                     "422": json_response("Domain or schema validation failed", "ApiErrorResponse"),
                     "429": json_response("Slow lane queue limit exceeded", "ApiErrorResponse"),
                     "500": json_response("Internal solver error", "ApiErrorResponse"),
@@ -169,6 +170,7 @@ fn build_openapi_document() -> Value {
                 "responses": {
                     "202": json_response("Job accepted (or idempotent replay returning existing job_id for client_job_key)", "JobSubmitResponse"),
                     "400": json_response("Invalid JSON or protocol envelope", "ApiErrorResponse"),
+                    "413": payload_too_large_response(),
                     "422": json_response("Domain or schema validation failed", "ApiErrorResponse"),
                     "429": json_response("Slow lane queue limit exceeded", "ApiErrorResponse"),
                     "500": json_response("Internal solver error", "ApiErrorResponse"),
@@ -200,17 +202,35 @@ fn build_openapi_document() -> Value {
             "delete": {
                 "operationId": "cancelJob",
                 "summary": "Cancel an asynchronous job and abort underlying computation",
-                "description": "Cancels only the specified unique `job_id` and aborts its underlying computation. If that `job_id` is already in a terminal state (`succeeded`, `failed`, or `cancelled`), returns idempotently with its current `JobStatusResponse`. Never cancels or affects any other `attempt` or `job_id` of the same `task_id`.",
-                "parameters": [{
-                    "name": "id",
-                    "in": "path",
-                    "required": true,
-                    "description": "Unique backend job_id to cancel; never affects other attempts of the same task_id",
-                    "schema": { "type": "string" }
-                }],
+                "description": "Cancels only the specified unique `job_id` and aborts its underlying computation. When optional `x-expected-client-job-key` header or `client_job_key` query parameter is supplied, verifies identity atomically against the target `job_id` and returns `409 JOB_IDENTITY_MISMATCH` if inconsistent. If that `job_id` is already in a terminal state (`succeeded`, `failed`, or `cancelled`), returns idempotently with its current `JobStatusResponse`. Never cancels or affects any other `attempt` or `job_id` of the same `task_id`.",
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "description": "Unique backend job_id to cancel; never affects other attempts of the same task_id",
+                        "schema": { "type": "string" }
+                    },
+                    {
+                        "name": "x-expected-client-job-key",
+                        "in": "header",
+                        "required": false,
+                        "description": "Optional expected `client_job_key` (`task:<task_id>:attempt:<attempt>`); returns `409 JOB_IDENTITY_MISMATCH` if it disagrees with the target job or query parameter",
+                        "schema": { "type": "string" }
+                    },
+                    {
+                        "name": "client_job_key",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional expected `client_job_key` query parameter; returns `409 JOB_IDENTITY_MISMATCH` if it disagrees with the target job or header",
+                        "schema": { "type": "string" }
+                    }
+                ],
                 "responses": {
                     "200": json_response("Job cancellation status (idempotent if already in terminal state)", "JobStatusResponse"),
+                    "400": json_response("Invalid x-expected-client-job-key header", "ApiErrorResponse"),
                     "404": json_response("Job not found", "ApiErrorResponse"),
+                    "409": json_response("Expected client_job_key conflicts with target job identity (`JOB_IDENTITY_MISMATCH`)", "ApiErrorResponse"),
                     "500": json_response("Internal solver error", "ApiErrorResponse")
                 }
             }
@@ -227,6 +247,7 @@ fn build_openapi_document() -> Value {
                     "200": json_response("Manual evaluation completed", "ManualEvaluateResponse"),
                     "400": json_response("Invalid JSON or protocol envelope", "ApiErrorResponse"),
                     "408": json_response("Request timed out or cancelled", "ApiErrorResponse"),
+                    "413": payload_too_large_response(),
                     "422": json_response("Domain validation failed", "ApiErrorResponse"),
                     "429": json_response("Fast lane queue limit exceeded", "ApiErrorResponse"),
                     "500": json_response("Internal solver error", "ApiErrorResponse"),
@@ -246,6 +267,7 @@ fn build_openapi_document() -> Value {
                     "200": json_response("Mood simulation completed", "MoodSimulateResponse"),
                     "400": json_response("Invalid JSON or protocol envelope", "ApiErrorResponse"),
                     "408": json_response("Request timed out or cancelled", "ApiErrorResponse"),
+                    "413": payload_too_large_response(),
                     "422": json_response("Domain validation failed", "ApiErrorResponse"),
                     "429": json_response("Fast lane queue limit exceeded", "ApiErrorResponse"),
                     "500": json_response("Internal solver error", "ApiErrorResponse"),
@@ -282,9 +304,37 @@ fn json_request_body(schema_name: &str) -> Value {
     })
 }
 
+fn solver_identity_headers() -> Value {
+    json!({
+        "x-solver-executable-sha256": {
+            "description": "SHA-256 hex digest of the running solver executable",
+            "required": false,
+            "schema": { "type": "string" }
+        },
+        "x-solver-data-fingerprint": {
+            "description": "SHA-256 fingerprint of the active solver runtime datasets",
+            "required": false,
+            "schema": { "type": "string" }
+        },
+        "x-solver-git-commit": {
+            "description": "Git commit SHA compiled into the solver binary",
+            "required": false,
+            "schema": { "type": "string" }
+        }
+    })
+}
+
+fn payload_too_large_response() -> Value {
+    json!({
+        "description": "Request body exceeded the 8 MiB limit",
+        "headers": solver_identity_headers()
+    })
+}
+
 fn json_response(description: &str, schema_name: &str) -> Value {
     json!({
         "description": description,
+        "headers": solver_identity_headers(),
         "content": {
             "application/json": {
                 "schema": {

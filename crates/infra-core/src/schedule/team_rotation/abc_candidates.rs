@@ -339,6 +339,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
                     options.mood,
                     true,
                     candidate,
+                    &options.cancel,
                 )
             })
         }) {
@@ -426,6 +427,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
                     options.mood,
                     true,
                     candidate,
+                    &options.cancel,
                 )
             })
         }) {
