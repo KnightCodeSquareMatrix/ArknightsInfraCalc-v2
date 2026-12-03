@@ -15,6 +15,7 @@ use crate::skill_table::{data_path, SkillTable};
 use crate::training_advice::{load_training_advice_knowledge_from_bytes, TrainingAdviceKnowledge};
 
 const DATA_FINGERPRINT_SCOPE: &str = "arkinfra_runtime_data_v1";
+const CUSTOM_PARTS_FINGERPRINT_SCOPE: &str = "arkinfra_custom_parts_v1";
 const BASELINE_OPERBOX_FILE: &str = "fixtures/243/operbox_full_e2.json";
 const BASELINE_SCHEDULE_FILE: &str = "fixtures/243/schedule_export.json";
 const RUNTIME_CATALOG_FILES: &[&str] = &[
@@ -170,19 +171,14 @@ impl SolverCoreData {
         mood_model: MoodModel,
         training_advice_knowledge: TrainingAdviceKnowledge,
     ) -> Self {
-        let (data_fingerprint, baseline_snapshot) =
-            match read_default_catalog_files().and_then(|catalog| {
-                build_fingerprint_and_baseline(&catalog.files, catalog.schedule_display_path)
-            }) {
-                Ok((fp, snap)) => (fp, Some(Arc::new(snap))),
-                Err(_) => (sha256_hex(b"custom_parts_v1"), None),
-            };
+        let data_fingerprint =
+            hash_custom_parts(&instances, &table, &mood_model, &training_advice_knowledge);
         Self {
             instances,
             table,
             mood_model,
             training_advice_knowledge,
-            baseline_snapshot,
+            baseline_snapshot: None,
             data_fingerprint,
         }
     }
@@ -377,6 +373,317 @@ fn build_fingerprint_and_baseline(
     Ok((fingerprint, baseline))
 }
 
+fn hash_custom_parts(
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    mood_model: &MoodModel,
+    training_advice_knowledge: &TrainingAdviceKnowledge,
+) -> String {
+    #[derive(serde::Serialize)]
+    struct CanonicalFacilityBinding<'a> {
+        buff_ids: &'a [String],
+        stepwise: bool,
+        min_elite: u8,
+    }
+
+    #[derive(serde::Serialize)]
+    struct CanonicalOperatorInstance<'a> {
+        name: &'a str,
+        tier: &'a str,
+        tags: &'a [String],
+        facilities: BTreeMap<&'a str, CanonicalFacilityBinding<'a>>,
+    }
+
+    struct CanonicalF64(f64);
+
+    impl serde::Serialize for CanonicalF64 {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            let normalized = if self.0 == 0.0 { 0.0 } else { self.0 };
+            if normalized.is_finite() {
+                serializer.serialize_f64(normalized)
+            } else {
+                serializer.serialize_u64(normalized.to_bits())
+            }
+        }
+    }
+
+    #[derive(serde::Serialize)]
+    struct CanonicalMoodClear<'a> {
+        name: &'a str,
+        facility: &'a str,
+        elite: u8,
+        scope: &'a str,
+    }
+
+    #[derive(serde::Serialize)]
+    struct CanonicalOperatorMoodSkill<'a> {
+        slot: u8,
+        min_room_occupancy: usize,
+        name: &'a str,
+        facility: &'a str,
+        elite: u8,
+        scope: &'a str,
+        drain_delta: CanonicalF64,
+        recipe: Option<&'a str>,
+        skill: &'a str,
+    }
+
+    #[derive(serde::Serialize)]
+    struct CanonicalControlGlobalRecovery<'a> {
+        name: &'a str,
+        elite: u8,
+        value: CanonicalF64,
+        covers: &'a [String],
+        spread_smiley: bool,
+        bonus_when_control_contains: Option<&'a str>,
+        bonus_value: CanonicalF64,
+    }
+
+    #[derive(serde::Serialize)]
+    struct CanonicalControlPairRecovery<'a> {
+        source: &'a str,
+        partner: &'a str,
+        elite: u8,
+        value: CanonicalF64,
+        source_buff_id: &'a str,
+    }
+
+    #[derive(serde::Serialize)]
+    struct CanonicalControlSmileyProvider<'a> {
+        name: &'a str,
+        elite: u8,
+    }
+
+    #[derive(serde::Serialize)]
+    struct CanonicalControlSmileyRecovery<'a> {
+        per_provider: CanonicalF64,
+        providers: Vec<CanonicalControlSmileyProvider<'a>>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct CanonicalControlFactionRecovery<'a> {
+        id: &'a str,
+        providers: &'a [String],
+        members: &'a [String],
+        per_member: CanonicalF64,
+    }
+
+    #[derive(serde::Serialize)]
+    struct CanonicalDormRecoverySkill<'a> {
+        name: &'a str,
+        elite: u8,
+        kind: &'a str,
+        value: CanonicalF64,
+        also_group: Option<CanonicalF64>,
+        self_delta: Option<CanonicalF64>,
+        no_external: bool,
+        skill: &'a str,
+    }
+
+    #[derive(serde::Serialize)]
+    struct CanonicalMoodModel<'a> {
+        mood_cap: CanonicalF64,
+        base_drain_per_hour: CanonicalF64,
+        full_control_reduction: CanonicalF64,
+        rest_threshold: CanonicalF64,
+        facility_occupancy_reduction: BTreeMap<&'a str, BTreeMap<&'a str, CanonicalF64>>,
+        dorm_recovery_by_level: BTreeMap<&'a str, CanonicalF64>,
+        mood_clear_self: Vec<CanonicalMoodClear<'a>>,
+        operator_mood_skills: Vec<CanonicalOperatorMoodSkill<'a>>,
+        control_global_recovery: Vec<CanonicalControlGlobalRecovery<'a>>,
+        control_pair_recovery: Vec<CanonicalControlPairRecovery<'a>>,
+        control_smiley_recovery: Option<CanonicalControlSmileyRecovery<'a>>,
+        control_faction_recovery: Vec<CanonicalControlFactionRecovery<'a>>,
+        dorm_recovery_skills: Vec<CanonicalDormRecoverySkill<'a>>,
+    }
+
+    fn update_section(hasher: &mut Sha256, label: &str, bytes: &[u8]) {
+        hasher.update(label.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(b"\0");
+        hasher.update(bytes);
+        hasher.update(b"\0");
+    }
+
+    let instances_map: BTreeMap<&str, CanonicalOperatorInstance<'_>> = instances
+        .iter()
+        .map(|(key, inst)| {
+            let facilities = inst
+                .facilities
+                .iter()
+                .map(|(facility, binding)| {
+                    (
+                        facility.as_str(),
+                        CanonicalFacilityBinding {
+                            buff_ids: &binding.buff_ids,
+                            stepwise: binding.stepwise,
+                            min_elite: binding.min_elite,
+                        },
+                    )
+                })
+                .collect();
+            (
+                key.as_str(),
+                CanonicalOperatorInstance {
+                    name: &inst.name,
+                    tier: &inst.tier,
+                    tags: &inst.tags,
+                    facilities,
+                },
+            )
+        })
+        .collect();
+    let instances_bytes = serde_json::to_vec(&instances_map)
+        .unwrap_or_else(|_| format!("{instances:?}").into_bytes());
+
+    let mut skills = Vec::new();
+    for dense_id in 0..=u16::MAX {
+        let Some(skill) = table.get_by_dense_id(dense_id) else {
+            break;
+        };
+        skills.push(skill);
+    }
+    skills.sort_by(|left, right| left.id.cmp(&right.id));
+    let table_bytes =
+        serde_json::to_vec(&skills).unwrap_or_else(|_| format!("{skills:?}").into_bytes());
+
+    let canonical_mood = CanonicalMoodModel {
+        mood_cap: CanonicalF64(mood_model.mood_cap),
+        base_drain_per_hour: CanonicalF64(mood_model.base_drain_per_hour),
+        full_control_reduction: CanonicalF64(mood_model.full_control_reduction),
+        rest_threshold: CanonicalF64(mood_model.rest_threshold),
+        facility_occupancy_reduction: mood_model
+            .facility_occupancy_reduction
+            .iter()
+            .map(|(facility, counts)| {
+                (
+                    facility.as_str(),
+                    counts
+                        .iter()
+                        .map(|(count, val)| (count.as_str(), CanonicalF64(*val)))
+                        .collect(),
+                )
+            })
+            .collect(),
+        dorm_recovery_by_level: mood_model
+            .dorm_recovery_by_level
+            .iter()
+            .map(|(level, val)| (level.as_str(), CanonicalF64(*val)))
+            .collect(),
+        mood_clear_self: mood_model
+            .mood_clear_self
+            .iter()
+            .map(|entry| CanonicalMoodClear {
+                name: &entry.name,
+                facility: &entry.facility,
+                elite: entry.elite,
+                scope: &entry.scope,
+            })
+            .collect(),
+        operator_mood_skills: mood_model
+            .operator_mood_skills
+            .iter()
+            .map(|entry| CanonicalOperatorMoodSkill {
+                slot: entry.slot,
+                min_room_occupancy: entry.min_room_occupancy,
+                name: &entry.name,
+                facility: &entry.facility,
+                elite: entry.elite,
+                scope: &entry.scope,
+                drain_delta: CanonicalF64(entry.drain_delta),
+                recipe: entry.recipe.as_deref(),
+                skill: &entry.skill,
+            })
+            .collect(),
+        control_global_recovery: mood_model
+            .control_global_recovery
+            .iter()
+            .map(|entry| CanonicalControlGlobalRecovery {
+                name: &entry.name,
+                elite: entry.elite,
+                value: CanonicalF64(entry.value),
+                covers: &entry.covers,
+                spread_smiley: entry.spread_smiley,
+                bonus_when_control_contains: entry.bonus_when_control_contains.as_deref(),
+                bonus_value: CanonicalF64(entry.bonus_value),
+            })
+            .collect(),
+        control_pair_recovery: mood_model
+            .control_pair_recovery
+            .iter()
+            .map(|entry| CanonicalControlPairRecovery {
+                source: &entry.source,
+                partner: &entry.partner,
+                elite: entry.elite,
+                value: CanonicalF64(entry.value),
+                source_buff_id: &entry.source_buff_id,
+            })
+            .collect(),
+        control_smiley_recovery: mood_model.control_smiley_recovery.as_ref().map(|entry| {
+            CanonicalControlSmileyRecovery {
+                per_provider: CanonicalF64(entry.per_provider),
+                providers: entry
+                    .providers
+                    .iter()
+                    .map(|p| CanonicalControlSmileyProvider {
+                        name: &p.name,
+                        elite: p.elite,
+                    })
+                    .collect(),
+            }
+        }),
+        control_faction_recovery: mood_model
+            .control_faction_recovery
+            .iter()
+            .map(|entry| CanonicalControlFactionRecovery {
+                id: &entry.id,
+                providers: &entry.providers,
+                members: &entry.members,
+                per_member: CanonicalF64(entry.per_member),
+            })
+            .collect(),
+        dorm_recovery_skills: mood_model
+            .dorm_recovery_skills
+            .iter()
+            .map(|entry| CanonicalDormRecoverySkill {
+                name: &entry.name,
+                elite: entry.elite,
+                kind: &entry.kind,
+                value: CanonicalF64(entry.value),
+                also_group: entry.also_group.map(CanonicalF64),
+                self_delta: entry.self_delta.map(CanonicalF64),
+                no_external: entry.no_external,
+                skill: &entry.skill,
+            })
+            .collect(),
+    };
+    let mood_bytes = serde_json::to_vec(&canonical_mood).expect("canonical mood serializes");
+    let advice_bytes = serde_json::to_vec(training_advice_knowledge)
+        .unwrap_or_else(|_| format!("{training_advice_knowledge:?}").into_bytes());
+
+    let mut hasher = Sha256::new();
+    hasher.update(CUSTOM_PARTS_FINGERPRINT_SCOPE.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(crate::contracts::HTTP_API_VERSION.as_bytes());
+    hasher.update(b"\0");
+    update_section(&mut hasher, "operator_instances", &instances_bytes);
+    update_section(&mut hasher, "skill_table", &table_bytes);
+    update_section(&mut hasher, "mood_model", &mood_bytes);
+    update_section(&mut hasher, "training_advice_knowledge", &advice_bytes);
+    update_section(
+        &mut hasher,
+        "support_skill_registry",
+        crate::support_facility::support_registry_source_bytes(),
+    );
+    hasher.finalize_hex()
+}
+
 fn hash_catalog_entries(files: &BTreeMap<String, Vec<u8>>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(DATA_FINGERPRINT_SCOPE.as_bytes());
@@ -393,12 +700,6 @@ fn hash_catalog_entries(files: &BTreeMap<String, Vec<u8>>) -> String {
         hasher.update(bytes);
         hasher.update(b"\0");
     }
-    hasher.finalize_hex()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
     hasher.finalize_hex()
 }
 

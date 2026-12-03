@@ -403,47 +403,40 @@ pub(super) fn collect_mechanism_issues(
                 )));
             }
         });
-        let control_result = (|| -> Result<_> {
-            let operators = control
-                .iter()
-                .map(|op| {
-                    pool.entry(&op.name)
-                        .map(|entry| entry.to_control_operator())
-                        .ok_or_else(|| {
-                            Error::msg(format!(
-                                "assert-invariants missing control operator {}",
-                                op.name
-                            ))
-                        })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let layout = crate::layout::resolve_control_input_layout(
-                blueprint,
-                &shift.assignment,
-                instances,
-                table,
-                24.0,
-                Some(operbox.durin_dorm_planning_count(instances)),
-            )?;
-            Ok(solve_control(
-                &ControlRoomInput {
-                    operators,
-                    mood: 24.0,
-                    layout: layout.clone(),
-                },
-                table,
-            ))
-        })();
-        check!("control_evaluation", {
-            control_result
-                .as_ref()
-                .map_err(|error| Error::msg(error.to_string()))?;
-        });
+        let operators = control
+            .iter()
+            .map(|op| {
+                pool.entry(&op.name)
+                    .map(|entry| entry.to_control_operator())
+                    .ok_or_else(|| {
+                        Error::msg(format!(
+                            "assert-invariants missing control operator {}",
+                            op.name
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let layout = crate::layout::resolve_control_input_layout(
+            blueprint,
+            &shift.assignment,
+            instances,
+            table,
+            24.0,
+            Some(operbox.durin_dorm_planning_count(instances)),
+        )?;
+        let control_result = solve_control(
+            &ControlRoomInput {
+                operators,
+                mood: 24.0,
+                layout: layout.clone(),
+            },
+            table,
+        );
         check!("control_effect_sources", {
-            let result = control_result
-                .as_ref()
-                .map_err(|error| Error::msg(format!("cannot evaluate control sources: {error}")))?;
-            if result.effect_ledger.has_conflicting_effect_sources() {
+            if control_result
+                .effect_ledger
+                .has_conflicting_effect_sources()
+            {
                 return Err(Error::msg(format!(
                     "assert-invariants control_effect_source_unique failed in shift {}",
                     shift.index + 1
@@ -457,13 +450,8 @@ pub(super) fn collect_mechanism_issues(
             Some(table),
             24.0,
             Some(operbox.durin_dorm_planning_count(instances)),
-        );
+        )?;
         check!("cuisine", {
-            let final_layout = final_layout.as_ref().map_err(|error| {
-                Error::msg(format!(
-                    "cannot evaluate cuisine without resolved layout: {error}"
-                ))
-            })?;
             let cuisine_sources = crate::cross_facility::collect_global_atoms(
                 blueprint,
                 &shift.assignment,
@@ -632,11 +620,6 @@ pub(super) fn collect_mechanism_issues(
             }
         }
         check!("karlan_source", {
-            let final_layout = final_layout.as_ref().map_err(|error| {
-                Error::msg(format!(
-                    "cannot evaluate Karlan source without resolved layout: {error}"
-                ))
-            })?;
             for room in shift.assignment.iter_rooms().filter(|room| {
                 blueprint
                     .room(&room.room_id)
@@ -667,18 +650,10 @@ pub(super) fn collect_mechanism_issues(
             }
         });
         check!("control_projection", {
-            let result = control_result.as_ref().map_err(|error| {
-                Error::msg(format!("cannot evaluate control projection: {error}"))
-            })?;
-            let final_layout = final_layout.as_ref().map_err(|error| {
-                Error::msg(format!(
-                    "cannot evaluate control projection without resolved layout: {error}"
-                ))
-            })?;
             let control_values = [
-                result.inject.trade_eff_pct(),
-                result.office_hire_spd_pct,
-                result.meeting_speed_pct,
+                control_result.inject.trade_eff_pct(),
+                control_result.office_hire_spd_pct,
+                control_result.meeting_speed_pct,
                 final_layout.global_inject.trade_eff_pct(),
                 final_layout.control_office_hire_spd_pct,
                 final_layout.control_meeting_speed_pct,
@@ -686,14 +661,16 @@ pub(super) fn collect_mechanism_issues(
             if control_values
                 .iter()
                 .any(|value| !value.is_finite() || *value < 0.0)
-                || (final_layout.control_office_hire_spd_pct - result.office_hire_spd_pct).abs()
+                || (final_layout.control_office_hire_spd_pct - control_result.office_hire_spd_pct)
+                    .abs()
                     > 1e-9
-                || (final_layout.control_meeting_speed_pct - result.meeting_speed_pct).abs() > 1e-9
+                || (final_layout.control_meeting_speed_pct - control_result.meeting_speed_pct).abs()
+                    > 1e-9
             {
                 return Err(Error::msg(format!(
             "assert-invariants control_effect_projection_finite failed in shift {}: pre=[trade {}, office {}, meeting {}] final=[trade {}, office {}, meeting {}]",
             shift.index + 1,
-            result.inject.trade_eff_pct(), result.office_hire_spd_pct, result.meeting_speed_pct,
+            control_result.inject.trade_eff_pct(), control_result.office_hire_spd_pct, control_result.meeting_speed_pct,
             final_layout.global_inject.trade_eff_pct(), final_layout.control_office_hire_spd_pct,
             final_layout.control_meeting_speed_pct,
         )));

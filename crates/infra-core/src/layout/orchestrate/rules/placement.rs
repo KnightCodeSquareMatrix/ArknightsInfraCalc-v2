@@ -528,7 +528,7 @@ fn manufacture_objective_candidates<'a>(
             layout: Arc::clone(&layout),
         };
         if let Some(hit) =
-            crate::search::evaluate_manufacture_room(&input, ctx.table, *recipe, ctx.shift_hours)
+            crate::search::evaluate_manufacture_room(&input, ctx.table, *recipe, ctx.shift_hours)?
         {
             ranked.push((candidate, hit));
         }

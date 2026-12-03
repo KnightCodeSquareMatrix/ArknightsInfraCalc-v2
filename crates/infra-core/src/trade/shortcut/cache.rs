@@ -2,19 +2,46 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
+use crate::efficiency::Efficiency;
 use crate::error::Result;
 use crate::skill_table::data_path;
 
-use super::TradeShortcutEntry;
+use super::{
+    CommunityUnitOutputRule, CommunityValuePrecision, ShortcutMatchRule, ShortcutTailorTier,
+    TradeShortcutEntry,
+};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TradeShortcutFile {
+struct RawTradeShortcutEntry {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub mechanic_equivalent_efficiency: Option<Efficiency>,
+    #[serde(default)]
+    pub tailor_tier: Option<ShortcutTailorTier>,
+    #[serde(default)]
+    pub r#match: Option<ShortcutMatchRule>,
+    #[serde(default)]
+    pub unit_trade_anchor: Option<f64>,
+    #[serde(default)]
+    pub unit_gsl_gold_anchor: Option<f64>,
+    #[serde(default)]
+    pub unit_output: Option<CommunityUnitOutputRule>,
+    #[serde(default)]
+    pub unit_output_source: Option<String>,
+    #[serde(default)]
+    pub unit_output_precision: Option<CommunityValuePrecision>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTradeShortcutFile {
     pub version: u32,
     pub source: String,
-    pub entries: Vec<TradeShortcutEntry>,
+    pub entries: Vec<RawTradeShortcutEntry>,
 }
 
 pub fn load_trade_shortcuts(path: &Path) -> Result<Vec<TradeShortcutEntry>> {
@@ -24,7 +51,7 @@ pub fn load_trade_shortcuts(path: &Path) -> Result<Vec<TradeShortcutEntry>> {
 }
 
 fn parse_trade_shortcuts_str(raw: &str) -> Result<Vec<TradeShortcutEntry>> {
-    let file: TradeShortcutFile = serde_json::from_str(raw)?;
+    let file: RawTradeShortcutFile = serde_json::from_str(raw)?;
     if file.version != 4 {
         return Err(crate::error::Error::msg(format!(
             "unsupported trade_shortcuts version {}, expected 4",
@@ -36,11 +63,10 @@ fn parse_trade_shortcuts_str(raw: &str) -> Result<Vec<TradeShortcutEntry>> {
             "trade_shortcuts source must not be empty",
         ));
     }
-    validate_trade_shortcuts(&file.entries).map_err(crate::error::Error::msg)?;
-    Ok(file.entries)
+    validate_and_convert_trade_shortcuts(file.entries).map_err(crate::error::Error::msg)
 }
 
-fn entry_requires_community_unit_output(entry: &TradeShortcutEntry) -> bool {
+fn entry_requires_community_unit_output(entry: &RawTradeShortcutEntry) -> bool {
     matches!(
         entry.id.as_str(),
         "gsl_witch_long_beta"
@@ -63,7 +89,7 @@ fn entry_requires_community_unit_output(entry: &TradeShortcutEntry) -> bool {
     )
 }
 
-fn entry_requires_closure_anchor(entry: &TradeShortcutEntry) -> bool {
+fn entry_requires_closure_anchor(entry: &RawTradeShortcutEntry) -> bool {
     matches!(
         entry.id.as_str(),
         "gsl_closure_tier90" | "gsl_closure_tier80" | "gsl_closure_tier60"
@@ -71,6 +97,45 @@ fn entry_requires_closure_anchor(entry: &TradeShortcutEntry) -> bool {
         .r#match
         .as_ref()
         .is_some_and(|rule| rule.kind == "closure")
+}
+
+fn entry_requires_positive_mechanic_efficiency(id: &str) -> bool {
+    matches!(
+        id,
+        "gsl_witch_long_beta"
+            | "gsl_witch_long_alpha"
+            | "gsl_witch_long_blank"
+            | "gsl_witch_long0_blank"
+            | "gsl_closure_tier90"
+            | "gsl_closure_tier80"
+            | "gsl_closure_tier60"
+            | "gsl_docus_syracusa"
+            | "gsl_docus_solo"
+            | "gsl_docus_solo_e0"
+            | "gsl_blackkey_closure"
+    )
+}
+
+fn expected_fixed_tailor_tier(id: &str) -> Option<ShortcutTailorTier> {
+    match id {
+        "gsl_witch_long_beta" | "gsl_witch_long0_beta" | "gsl_witch_beta_blank" => {
+            Some(ShortcutTailorTier::Beta)
+        }
+        "gsl_witch_long_alpha" | "gsl_witch_long0_alpha" => Some(ShortcutTailorTier::Alpha),
+        "gsl_witch_long_blank"
+        | "gsl_witch_long0_blank"
+        | "gsl_closure_tier90"
+        | "gsl_closure_tier80"
+        | "gsl_closure_tier60"
+        | "gsl_ling_jie_yaxin"
+        | "gsl_blackkey_closure"
+        | "gsl_vina_lungmen"
+        | "gsl_penguin_texlap_e0"
+        | "gsl_penguin_texangel_e2"
+        | "gsl_penguin_exusiai_lemuen" => Some(ShortcutTailorTier::Regular),
+        "gsl_docus_syracusa" | "gsl_docus_solo" => Some(ShortcutTailorTier::Docus),
+        _ => None,
+    }
 }
 
 const REQUIRED_SHORTCUT_IDS: &[&str] = &[
@@ -94,16 +159,75 @@ const REQUIRED_SHORTCUT_IDS: &[&str] = &[
     "gsl_penguin_exusiai_lemuen",
 ];
 
-fn validate_trade_shortcuts(entries: &[TradeShortcutEntry]) -> std::result::Result<(), String> {
+fn validate_and_convert_trade_shortcuts(
+    entries: Vec<RawTradeShortcutEntry>,
+) -> std::result::Result<Vec<TradeShortcutEntry>, String> {
     let mut ids = std::collections::HashSet::new();
+    let mut closure_anchors: HashMap<i32, String> = HashMap::new();
     let mut has_closure_entry = false;
+    let mut validated = Vec::with_capacity(entries.len());
     for entry in entries {
         if entry.id.trim().is_empty() {
             return Err("trade shortcut id must not be empty".to_string());
         }
-        if !ids.insert(entry.id.as_str()) {
+        if !ids.insert(entry.id.clone()) {
             return Err(format!("duplicate trade shortcut id {}", entry.id));
         }
+        let mechanic_equivalent_efficiency =
+            entry.mechanic_equivalent_efficiency.ok_or_else(|| {
+                format!(
+                    "{} requires explicit mechanic_equivalent_efficiency",
+                    entry.id
+                )
+            })?;
+        if mechanic_equivalent_efficiency < Efficiency::ZERO {
+            return Err(format!(
+                "{} has negative mechanic_equivalent_efficiency {}",
+                entry.id, mechanic_equivalent_efficiency
+            ));
+        }
+        if entry_requires_positive_mechanic_efficiency(&entry.id)
+            && mechanic_equivalent_efficiency <= Efficiency::ZERO
+        {
+            return Err(format!(
+                "{} requires positive mechanic_equivalent_efficiency",
+                entry.id
+            ));
+        }
+        let is_witch_entry = entry.id.starts_with("gsl_witch_")
+            || entry
+                .r#match
+                .as_ref()
+                .is_some_and(|rule| rule.kind == "witch");
+        let tailor_tier = if entry.id == "gsl_docus_solo_e0" {
+            match entry.tailor_tier {
+                None => ShortcutTailorTier::Regular,
+                Some(tier @ (ShortcutTailorTier::Regular | ShortcutTailorTier::Docus)) => tier,
+                Some(other) => {
+                    return Err(format!(
+                        "{} has invalid tailor_tier {:?}, expected regular or docus",
+                        entry.id, other
+                    ));
+                }
+            }
+        } else {
+            let tier = entry.tailor_tier.ok_or_else(|| {
+                if is_witch_entry {
+                    format!("{} is a witch shortcut and requires tailor_tier", entry.id)
+                } else {
+                    format!("{} requires explicit tailor_tier", entry.id)
+                }
+            })?;
+            if let Some(expected) = expected_fixed_tailor_tier(&entry.id) {
+                if tier != expected {
+                    return Err(format!(
+                        "{} requires tailor_tier {:?}, got {:?}",
+                        entry.id, expected, tier
+                    ));
+                }
+            }
+            tier
+        };
         if entry
             .r#match
             .as_ref()
@@ -111,7 +235,7 @@ fn validate_trade_shortcuts(entries: &[TradeShortcutEntry]) -> std::result::Resu
         {
             has_closure_entry = true;
         }
-        if entry_requires_closure_anchor(entry) {
+        if entry_requires_closure_anchor(&entry) {
             let Some(rule) = &entry.r#match else {
                 return Err(format!(
                     "{} is a closure shortcut tier and requires match.kind = \"closure\"",
@@ -130,14 +254,20 @@ fn validate_trade_shortcuts(entries: &[TradeShortcutEntry]) -> std::result::Resu
                     entry.id
                 ));
             };
-            if anchor <= crate::efficiency::Efficiency::ZERO {
+            if anchor <= Efficiency::ZERO {
                 return Err(format!(
                     "{} requires positive station_bonus_efficiency_anchor",
                     entry.id
                 ));
             }
+            if let Some(prev_id) = closure_anchors.insert(anchor.millis(), entry.id.clone()) {
+                return Err(format!(
+                    "duplicate closure station_bonus_efficiency_anchor {} on {} and {}",
+                    anchor, prev_id, entry.id
+                ));
+            }
         }
-        if entry_requires_community_unit_output(entry) && entry.unit_output.is_none() {
+        if entry_requires_community_unit_output(&entry) && entry.unit_output.is_none() {
             return Err(format!(
                 "{} changes trade unit output but has no community unit_output",
                 entry.id
@@ -157,16 +287,28 @@ fn validate_trade_shortcuts(entries: &[TradeShortcutEntry]) -> std::result::Resu
                 return Err(format!("{} has unit_output without precision", entry.id));
             }
         }
+        validated.push(TradeShortcutEntry {
+            id: entry.id,
+            label: entry.label,
+            mechanic_equivalent_efficiency,
+            tailor_tier,
+            r#match: entry.r#match,
+            unit_trade_anchor: entry.unit_trade_anchor,
+            unit_gsl_gold_anchor: entry.unit_gsl_gold_anchor,
+            unit_output: entry.unit_output,
+            unit_output_source: entry.unit_output_source,
+            unit_output_precision: entry.unit_output_precision,
+        });
     }
     for required_id in REQUIRED_SHORTCUT_IDS {
-        if !ids.contains(required_id) {
+        if !ids.contains(*required_id) {
             return Err(format!("missing required trade shortcut id {required_id}"));
         }
     }
     if !has_closure_entry {
         return Err("missing closure entry in trade_shortcuts".to_string());
     }
-    Ok(())
+    Ok(validated)
 }
 
 pub fn default_shortcuts_path() -> Result<std::path::PathBuf> {

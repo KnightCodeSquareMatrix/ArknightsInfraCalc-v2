@@ -60,9 +60,7 @@ pub struct ShortcutMatchRule {
 pub struct TradeShortcutEntry {
     pub id: String,
     pub label: String,
-    #[serde(default)]
     pub mechanic_equivalent_efficiency: Efficiency,
-    #[serde(default = "default_tailor_tier")]
     pub tailor_tier: ShortcutTailorTier,
     #[serde(default)]
     pub r#match: Option<ShortcutMatchRule>,
@@ -124,10 +122,6 @@ impl CommunityUnitOutputRule {
         }
         Ok(())
     }
-}
-
-fn default_tailor_tier() -> ShortcutTailorTier {
-    ShortcutTailorTier::Regular
 }
 
 #[derive(Debug, Clone)]

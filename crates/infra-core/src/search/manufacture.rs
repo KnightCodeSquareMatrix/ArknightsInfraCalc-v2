@@ -26,7 +26,7 @@ use crate::skill_table::SkillTable;
 use crate::types::{Action, Condition, EffectAtom, Phase, RecipeKind, Selector, SkillDef};
 use crate::FacilityKind;
 
-use super::enumerate::{evaluate_flat_combinations, flat_combinations};
+use super::enumerate::{evaluate_flat_combinations_result, flat_combinations};
 
 /// 制造站直接效率分解，所有数值均为无量纲小数效率。
 ///
@@ -334,17 +334,22 @@ fn search_manufacture_single_recipe(
         .iter()
         .map(|entry| ManuEntryTraits::from_entry(entry, &options.layout, table))
         .collect();
-    let shift_hours_res = if options.layout.auto_rotation {
-        options
-            .layout
-            .evaluation_hours(options.shift_hours.unwrap_or(24.0))
-            .ok()
-            .map(Some)
+    let shift_hours = if options.layout.auto_rotation {
+        Some(
+            options
+                .layout
+                .evaluation_hours(options.shift_hours.unwrap_or(24.0))?,
+        )
     } else {
-        Some(options.shift_hours)
+        options.shift_hours
     };
+    if shift_hours.is_some_and(|hours| !hours.is_finite()) {
+        return Err(crate::error::Error::msg(
+            "manufacture search shift_hours must be finite",
+        ));
+    }
     let k = operator_capacity;
-    let mut hits: Vec<Light> = evaluate_flat_combinations(
+    let mut hits: Vec<Light> = evaluate_flat_combinations_result(
         &flat,
         k,
         &options.cancel,
@@ -353,11 +358,7 @@ fn search_manufacture_single_recipe(
             if !manufacture_peer_traits_compatible(
                 combo.iter().map(|index| entry_traits[*index].peer),
             ) {
-                return None;
-            }
-            let shift_hours = shift_hours_res?;
-            if shift_hours.is_some_and(|hours| !hours.is_finite()) {
-                return None;
+                return Ok(None);
             }
             let mut all_compiled = true;
             let mut has_ramp = false;
@@ -392,7 +393,7 @@ fn search_manufacture_single_recipe(
                 mood: options.mood,
                 layout: &layout,
             };
-            let (final_efficiency, storage_limit) = if all_compiled && !has_ramp {
+            let eval_result = if all_compiled && !has_ramp {
                 if let Some(hours) = shift_hours.filter(|&h| has_mood_gap && h > 0.0) {
                     let limit_depends_on_mood_gap = has_limit_from_mood_gap
                         || (has_state_write_from_mood_gap && has_limit_from_state);
@@ -402,22 +403,26 @@ fn search_manufacture_single_recipe(
                         hours,
                         limit_depends_on_mood_gap,
                     )
-                    .ok()?
                 } else {
-                    solve_manufacture_light_fast(&base, table).ok()?
+                    solve_manufacture_light_fast(&base, table)
                 }
             } else {
-                solve_manufacture_light_view(&base, table, shift_hours).ok()?
+                solve_manufacture_light_view(&base, table, shift_hours)
+            };
+            let (final_efficiency, storage_limit) = match eval_result {
+                Ok(pair) => pair,
+                Err(crate::error::Error::NoCandidate(_)) => return Ok(None),
+                Err(err) => return Err(err),
             };
             let storage = match recipe {
                 RecipeKind::Gold | RecipeKind::BattleRecord => storage_limit.max(0),
                 _ => 0,
             };
-            Some(Light {
+            Ok(Some(Light {
                 idx: ci,
                 eff: final_efficiency,
                 storage,
-            })
+            }))
         },
         |_| true,
     )?;
@@ -474,18 +479,10 @@ fn search_manufacture_single_recipe(
             mood: options.mood,
             layout: &layout,
         };
-        let shift_hours = if options.layout.auto_rotation {
-            Some(
-                options
-                    .layout
-                    .evaluation_hours(options.shift_hours.unwrap_or(24.0))
-                    .expect("accepted candidate window"),
-            )
-        } else {
-            options.shift_hours
-        };
-        let hit = evaluate_manufacture_room_view_with_shift(&base, table, recipe, shift_hours)
-            .expect("lazy manufacture hit must re-evaluate");
+        let hit = evaluate_manufacture_room_view_with_shift(&base, table, recipe, shift_hours)?
+            .ok_or_else(|| {
+                crate::error::Error::msg("lazy manufacture hit could not be re-evaluated")
+            })?;
         assert_eq!(
             hit.final_efficiency, light.eff,
             "lazy re-evaluation drifted"
@@ -795,7 +792,7 @@ pub(crate) fn evaluate_manufacture_room(
     table: &SkillTable,
     recipe: RecipeKind,
     shift_hours: f64,
-) -> Option<ManuSearchHit> {
+) -> Result<Option<ManuSearchHit>> {
     evaluate_manufacture_room_view_with_shift(&input.as_view(), table, recipe, Some(shift_hours))
 }
 
@@ -804,9 +801,9 @@ fn evaluate_manufacture_room_view_with_shift(
     table: &SkillTable,
     recipe: RecipeKind,
     shift_hours: Option<f64>,
-) -> Option<ManuSearchHit> {
+) -> Result<Option<ManuSearchHit>> {
     if !manufacture_peer_refs_compatible(&base.operators, table) {
-        return None;
+        return Ok(None);
     }
     let names = base
         .operators
@@ -815,9 +812,14 @@ fn evaluate_manufacture_room_view_with_shift(
         .collect();
     let mut room = base.clone();
     room.active_recipe = recipe;
-    let result = match shift_hours {
-        Some(hours) => solve_manufacture_with_shift_view(&room, table, hours).ok()?,
-        None => solve_manufacture_view(&room, table).ok()?,
+    let eval_result = match shift_hours {
+        Some(hours) => solve_manufacture_with_shift_view(&room, table, hours),
+        None => solve_manufacture_view(&room, table),
+    };
+    let result = match eval_result {
+        Ok(res) => res,
+        Err(crate::error::Error::NoCandidate(_)) => return Ok(None),
+        Err(err) => return Err(err),
     };
     let mut per_station = ManuProdBreakdown::default();
     let mut storage = ManuStorageBreakdown::default();
@@ -852,7 +854,7 @@ fn evaluate_manufacture_room_view_with_shift(
         recipe: recipe_str.to_string(),
     };
 
-    Some(ManuSearchHit {
+    Ok(Some(ManuSearchHit {
         names,
         gold_names: vec![],
         battle_record_names: vec![],
@@ -860,7 +862,7 @@ fn evaluate_manufacture_room_view_with_shift(
         per_station,
         storage,
         breakdown,
-    })
+    }))
 }
 
 fn empty_hit() -> ManuSearchHit {

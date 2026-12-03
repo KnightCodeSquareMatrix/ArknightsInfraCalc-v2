@@ -115,31 +115,7 @@ pub(super) fn flat_combinations(
     Ok(out)
 }
 
-/// 域内闭包求值与过滤，保留平铺组合的 indexed 顺序及任务计数 batch；支持取消即时短路。
-pub(super) fn evaluate_flat_combinations<T, Eval, Accept>(
-    flat: &[usize],
-    k: usize,
-    cancel: &CancelToken,
-    batch_counters: &Arc<HotPathCounters>,
-    evaluate: Eval,
-    accept: Accept,
-) -> Result<Vec<T>>
-where
-    T: Send,
-    Eval: Fn(usize, &[usize]) -> Option<T> + Sync + Send,
-    Accept: Fn(&T) -> bool + Sync + Send,
-{
-    evaluate_flat_combinations_result(
-        flat,
-        k,
-        cancel,
-        batch_counters,
-        |index, combo| Ok(evaluate(index, combo)),
-        accept,
-    )
-}
-
-/// 同 [`evaluate_flat_combinations`]，但允许单组合求值向调用方传播非取消错误。
+/// 域内闭包求值与过滤，保留平铺组合的 indexed 顺序及任务计数 batch；支持取消即时短路与非取消错误传播。
 pub(super) fn evaluate_flat_combinations_result<T, Eval, Accept>(
     flat: &[usize],
     k: usize,

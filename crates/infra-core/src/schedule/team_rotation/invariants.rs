@@ -654,15 +654,13 @@ pub fn collect_final_rotation_issues(
             ));
         }
     });
-    check!("runtime_refs", {
-        let unresolved_trade_refs = table.validate_operator_refs(instances);
-        if !unresolved_trade_refs.is_empty() {
-            return Err(Error::msg(format!(
-                "assert-invariants runtime_trade_skill_refs_resolve failed:\n{}",
-                unresolved_trade_refs.join("\n")
-            )));
-        }
-    });
+    let unresolved_trade_refs = table.validate_operator_refs(instances);
+    if !unresolved_trade_refs.is_empty() {
+        return Err(Error::msg(format!(
+            "assert-invariants runtime_trade_skill_refs_resolve failed:\n{}",
+            unresolved_trade_refs.join("\n")
+        )));
+    }
     super::invariants_rules::collect_mechanism_issues(
         blueprint,
         operbox,
