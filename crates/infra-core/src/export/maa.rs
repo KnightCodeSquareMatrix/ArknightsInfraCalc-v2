@@ -1197,15 +1197,24 @@ fn resolve_manual_drones(
     }))
 }
 
+struct ImportedGroup {
+    slots: Vec<Option<String>>,
+    non_empty_names: Vec<String>,
+}
+
 fn extract_imported_groups(
     imported_plan: Option<&ImportedMaaPlan>,
-) -> HashMap<String, Vec<Option<String>>> {
+    cancel: &CancelToken,
+) -> Result<HashMap<String, ImportedGroup>> {
     let mut map = HashMap::new();
     let Some(serde_json::Value::Array(items)) = imported_plan.and_then(|p| p.groups.as_ref())
     else {
-        return map;
+        return Ok(map);
     };
-    for item in items {
+    for (item_idx, item) in items.iter().enumerate() {
+        if (item_idx & 63) == 0 {
+            cancel.check()?;
+        }
         let Some(obj) = item.as_object() else {
             continue;
         };
@@ -1215,18 +1224,74 @@ fn extract_imported_groups(
         let Some(ops_arr) = obj.get("operators").and_then(|v| v.as_array()) else {
             continue;
         };
-        let ops: Vec<Option<String>> = ops_arr
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
-            .collect();
-        map.insert(name.trim().to_string(), ops);
+        let mut slots = Vec::with_capacity(ops_arr.len());
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut non_empty_names: Vec<String> = Vec::new();
+        for (slot_idx, v) in ops_arr.iter().enumerate() {
+            if (slot_idx & 255) == 0 {
+                cancel.check()?;
+            }
+            let member = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref m) = member {
+                if seen_names.insert(m.clone()) {
+                    non_empty_names.push(m.clone());
+                }
+            }
+            slots.push(member);
+        }
+        map.insert(
+            name.trim().to_string(),
+            ImportedGroup {
+                slots,
+                non_empty_names,
+            },
+        );
     }
-    map
+    Ok(map)
+}
+
+struct ScannedImportedSlots<'a> {
+    trimmed_slots: Vec<Option<&'a str>>,
+    detailed_slots: Vec<(usize, &'a str, u8)>,
+}
+
+fn scan_imported_non_group_slots<'a>(
+    imp_ops: &'a [Option<ContractMaaOperatorEntry>],
+    cancel: &CancelToken,
+) -> Result<ScannedImportedSlots<'a>> {
+    let mut trimmed_slots = Vec::with_capacity(imp_ops.len());
+    let mut detailed_slots = Vec::new();
+    for (idx, opt) in imp_ops.iter().enumerate() {
+        if (idx & 255) == 0 {
+            cancel.check()?;
+        }
+        let trimmed = opt
+            .as_ref()
+            .map(entry_name)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (
+            Some(name),
+            Some(ContractMaaOperatorEntry::Detailed {
+                skill: Some(skill), ..
+            }),
+        ) = (trimmed, opt.as_ref())
+        {
+            detailed_slots.push((idx, name, *skill));
+        }
+        trimmed_slots.push(trimmed);
+    }
+    while trimmed_slots.last().is_some_and(Option::is_none) {
+        trimmed_slots.pop();
+    }
+    Ok(ScannedImportedSlots {
+        trimmed_slots,
+        detailed_slots,
+    })
 }
 
 fn trimmed_slot_slice_checked<'a>(
@@ -1302,28 +1367,39 @@ fn occupied_entries_equal_trimmed(
     Ok(some_count == occupied.len())
 }
 
-struct ImportedGroupMatch {
+struct ImportedGroupMatch<'a> {
     selected_slots: Vec<Option<String>>,
     candidate_occupied_slots: HashSet<usize>,
-    candidate_members: Vec<Vec<Option<String>>>,
+    candidate_members: Vec<&'a ImportedGroup>,
     has_unknown_group: bool,
 }
 
-fn match_imported_group(
+fn match_imported_group<'a>(
     imp_operators: &[Option<ContractMaaOperatorEntry>],
-    imported_groups: &HashMap<String, Vec<Option<String>>>,
+    imported_groups: &'a HashMap<String, ImportedGroup>,
     baseline_operators: Option<&[Option<ContractMaaOperatorEntry>]>,
     baseline_uses_groups: Option<bool>,
     occupied_entries: &[(usize, String)],
     capacity: usize,
     cancel: &CancelToken,
-) -> Result<Option<ImportedGroupMatch>> {
-    let group_names: Vec<&str> = imp_operators
-        .iter()
-        .filter_map(|opt| opt.as_ref().map(entry_name))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+) -> Result<Option<ImportedGroupMatch<'a>>> {
+    let mut group_names: Vec<&str> = Vec::new();
+    let mut seen_groups: HashSet<&str> = HashSet::new();
+    for (idx, opt) in imp_operators.iter().enumerate() {
+        if (idx & 255) == 0 {
+            cancel.check()?;
+        }
+        if let Some(name) = opt
+            .as_ref()
+            .map(entry_name)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if seen_groups.insert(name) {
+                group_names.push(name);
+            }
+        }
+    }
     if group_names.is_empty() {
         return Ok(occupied_entries.is_empty().then(|| ImportedGroupMatch {
             selected_slots: Vec::new(),
@@ -1332,7 +1408,7 @@ fn match_imported_group(
             has_unknown_group: false,
         }));
     }
-    let cand_groups: Vec<&Vec<Option<String>>> = group_names
+    let cand_groups: Vec<&'a ImportedGroup> = group_names
         .iter()
         .filter_map(|gname| imported_groups.get(*gname))
         .collect();
@@ -1350,9 +1426,12 @@ fn match_imported_group(
                 cancel,
             )?;
             let mut matches_any_candidate = false;
-            for members in &cand_groups {
+            for (g_idx, group) in cand_groups.iter().enumerate() {
+                if (g_idx & 63) == 0 {
+                    cancel.check()?;
+                }
                 if trimmed_slot_slice_checked(
-                    members.iter().take(capacity).map(|opt| opt.as_deref()),
+                    group.slots.iter().take(capacity).map(|opt| opt.as_deref()),
                     cancel,
                 )? == base_slots
                 {
@@ -1369,7 +1448,11 @@ fn match_imported_group(
                 return Ok(None);
             };
             trimmed_slot_slice_checked(
-                first_group.iter().take(capacity).map(|opt| opt.as_deref()),
+                first_group
+                    .slots
+                    .iter()
+                    .take(capacity)
+                    .map(|opt| opt.as_deref()),
                 cancel,
             )?
         }
@@ -1378,7 +1461,11 @@ fn match_imported_group(
             return Ok(None);
         };
         trimmed_slot_slice_checked(
-            first_group.iter().take(capacity).map(|opt| opt.as_deref()),
+            first_group
+                .slots
+                .iter()
+                .take(capacity)
+                .map(|opt| opt.as_deref()),
             cancel,
         )?
     };
@@ -1386,8 +1473,11 @@ fn match_imported_group(
         return Ok(None);
     }
     let mut candidate_occupied_slots = HashSet::new();
-    for members in &cand_groups {
-        for (idx, opt) in members.iter().take(capacity).enumerate() {
+    for (g_idx, group) in cand_groups.iter().enumerate() {
+        if (g_idx & 63) == 0 {
+            cancel.check()?;
+        }
+        for (idx, opt) in group.slots.iter().take(capacity).enumerate() {
             if opt.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
                 candidate_occupied_slots.insert(idx);
             }
@@ -1399,7 +1489,7 @@ fn match_imported_group(
             .map(|opt| opt.map(str::to_string))
             .collect(),
         candidate_occupied_slots,
-        candidate_members: cand_groups.into_iter().cloned().collect(),
+        candidate_members: cand_groups,
         has_unknown_group,
     }))
 }
@@ -1417,7 +1507,7 @@ fn build_manual_maa_rooms(
 ) -> Result<(ContractMaaRooms, bool)> {
     let mut rooms = ContractMaaRooms::default();
     let mut had_lock = false;
-    let imported_groups = extract_imported_groups(imported_plan);
+    let imported_groups = extract_imported_groups(imported_plan, cancel)?;
     let mut locked_dorm_by_op: HashMap<String, String> = HashMap::new();
     if !locked_in_shift.is_empty() {
         let mut scan = 0usize;
@@ -1496,9 +1586,10 @@ fn build_manual_maa_rooms(
                             &room.id.0,
                             shift_index,
                             lossy_notes,
-                        );
+                            cancel,
+                        )?;
                     }
-                    let lost_fields = collect_recycle_lost_fields(imp);
+                    let lost_fields = collect_recycle_lost_fields(imp, cancel)?;
                     if !lost_fields.is_empty() {
                         lossy_notes.push(format!(
                             "班次 {} {} 当班未启用或已清空导出，原导入 recycle[{}] 的以下配置未保留：{}。",
@@ -1610,7 +1701,7 @@ fn build_manual_maa_rooms(
                 }]);
             } else if imported_plan.is_some_and(|p| p.rooms.training.is_some()) {
                 if let Some(imp) = imported_training {
-                    let lost_fields = collect_training_lost_fields(imp);
+                    let lost_fields = collect_training_lost_fields(imp, cancel)?;
                     if !lost_fields.is_empty() {
                         lossy_notes.push(format!(
                             "班次 {} {} 当班未启用或已清空导出，原导入 training[0] 的以下配置未保留：{}。",
@@ -1678,6 +1769,9 @@ fn build_manual_maa_rooms(
             let consumed = *group_indices.get(group_key).unwrap_or(&0);
             if let Some(slots) = slots_opt {
                 for (imp_room_idx, imp_slot) in slots.iter().enumerate().skip(consumed) {
+                    if (imp_room_idx & 63) == 0 {
+                        cancel.check()?;
+                    }
                     let room_label = format!("{group_key}[{imp_room_idx}]");
                     collect_lost_detailed_slot_notes(
                         &imp_slot.operators,
@@ -1685,14 +1779,16 @@ fn build_manual_maa_rooms(
                         &room_label,
                         shift_index,
                         lossy_notes,
-                    );
+                        cancel,
+                    )?;
                     collect_unmapped_standard_room_config_note(
                         imp_slot,
                         group_key,
                         imp_room_idx,
                         shift_index,
                         lossy_notes,
-                    );
+                        cancel,
+                    )?;
                 }
             }
         }
@@ -1700,6 +1796,9 @@ fn build_manual_maa_rooms(
         if let Some(recycle_slots) = imp_plan.rooms.recycle.as_deref() {
             for (imp_room_idx, imp_slot) in recycle_slots.iter().enumerate().skip(consumed_recycle)
             {
+                if (imp_room_idx & 63) == 0 {
+                    cancel.check()?;
+                }
                 let room_label = format!("recycle[{imp_room_idx}]");
                 collect_lost_detailed_slot_notes(
                     &imp_slot.operators,
@@ -1707,13 +1806,15 @@ fn build_manual_maa_rooms(
                     &room_label,
                     shift_index,
                     lossy_notes,
-                );
+                    cancel,
+                )?;
                 collect_unmapped_recycle_room_config_note(
                     imp_slot,
                     imp_room_idx,
                     shift_index,
                     lossy_notes,
-                );
+                    cancel,
+                )?;
             }
         }
         let consumed_training = usize::from(
@@ -1726,12 +1827,16 @@ fn build_manual_maa_rooms(
             for (imp_room_idx, imp_slot) in
                 training_slots.iter().enumerate().skip(consumed_training)
             {
+                if (imp_room_idx & 63) == 0 {
+                    cancel.check()?;
+                }
                 collect_unmapped_training_room_config_note(
                     imp_slot,
                     imp_room_idx,
                     shift_index,
                     lossy_notes,
-                );
+                    cancel,
+                )?;
             }
         }
     }
@@ -1815,14 +1920,45 @@ pub(crate) fn normalize_occupied_slots<T>(
     }
 }
 
+fn collect_lost_detailed_slots_from_scanned(
+    detailed_slots: &[(usize, &str, u8)],
+    reused_imp_indices: &HashSet<usize>,
+    room_id: &str,
+    shift_index: usize,
+    lossy_notes: &mut Vec<String>,
+    cancel: &CancelToken,
+) -> Result<()> {
+    for (scan_pos, &(imp_idx, trimmed, skill)) in detailed_slots.iter().enumerate() {
+        if (scan_pos & 255) == 0 {
+            cancel.check()?;
+        }
+        if reused_imp_indices.contains(&imp_idx) {
+            continue;
+        }
+        lossy_notes.push(format!(
+            "班次 {} {} 槽位 {} 原导入干员「{}」的技能配置（skill={}）因槽位变更已无法保留。",
+            shift_index + 1,
+            room_id,
+            imp_idx + 1,
+            trimmed,
+            skill
+        ));
+    }
+    Ok(())
+}
+
 fn collect_lost_detailed_slot_notes(
     imported_slot_ops: &[Option<ContractMaaOperatorEntry>],
     reused_imp_indices: &HashSet<usize>,
     room_id: &str,
     shift_index: usize,
     lossy_notes: &mut Vec<String>,
-) {
+    cancel: &CancelToken,
+) -> Result<()> {
     for (imp_idx, opt_entry) in imported_slot_ops.iter().enumerate() {
+        if (imp_idx & 255) == 0 {
+            cancel.check()?;
+        }
         if reused_imp_indices.contains(&imp_idx) {
             continue;
         }
@@ -1844,6 +1980,7 @@ fn collect_lost_detailed_slot_notes(
             }
         }
     }
+    Ok(())
 }
 
 fn push_unmapped_room_config_note(
@@ -1865,20 +2002,45 @@ fn push_unmapped_room_config_note(
     ));
 }
 
+fn has_non_empty_entry_checked(
+    operators: &[Option<ContractMaaOperatorEntry>],
+    cancel: &CancelToken,
+) -> Result<bool> {
+    for (idx, opt) in operators.iter().enumerate() {
+        if (idx & 255) == 0 {
+            cancel.check()?;
+        }
+        if let Some(entry) = opt {
+            if !entry_name(entry).trim().is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn has_non_empty_string_checked(values: &[String], cancel: &CancelToken) -> Result<bool> {
+    for (idx, s) in values.iter().enumerate() {
+        if (idx & 255) == 0 {
+            cancel.check()?;
+        }
+        if !s.trim().is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn collect_unmapped_standard_room_config_note(
     imp_slot: &ImportedMaaRoomSlot,
     group_key: &str,
     imp_room_idx: usize,
     shift_index: usize,
     lossy_notes: &mut Vec<String>,
-) {
+    cancel: &CancelToken,
+) -> Result<()> {
     let mut lost_fields: Vec<&'static str> = Vec::new();
-    if imp_slot
-        .operators
-        .iter()
-        .flatten()
-        .any(|e| !entry_name(e).trim().is_empty())
-    {
+    if has_non_empty_entry_checked(&imp_slot.operators, cancel)? {
         lost_fields.push("operators");
     }
     if imp_slot.product.as_ref().is_some_and(|v| !v.is_null()) {
@@ -1902,12 +2064,10 @@ fn collect_unmapped_standard_room_config_note(
     {
         lost_fields.push("autofill_slots");
     }
-    if imp_slot
-        .candidates
-        .as_ref()
-        .is_some_and(|v| v.iter().any(|s| !s.trim().is_empty()))
-    {
-        lost_fields.push("candidates");
+    if let Some(candidates) = imp_slot.candidates.as_deref() {
+        if has_non_empty_string_checked(candidates, cancel)? {
+            lost_fields.push("candidates");
+        }
     }
     if imp_slot.use_operator_groups == Some(true) {
         lost_fields.push("use_operator_groups");
@@ -1919,16 +2079,15 @@ fn collect_unmapped_standard_room_config_note(
         &lost_fields,
         lossy_notes,
     );
+    Ok(())
 }
 
-fn collect_recycle_lost_fields(imp_slot: &ImportedMaaRecycleSlot) -> Vec<&'static str> {
+fn collect_recycle_lost_fields(
+    imp_slot: &ImportedMaaRecycleSlot,
+    cancel: &CancelToken,
+) -> Result<Vec<&'static str>> {
     let mut lost_fields: Vec<&'static str> = Vec::new();
-    if imp_slot
-        .operators
-        .iter()
-        .flatten()
-        .any(|e| !entry_name(e).trim().is_empty())
-    {
+    if has_non_empty_entry_checked(&imp_slot.operators, cancel)? {
         lost_fields.push("operators");
     }
     if imp_slot.skip == Some(true) {
@@ -1940,17 +2099,15 @@ fn collect_recycle_lost_fields(imp_slot: &ImportedMaaRecycleSlot) -> Vec<&'stati
     if imp_slot.autofill == Some(true) {
         lost_fields.push("autofill");
     }
-    if imp_slot
-        .candidates
-        .as_ref()
-        .is_some_and(|v| v.iter().any(|s| !s.trim().is_empty()))
-    {
-        lost_fields.push("candidates");
+    if let Some(candidates) = imp_slot.candidates.as_deref() {
+        if has_non_empty_string_checked(candidates, cancel)? {
+            lost_fields.push("candidates");
+        }
     }
     if imp_slot.use_operator_groups == Some(true) {
         lost_fields.push("use_operator_groups");
     }
-    lost_fields
+    Ok(lost_fields)
 }
 
 fn collect_unmapped_recycle_room_config_note(
@@ -1958,8 +2115,9 @@ fn collect_unmapped_recycle_room_config_note(
     imp_room_idx: usize,
     shift_index: usize,
     lossy_notes: &mut Vec<String>,
-) {
-    let lost_fields = collect_recycle_lost_fields(imp_slot);
+    cancel: &CancelToken,
+) -> Result<()> {
+    let lost_fields = collect_recycle_lost_fields(imp_slot, cancel)?;
     push_unmapped_room_config_note(
         "recycle",
         imp_room_idx,
@@ -1967,28 +2125,28 @@ fn collect_unmapped_recycle_room_config_note(
         &lost_fields,
         lossy_notes,
     );
+    Ok(())
 }
 
-fn collect_training_lost_fields(imp_slot: &ImportedMaaTrainingSlot) -> Vec<&'static str> {
+fn collect_training_lost_fields(
+    imp_slot: &ImportedMaaTrainingSlot,
+    cancel: &CancelToken,
+) -> Result<Vec<&'static str>> {
     let mut lost_fields: Vec<&'static str> = Vec::new();
-    if imp_slot
-        .operators_a
-        .as_ref()
-        .is_some_and(|v| v.iter().any(|s| !s.trim().is_empty()))
-    {
-        lost_fields.push("operatorsA");
+    if let Some(ops_a) = imp_slot.operators_a.as_deref() {
+        if has_non_empty_string_checked(ops_a, cancel)? {
+            lost_fields.push("operatorsA");
+        }
     }
-    if imp_slot
-        .operators_b
-        .as_ref()
-        .is_some_and(|v| v.iter().any(|s| !s.trim().is_empty()))
-    {
-        lost_fields.push("operatorsB");
+    if let Some(ops_b) = imp_slot.operators_b.as_deref() {
+        if has_non_empty_string_checked(ops_b, cancel)? {
+            lost_fields.push("operatorsB");
+        }
     }
     if imp_slot.skip == Some(true) {
         lost_fields.push("skip");
     }
-    lost_fields
+    Ok(lost_fields)
 }
 
 fn collect_unmapped_training_room_config_note(
@@ -1996,8 +2154,9 @@ fn collect_unmapped_training_room_config_note(
     imp_room_idx: usize,
     shift_index: usize,
     lossy_notes: &mut Vec<String>,
-) {
-    let lost_fields = collect_training_lost_fields(imp_slot);
+    cancel: &CancelToken,
+) -> Result<()> {
+    let lost_fields = collect_training_lost_fields(imp_slot, cancel)?;
     push_unmapped_room_config_note(
         "training",
         imp_room_idx,
@@ -2005,15 +2164,18 @@ fn collect_unmapped_training_room_config_note(
         &lost_fields,
         lossy_notes,
     );
+    Ok(())
 }
 
 fn resolve_non_group_entries(
     occupied_entries: &[(usize, String)],
     imported_slot_ops: Option<&[Option<ContractMaaOperatorEntry>]>,
+    scanned_detailed_slots: Option<&[(usize, &str, u8)]>,
     room_id: &str,
     shift_index: usize,
     lossy_notes: &mut Vec<String>,
-) -> Vec<(usize, ContractMaaOperatorEntry)> {
+    cancel: &CancelToken,
+) -> Result<Vec<(usize, ContractMaaOperatorEntry)>> {
     let mut reused_imp_indices: HashSet<usize> = HashSet::new();
     let resolved = occupied_entries
         .iter()
@@ -2035,17 +2197,27 @@ fn resolve_non_group_entries(
         })
         .collect();
 
-    if let Some(ops) = imported_slot_ops {
+    if let Some(detailed_slots) = scanned_detailed_slots {
+        collect_lost_detailed_slots_from_scanned(
+            detailed_slots,
+            &reused_imp_indices,
+            room_id,
+            shift_index,
+            lossy_notes,
+            cancel,
+        )?;
+    } else if let Some(ops) = imported_slot_ops {
         collect_lost_detailed_slot_notes(
             ops,
             &reused_imp_indices,
             room_id,
             shift_index,
             lossy_notes,
-        );
+            cancel,
+        )?;
     }
 
-    resolved
+    Ok(resolved)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2057,7 +2229,7 @@ fn build_standard_room_slot(
     locked_dorm_by_op: &HashMap<String, String>,
     imported_slot: Option<&ImportedMaaRoomSlot>,
     baseline_slot: Option<&ImportedMaaRoomSlot>,
-    imported_groups: &HashMap<String, Vec<Option<String>>>,
+    imported_groups: &HashMap<String, ImportedGroup>,
     lossy_notes: &mut Vec<String>,
     cancel: &CancelToken,
 ) -> Result<(ContractMaaRoomSlot, bool)> {
@@ -2087,7 +2259,7 @@ fn build_standard_room_slot(
         .and_then(|a| a.use_groups)
         .unwrap_or(imp_uses_groups);
 
-    let matched_group: Option<ImportedGroupMatch> = match imported_slot {
+    let matched_group: Option<ImportedGroupMatch<'_>> = match imported_slot {
         Some(imp) if imp.use_operator_groups == Some(true) => match_imported_group(
             &imp.operators,
             imported_groups,
@@ -2099,16 +2271,18 @@ fn build_standard_room_slot(
         )?,
         _ => None,
     };
-    let imported_matches = match imported_slot {
-        Some(imp) if imp.use_operator_groups == Some(true) => matched_group.is_some(),
-        Some(imp) => {
-            let imp_slots = trimmed_slot_slice_checked(
-                imp.operators.iter().map(|opt| opt.as_ref().map(entry_name)),
-                cancel,
-            )?;
-            occupied_entries_equal_trimmed(&occupied_entries, &imp_slots, cancel)?
+    let scanned_imp = match imported_slot {
+        Some(imp) if imp.use_operator_groups != Some(true) => {
+            Some(scan_imported_non_group_slots(&imp.operators, cancel)?)
         }
-        None => false,
+        _ => None,
+    };
+    let imported_matches = if imp_uses_groups {
+        matched_group.is_some()
+    } else if let Some(ref scanned) = scanned_imp {
+        occupied_entries_equal_trimmed(&occupied_entries, &scanned.trimmed_slots, cancel)?
+    } else {
+        false
     };
 
     let raw_autofill_slots: Vec<usize> = {
@@ -2148,31 +2322,48 @@ fn build_standard_room_slot(
             .iter()
             .any(|idx| m.candidate_occupied_slots.contains(idx))
     });
-    let group_dorm_lock_conflict = !locked_in_shift.is_empty()
-        && matched_group.as_ref().is_some_and(|m| {
-            m.has_unknown_group
-                || m.candidate_members.iter().any(|members| {
+    let mut group_dorm_lock_conflict = false;
+    if !locked_in_shift.is_empty() {
+        if let Some(ref m) = matched_group {
+            if m.has_unknown_group {
+                group_dorm_lock_conflict = true;
+            } else {
+                for (g_idx, group) in m.candidate_members.iter().enumerate() {
+                    if (g_idx & 63) == 0 {
+                        cancel.check()?;
+                    }
                     let missing_room_lock = is_dorm
                         && locked_in_room.iter().any(|locked| {
-                            !members
+                            !group
+                                .slots
                                 .iter()
                                 .take(capacity)
                                 .any(|opt| opt.as_deref().map(str::trim) == Some(*locked))
                         });
-                    let occupies_other_dorm_lock = members.iter().any(|opt| {
-                        opt.as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .is_some_and(|name| {
-                                locked_in_shift.contains(name)
-                                    && (!is_dorm
-                                        || locked_dorm_by_op.get(name).map(String::as_str)
-                                            != Some(room.id.0.as_str()))
-                            })
-                    });
-                    missing_room_lock || occupies_other_dorm_lock
-                })
-        });
+                    if missing_room_lock {
+                        group_dorm_lock_conflict = true;
+                        break;
+                    }
+                    for (m_idx, name) in group.non_empty_names.iter().enumerate() {
+                        if (m_idx & 255) == 0 {
+                            cancel.check()?;
+                        }
+                        if locked_in_shift.contains(name.as_str())
+                            && (!is_dorm
+                                || locked_dorm_by_op.get(name.as_str()).map(String::as_str)
+                                    != Some(room.id.0.as_str()))
+                        {
+                            group_dorm_lock_conflict = true;
+                            break;
+                        }
+                    }
+                    if group_dorm_lock_conflict {
+                        break;
+                    }
+                }
+            }
+        }
+    }
     let preserve_group_refs = want_groups
         && imp_uses_groups
         && imported_matches
@@ -2228,10 +2419,12 @@ fn build_standard_room_slot(
         let positioned_entries = resolve_non_group_entries(
             &occupied_entries,
             imported_ops,
+            scanned_imp.as_ref().map(|s| s.detailed_slots.as_slice()),
             &room.id.0,
             shift_index,
             lossy_notes,
-        );
+            cancel,
+        )?;
         let (ops_vec, fits_positionally) = normalize_occupied_slots(positioned_entries, capacity);
         if fits_positionally {
             let remap = (0..capacity).map(Some).collect();
@@ -2326,13 +2519,19 @@ fn build_standard_room_slot(
         .and_then(|a| a.skip)
         .or_else(|| imported_slot.and_then(|s| s.skip))
         .unwrap_or(false);
+    let preserve_imported_sort = imported_matches && (!imp_uses_groups || preserve_group_refs);
+    let sort = if preserve_imported_sort {
+        imported_slot.and_then(|s| s.sort).unwrap_or(true)
+    } else {
+        true
+    };
 
     Ok((
         ContractMaaRoomSlot {
             skip,
             product,
             operators,
-            sort: true,
+            sort,
             autofill,
             candidates,
             use_operator_groups,
@@ -2352,7 +2551,7 @@ fn build_recycle_slot(
     locked_in_shift: &BTreeSet<String>,
     imported_slot: Option<&ImportedMaaRecycleSlot>,
     baseline_slot: Option<&ImportedMaaRecycleSlot>,
-    imported_groups: &HashMap<String, Vec<Option<String>>>,
+    imported_groups: &HashMap<String, ImportedGroup>,
     lossy_notes: &mut Vec<String>,
     cancel: &CancelToken,
 ) -> Result<ContractMaaRecycleSlot> {
@@ -2361,7 +2560,7 @@ fn build_recycle_slot(
         .and_then(|a| a.use_groups)
         .unwrap_or(imp_uses_groups);
 
-    let matched_group: Option<ImportedGroupMatch> = match imported_slot {
+    let matched_group: Option<ImportedGroupMatch<'_>> = match imported_slot {
         Some(imp) if imp.use_operator_groups == Some(true) => match_imported_group(
             &imp.operators,
             imported_groups,
@@ -2373,30 +2572,46 @@ fn build_recycle_slot(
         )?,
         _ => None,
     };
-    let imported_matches = match imported_slot {
-        Some(imp) if imp.use_operator_groups == Some(true) => matched_group.is_some(),
-        Some(imp) => {
-            let imp_slots = trimmed_slot_slice_checked(
-                imp.operators.iter().map(|opt| opt.as_ref().map(entry_name)),
-                cancel,
-            )?;
-            occupied_entries_equal_trimmed(&occupied_entries, &imp_slots, cancel)?
+    let scanned_imp = match imported_slot {
+        Some(imp) if imp.use_operator_groups != Some(true) => {
+            Some(scan_imported_non_group_slots(&imp.operators, cancel)?)
         }
-        None => false,
+        _ => None,
+    };
+    let imported_matches = if imp_uses_groups {
+        matched_group.is_some()
+    } else if let Some(ref scanned) = scanned_imp {
+        occupied_entries_equal_trimmed(&occupied_entries, &scanned.trimmed_slots, cancel)?
+    } else {
+        false
     };
 
-    let group_dorm_lock_conflict = !locked_in_shift.is_empty()
-        && matched_group.as_ref().is_some_and(|m| {
-            m.has_unknown_group
-                || m.candidate_members.iter().any(|members| {
-                    members.iter().any(|opt| {
-                        opt.as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .is_some_and(|name| locked_in_shift.contains(name))
-                    })
-                })
-        });
+    let mut group_dorm_lock_conflict = false;
+    if !locked_in_shift.is_empty() {
+        if let Some(ref m) = matched_group {
+            if m.has_unknown_group {
+                group_dorm_lock_conflict = true;
+            } else {
+                for (g_idx, group) in m.candidate_members.iter().enumerate() {
+                    if (g_idx & 63) == 0 {
+                        cancel.check()?;
+                    }
+                    for (m_idx, name) in group.non_empty_names.iter().enumerate() {
+                        if (m_idx & 255) == 0 {
+                            cancel.check()?;
+                        }
+                        if locked_in_shift.contains(name.as_str()) {
+                            group_dorm_lock_conflict = true;
+                            break;
+                        }
+                    }
+                    if group_dorm_lock_conflict {
+                        break;
+                    }
+                }
+            }
+        }
+    }
     let preserve_group_refs =
         want_groups && imp_uses_groups && imported_matches && !group_dorm_lock_conflict;
     if want_groups && !preserve_group_refs {
@@ -2427,10 +2642,12 @@ fn build_recycle_slot(
         let positioned_entries = resolve_non_group_entries(
             &occupied_entries,
             imported_ops,
+            scanned_imp.as_ref().map(|s| s.detailed_slots.as_slice()),
             room_id,
             shift_index,
             lossy_notes,
-        );
+            cancel,
+        )?;
         let (ops_vec, _) = normalize_occupied_slots(positioned_entries, capacity);
         ops_vec
     };
@@ -2452,6 +2669,12 @@ fn build_recycle_slot(
         &empty_dorm_map,
         lossy_notes,
     );
+    let preserve_imported_sort = imported_matches && (!imp_uses_groups || preserve_group_refs);
+    let sort = Some(if preserve_imported_sort {
+        imported_slot.and_then(|s| s.sort).unwrap_or(true)
+    } else {
+        true
+    });
 
     Ok(ContractMaaRecycleSlot {
         operators,
@@ -2459,7 +2682,7 @@ fn build_recycle_slot(
         skip: assignment
             .and_then(|a| a.skip)
             .or_else(|| imported_slot.and_then(|s| s.skip)),
-        sort: Some(true),
+        sort,
         candidates,
         use_operator_groups: preserve_group_refs.then_some(true),
     })
@@ -2556,7 +2779,6 @@ struct ImportedMaaRoomSlot {
     #[serde(default)]
     operators: Vec<Option<ContractMaaOperatorEntry>>,
     #[serde(default)]
-    #[allow(dead_code)]
     sort: Option<bool>,
     #[serde(default)]
     #[allow(dead_code)]
@@ -2581,7 +2803,6 @@ struct ImportedMaaRecycleSlot {
     #[serde(default)]
     skip: Option<bool>,
     #[serde(default)]
-    #[allow(dead_code)]
     sort: Option<bool>,
     #[serde(default)]
     candidates: Option<Vec<String>>,

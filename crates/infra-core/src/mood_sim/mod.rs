@@ -144,6 +144,13 @@ pub fn evaluate_mood_rates_snapshot(
 
     let world = SimWorld { rooms, initial };
     let mut budget = SimBudget::default();
+    budget.consume_output_with_bytes(1, std::mem::size_of::<MoodRatesSnapshotResponse>() as u64)?;
+    for w in &warnings {
+        budget.consume_output_with_bytes(
+            1,
+            (std::mem::size_of::<String>() as u64).saturating_add(w.len() as u64),
+        )?;
+    }
     let vars = compute_variables(&catalog, &world, &ops, cancel, &mut budget)?;
     let mut dorm_tracker = engine::DormSingleTracker::default();
     dorm_tracker.sync_world(
@@ -171,8 +178,10 @@ pub fn evaluate_mood_rates_snapshot(
             cancel,
             &mut budget,
         )?;
-        engine::validate_ledger_finite(&op.name, &exact.ledger)?;
-        rates.insert(op.name.clone(), exact.ledger);
+        engine::validate_ledger_finite(&op.name, &exact)?;
+        let (op_items, op_bytes) = engine::exact_ledger_cost(op.name.len(), &exact);
+        budget.consume_output_with_bytes(op_items, op_bytes)?;
+        rates.insert(op.name.clone(), exact.to_contract_ledger());
     }
 
     cancel.check()?;

@@ -46,10 +46,16 @@ impl SimBudget {
     }
 
     #[inline]
-    pub(crate) fn consume_output_with_bytes(&mut self, items: u64, bytes: u64) -> Result<()> {
+    pub(crate) fn ensure_output_fits(&self, items: u64, bytes: u64) -> Result<()> {
         if self.remaining_output_items < items || self.remaining_output_bytes < bytes {
             return Err(Error::msg("Mood simulation output size budget exceeded"));
         }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn consume_output_with_bytes(&mut self, items: u64, bytes: u64) -> Result<()> {
+        self.ensure_output_fits(items, bytes)?;
         self.remaining_output_items -= items;
         self.remaining_output_bytes -= bytes;
         Ok(())

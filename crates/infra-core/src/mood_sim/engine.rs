@@ -229,6 +229,7 @@ fn prepare_operators(
     owned_map: &HashMap<String, (u8, u32, u8)>,
     operbox: &[crate::contracts::ContractOperBoxEntry],
     cancel: &CancelToken,
+    budget: &mut SimBudget,
 ) -> Result<(Vec<SimOp>, HashMap<String, usize>, Vec<String>)> {
     let mut warnings = Vec::new();
     let mut seen = HashSet::new();
@@ -272,7 +273,12 @@ fn prepare_operators(
         }
         if !catalog.known_operators.contains(&entry.name) {
             if warned_unknown_owned.insert(entry.name.clone()) {
-                warnings.push(format!("Unknown owned operator ignored: {}", entry.name));
+                let msg = format!("Unknown owned operator ignored: {}", entry.name);
+                budget.consume_output_with_bytes(
+                    1,
+                    (std::mem::size_of::<String>() as u64).saturating_add(msg.len() as u64),
+                )?;
+                warnings.push(msg);
             }
             continue;
         }
@@ -291,6 +297,10 @@ fn prepare_operators(
             Some(&(e, l, r)) => (e, l, r),
             None => {
                 if idx < scheduled_count {
+                    budget.consume_output_with_bytes(
+                        1,
+                        (std::mem::size_of::<String>() as u64).saturating_add(name.len() as u64),
+                    )?;
                     warnings.push(name.clone());
                 }
                 (2, 1, 0)
@@ -396,15 +406,23 @@ fn normalize_sim_dorm_locks(
 
 #[inline]
 fn moods_ops_cost(ops: &[SimOp]) -> (u64, u64) {
+    let entry_overhead = (std::mem::size_of::<String>() + std::mem::size_of::<f64>() + 24) as u64;
     let items = ops.len() as u64;
-    let bytes = ops.iter().map(|o| o.name.len() as u64 + 32).sum();
+    let bytes = ops
+        .iter()
+        .map(|o| entry_overhead.saturating_add(o.name.len() as u64))
+        .sum();
     (items, bytes)
 }
 
 #[inline]
 fn moods_map_cost(moods: &BTreeMap<String, f64>) -> (u64, u64) {
+    let entry_overhead = (std::mem::size_of::<String>() + std::mem::size_of::<f64>() + 24) as u64;
     let items = moods.len() as u64;
-    let bytes = moods.keys().map(|k| k.len() as u64 + 32).sum();
+    let bytes = moods
+        .keys()
+        .map(|k| entry_overhead.saturating_add(k.len() as u64))
+        .sum();
     (items, bytes)
 }
 
@@ -425,17 +443,22 @@ fn clone_moods_checked(
 
 #[inline]
 fn rooms_world_cost(world: &SimWorld, ops: &[SimOp]) -> (u64, u64) {
+    let room_overhead =
+        (std::mem::size_of::<String>() + std::mem::size_of::<Vec<String>>() + 24) as u64;
+    let name_overhead = std::mem::size_of::<String>() as u64;
     let items = world.rooms.iter().map(|r| 1 + r.op_ids.len() as u64).sum();
     let bytes = world
         .rooms
         .iter()
         .map(|r| {
-            r.id.len() as u64
-                + 48
-                + r.op_ids
-                    .iter()
-                    .map(|&id| ops[id].name.len() as u64 + 24)
-                    .sum::<u64>()
+            room_overhead
+                .saturating_add(r.id.len() as u64)
+                .saturating_add(
+                    r.op_ids
+                        .iter()
+                        .map(|&id| name_overhead.saturating_add(ops[id].name.len() as u64))
+                        .sum::<u64>(),
+                )
         })
         .sum();
     (items, bytes)
@@ -443,10 +466,21 @@ fn rooms_world_cost(world: &SimWorld, ops: &[SimOp]) -> (u64, u64) {
 
 #[inline]
 fn rooms_map_cost(rooms: &BTreeMap<String, Vec<String>>) -> (u64, u64) {
+    let room_overhead =
+        (std::mem::size_of::<String>() + std::mem::size_of::<Vec<String>>() + 24) as u64;
+    let name_overhead = std::mem::size_of::<String>() as u64;
     let items = rooms.iter().map(|(_, v)| 1 + v.len() as u64).sum();
     let bytes = rooms
         .iter()
-        .map(|(id, v)| id.len() as u64 + 48 + v.iter().map(|n| n.len() as u64 + 24).sum::<u64>())
+        .map(|(id, v)| {
+            room_overhead
+                .saturating_add(id.len() as u64)
+                .saturating_add(
+                    v.iter()
+                        .map(|n| name_overhead.saturating_add(n.len() as u64))
+                        .sum::<u64>(),
+                )
+        })
         .sum();
     (items, bytes)
 }
@@ -486,11 +520,11 @@ fn event_header_cost(
     room: Option<&str>,
     reason: Option<&str>,
 ) -> (u64, u64) {
-    let bytes = 64
-        + operator.len() as u64
-        + target.map_or(0, |s| s.len() as u64)
-        + room.map_or(0, |s| s.len() as u64)
-        + reason.map_or(0, |s| s.len() as u64);
+    let bytes = (std::mem::size_of::<MoodTimelineEvent>() as u64)
+        .saturating_add(operator.len() as u64)
+        .saturating_add(target.map_or(0, |s| s.len() as u64))
+        .saturating_add(room.map_or(0, |s| s.len() as u64))
+        .saturating_add(reason.map_or(0, |s| s.len() as u64));
     (1, bytes)
 }
 
@@ -622,7 +656,7 @@ impl DormSingleTracker {
     }
 }
 
-pub(crate) fn validate_ledger_finite(op_name: &str, ledger: &MoodOperatorRateLedger) -> Result<()> {
+pub(crate) fn validate_ledger_finite(op_name: &str, ledger: &ExactRateLedger) -> Result<()> {
     if !ledger.consume.is_finite()
         || !ledger.recover.is_finite()
         || !ledger.net.is_finite()
@@ -633,6 +667,18 @@ pub(crate) fn validate_ledger_finite(op_name: &str, ledger: &MoodOperatorRateLed
         )));
     }
     Ok(())
+}
+
+#[inline]
+pub(crate) fn exact_ledger_cost(op_name_len: usize, ledger: &ExactRateLedger) -> (u64, u64) {
+    let entry_overhead =
+        (std::mem::size_of::<String>() + std::mem::size_of::<MoodOperatorRateLedger>() + 24) as u64;
+    let items = 1_u64.saturating_add(ledger.items.len() as u64);
+    let mut bytes = entry_overhead.saturating_add(op_name_len as u64);
+    for item in &ledger.items {
+        bytes = bytes.saturating_add(item.materialized_bytes());
+    }
+    (items, bytes)
 }
 
 fn evaluate_all_ledgers_with_mode(
@@ -653,6 +699,8 @@ fn evaluate_all_ledgers_with_mode(
         }
     }
     let mut out = BTreeMap::new();
+    let mut total_items: u64 = 0;
+    let mut total_bytes: u64 = 0;
     for (idx, op) in ops.iter().enumerate() {
         if (idx & 63) == 0 {
             cancel.check()?;
@@ -672,7 +720,11 @@ fn evaluate_all_ledgers_with_mode(
         } else {
             ExactRateLedger::default()
         };
-        validate_ledger_finite(&op.name, &exact.ledger)?;
+        validate_ledger_finite(&op.name, &exact)?;
+        let (op_items, op_bytes) = exact_ledger_cost(op.name.len(), &exact);
+        total_items = total_items.saturating_add(op_items);
+        total_bytes = total_bytes.saturating_add(op_bytes);
+        budget.ensure_output_fits(total_items, total_bytes)?;
         out.insert(op.name.clone(), exact);
     }
     Ok(out)
@@ -702,17 +754,9 @@ fn ledgers_cost(map: &BTreeMap<String, ExactRateLedger>) -> (u64, u64) {
     let mut items: u64 = 0;
     let mut bytes: u64 = 0;
     for (k, v) in map {
-        items = items.saturating_add(1 + v.ledger.items.len() as u64);
-        bytes = bytes.saturating_add(k.len() as u64 + 64);
-        for item in &v.ledger.items {
-            bytes = bytes.saturating_add(
-                64 + item.rule_id.len() as u64
-                    + item.label.len() as u64
-                    + item.scope.len() as u64
-                    + item.owner.as_ref().map_or(0, |s| s.len() as u64)
-                    + item.skill.as_ref().map_or(0, |s| s.len() as u64),
-            );
-        }
+        let (op_items, op_bytes) = exact_ledger_cost(k.len(), v);
+        items = items.saturating_add(op_items);
+        bytes = bytes.saturating_add(op_bytes);
     }
     (items, bytes)
 }
@@ -725,7 +769,7 @@ fn ledgers_to_contract_checked(
     budget.consume_output_with_bytes(items, bytes)?;
     Ok(map
         .iter()
-        .map(|(k, v)| (k.clone(), v.ledger.clone()))
+        .map(|(k, v)| (k.clone(), v.to_contract_ledger()))
         .collect())
 }
 
@@ -1131,21 +1175,28 @@ fn apply_idle(
             .iter()
             .map(|&idx| 1 + world.rooms[idx].op_ids.len() as u64)
             .sum::<u64>();
-        let idle_opt_bytes: u64 = 64
-            + ops[o_id].name.len() as u64
-            + current_room.as_ref().map_or(0, |s| s.len() as u64)
-            + dorm_indices
-                .iter()
-                .map(|&idx| {
-                    let r = &world.rooms[idx];
-                    r.id.len() as u64
-                        + 48
-                        + r.op_ids
-                            .iter()
-                            .map(|&pid| ops[pid].name.len() as u64 + 24)
-                            .sum::<u64>()
-                })
-                .sum::<u64>();
+        let idle_opt_bytes: u64 = (std::mem::size_of::<MoodIdleCandidate>() as u64)
+            .saturating_add(ops[o_id].name.len() as u64)
+            .saturating_add(current_room.as_ref().map_or(0, |s| s.len() as u64))
+            .saturating_add(
+                dorm_indices
+                    .iter()
+                    .map(|&idx| {
+                        let r = &world.rooms[idx];
+                        (std::mem::size_of::<MoodIdleDormOption>() as u64)
+                            .saturating_add(r.id.len() as u64)
+                            .saturating_add(
+                                r.op_ids
+                                    .iter()
+                                    .map(|&pid| {
+                                        (std::mem::size_of::<MoodIdleDormOperator>() as u64)
+                                            .saturating_add(ops[pid].name.len() as u64)
+                                    })
+                                    .sum::<u64>(),
+                            )
+                    })
+                    .sum::<u64>(),
+            );
         budget.consume_output_with_bytes(idle_opt_items, idle_opt_bytes)?;
         let options: Vec<MoodIdleDormOption> = dorm_indices
             .iter()
@@ -1494,7 +1545,10 @@ fn exact_ledgers_equal(
             la.net_acc == lb.net_acc
                 && la.consume_acc == lb.consume_acc
                 && la.recover_acc == lb.recover_acc
-                && la.ledger == lb.ledger
+                && la.consume == lb.consume
+                && la.recover == lb.recover
+                && la.net == lb.net
+                && la.items == lb.items
         })
     })
 }
@@ -1556,6 +1610,11 @@ pub(crate) fn simulate_mood_trajectory_impl(
     let started = Instant::now();
     cancel.check()?;
     let mut budget = SimBudget::default();
+    budget.consume_output_with_bytes(
+        1,
+        (std::mem::size_of::<MoodSimulateResponse>() as u64)
+            .saturating_add(request.input_version.len() as u64),
+    )?;
 
     if !(1..=7).contains(&request.cycles) {
         return Err(Error::msg("Invalid cycle count"));
@@ -1624,11 +1683,19 @@ pub(crate) fn simulate_mood_trajectory_impl(
         &owned_map,
         &request.operbox,
         cancel,
+        &mut budget,
     )?;
     if let Some(warn) = fallback_warning {
+        budget.consume_output_with_bytes(
+            1,
+            (std::mem::size_of::<String>() as u64).saturating_add(warn.len() as u64),
+        )?;
         warnings.push(warn);
     }
-    let names_bytes: u64 = ops.iter().map(|o| o.name.len() as u64 + 24).sum();
+    let names_bytes: u64 = ops
+        .iter()
+        .map(|o| (std::mem::size_of::<String>() as u64).saturating_add(o.name.len() as u64))
+        .sum();
     budget.consume_output_with_bytes(ops.len() as u64, names_bytes)?;
     let names: Vec<String> = ops.iter().map(|o| o.name.clone()).collect();
     let mut timeline_boundaries_acc = Vec::with_capacity(total_shifts + 1);
@@ -1662,6 +1729,11 @@ pub(crate) fn simulate_mood_trajectory_impl(
         &request.layout,
         cancel,
     )?;
+    let locks_bytes: u64 = effective_dorm_locks
+        .iter()
+        .map(|s| (std::mem::size_of::<String>() as u64).saturating_add(s.len() as u64))
+        .sum();
+    budget.consume_output_with_bytes(effective_dorm_locks.len() as u64, locks_bytes)?;
 
     let mut points: Vec<MoodTimelinePoint> = Vec::new();
     let mut events: Vec<MoodTimelineEvent> = Vec::new();
@@ -1676,7 +1748,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
     let max_step_rational = ExactRational::new_u64(1, 4);
     let threshold_rationals = THRESHOLDS_U64.map(ExactRational::from_u64);
 
-    budget.consume_output_with_bytes(1, 64)?;
+    budget.consume_output_with_bytes(1, std::mem::size_of::<MoodTimelinePoint>() as u64)?;
     let t0_moods = snapshot_moods_checked(&ops, &mut budget)?;
     points.push(MoodTimelinePoint {
         time: 0.0,
@@ -1718,7 +1790,10 @@ pub(crate) fn simulate_mood_trajectory_impl(
             let initial_rooms = snapshot_rooms_checked(&world, &ops, &mut budget)?;
             let moods_snap = snapshot_moods_checked(&ops, &mut budget)?;
             if cycle > 0 || shift_idx > 0 {
-                budget.consume_output_with_bytes(1, 64)?;
+                budget.consume_output_with_bytes(
+                    1,
+                    std::mem::size_of::<MoodTimelinePoint>() as u64,
+                )?;
                 let point_moods = clone_moods_checked(&moods_snap, &mut budget)?;
                 points.push(MoodTimelinePoint {
                     time: t,
@@ -1726,7 +1801,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     rates: BTreeMap::new(),
                 });
             }
-            budget.consume_output_with_bytes(1, 64)?;
+            budget.consume_output_with_bytes(1, std::mem::size_of::<MoodTimelineEvent>() as u64)?;
             let moods_before = clone_moods_checked(&moods_snap, &mut budget)?;
             let rooms_before = std::mem::take(&mut prev_rooms);
             let rooms_after = clone_rooms_checked(&initial_rooms, &mut budget)?;
@@ -1802,7 +1877,10 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             last.rates = pre_swap_contract;
                         }
                     } else {
-                        budget.consume_output_with_bytes(1, 64)?;
+                        budget.consume_output_with_bytes(
+                            1,
+                            std::mem::size_of::<MoodTimelinePoint>() as u64,
+                        )?;
                         points.push(MoodTimelinePoint {
                             time: t,
                             moods: pre_swap_moods,
@@ -1820,7 +1898,10 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         cancel,
                         &mut budget,
                     )?;
-                    budget.consume_output_with_bytes(1, 64)?;
+                    budget.consume_output_with_bytes(
+                        1,
+                        std::mem::size_of::<MoodTimelinePoint>() as u64,
+                    )?;
                     let post_swap_moods = snapshot_moods_checked(&ops, &mut budget)?;
                     points.push(MoodTimelinePoint {
                         time: t,
@@ -1944,7 +2025,10 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             cancel,
                             &mut budget,
                         )?;
-                        budget.consume_output_with_bytes(1, 64)?;
+                        budget.consume_output_with_bytes(
+                            1,
+                            std::mem::size_of::<MoodTimelinePoint>() as u64,
+                        )?;
                         let post_swap_moods = snapshot_moods_checked(&ops, &mut budget)?;
                         points.push(MoodTimelinePoint {
                             time: t,
@@ -2194,7 +2278,10 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         false
                     };
                     if !merged {
-                        budget.consume_output_with_bytes(1, 64)?;
+                        budget.consume_output_with_bytes(
+                            1,
+                            std::mem::size_of::<MoodTimelineSegment>() as u64,
+                        )?;
                         let seg_rooms = clone_rooms_checked(&rooms_map, &mut budget)?;
                         let seg_rates =
                             ledgers_to_contract_checked(&interval_ledgers, &mut budget)?;
@@ -2241,7 +2328,10 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     } else {
                         interval_ledgers.clone()
                     };
-                budget.consume_output_with_bytes(1, 64)?;
+                budget.consume_output_with_bytes(
+                    1,
+                    std::mem::size_of::<MoodTimelinePoint>() as u64,
+                )?;
                 let point_contract = ledgers_to_contract_checked(&point_rates, &mut budget)?;
                 points.push(MoodTimelinePoint {
                     time: t,
@@ -2275,7 +2365,10 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             cancel,
                             &mut budget,
                         )?;
-                        budget.consume_output_with_bytes(1, 64)?;
+                        budget.consume_output_with_bytes(
+                            1,
+                            std::mem::size_of::<MoodTimelinePoint>() as u64,
+                        )?;
                         let post_swap_moods = snapshot_moods_checked(&ops, &mut budget)?;
                         points.push(MoodTimelinePoint {
                             time: t,
@@ -2316,6 +2409,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
             }
             last_world = Some(world);
         }
+        budget.consume_output_with_bytes(1, std::mem::size_of::<BTreeMap<String, f64>>() as u64)?;
         cycle_ends.push(snapshot_moods_checked(&ops, &mut budget)?);
     }
 
@@ -2345,7 +2439,16 @@ pub(crate) fn simulate_mood_trajectory_impl(
         }
     }
 
-    let mut bp_times: Vec<f64> = Vec::with_capacity(segments.len() * 2 + events.len() + 2);
+    let bp_cap = segments
+        .len()
+        .saturating_mul(2)
+        .saturating_add(events.len())
+        .saturating_add(2);
+    budget.ensure_output_fits(
+        bp_cap as u64,
+        (bp_cap as u64).saturating_mul(std::mem::size_of::<f64>() as u64),
+    )?;
+    let mut bp_times: Vec<f64> = Vec::with_capacity(bp_cap);
     bp_times.push(0.0);
     bp_times.push(total_hours);
     for seg in &segments {
@@ -2362,6 +2465,10 @@ pub(crate) fn simulate_mood_trajectory_impl(
             breakpoints.push(t);
         }
     }
+    budget.consume_output_with_bytes(
+        breakpoints.len() as u64,
+        (breakpoints.len() as u64).saturating_mul(std::mem::size_of::<f64>() as u64),
+    )?;
 
     cancel.check()?;
 
