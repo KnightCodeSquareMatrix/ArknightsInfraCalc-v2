@@ -35,9 +35,9 @@ pub(crate) enum EvalBoundaryMode<'a> {
 #[inline]
 pub(crate) fn is_op_active(op: &SimOp, mode: EvalBoundaryMode<'_>) -> bool {
     match mode {
-        EvalBoundaryMode::ExactPoint => op.mood > EPS,
+        EvalBoundaryMode::ExactPoint => op.mood > 0.0,
         EvalBoundaryMode::RightLimit { dirs } => {
-            op.mood > EPS || (op.mood >= -EPS && dirs.get(op.id).copied().unwrap_or(0) > 0)
+            op.mood > 0.0 || (op.mood >= 0.0 && dirs.get(op.id).copied().unwrap_or(0) > 0)
         }
     }
 }
@@ -45,11 +45,11 @@ pub(crate) fn is_op_active(op: &SimOp, mode: EvalBoundaryMode<'_>) -> bool {
 #[inline]
 pub(crate) fn mood_lt(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
     match mode {
-        EvalBoundaryMode::ExactPoint => op.mood < thresh - EPS,
+        EvalBoundaryMode::ExactPoint => op.mood < thresh,
         EvalBoundaryMode::RightLimit { dirs } => {
-            if op.mood < thresh - EPS {
+            if op.mood < thresh {
                 true
-            } else if op.mood > thresh + EPS {
+            } else if op.mood > thresh {
                 false
             } else {
                 dirs.get(op.id).copied().unwrap_or(0) < 0
@@ -61,11 +61,11 @@ pub(crate) fn mood_lt(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bo
 #[inline]
 pub(crate) fn mood_le(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
     match mode {
-        EvalBoundaryMode::ExactPoint => op.mood <= thresh + EPS,
+        EvalBoundaryMode::ExactPoint => op.mood <= thresh,
         EvalBoundaryMode::RightLimit { dirs } => {
-            if op.mood < thresh - EPS {
+            if op.mood < thresh {
                 true
-            } else if op.mood > thresh + EPS {
+            } else if op.mood > thresh {
                 false
             } else {
                 dirs.get(op.id).copied().unwrap_or(0) <= 0
@@ -77,11 +77,11 @@ pub(crate) fn mood_le(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bo
 #[inline]
 pub(crate) fn mood_gt(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
     match mode {
-        EvalBoundaryMode::ExactPoint => op.mood > thresh + EPS,
+        EvalBoundaryMode::ExactPoint => op.mood > thresh,
         EvalBoundaryMode::RightLimit { dirs } => {
-            if op.mood > thresh + EPS {
+            if op.mood > thresh {
                 true
-            } else if op.mood < thresh - EPS {
+            } else if op.mood < thresh {
                 false
             } else {
                 dirs.get(op.id).copied().unwrap_or(0) > 0
@@ -93,11 +93,11 @@ pub(crate) fn mood_gt(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bo
 #[inline]
 pub(crate) fn mood_ge(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
     match mode {
-        EvalBoundaryMode::ExactPoint => op.mood >= thresh - EPS,
+        EvalBoundaryMode::ExactPoint => op.mood >= thresh,
         EvalBoundaryMode::RightLimit { dirs } => {
-            if op.mood > thresh + EPS {
+            if op.mood > thresh {
                 true
-            } else if op.mood < thresh - EPS {
+            } else if op.mood < thresh {
                 false
             } else {
                 dirs.get(op.id).copied().unwrap_or(0) >= 0
@@ -180,6 +180,7 @@ pub(crate) struct ResolvedCatalog {
     pub(crate) skills: BTreeMap<String, MoodSimSkill>,
     pub(crate) operators: BTreeMap<String, Vec<String>>,
     pub(crate) equips: BTreeMap<String, BTreeMap<String, MoodSimEquip>>,
+    pub(crate) tier_up_gated_skills: HashSet<String>,
 }
 
 pub(crate) fn base_id(id: &str) -> &str {
@@ -206,6 +207,7 @@ impl ResolvedCatalog {
                 skills: sim.skills.clone(),
                 operators: sim.operators.clone(),
                 equips: sim.equips.clone(),
+                tier_up_gated_skills: HashSet::new(),
             };
             Self::enrich_simulation_catalog(&mut catalog, core);
             return Ok((catalog, None));
@@ -317,6 +319,16 @@ impl ResolvedCatalog {
 
         // `夕`「不以物喜」仅作用于控制中枢内部，不随玛恩纳「公事公办」向外扩散。
         catalog.spread.remove("control_mp_cost&bd1");
+        catalog.spread.remove("control_mp_cost&bd1_000");
+        let ineligible_spread_bases: Vec<String> = catalog
+            .operators
+            .iter()
+            .filter(|(op_name, _)| !crate::mood::is_control_smiley_spread_eligible(op_name))
+            .flat_map(|(_, sids)| sids.iter().map(|sid| base_id(sid).to_string()))
+            .collect();
+        for base in ineligible_spread_bases {
+            catalog.spread.remove(&base);
+        }
 
         // Align recipe-gated skills declared in `mood_model.operator_mood_skills` (e.g. 阿罗玛 `gold`).
         for mm_skill in &core.mood_model.operator_mood_skills {
@@ -401,6 +413,7 @@ impl ResolvedCatalog {
         let mut skills: BTreeMap<String, MoodSimSkill> = BTreeMap::new();
         let mut operators: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut equips: BTreeMap<String, BTreeMap<String, MoodSimEquip>> = BTreeMap::new();
+        let mut tier_up_gated_skills: HashSet<String> = HashSet::new();
 
         for (key, inst) in instances.iter() {
             let name = key.rsplit_once('@').map(|(n, _)| n).unwrap_or(&inst.name);
@@ -557,36 +570,33 @@ impl ResolvedCatalog {
                     let tu_has = tu_opt.is_some_and(|i| i.facilities.contains_key(inst_fac));
                     let is_platform =
                         tu_opt.is_some_and(|i| i.tags.iter().any(|t| t == "cc.g.platform"));
-                    if t0_missing && tu_has {
+                    let target_title = normalize_skill_title(&s.skill);
+                    let t0_has_title =
+                        t0_opt
+                            .and_then(|i| i.facilities.get(inst_fac))
+                            .is_some_and(|b| {
+                                b.buff_ids.iter().any(|bid| {
+                                    table.get(bid).is_some_and(|sd| {
+                                        normalize_skill_title(&sd.skill_name) == target_title
+                                    })
+                                })
+                            });
+                    let tu_has_title =
+                        tu_opt
+                            .and_then(|i| i.facilities.get(inst_fac))
+                            .is_some_and(|b| {
+                                b.buff_ids.iter().any(|bid| {
+                                    table.get(bid).is_some_and(|sd| {
+                                        normalize_skill_title(&sd.skill_name) == target_title
+                                    })
+                                })
+                            });
+                    if (t0_missing && tu_has) || (!t0_has_title && tu_has_title) {
                         if is_platform {
                             unlock_level = 30;
-                        } else if is_e1_tier_up_operator(op_name) {
-                            unlock_elite = 1;
                         } else {
                             unlock_elite = 2;
-                        }
-                    } else if is_platform {
-                        let target_title = normalize_skill_title(&s.skill);
-                        let t0_has_title = t0_opt
-                            .and_then(|i| i.facilities.get(inst_fac))
-                            .is_some_and(|b| {
-                                b.buff_ids.iter().any(|bid| {
-                                    table.get(bid).is_some_and(|sd| {
-                                        normalize_skill_title(&sd.skill_name) == target_title
-                                    })
-                                })
-                            });
-                        let tu_has_title = tu_opt
-                            .and_then(|i| i.facilities.get(inst_fac))
-                            .is_some_and(|b| {
-                                b.buff_ids.iter().any(|bid| {
-                                    table.get(bid).is_some_and(|sd| {
-                                        normalize_skill_title(&sd.skill_name) == target_title
-                                    })
-                                })
-                            });
-                        if !t0_has_title && tu_has_title {
-                            unlock_level = 30;
+                            tier_up_gated_skills.insert(sid.clone());
                         }
                     }
                 }
@@ -1034,30 +1044,33 @@ impl ResolvedCatalog {
                     .cmp(&b.elite)
                     .then_with(|| a.value.total_cmp(&b.value))
             });
+            let group_len = group.len();
+            let t0_opt = instances.get(op_name, PromotionTier::Tier0);
+            let tu_opt = instances.get(op_name, PromotionTier::TierUp);
+            let t0_dorm = t0_opt.and_then(|i| i.facilities.get("dorm"));
+            let tu_dorm = tu_opt.and_then(|i| i.facilities.get("dorm"));
+            let t0_missing = t0_dorm.is_none();
+            let tu_has = tu_dorm.is_some();
+            let is_platform = tu_opt.is_some_and(|i| i.tags.iter().any(|t| t == "cc.g.platform"));
             let mut prev: Option<String> = None;
             for (idx, d) in group.into_iter().enumerate() {
                 let mut unlock_elite = d.elite;
                 let mut unlock_level = 1u32;
-                if unlock_elite == 0 {
-                    let t0_opt = instances.get(op_name, PromotionTier::Tier0);
-                    let tu_opt = instances.get(op_name, PromotionTier::TierUp);
-                    let t0_missing = t0_opt.is_none_or(|i| !i.facilities.contains_key("dorm"));
-                    let tu_has = tu_opt.is_some_and(|i| i.facilities.contains_key("dorm"));
-                    let is_platform =
-                        tu_opt.is_some_and(|i| i.tags.iter().any(|t| t == "cc.g.platform"));
-                    if t0_missing && tu_has {
-                        if is_platform {
-                            unlock_level = 30;
-                        } else if is_e1_tier_up_operator(op_name) {
-                            unlock_elite = 1;
-                        } else {
-                            unlock_elite = 2;
-                        }
-                    } else if op_name == "杜林" && d.skill == "嗜睡" {
+                let base = format!("mm_dorm_{op_name}_{chain_key}_{idx}");
+                let tu_added_in_group = match (t0_dorm, tu_dorm) {
+                    (Some(t0_b), Some(tu_b)) => {
+                        group_len == tu_b.buff_ids.len() && idx >= t0_b.buff_ids.len()
+                    }
+                    _ => false,
+                };
+                if unlock_elite == 0 && ((t0_missing && tu_has) || tu_added_in_group) {
+                    if is_platform {
                         unlock_level = 30;
+                    } else {
+                        unlock_elite = 2;
+                        tier_up_gated_skills.insert(base.clone());
                     }
                 }
-                let base = format!("mm_dorm_{op_name}_{chain_key}_{idx}");
                 let sid = format!("{base}#1");
                 let sim_kind = match d.kind.as_str() {
                     "single" => "dorm_single",
@@ -1229,6 +1242,12 @@ impl ResolvedCatalog {
                 let Some(inst) = instances.get(op_name, tier) else {
                     continue;
                 };
+                let is_platform_op = inst.tags.iter().any(|t| t == "cc.g.platform");
+                let (default_tu_elite, default_tu_level) = if tier_idx == 2 && is_platform_op {
+                    (0u8, 30u32)
+                } else {
+                    (tier_idx, 1u32)
+                };
                 for (fac_key, binding) in &inst.facilities {
                     let fac_sim = mm_facility_to_sim(fac_key).to_string();
                     for buff_id in &binding.buff_ids {
@@ -1268,33 +1287,42 @@ impl ResolvedCatalog {
                                     format!("inst_{op_name}_{buff_id}_{s_idx}#1")
                                 };
                                 special.id = sid.clone();
-                                let special_elite = matching_base_sid
-                                    .as_deref()
-                                    .and_then(|base_sid| {
-                                        equips
-                                            .get(op_name)
-                                            .and_then(|m| m.get(base_sid))
-                                            .map(|e| e.unlock_elite)
-                                    })
-                                    .or_else(|| {
-                                        model
-                                            .dorm_recovery_skills
-                                            .iter()
-                                            .find(|d| d.name == op_name && d.skill == special.name)
-                                            .map(|d| d.elite)
-                                    })
-                                    .unwrap_or(tier_idx);
+                                let (special_elite, special_level, special_gated) =
+                                    if let Some(base_sid) = matching_base_sid.as_deref() {
+                                        let eq = equips.get(op_name).and_then(|m| m.get(base_sid));
+                                        (
+                                            eq.map(|e| e.unlock_elite).unwrap_or(default_tu_elite),
+                                            eq.map(|e| e.unlock_level).unwrap_or(default_tu_level),
+                                            tier_up_gated_skills.contains(base_sid)
+                                                || tier_up_gated_skills.contains(base_id(base_sid)),
+                                        )
+                                    } else if let Some(d) = model
+                                        .dorm_recovery_skills
+                                        .iter()
+                                        .find(|d| d.name == op_name && d.skill == special.name)
+                                    {
+                                        (d.elite, 1u32, false)
+                                    } else {
+                                        (
+                                            default_tu_elite,
+                                            default_tu_level,
+                                            tier_idx == 2 && !is_platform_op,
+                                        )
+                                    };
                                 if !skills.contains_key(&sid) {
                                     skills.insert(sid.clone(), special);
                                     operators
                                         .entry(op_name.to_string())
                                         .or_default()
                                         .push(sid.clone());
+                                    if special_gated {
+                                        tier_up_gated_skills.insert(sid.clone());
+                                    }
                                     equips.entry(op_name.to_string()).or_default().insert(
                                         sid.clone(),
                                         MoodSimEquip {
                                             unlock_elite: special_elite,
-                                            unlock_level: 1,
+                                            unlock_level: special_level,
                                             replaces,
                                         },
                                     );
@@ -1410,11 +1438,14 @@ impl ResolvedCatalog {
                                             .entry(op_name.to_string())
                                             .or_default()
                                             .push(sid.clone());
+                                        if tier_idx == 2 && !is_platform_op {
+                                            tier_up_gated_skills.insert(sid.clone());
+                                        }
                                         equips.entry(op_name.to_string()).or_default().insert(
                                             sid.clone(),
                                             MoodSimEquip {
-                                                unlock_elite: tier_idx,
-                                                unlock_level: 1,
+                                                unlock_elite: default_tu_elite,
+                                                unlock_level: default_tu_level,
                                                 replaces,
                                             },
                                         );
@@ -1465,11 +1496,14 @@ impl ResolvedCatalog {
                                             .entry(op_name.to_string())
                                             .or_default()
                                             .push(sid.clone());
+                                        if tier_idx == 2 && !is_platform_op {
+                                            tier_up_gated_skills.insert(sid.clone());
+                                        }
                                         equips.entry(op_name.to_string()).or_default().insert(
                                             sid,
                                             MoodSimEquip {
-                                                unlock_elite: tier_idx,
-                                                unlock_level: 1,
+                                                unlock_elite: default_tu_elite,
+                                                unlock_level: default_tu_level,
                                                 replaces: None,
                                             },
                                         );
@@ -1549,11 +1583,14 @@ impl ResolvedCatalog {
                                             .entry(op_name.to_string())
                                             .or_default()
                                             .push(sid.clone());
+                                        if tier_idx == 2 && !is_platform_op {
+                                            tier_up_gated_skills.insert(sid.clone());
+                                        }
                                         equips.entry(op_name.to_string()).or_default().insert(
                                             sid.clone(),
                                             MoodSimEquip {
-                                                unlock_elite: tier_idx,
-                                                unlock_level: 1,
+                                                unlock_elite: default_tu_elite,
+                                                unlock_level: default_tu_level,
                                                 replaces,
                                             },
                                         );
@@ -1635,6 +1672,7 @@ impl ResolvedCatalog {
             skills,
             operators,
             equips,
+            tier_up_gated_skills,
         })
     }
 
@@ -1648,6 +1686,7 @@ impl ResolvedCatalog {
         name: &str,
         elite: u8,
         level: u32,
+        rarity: u8,
     ) -> Option<SimOp> {
         if !self.known_operators.contains(name) {
             return None;
@@ -1666,7 +1705,15 @@ impl ResolvedCatalog {
                 continue;
             }
             if let Some(eq) = op_equips.and_then(|m| m.get(sid)) {
-                if elite < eq.unlock_elite || level < eq.unlock_level {
+                let is_tier_up_gated = self.tier_up_gated_skills.contains(sid)
+                    || self.tier_up_gated_skills.contains(base_id(sid));
+                let unlocked = if is_tier_up_gated {
+                    PromotionTier::from_elite_rarity_level(elite, rarity, level)
+                        == PromotionTier::TierUp
+                } else {
+                    elite >= eq.unlock_elite && level >= eq.unlock_level
+                };
+                if !unlocked {
                     continue;
                 }
                 if let Some(rep) = &eq.replaces {
@@ -1691,14 +1738,6 @@ impl ResolvedCatalog {
             skills: active_skills,
         })
     }
-}
-
-fn is_e1_tier_up_operator(name: &str) -> bool {
-    // 3★/4★干员在两档模型中的 `tier_up` 对应精一解锁（5★/6★保守默认精二解锁）。
-    matches!(
-        name,
-        "克洛丝" | "卡缇" | "米格鲁" | "暗索" | "末药" | "桃金娘" | "流星" | "艾丝黛尔"
-    )
 }
 
 fn tag_to_faction(tag: &str) -> Option<&'static str> {
@@ -2791,6 +2830,7 @@ fn compute_ledger_inner(
                     let reaches = s.facility_types.is_empty()
                         || s.facility_types.iter().any(|ft| ft == &room.room_type)
                         || (spread
+                            && crate::mood::is_control_smiley_spread_eligible(&owner.name)
                             && catalog.spread.contains(base_id(&s.id))
                             && WORKPLACE_TYPES.contains(&room.room_type.as_str()));
                     if !reaches

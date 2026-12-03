@@ -191,6 +191,13 @@ impl DormRecoverySkill {
     pub fn is_manager(&self) -> bool {
         self.is_single() || self.is_group() || self.is_pool()
     }
+    /// 该宿舍技能是否按机制排除提供者自身（如赫拉格「挣脱」）。
+    pub fn excludes_self(&self) -> bool {
+        self.note
+            .as_deref()
+            .is_some_and(|n| n.contains("除自身以外"))
+            || self.skill == "挣脱"
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -934,8 +941,10 @@ impl MoodModel {
 
     /// 干员在宿舍同时生效的回复技能。
     ///
-    /// 每种 `kind` 独立选取 `elite ≤ op_elite` 的最高阶段；同阶段重复项取数值较高者。
-    /// 这样能同时保留波登可的群回与单回，同时让杜林的「嗜睡」覆盖「慵懒」。
+    /// 按「单回 (`single`)」与「非单回 (`non_single`，含自回/群回/pool)」两条替换链分别选取
+    /// `elite ≤ op_elite` 的最高阶段；同阶段重复项取数值较高者。
+    /// 这样能同时保留波登可/小满的群回与单回，同时让杜林的「嗜睡」覆盖「慵懒」、
+    /// 赫拉格的「挣脱」覆盖「超脱」并被「解脱」覆盖。
     pub fn dorm_skills(&self, name: &str, op_elite: u8) -> Vec<&DormRecoverySkill> {
         let mut best: HashMap<&str, &DormRecoverySkill> = HashMap::new();
         for skill in self
@@ -943,11 +952,16 @@ impl MoodModel {
             .iter()
             .filter(|s| s.name == name && s.elite <= op_elite)
         {
+            let chain_key = if skill.is_single() {
+                "single"
+            } else {
+                "non_single"
+            };
             let replace = best
-                .get(skill.kind.as_str())
+                .get(chain_key)
                 .is_none_or(|current| (skill.elite, skill.value) > (current.elite, current.value));
             if replace {
-                best.insert(skill.kind.as_str(), skill);
+                best.insert(chain_key, skill);
             }
         }
         let mut skills: Vec<_> = best.into_values().collect();

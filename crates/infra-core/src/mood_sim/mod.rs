@@ -85,16 +85,16 @@ pub fn evaluate_mood_rates_snapshot(
             if !assigned.insert(name.clone()) {
                 return Err(Error::msg(format!("Duplicate assignment: {name}")));
             }
-            let (elite, level) = match owned_map.get(&name) {
-                Some(&(e, l)) => (e, l),
+            let (elite, level, rarity) = match owned_map.get(&name) {
+                Some(&(e, l, r)) => (e, l, r),
                 None => {
                     warnings.push(name.clone());
-                    (2, 1)
+                    (2, 1, 0)
                 }
             };
             let id = ops.len();
             let mut sim_op = catalog
-                .build_operator(id, &name, elite, level)
+                .build_operator(id, &name, elite, level, rarity)
                 .ok_or_else(|| Error::msg(format!("Unknown operator: {name}")))?;
             let mood = request.moods.get(&name).copied().unwrap_or(24.0);
             if !mood.is_finite() {

@@ -91,8 +91,8 @@ pub(crate) fn room_capacity_from_blueprint(
 
 pub(crate) fn build_owned_roster_map(
     operbox: &[crate::contracts::ContractOperBoxEntry],
-) -> Result<HashMap<String, (u8, u32)>> {
-    let mut map: HashMap<String, (u8, u32)> = HashMap::new();
+) -> Result<HashMap<String, (u8, u32, u8)>> {
+    let mut map: HashMap<String, (u8, u32, u8)> = HashMap::new();
     for entry in operbox {
         if !entry.own {
             continue;
@@ -105,15 +105,17 @@ pub(crate) fn build_owned_roster_map(
         }
         let level = entry.level.max(1);
         map.entry(entry.name.clone())
-            .and_modify(|(e, l)| {
+            .and_modify(|(e, l, r)| {
                 if entry.elite > *e {
                     *e = entry.elite;
                     *l = level;
+                    *r = entry.rarity;
                 } else if entry.elite == *e {
                     *l = (*l).max(level);
+                    *r = (*r).max(entry.rarity);
                 }
             })
-            .or_insert((entry.elite, level));
+            .or_insert((entry.elite, level, entry.rarity));
     }
     Ok(map)
 }
@@ -162,7 +164,7 @@ fn prepare_operators(
     catalog: &ResolvedCatalog,
     layout: &ContractBaseBlueprint,
     shifts: &[ManualShiftInput],
-    owned_map: &HashMap<String, (u8, u32)>,
+    owned_map: &HashMap<String, (u8, u32, u8)>,
     operbox: &[crate::contracts::ContractOperBoxEntry],
 ) -> Result<(Vec<SimOp>, HashMap<String, usize>, Vec<String>)> {
     let mut warnings = Vec::new();
@@ -205,16 +207,16 @@ fn prepare_operators(
     let mut ops = Vec::with_capacity(ordered_names.len());
     let mut name_to_id = HashMap::with_capacity(ordered_names.len());
     for (idx, name) in ordered_names.into_iter().enumerate() {
-        let (elite, level) = match owned_map.get(&name) {
-            Some(&(e, l)) => (e, l),
+        let (elite, level, rarity) = match owned_map.get(&name) {
+            Some(&(e, l, r)) => (e, l, r),
             None => {
                 if idx < scheduled_count {
                     warnings.push(name.clone());
                 }
-                (2, 1)
+                (2, 1, 0)
             }
         };
-        let Some(sim_op) = catalog.build_operator(idx, &name, elite, level) else {
+        let Some(sim_op) = catalog.build_operator(idx, &name, elite, level, rarity) else {
             return Err(Error::msg(format!("Unknown operator: {name}")));
         };
         name_to_id.insert(name, idx);
@@ -477,9 +479,9 @@ fn evaluate_all_ledgers(
 }
 
 fn dir_from_rate(mood: f64, rate: f64) -> i8 {
-    if rate > EPS && mood > EPS {
+    if rate > EPS && mood > 0.0 {
         -1
-    } else if rate < -EPS && mood < 24.0 - EPS {
+    } else if rate < -EPS && mood < 24.0 {
         1
     } else {
         0
@@ -576,6 +578,10 @@ fn evaluate_open_interval_ledgers(
     }
 }
 
+fn sync_room_op_ids(room: &mut SimRoom) {
+    room.op_ids = room.slot_op_ids.iter().flatten().copied().collect();
+}
+
 fn locate_room_index(world: &SimWorld, op_id: usize) -> Option<usize> {
     world.rooms.iter().position(|r| r.op_ids.contains(&op_id))
 }
@@ -620,7 +626,7 @@ fn run_swap(
         .collect();
 
     for (o_id, r_idx) in entry_holders(world, ops) {
-        if swapped.contains(&o_id) || ops[o_id].mood < 24.0 - EPS {
+        if swapped.contains(&o_id) || ops[o_id].mood < 24.0 {
             continue;
         }
         let target_id: Option<usize> = match rule.mode {
@@ -733,7 +739,7 @@ fn apply_idle(
     let mut candidates: Vec<usize> = ops
         .iter()
         .filter(|o| {
-            if o.mood >= 24.0 - EPS {
+            if o.mood >= 24.0 {
                 return false;
             }
             match locate_room_index(world, o.id) {
@@ -919,7 +925,7 @@ fn apply_idle(
                 cancel.check()?;
                 Ok(!removed.contains(&p_id)
                     && !is_locked(p_id)
-                    && ops[p_id].mood >= 24.0 - EPS
+                    && ops[p_id].mood >= 24.0
                     && !is_pendant(p_id)?)
             };
 
@@ -990,7 +996,7 @@ fn apply_idle(
                 emit_skipped(events, "no_candidate", rule_target.map(str::to_string));
                 continue;
             };
-            if ops[mid].mood <= ops[o_id].mood + EPS {
+            if ops[mid].mood <= ops[o_id].mood {
                 emit_skipped(events, "target_not_higher", Some(ops[mid].name.clone()));
                 continue;
             }
@@ -998,16 +1004,14 @@ fn apply_idle(
 
         let target_dorm_idx = dorm_idx.expect("dorm_idx verified above");
         if let Some(prev_idx) = locate_room_index(world, o_id) {
-            world.rooms[prev_idx].op_ids.retain(|&p| p != o_id);
+            for slot in &mut world.rooms[prev_idx].slot_op_ids {
+                if *slot == Some(o_id) {
+                    *slot = None;
+                }
+            }
+            sync_room_op_ids(&mut world.rooms[prev_idx]);
         }
         let evicted_name = if let Some(mid) = mate_id {
-            if let Some(slot) = world.rooms[target_dorm_idx]
-                .op_ids
-                .iter()
-                .position(|&p| p == mid)
-            {
-                world.rooms[target_dorm_idx].op_ids[slot] = o_id;
-            }
             if let Some(slot_opt) = world.rooms[target_dorm_idx]
                 .slot_op_ids
                 .iter_mut()
@@ -1015,10 +1019,10 @@ fn apply_idle(
             {
                 *slot_opt = Some(o_id);
             }
+            sync_room_op_ids(&mut world.rooms[target_dorm_idx]);
             removed.insert(mid);
             Some(ops[mid].name.clone())
         } else {
-            world.rooms[target_dorm_idx].op_ids.push(o_id);
             if let Some(empty_slot) = world.rooms[target_dorm_idx]
                 .slot_op_ids
                 .iter_mut()
@@ -1028,6 +1032,7 @@ fn apply_idle(
             } else {
                 world.rooms[target_dorm_idx].slot_op_ids.push(Some(o_id));
             }
+            sync_room_op_ids(&mut world.rooms[target_dorm_idx]);
             None
         };
 
@@ -1167,6 +1172,13 @@ pub(crate) fn simulate_mood_trajectory_impl(
 
             let initial_rooms = snapshot_rooms(&world, &ops);
             let moods_snap = snapshot_moods(&ops);
+            if cycle > 0 || shift_idx > 0 {
+                points.push(MoodTimelinePoint {
+                    time: t,
+                    moods: moods_snap.clone(),
+                    rates: BTreeMap::new(),
+                });
+            }
             let seq = events.len();
             events.push(MoodTimelineEvent {
                 seq,
@@ -1244,7 +1256,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 }
                 let holders_waiting = entry_holders(&world, &ops)
                     .into_iter()
-                    .any(|(oid, _)| ops[oid].mood < 24.0 - EPS);
+                    .any(|(oid, _)| ops[oid].mood < 24.0);
                 pending = !success && rule.wait && holders_waiting;
             }
 
@@ -1305,13 +1317,12 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     }
                     let mut best: Option<(f64, f64)> = None;
                     for &h in &THRESHOLDS {
-                        let crosses =
-                            (rate > 0.0 && op.mood > h + EPS) || (rate < 0.0 && op.mood < h - EPS);
+                        let crosses = (rate > 0.0 && op.mood > h) || (rate < 0.0 && op.mood < h);
                         if !crosses {
                             continue;
                         }
                         let dt = (op.mood - h) / rate;
-                        if dt < SNAP_GAP && dt <= rem && (op.mood - h).abs() > EPS {
+                        if dt < SNAP_GAP && dt <= rem {
                             if best.is_none_or(|(bdt, _)| dt < bdt) {
                                 best = Some((dt, h));
                             }
@@ -1326,9 +1337,9 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 if snapped {
                     for (oid, h) in immediate_snaps {
                         let prev_mood = ops[oid].mood;
-                        let event_kind = if prev_mood > EPS && h <= EPS {
+                        let event_kind = if prev_mood > 0.0 && h == 0.0 {
                             Some(MoodEventKind::MoodZero)
-                        } else if prev_mood < 24.0 - EPS && h >= 24.0 - EPS {
+                        } else if prev_mood < 24.0 && h == 24.0 {
                             Some(MoodEventKind::MoodFull)
                         } else {
                             None
@@ -1375,7 +1386,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
 
                 // Attach exact point-evaluated rates at `t` to current boundary point.
                 if let Some(last) = points.last_mut() {
-                    if (last.time - t).abs() <= 1e-12 {
+                    if (last.time - t).abs() <= 1e-12 && (last.rates.is_empty() || snapped) {
                         last.rates = point_ledgers.clone();
                     }
                 }
@@ -1400,8 +1411,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         continue;
                     }
                     for &h in &THRESHOLDS {
-                        let crosses =
-                            (rate > 0.0 && op.mood > h + EPS) || (rate < 0.0 && op.mood < h - EPS);
+                        let crosses = (rate > 0.0 && op.mood > h) || (rate < 0.0 && op.mood < h);
                         if !crosses {
                             continue;
                         }
@@ -1533,7 +1543,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 let holder_ready = pending
                     && entry_holders(&world, &ops)
                         .into_iter()
-                        .any(|(oid, _)| ops[oid].mood >= 24.0 - EPS);
+                        .any(|(oid, _)| ops[oid].mood >= 24.0);
                 let point_rates = if !snaps.is_empty() || had_boundary_hits || holder_ready {
                     let boundary_vars = compute_variables(&catalog, &world, &ops);
                     dorm_tracker.sync_world(
