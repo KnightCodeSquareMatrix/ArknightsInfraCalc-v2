@@ -32,25 +32,32 @@ pub(super) fn freeze_abc_control_roster(
     initial_mood: f64,
     model: &MoodModel,
     protected: &HashSet<String>,
-) {
+) -> crate::error::Result<()> {
     for (team, names) in team_ctrl.iter_mut() {
         let work_hours = abc_control_work_hours(*team, shift_hours);
-        names.retain(|name| {
-            if protected.contains(name) {
-                return true;
+        let mut kept = Vec::with_capacity(names.len());
+        for name in names.drain(..) {
+            if protected.contains(&name) {
+                kept.push(name);
+                continue;
             }
-            let Some(entry) = pool.entry(name) else {
-                return true;
+            let Some(entry) = pool.entry(&name) else {
+                kept.push(name);
+                continue;
             };
-            crate::mood::control_roster_fits(
+            if crate::mood::control_roster_fits(
                 model,
                 &entry.name,
                 entry.progress.elite,
                 initial_mood,
                 work_hours,
-            )
-        });
+            )? {
+                kept.push(name);
+            }
+        }
+        *names = kept;
     }
+    Ok(())
 }
 
 // ── 中枢队伍归属 ──

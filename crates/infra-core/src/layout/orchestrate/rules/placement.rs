@@ -530,6 +530,7 @@ fn manufacture_objective_candidates<'a>(
             *recipe,
             ctx.shift_hours,
             ctx.mood_model,
+            ctx.cancel,
         )? {
             ranked.push((candidate, hit));
         }

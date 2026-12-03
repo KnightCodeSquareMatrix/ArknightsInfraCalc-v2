@@ -57,6 +57,23 @@ impl RotationStateSpec {
             transition: ShiftTransition::ReplaceRooms,
         }
     }
+
+    pub(super) fn fiammetta_only(
+        owner_index: usize,
+        duration_hours: f64,
+        active_teams: Vec<TeamLabel>,
+        resting_team: TeamLabel,
+    ) -> Self {
+        Self {
+            owner_index,
+            duration_hours,
+            active_teams,
+            resting_team,
+            fiammetta: None,
+            dorm_rest: None,
+            transition: ShiftTransition::FiammettaOnly,
+        }
+    }
 }
 
 pub(super) fn sorted_assignment_names(assignment: &BaseAssignment) -> Vec<String> {
@@ -857,7 +874,7 @@ pub(super) fn schedule_fiammetta_8_8_4_4(
             raw.shifts[0].active_teams.clone(),
             raw.shifts[0].resting_team,
         ),
-        RotationStateSpec::replace_rooms(
+        RotationStateSpec::fiammetta_only(
             0,
             8.0,
             raw.shifts[0].active_teams.clone(),
@@ -886,6 +903,7 @@ pub(super) fn schedule_fiammetta_8_8_4_4(
         options.mood_model.clone(),
         started,
     )?;
+    report.report.auxiliary_initial_mood = options.effective_mood()?;
     report.runtime_shift_binds = binds;
     prepare_rotation_state(
         blueprint,
@@ -920,12 +938,6 @@ pub(super) fn schedule_fiammetta_8_8_4_4(
             report.warnings.push(format!(
                 "{FINAL_INVARIANT_WARNING_PREFIX} fiammetta-8844 has no accepted Fiammetta action; ordinary 8/8/4/4 assignments retained"
             ));
-        }
-        for shift in &mut report.report.shifts {
-            if shift.fiammetta.is_some() {
-                shift.transition = ShiftTransition::FiammettaOnly;
-                shift.drone = None;
-            }
         }
     }
     if let Err(error) = prepare_rotation_state(

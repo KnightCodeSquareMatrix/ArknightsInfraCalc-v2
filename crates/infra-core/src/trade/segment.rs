@@ -185,6 +185,29 @@ pub(crate) fn validate_trade_segments_against_shortcuts(
     Ok(())
 }
 
+pub(crate) fn validate_trade_segments_against_table(
+    segments: &TradeSegmentCache,
+    table: &SkillTable,
+) -> Result<()> {
+    for seg in &segments.segments {
+        if let Some(buff_id) = seg.producer.required_control_buff_id.as_deref() {
+            let Some(skill) = table.get(buff_id) else {
+                return Err(Error::msg(format!(
+                    "trade segment {:?} references unknown required_control_buff_id {:?}",
+                    seg.id, buff_id
+                )));
+            };
+            if skill.facility != "control" {
+                return Err(Error::msg(format!(
+                    "trade segment {:?} required_control_buff_id {:?} belongs to facility {:?}, expected \"control\"",
+                    seg.id, buff_id, skill.facility
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn is_trade_registry_initialized() -> bool {
     TRADE_REGISTRY_CACHE.get().is_some()
 }
@@ -211,11 +234,7 @@ pub(crate) fn publish_trade_registries_locked(
         .map_err(|_| Error::msg("trade registry cache already initialized"))
 }
 
-pub(crate) fn try_trade_registry_cache() -> Result<&'static TradeRegistrySnapshot> {
-    if let Some(snapshot) = TRADE_REGISTRY_CACHE.get() {
-        return Ok(snapshot);
-    }
-    let _guard = crate::runtime::lock_registry_init();
+pub(crate) fn try_trade_registry_cache_locked() -> Result<&'static TradeRegistrySnapshot> {
     if let Some(snapshot) = TRADE_REGISTRY_CACHE.get() {
         return Ok(snapshot);
     }
@@ -224,6 +243,14 @@ pub(crate) fn try_trade_registry_cache() -> Result<&'static TradeRegistrySnapsho
     Ok(TRADE_REGISTRY_CACHE
         .get()
         .expect("trade registry cache initialized under registry lock"))
+}
+
+pub(crate) fn try_trade_registry_cache() -> Result<&'static TradeRegistrySnapshot> {
+    if let Some(snapshot) = TRADE_REGISTRY_CACHE.get() {
+        return Ok(snapshot);
+    }
+    let _guard = crate::runtime::lock_registry_init();
+    try_trade_registry_cache_locked()
 }
 
 pub(crate) fn try_trade_shortcut_cache() -> Result<&'static TradeShortcutCache> {

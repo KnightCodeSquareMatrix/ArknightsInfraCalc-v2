@@ -7,7 +7,7 @@ use crate::layout::BranchDisableScope;
 use crate::pool::{
     add_owned_jie_market_to_trade_pool, karlan_precision_active, ControlPool, PowerPool, TradePool,
 };
-use crate::scoring::{evaluate_trade_manufacture_weighted_efficiency, ScoringPolicyId};
+use crate::scoring::ScoringPolicyId;
 use crate::search::control_inject_policy_sort_key_for_assignment;
 
 use super::super::manufacture_fill::assign_manufacture_lines_with_occupancy;
@@ -21,7 +21,7 @@ use super::super::trade_fill::assign_trade_remainder_with_occupancy;
 use super::cache::SharedShiftPools;
 use super::monster_deferred::finalize_deferred_monster_claim;
 use super::peak_control::PreparedPeakControlCandidate;
-use super::shadow_branch::trade_manufacture_efficiency_totals;
+use super::shadow_branch::trade_manufacture_efficiency_millis_totals;
 
 const SPHINX_NAME: &str = "深巡";
 const ULPIANUS_NAME: &str = "乌尔比安";
@@ -253,14 +253,13 @@ fn finish_peak_prefix_candidate<'a>(
         }
         ScoringPolicyId::TradeManufactureWeightedEfficiencyV1 => {
             run.ensure_production_snapshots_fresh()?;
-            let (trade_total, manufacture_total) =
-                trade_manufacture_efficiency_totals(&run.state.assignment);
-            evaluate_trade_manufacture_weighted_efficiency(
-                trade_total,
-                manufacture_total,
+            let (trade_millis, manufacture_millis) =
+                trade_manufacture_efficiency_millis_totals(&run.state.assignment);
+            crate::scoring::evaluate_trade_manufacture_weighted_efficiency_millis(
+                trade_millis,
+                manufacture_millis,
                 run.options.trade_manufacture_weights,
-            )
-            .sort_key_millis as f64
+            ) as f64
         }
     };
     Ok(Some(PeakPrefixCandidate {
@@ -449,7 +448,15 @@ pub(super) fn reconcile_peak_nomination(
         &excluded.union(exclusions).cloned().collect(),
         &plan.control_candidate_requirements,
         true,
-        |a, r, o| crate::layout::plan_admits_workplace_candidate(run.blueprint, plan, a, r, o),
+        |a, r, o| {
+            Ok(crate::layout::plan_admits_workplace_candidate(
+                run.blueprint,
+                plan,
+                a,
+                r,
+                o,
+            ))
+        },
     )? {
         run.state.assignment = choice.assignment;
         run.state.occupancy = choice.occupancy;

@@ -101,9 +101,14 @@ fn assign_shift_control_and_aux(
             .collect();
         let accepts = |trial: &BaseAssignment,
                        room: &crate::layout::RoomBlueprint,
-                       op: &AssignedOperator| {
-            crate::layout::plan_admits_workplace_candidate(blueprint, peak_plan, trial, room, op)
-                && auxiliary_budget.fits_office_room_trial(trial, &room.id, op)
+                       op: &AssignedOperator|
+         -> Result<bool> {
+            if !crate::layout::plan_admits_workplace_candidate(
+                blueprint, peak_plan, trial, room, op,
+            ) {
+                return Ok(false);
+            }
+            auxiliary_budget.try_fits_office_room_trial(trial, &room.id, op)
         };
         let choice = if let Some(final_pool) = final_pool {
             crate::layout::assign::office_control::choose(
@@ -135,7 +140,7 @@ fn assign_shift_control_and_aux(
                 .push("control: no legal fill combo".into());
             crate::office::fill_vacancies(a, blueprint, &office_pool, |_, trial, room, op| {
                 accepts(trial, room, op)
-            });
+            })?;
         }
     }
     *used = a.operator_names();
@@ -349,9 +354,9 @@ fn assemble_abc_s2_abyssal_shift(
     print_trade_rotation_debug("S2 final candidate", &assignment);
     *warmup_sticky_rooms = best_warmup_rooms;
 
-    let weighted_trade = scores.weighted_trade_for_cycle(hours, cycle_hours);
-    let weighted_manufacture = scores.weighted_manufacture_for_cycle(hours, cycle_hours);
-    let weighted_power = scores.weighted_power_for_cycle(hours, cycle_hours);
+    let weighted_trade = scores.try_weighted_trade_for_cycle(hours, cycle_hours)?;
+    let weighted_manufacture = scores.try_weighted_manufacture_for_cycle(hours, cycle_hours)?;
+    let weighted_power = scores.try_weighted_power_for_cycle(hours, cycle_hours)?;
     Ok(TeamShiftResult {
         index,
         plan_index: 0,

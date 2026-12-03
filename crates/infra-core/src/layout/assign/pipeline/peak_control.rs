@@ -157,7 +157,9 @@ pub(super) fn prepare_peak_control_groups<'a>(
                     &plan.control_candidate_requirements,
                     false,
                     |a, r, o| {
-                        crate::layout::plan_admits_workplace_candidate(blueprint, plan, a, r, o)
+                        Ok(crate::layout::plan_admits_workplace_candidate(
+                            blueprint, plan, a, r, o,
+                        ))
                     },
                 )?
                 .map(|choice| {

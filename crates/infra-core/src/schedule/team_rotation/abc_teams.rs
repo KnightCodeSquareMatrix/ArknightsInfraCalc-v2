@@ -278,7 +278,7 @@ pub(super) fn partition_abc_control_and_auxiliary_teams(
         initial_mood,
         &scaffold.mood_model,
         &protected_control_names,
-    );
+    )?;
     let control_closure = Arc::new(ControlRotationClosure::new(
         blueprint,
         &halves.control_pool,

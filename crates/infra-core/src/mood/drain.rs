@@ -62,11 +62,17 @@ fn room_clears_self(model: &MoodModel, inputs: &DrainInputsRef<'_>, sui_member: 
 }
 
 /// 自身技能对本人产生的消耗修正（受同房「消除自身消耗」抵消；recipe 门限校验）。
-fn self_skill_delta(model: &MoodModel, inputs: &DrainInputsRef<'_>, sui_member: bool) -> f64 {
+fn collect_self_skill_deltas(
+    model: &MoodModel,
+    inputs: &DrainInputsRef<'_>,
+    sui_member: bool,
+    pos_terms: &mut SmallVec<[f64; 16]>,
+    neg_terms: &mut SmallVec<[f64; 16]>,
+) -> crate::error::Result<()> {
     if room_clears_self(model, inputs, sui_member) {
-        return 0.0;
+        return Ok(());
     }
-    model
+    for skill in model
         .operator_self_skills(inputs.name, inputs.facility, inputs.elite)
         .into_iter()
         .filter(|skill| inputs.room_ops.len() >= skill.min_room_occupancy)
@@ -76,13 +82,29 @@ fn self_skill_delta(model: &MoodModel, inputs: &DrainInputsRef<'_>, sui_member: 
                 .as_deref()
                 .is_none_or(|want| inputs.recipe == Some(want))
         })
-        .map(|skill| skill.drain_delta)
-        .sum()
+    {
+        if !skill.drain_delta.is_finite() {
+            return Err(crate::error::Error::msg(format!(
+                "mood drain overflow in self_skill_delta for {}",
+                inputs.name
+            )));
+        }
+        if skill.drain_delta >= 0.0 {
+            pos_terms.push(skill.drain_delta);
+        } else {
+            neg_terms.push(-skill.drain_delta);
+        }
+    }
+    Ok(())
 }
 
 /// 同设施他人提供的 room / room_others 修正之和（黍/火哨/巫恋，可叠加）。
-fn room_skill_delta(model: &MoodModel, inputs: &DrainInputsRef<'_>) -> f64 {
-    let mut sum = 0.0;
+fn collect_room_skill_deltas(
+    model: &MoodModel,
+    inputs: &DrainInputsRef<'_>,
+    pos_terms: &mut SmallVec<[f64; 16]>,
+    neg_terms: &mut SmallVec<[f64; 16]>,
+) -> crate::error::Result<()> {
     for &(peer_name, peer_elite) in inputs.room_ops {
         let Some(skill) = model.operator_room_skill(peer_name, inputs.facility, peer_elite) else {
             continue;
@@ -91,9 +113,19 @@ fn room_skill_delta(model: &MoodModel, inputs: &DrainInputsRef<'_>) -> f64 {
         if skill.scope == "room_others" && peer_name == inputs.name {
             continue;
         }
-        sum += skill.drain_delta;
+        if !skill.drain_delta.is_finite() {
+            return Err(crate::error::Error::msg(format!(
+                "mood drain overflow in room_skill_delta for {}",
+                inputs.name
+            )));
+        }
+        if skill.drain_delta >= 0.0 {
+            pos_terms.push(skill.drain_delta);
+        } else {
+            neg_terms.push(-skill.drain_delta);
+        }
     }
-    sum
+    Ok(())
 }
 
 /// 干员净每小时心情消耗 `x`（下限 0）。
@@ -118,15 +150,6 @@ pub(crate) fn try_operator_net_drain_refs(
     inputs: &DrainInputsRef<'_>,
 ) -> crate::error::Result<f64> {
     try_operator_net_drain_refs_with_sui(model, inputs, false)
-}
-
-pub(crate) fn operator_net_drain_with_sui(
-    model: &MoodModel,
-    inputs: &DrainInputs<'_>,
-    sui_member: bool,
-) -> f64 {
-    try_operator_net_drain_with_sui(model, inputs, sui_member)
-        .expect("operator net drain must be finite")
 }
 
 pub(crate) fn try_operator_net_drain_with_sui(
@@ -156,74 +179,66 @@ fn try_operator_net_drain_refs_with_sui(
     inputs: &DrainInputsRef<'_>,
     sui_member: bool,
 ) -> crate::error::Result<f64> {
-    let mut x = model.base_drain_per_hour;
-    if !x.is_finite() {
+    if !model.base_drain_per_hour.is_finite() {
         return Err(crate::error::Error::msg("non-finite base_drain_per_hour"));
     }
+    let mut pos_terms: SmallVec<[f64; 16]> = SmallVec::new();
+    let mut neg_terms: SmallVec<[f64; 16]> = SmallVec::new();
+    if model.base_drain_per_hour >= 0.0 {
+        pos_terms.push(model.base_drain_per_hour);
+    } else {
+        neg_terms.push(-model.base_drain_per_hour);
+    }
     if inputs.full_control {
-        x -= model.full_control_reduction;
-        if !x.is_finite() {
+        if !model.full_control_reduction.is_finite() || model.full_control_reduction < 0.0 {
             return Err(crate::error::Error::msg(format!(
                 "mood drain overflow after full_control_reduction for {}",
                 inputs.name
             )));
         }
+        neg_terms.push(model.full_control_reduction);
     }
-    x -= model.occupancy_reduction(inputs.facility, inputs.room_ops.len());
-    if !x.is_finite() {
+    let occ_reduction = model.occupancy_reduction(inputs.facility, inputs.room_ops.len());
+    if !occ_reduction.is_finite() || occ_reduction < 0.0 {
         return Err(crate::error::Error::msg(format!(
             "mood drain overflow after occupancy_reduction for {}",
             inputs.name
         )));
     }
-    x -= model.control_uniform_recovery_for_facility(inputs.facility, inputs.control_ops);
-    if !x.is_finite() {
-        return Err(crate::error::Error::msg(format!(
-            "mood drain overflow after control_uniform_recovery for {}",
-            inputs.name
-        )));
-    }
-    let self_delta = self_skill_delta(model, inputs, sui_member);
-    if !self_delta.is_finite() {
-        return Err(crate::error::Error::msg(format!(
-            "mood drain overflow in self_skill_delta for {}",
-            inputs.name
-        )));
-    }
-    x += self_delta;
-    if !x.is_finite() {
-        return Err(crate::error::Error::msg(format!(
-            "mood drain overflow after self_skill_delta for {}",
-            inputs.name
-        )));
-    }
-    let room_delta = room_skill_delta(model, inputs);
-    if !room_delta.is_finite() {
-        return Err(crate::error::Error::msg(format!(
-            "mood drain overflow in room_skill_delta for {}",
-            inputs.name
-        )));
-    }
-    x += room_delta;
-    if !x.is_finite() {
-        return Err(crate::error::Error::msg(format!(
-            "mood drain overflow after room_skill_delta for {}",
-            inputs.name
-        )));
-    }
-    let pair = model.control_pair_recovery_for_operator_refs(
+    neg_terms.push(occ_reduction);
+    let control_ops: SmallVec<[(&str, u8); 5]> = inputs
+        .control_ops
+        .iter()
+        .map(|(name, elite)| (name.as_str(), *elite))
+        .collect();
+    let uniform_terms = model
+        .try_control_uniform_recovery_terms_for_facility_refs(inputs.facility, &control_ops)?;
+    neg_terms.extend_from_slice(&uniform_terms);
+    collect_self_skill_deltas(model, inputs, sui_member, &mut pos_terms, &mut neg_terms)?;
+    collect_room_skill_deltas(model, inputs, &mut pos_terms, &mut neg_terms)?;
+    for pair_term in model.control_pair_recovery_terms_for_operator_refs(
         inputs.facility,
         inputs.name,
         inputs.room_ops,
-    );
-    x -= pair;
-    if !pair.is_finite() || !x.is_finite() {
+    ) {
+        if !pair_term.is_finite() || pair_term < 0.0 {
+            return Err(crate::error::Error::msg(format!(
+                "mood drain overflow after control_pair_recovery for {}",
+                inputs.name
+            )));
+        }
+        neg_terms.push(pair_term);
+    }
+    let pos = super::conservative_nonneg_sum(pos_terms.into_iter());
+    let neg = super::conservative_nonneg_sum(neg_terms.into_iter());
+    let net = pos - neg;
+    if !pos.is_finite() || !neg.is_finite() || !net.is_finite() {
         return Err(crate::error::Error::msg(format!(
-            "mood drain overflow after control_pair_recovery for {}",
+            "mood drain arithmetic overflow for {}",
             inputs.name
         )));
     }
-    Ok(x.max(0.0))
+    Ok(net.max(0.0))
 }
 
 /// 从满心情工作到休息阈值的可工作时长（小时）；`x ≤ 0` 返回 `f64::INFINITY`。

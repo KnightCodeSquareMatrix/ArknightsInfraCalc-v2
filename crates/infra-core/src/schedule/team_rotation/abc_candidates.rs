@@ -322,6 +322,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
             input_order_offset,
         )
         .and_then(|mut candidate| {
+            let initial_mood = candidate.auxiliary_initial_mood;
             attach_fiammetta_target_actions(
                 blueprint,
                 operbox,
@@ -330,6 +331,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
                 &a_targets,
                 &mut candidate.shifts,
                 options.mood_model.as_deref(),
+                initial_mood,
             )
             .and_then(|_| {
                 if let Some(offset) = input_order_offset {
@@ -411,6 +413,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
             input_order_offset,
         )
         .and_then(|mut candidate| {
+            let initial_mood = candidate.auxiliary_initial_mood;
             attach_fiammetta_target_actions(
                 blueprint,
                 operbox,
@@ -419,6 +422,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
                 &relaxed,
                 &mut candidate.shifts,
                 options.mood_model.as_deref(),
+                initial_mood,
             )
             .and_then(|_| {
                 if let Some(offset) = input_order_offset {
@@ -545,6 +549,7 @@ pub(super) fn write_candidate_report(
 /// 按顺序尝试，每个目标至多写入一次，不改 assignment、不 refill。
 /// 通过 `fiammetta_events::try_accept_action`（按菲亚自律速率复演 `Timeline` 并校验目标当班在岗）
 /// 在可用动作槽位上逐个确认动作，最后由 `validate_fiammetta_continuous_targets` 兜底目标全班在岗。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn attach_fiammetta_target_actions(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
@@ -553,6 +558,7 @@ pub(super) fn attach_fiammetta_target_actions(
     targets: &[&str],
     shifts: &mut [TeamShiftResult],
     mood_model: Option<&MoodModel>,
+    initial_mood: f64,
 ) -> Result<()> {
     if !operbox.owns(FIAMMETTA_NAME) {
         return Err(Error::msg(
@@ -613,6 +619,7 @@ pub(super) fn attach_fiammetta_target_actions(
             &mood_model,
             blueprint,
             instances,
+            initial_mood,
         )? {
             continue;
         }

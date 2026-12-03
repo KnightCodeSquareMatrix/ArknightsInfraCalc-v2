@@ -128,16 +128,21 @@ pub(crate) fn admit_control_roster_with_model(
         return Ok(());
     };
     let model = crate::mood::resolve_mood_model(mood_model)?;
-    pool.entries.retain(|entry| {
-        protected.contains(&entry.name)
+    let mut kept = Vec::with_capacity(pool.entries.len());
+    for entry in pool.entries.drain(..) {
+        if protected.contains(&entry.name)
             || crate::mood::control_roster_fits(
                 model,
                 &entry.name,
                 entry.elite,
                 initial_mood,
                 hours,
-            )
-    });
+            )?
+        {
+            kept.push(entry);
+        }
+    }
+    pool.entries = kept;
     Ok(())
 }
 

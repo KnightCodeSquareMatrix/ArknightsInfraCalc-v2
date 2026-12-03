@@ -165,19 +165,23 @@ pub(crate) fn build_plan_with_runtime_and_disabled_packs_and_model(
                     if role.facility != crate::layout::FacilityKind::ControlCenter {
                         continue;
                     }
-                    role.candidates.retain(|candidate| {
-                        operbox
-                            .progress_of(&candidate.name)
-                            .is_some_and(|progress| {
-                                crate::mood::control_roster_fits(
-                                    &model,
-                                    &candidate.name,
-                                    progress.elite,
-                                    mood,
-                                    hours,
-                                )
-                            })
-                    });
+                    let mut kept = Vec::with_capacity(role.candidates.len());
+                    for candidate in role.candidates.drain(..) {
+                        let fits = match operbox.progress_of(&candidate.name) {
+                            Some(progress) => crate::mood::control_roster_fits(
+                                model,
+                                &candidate.name,
+                                progress.elite,
+                                mood,
+                                hours,
+                            )?,
+                            None => false,
+                        };
+                        if fits {
+                            kept.push(candidate);
+                        }
+                    }
+                    role.candidates = kept;
                 }
             }
         }

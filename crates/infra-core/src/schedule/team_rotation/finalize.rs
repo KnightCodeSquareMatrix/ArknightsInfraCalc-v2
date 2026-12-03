@@ -252,12 +252,17 @@ pub(super) fn prepare_rotation_state(
     // any new workplace uses their recovery. Specialized candidates validate
     // their promised actions before reaching this boundary.
     if preserve_actions {
-        fiammetta_events::validate_actions(&report.shifts, model, blueprint, instances).map_err(
-            |error| match error {
-                Error::ScheduleQuality(message) => Error::FiammettaCandidateUnavailable(message),
-                other => other,
-            },
-        )?;
+        fiammetta_events::validate_actions(
+            &report.shifts,
+            model,
+            blueprint,
+            instances,
+            report.auxiliary_initial_mood,
+        )
+        .map_err(|error| match error {
+            Error::ScheduleQuality(message) => Error::FiammettaCandidateUnavailable(message),
+            other => other,
+        })?;
     } else {
         report.warnings.extend(
             fiammetta_events::retain_ready_actions(
@@ -265,16 +270,13 @@ pub(super) fn prepare_rotation_state(
                 model,
                 blueprint,
                 instances,
+                report.auxiliary_initial_mood,
             )?
             .into_iter()
             .map(|message| format!("{FINAL_INVARIANT_WARNING_PREFIX} {message}")),
         );
     }
     for shift in &mut report.shifts {
-        if shift.transition == ShiftTransition::FiammettaOnly && shift.fiammetta.is_none() {
-            shift.transition = ShiftTransition::ReplaceRooms;
-            shift.drone = drone_action(blueprint, shift.transition);
-        }
         let mut trial = shift.clone();
         match finalize_shift_dorms(blueprint, operbox, &mut trial) {
             Ok(()) => *shift = trial,
@@ -283,7 +285,6 @@ pub(super) fn prepare_rotation_state(
             }
             Err(Error::FiammettaCandidateUnavailable(message)) => {
                 shift.fiammetta = None;
-                shift.transition = ShiftTransition::ReplaceRooms;
                 shift.drone = drone_action(blueprint, shift.transition);
                 report.warnings.push(format!(
                     "{FINAL_INVARIANT_WARNING_PREFIX} {message}; action omitted"
@@ -321,12 +322,17 @@ pub(super) fn prepare_rotation_state(
         .collect::<Vec<_>>();
     report.warnings.extend(dorm_warnings);
     if preserve_actions {
-        fiammetta_events::validate_actions(&report.shifts, model, blueprint, instances).map_err(
-            |error| match error {
-                Error::ScheduleQuality(message) => Error::FiammettaCandidateUnavailable(message),
-                other => other,
-            },
-        )?;
+        fiammetta_events::validate_actions(
+            &report.shifts,
+            model,
+            blueprint,
+            instances,
+            report.auxiliary_initial_mood,
+        )
+        .map_err(|error| match error {
+            Error::ScheduleQuality(message) => Error::FiammettaCandidateUnavailable(message),
+            other => other,
+        })?;
     }
     state.prepared = true;
     Ok(())
@@ -383,17 +389,14 @@ pub(super) fn finalize_timed_rotation(
     for shift in &mut report.shifts {
         cancel.check()?;
         shift.efficiencies = if shift.transition == ShiftTransition::FiammettaOnly {
-            let action = shift
-                .fiammetta
-                .as_ref()
-                .expect("Fiammetta-only shift has action");
+            let target_room = shift.fiammetta.as_ref().map(|action| &action.room_id);
             match score_fiammetta_continuation(
                 blueprint,
                 &shift.assignment,
                 instances,
                 table,
                 operbox.durin_dorm_planning_count(instances),
-                &action.room_id,
+                target_room,
                 draft_mood_model.as_deref(),
             ) {
                 Ok(scores) => scores,
@@ -438,12 +441,17 @@ pub(super) fn finalize_timed_rotation(
         stage_before,
         stage_after,
     );
+    let (daily_trade, daily_manufacture, daily_power) = crate::schedule::try_cycle_weighted_totals(
+        report
+            .shifts
+            .iter()
+            .map(|shift| (shift.duration_hours, &shift.efficiencies)),
+        None,
+    )?;
     report.daily = DailyTotals {
-        trade: Efficiency::try_sum(report.shifts.iter().map(|shift| shift.weighted_trade))?,
-        manufacture: Efficiency::try_sum(
-            report.shifts.iter().map(|shift| shift.weighted_manufacture),
-        )?,
-        power: Efficiency::try_sum(report.shifts.iter().map(|shift| shift.weighted_power))?,
+        trade: daily_trade,
+        manufacture: daily_manufacture,
+        power: daily_power,
         production: super::super::average_assignment_production(
             blueprint,
             &report
@@ -518,6 +526,16 @@ pub(super) fn try_continuation_efficiency(
     Efficiency::try_from_millis(millis)
 }
 
+fn try_continuation_f64(total: f64, first: f64) -> Result<f64> {
+    let value = 2.0 * total - first;
+    if !total.is_finite() || !first.is_finite() || !value.is_finite() {
+        return Err(Error::msg(format!(
+            "continuation output arithmetic overflow (total={total}, first={first})"
+        )));
+    }
+    Ok(value)
+}
+
 pub(super) fn try_continuation_room_line(
     total: &RoomEfficiencyLine,
     first: &RoomEfficiencyLine,
@@ -551,9 +569,18 @@ pub(super) fn try_continuation_room_line(
             total.equivalent_efficiency,
             first.equivalent_efficiency,
         )?,
-        trade_output_per_day: total.trade_output_per_day,
-        gold_consumption_per_day: total.gold_consumption_per_day,
-        originium_shards_per_day: total.originium_shards_per_day,
+        trade_output_per_day: try_continuation_f64(
+            total.trade_output_per_day,
+            first.trade_output_per_day,
+        )?,
+        gold_consumption_per_day: try_continuation_f64(
+            total.gold_consumption_per_day,
+            first.gold_consumption_per_day,
+        )?,
+        originium_shards_per_day: try_continuation_f64(
+            total.originium_shards_per_day,
+            first.originium_shards_per_day,
+        )?,
         unit_trade_per_day: total.unit_trade_per_day,
         unit_gold_per_day: total.unit_gold_per_day,
         unit_originium_per_day: total.unit_originium_per_day,
@@ -561,7 +588,10 @@ pub(super) fn try_continuation_room_line(
         trade_equivalent_skill_efficiency: total.trade_equivalent_skill_efficiency,
         manufacture_storage_limit: total.manufacture_storage_limit,
         manufacture_unit_output_per_day: total.manufacture_unit_output_per_day,
-        manufacture_output_per_day: total.manufacture_output_per_day,
+        manufacture_output_per_day: try_continuation_f64(
+            total.manufacture_output_per_day,
+            first.manufacture_output_per_day,
+        )?,
         trade_equivalent_efficiency: try_continuation_efficiency(
             total.trade_equivalent_efficiency,
             first.trade_equivalent_efficiency,
@@ -608,7 +638,7 @@ pub(super) fn score_fiammetta_continuation(
     instances: &OperatorInstances,
     table: &SkillTable,
     durin_plan: u8,
-    target_room: &RoomId,
+    target_room: Option<&RoomId>,
     mood_model: Option<&MoodModel>,
 ) -> Result<ShiftEfficiencies> {
     let first = evaluate_base_assignment_efficiencies_with_model(
@@ -644,7 +674,7 @@ pub(super) fn score_fiammetta_continuation(
                     line.room_id
                 ))
             })?;
-            if line.room_id == target_room.0 {
+            if target_room.is_some_and(|room| line.room_id == room.0) {
                 Ok((*first_line).clone())
             } else {
                 try_continuation_room_line(line, first_line)

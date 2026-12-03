@@ -14,7 +14,7 @@ use super::super::control_rotation::assert_final_control_rotation;
 use super::super::cycle_mood::collect_cycle_mood_issue_with_model;
 use super::super::fiammetta_events;
 use super::super::rotation_types::{
-    validate_rotation_duration_hours, DailyTotals, TeamLabel, TeamRotationReport, TeamShiftResult,
+    validate_rotation_duration_hours, TeamLabel, TeamRotationReport, TeamShiftResult,
     TimedRotationProfile,
 };
 use super::super::shift_bind::validate_final_bind_cycle;
@@ -190,7 +190,7 @@ pub fn assert_final_rotation_invariants(
             "assert-invariants unsupported rotation profile fiammetta_witch_12_12: this product mode was removed",
         ));
     }
-    let initial_mood = resolve_mood_model(None)?.mood_cap;
+    let initial_mood = report.auxiliary_initial_mood;
     assert_final_rotation_invariants_with_mood(
         blueprint,
         operbox,
@@ -263,7 +263,7 @@ pub(crate) fn assert_final_rotation_invariants_for_request_with_model_and_cancel
     if let Some(model) = mood_model {
         model.validate()?;
     }
-    let initial_mood = resolve_mood_model(mood_model)?.mood_cap;
+    let initial_mood = report.auxiliary_initial_mood;
     assert_final_rotation_invariants_with_mood_and_model(
         blueprint,
         operbox,
@@ -327,6 +327,11 @@ pub(super) fn collect_final_rotation_issues_with_model(
         model.validate()?;
     }
     let mood_model = resolve_mood_model(mood_model)?;
+    if !initial_mood.is_finite() {
+        return Err(Error::msg(format!(
+            "non-finite rotation auxiliary_initial_mood: {initial_mood}"
+        )));
+    }
     let mut issues = Vec::new();
     let facts = FinalInvariantFacts::new(blueprint, report);
     macro_rules! check {
@@ -524,7 +529,13 @@ pub(super) fn collect_final_rotation_issues_with_model(
         validate_fiammetta_action_policy(report.profile, &report.shifts)
             .map_err(|error| Error::msg(format!("assert-invariants {error}")))?;
     });
-    match fiammetta_events::validate_actions(&report.shifts, mood_model, blueprint, instances) {
+    match fiammetta_events::validate_actions(
+        &report.shifts,
+        mood_model,
+        blueprint,
+        instances,
+        initial_mood,
+    ) {
         Ok(()) => {}
         Err(Error::ScheduleQuality(message)) => issues.push(RotationIssue {
             rule: "action_ready",
@@ -750,13 +761,12 @@ pub(super) fn collect_final_rotation_issues_with_model(
             .cycle_hours
             .as_ref()
             .map_err(|msg| Error::msg(msg.clone()))?;
-        let mut expected = DailyTotals::default();
         for shift in &report.shifts {
             let scores = &shift.efficiencies;
-            let trade = scores.weighted_trade_for_cycle(shift.duration_hours, cycle_hours);
+            let trade = scores.try_weighted_trade_for_cycle(shift.duration_hours, cycle_hours)?;
             let manufacture =
-                scores.weighted_manufacture_for_cycle(shift.duration_hours, cycle_hours);
-            let power = scores.weighted_power_for_cycle(shift.duration_hours, cycle_hours);
+                scores.try_weighted_manufacture_for_cycle(shift.duration_hours, cycle_hours)?;
+            let power = scores.try_weighted_power_for_cycle(shift.duration_hours, cycle_hours)?;
             check!("shift_weighting", {
                 if (
                     shift.weighted_trade,
@@ -770,15 +780,20 @@ pub(super) fn collect_final_rotation_issues_with_model(
                     )));
                 }
             });
-            expected.trade += trade;
-            expected.manufacture += manufacture;
-            expected.power += power;
         }
+        let (expected_trade, expected_manufacture, expected_power) =
+            crate::schedule::try_cycle_weighted_totals(
+                report
+                    .shifts
+                    .iter()
+                    .map(|shift| (shift.duration_hours, &shift.efficiencies)),
+                None,
+            )?;
         if (
             report.daily.trade,
             report.daily.manufacture,
             report.daily.power,
-        ) != (expected.trade, expected.manufacture, expected.power)
+        ) != (expected_trade, expected_manufacture, expected_power)
         {
             return Err(Error::msg(
                 "assert-invariants rotation_cycle_weighting failed in daily totals",

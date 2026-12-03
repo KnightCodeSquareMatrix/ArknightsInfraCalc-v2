@@ -14,9 +14,10 @@ use crate::manufacture::input::{
     ManuOperator, ManuOperatorRef, ManuRoomInput, ManuRoomView, ManuSearchRecipeMode,
 };
 use crate::manufacture::solver::{
-    solve_manufacture_light_fast, solve_manufacture_light_view_with_model,
-    solve_manufacture_view_with_model, solve_manufacture_with_shift_view_with_model,
-    solve_manufacture_without_ramp_with_shift_light_with_model, ManuProdBreakdown,
+    solve_manufacture_light_fast, solve_manufacture_light_view_with_model_and_cancel,
+    solve_manufacture_view_with_model_and_cancel,
+    solve_manufacture_with_shift_view_with_model_and_cancel,
+    solve_manufacture_without_ramp_with_shift_light_with_model_and_cancel, ManuProdBreakdown,
     ManuStorageBreakdown,
 };
 use crate::pool::{
@@ -419,22 +420,24 @@ fn search_manufacture_single_recipe(
                 if let Some(hours) = shift_hours.filter(|&h| has_mood_gap && h > 0.0) {
                     let limit_depends_on_mood_gap = has_limit_from_mood_gap
                         || (has_state_write_from_mood_gap && has_limit_from_state);
-                    solve_manufacture_without_ramp_with_shift_light_with_model(
+                    solve_manufacture_without_ramp_with_shift_light_with_model_and_cancel(
                         &base,
                         table,
                         hours,
                         limit_depends_on_mood_gap,
                         options.mood_model.as_deref(),
+                        &options.cancel,
                     )
                 } else {
                     solve_manufacture_light_fast(&base, table)
                 }
             } else {
-                solve_manufacture_light_view_with_model(
+                solve_manufacture_light_view_with_model_and_cancel(
                     &base,
                     table,
                     shift_hours,
                     options.mood_model.as_deref(),
+                    &options.cancel,
                 )
             };
             let (final_efficiency, storage_limit) = match eval_result {
@@ -513,6 +516,7 @@ fn search_manufacture_single_recipe(
             recipe,
             shift_hours,
             options.mood_model.as_deref(),
+            &options.cancel,
         )?
         .ok_or_else(|| {
             crate::error::Error::msg("lazy manufacture hit could not be re-evaluated")
@@ -827,6 +831,7 @@ pub(crate) fn evaluate_manufacture_room_with_model(
     recipe: RecipeKind,
     shift_hours: f64,
     mood_model: Option<&crate::mood::MoodModel>,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<Option<ManuSearchHit>> {
     evaluate_manufacture_room_view_with_shift(
         &input.as_view(),
@@ -834,6 +839,7 @@ pub(crate) fn evaluate_manufacture_room_with_model(
         recipe,
         Some(shift_hours),
         mood_model,
+        cancel,
     )
 }
 
@@ -843,7 +849,9 @@ fn evaluate_manufacture_room_view_with_shift(
     recipe: RecipeKind,
     shift_hours: Option<f64>,
     mood_model: Option<&crate::mood::MoodModel>,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<Option<ManuSearchHit>> {
+    cancel.check()?;
     if !manufacture_peer_refs_compatible(&base.operators, table) {
         return Ok(None);
     }
@@ -855,10 +863,10 @@ fn evaluate_manufacture_room_view_with_shift(
     let mut room = base.clone();
     room.active_recipe = recipe;
     let eval_result = match shift_hours {
-        Some(hours) => {
-            solve_manufacture_with_shift_view_with_model(&room, table, hours, mood_model)
-        }
-        None => solve_manufacture_view_with_model(&room, table, mood_model),
+        Some(hours) => solve_manufacture_with_shift_view_with_model_and_cancel(
+            &room, table, hours, mood_model, cancel,
+        ),
+        None => solve_manufacture_view_with_model_and_cancel(&room, table, mood_model, cancel),
     };
     let result = match eval_result {
         Ok(res) => res,

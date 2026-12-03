@@ -17,7 +17,7 @@ impl Efficiency {
         Self(raw)
     }
 
-    pub(crate) fn try_from_millis(millis: i128) -> crate::error::Result<Self> {
+    pub fn try_from_millis(millis: i128) -> crate::error::Result<Self> {
         i32::try_from(millis).map(Self).map_err(|_| {
             crate::error::Error::msg(format!("efficiency out of range: {millis} millis"))
         })

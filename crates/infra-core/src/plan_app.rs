@@ -747,23 +747,14 @@ fn execute_auto_with_resources(
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    let total_hours: f64 = timing.shift_hours.iter().sum();
+    let (daily_trade, daily_manufacture, daily_power) = crate::schedule::try_cycle_weighted_totals(
+        timing.shift_hours.into_iter().zip(&scores),
+        None,
+    )?;
     let daily = DailyTotals {
-        trade: scores
-            .iter()
-            .zip(timing.shift_hours)
-            .map(|(score, hours)| score.weighted_trade_for_cycle(hours, total_hours))
-            .sum(),
-        manufacture: scores
-            .iter()
-            .zip(timing.shift_hours)
-            .map(|(score, hours)| score.weighted_manufacture_for_cycle(hours, total_hours))
-            .sum(),
-        power: scores
-            .iter()
-            .zip(timing.shift_hours)
-            .map(|(score, hours)| score.weighted_power_for_cycle(hours, total_hours))
-            .sum(),
+        trade: daily_trade,
+        manufacture: daily_manufacture,
+        power: daily_power,
         production: average_assignment_production(
             input.blueprint,
             &timing
@@ -1010,13 +1001,13 @@ fn project_auto_rotation(auto: &AutoExecution) -> Result<ContractSolveRotation> 
                 assignment: serde_json::to_value(assignment)?,
                 efficiencies: project_shift_efficiencies(efficiencies),
                 weighted_trade: efficiencies
-                    .weighted_trade_for_cycle(duration_hours, total_hours)
+                    .try_weighted_trade_for_cycle(duration_hours, total_hours)?
                     .as_f64(),
                 weighted_manufacture: efficiencies
-                    .weighted_manufacture_for_cycle(duration_hours, total_hours)
+                    .try_weighted_manufacture_for_cycle(duration_hours, total_hours)?
                     .as_f64(),
                 weighted_power: efficiencies
-                    .weighted_power_for_cycle(duration_hours, total_hours)
+                    .try_weighted_power_for_cycle(duration_hours, total_hours)?
                     .as_f64(),
             })
         })

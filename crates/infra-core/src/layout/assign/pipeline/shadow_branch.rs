@@ -6,7 +6,7 @@ use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId, RoomProduct}
 use crate::layout::orchestrate::AssignmentPlan;
 use crate::layout::{OccupancyState, SeatOrigin};
 use crate::pool::TradePool;
-use crate::scoring::evaluate_trade_manufacture_weighted_efficiency;
+use crate::scoring::evaluate_trade_manufacture_weighted_efficiency_millis;
 use crate::search::{ManuSearchHit, TradeSearchHit};
 
 use super::super::commit::{
@@ -413,7 +413,7 @@ fn fill_manufacture_remainder(
 
 struct ShadowBranch {
     state: CandidateState,
-    score_millis: i64,
+    score_millis: i128,
 }
 
 fn first_shadow_rooms<'a>(
@@ -510,32 +510,31 @@ fn pick_shadow_manufacture(
 fn settle_shadow_branch(mut branch_run: AssignmentRun<'_>) -> Result<ShadowBranch> {
     branch_run.mark_production_dirty();
     branch_run.ensure_production_snapshots_fresh()?;
-    let (trade_total, manufacture_total) =
-        trade_manufacture_efficiency_totals(&branch_run.state.assignment);
-    let score = evaluate_trade_manufacture_weighted_efficiency(
-        trade_total,
-        manufacture_total,
+    let (trade_millis, manufacture_millis) =
+        trade_manufacture_efficiency_millis_totals(&branch_run.state.assignment);
+    let score_millis = evaluate_trade_manufacture_weighted_efficiency_millis(
+        trade_millis,
+        manufacture_millis,
         branch_run.options.trade_manufacture_weights,
     );
     Ok(ShadowBranch {
         state: branch_run.state,
-        score_millis: score.sort_key_millis,
+        score_millis,
     })
 }
 
-pub(super) fn trade_manufacture_efficiency_totals(
+pub(super) fn trade_manufacture_efficiency_millis_totals(
     assignment: &BaseAssignment,
-) -> (crate::Efficiency, crate::Efficiency) {
-    assignment.iter_rooms().fold(
-        (crate::Efficiency::ZERO, crate::Efficiency::ZERO),
-        |(trade_total, manufacture_total), room| {
+) -> (i128, i128) {
+    assignment
+        .iter_rooms()
+        .fold((0i128, 0i128), |(trade_total, manufacture_total), room| {
             let Some(snapshot) = &room.efficiency else {
                 return (trade_total, manufacture_total);
             };
             (
-                trade_total + snapshot.trade_total_efficiency,
-                manufacture_total + snapshot.manufacture_final_efficiency,
+                trade_total + i128::from(snapshot.trade_total_efficiency.millis()),
+                manufacture_total + i128::from(snapshot.manufacture_final_efficiency.millis()),
             )
-        },
-    )
+        })
 }

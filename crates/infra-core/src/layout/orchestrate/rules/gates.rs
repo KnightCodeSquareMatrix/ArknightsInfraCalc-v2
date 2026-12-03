@@ -132,9 +132,12 @@ pub(super) fn dynamic_gates_match(
         ctx.cancel.check()?;
         match gate {
             GateSpec::ResourceAtLeast { resource, value } => {
-                if !GlobalResourceKey::parse(resource)
-                    .is_some_and(|key| layout.global.get(key) >= *value)
-                {
+                let key = GlobalResourceKey::parse(resource).ok_or_else(|| {
+                    Error::msg(format!(
+                        "unknown global resource key in orchestration gate: {resource:?}"
+                    ))
+                })?;
+                if layout.global.get(key) < *value {
                     return Ok(None);
                 }
             }

@@ -183,31 +183,13 @@ pub fn explain_assignment_systems(
     operbox: &OperBox,
     mode: AssignShiftMode,
     seed: &BaseAssignment,
-) -> SystemExplainReport {
+) -> Result<SystemExplainReport> {
     let used_skip = HashSet::new();
-    let Ok(instances) =
-        crate::instances::default_instances_path().and_then(|path| OperatorInstances::load(&path))
-    else {
-        return SystemExplainReport {
-            mode,
-            systems: Vec::new(),
-        };
-    };
-    let Ok(table) =
-        crate::skill_table::default_skill_table_path().and_then(|path| SkillTable::load(&path))
-    else {
-        return SystemExplainReport {
-            mode,
-            systems: Vec::new(),
-        };
-    };
+    let instances = OperatorInstances::load(&crate::instances::default_instances_path()?)?;
+    let table = SkillTable::load(&crate::skill_table::default_skill_table_path()?)?;
     explain_orchestration_rules(
         blueprint, operbox, &instances, &table, mode, seed, &used_skip,
     )
-    .unwrap_or(SystemExplainReport {
-        mode,
-        systems: Vec::new(),
-    })
 }
 
 /// 从编排计划提取 claimed 干员名并按 tier 标注池条目。
@@ -484,15 +466,15 @@ pub(crate) fn complete_standalone_assignment(
         blueprint,
         &office_candidates,
         |_, trial, room, candidate| {
-            crate::layout::plan_admits_workplace_candidate(
+            Ok(crate::layout::plan_admits_workplace_candidate(
                 blueprint,
                 &result.plan,
                 trial,
                 room,
                 candidate,
-            )
+            ))
         },
-    );
+    )?;
     let roster = operbox.roster_excluding(&excluded);
     let mut candidates: Vec<_> = roster
         .names()
@@ -514,15 +496,15 @@ pub(crate) fn complete_standalone_assignment(
         &options.cancel,
         |trial, room, candidate| {
             if !operbox.admits_facility(&candidate.name, room.kind) {
-                return false;
+                return Ok(false);
             }
-            crate::layout::plan_admits_workplace_candidate(
+            Ok(crate::layout::plan_admits_workplace_candidate(
                 blueprint,
                 &result.plan,
                 trial,
                 room,
                 candidate,
-            )
+            ))
         },
     )?;
     refresh_standalone_efficiency(

@@ -231,12 +231,17 @@ pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
         }
     }
     let model = resolve_mood_model(mood_model)?;
-    fiammetta_events::validate_actions(&repeated_shifts, model, blueprint, instances).map_err(
-        |error| match error {
-            Error::ScheduleQuality(message) => Error::FiammettaCandidateUnavailable(message),
-            other => other,
-        },
-    )?;
+    fiammetta_events::validate_actions(
+        &repeated_shifts,
+        model,
+        blueprint,
+        instances,
+        report.report.auxiliary_initial_mood,
+    )
+    .map_err(|error| match error {
+        Error::ScheduleQuality(message) => Error::FiammettaCandidateUnavailable(message),
+        other => other,
+    })?;
     Ok((
         OwnedRotationAssignment {
             assignment: report.shifts[0].assignment.clone(),

@@ -18,16 +18,24 @@ pub(crate) use catalog::PreparedRuleCatalogs;
 use catalog::{
     auto_rotation_rule_catalog, commit_rule_catalogs_for_warmup_locked,
     is_rule_catalogs_initialized, parse_rule_catalogs_from_bytes,
-    prepare_rule_catalogs_for_warmup_locked, publish_rule_catalogs_locked,
+    prepare_rule_catalogs_for_warmup_locked, publish_rule_catalogs_locked, validate_rule_catalogs,
 };
 pub(super) use catalog::{
     configure_support_admission, default_rule_catalog, restrict_auto_rotation_catalog,
     validate_rule_preferences,
 };
 
-pub(crate) fn prepare_orchestration_rule_catalogs_for_warmup_locked() -> Result<PendingRuleCatalogs>
-{
-    prepare_rule_catalogs_for_warmup_locked()
+pub(crate) fn prepare_orchestration_rule_catalogs_for_warmup_locked(
+    trade_segments: &crate::trade::segment::TradeSegmentCache,
+) -> Result<PendingRuleCatalogs> {
+    prepare_rule_catalogs_for_warmup_locked(trade_segments)
+}
+
+pub(crate) fn validate_orchestration_rule_catalogs(
+    prepared: &PreparedRuleCatalogs,
+    trade_segments: &crate::trade::segment::TradeSegmentCache,
+) -> Result<()> {
+    validate_rule_catalogs(prepared, trade_segments)
 }
 
 pub(crate) fn commit_orchestration_rule_catalogs_for_warmup_locked(

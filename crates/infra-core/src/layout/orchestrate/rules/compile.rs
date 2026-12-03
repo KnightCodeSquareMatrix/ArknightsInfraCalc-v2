@@ -46,19 +46,17 @@ fn claim_control_pins_sustain(
     anchors: &[SystemAnchor],
     hours: f64,
     mood_model: Option<&crate::mood::MoodModel>,
-) -> bool {
+) -> Result<bool> {
     let pinned: Vec<(String, u8)> = anchors
         .iter()
         .filter(|anchor| anchor.facility == FacilityKind::ControlCenter)
         .map(|anchor| (anchor.operator.clone(), anchor.elite))
         .collect();
     if pinned.is_empty() {
-        return true;
+        return Ok(true);
     }
-    let Ok(model) = crate::mood::resolve_mood_model(mood_model) else {
-        return true;
-    };
-    pinned.iter().all(|(name, elite)| {
+    let model = crate::mood::resolve_mood_model(mood_model)?;
+    for (name, elite) in &pinned {
         let inputs = crate::mood::DrainInputs {
             name,
             elite: *elite,
@@ -68,9 +66,12 @@ fn claim_control_pins_sustain(
             control_ops: &pinned,
             recipe: None,
         };
-        let x = crate::mood::operator_net_drain(model, &inputs);
-        crate::mood::fits_work_budget(model, model.mood_cap, x, hours)
-    })
+        let x = crate::mood::try_operator_net_drain(model, &inputs)?;
+        if !crate::mood::try_fits_work_budget(model, model.mood_cap, x, hours)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(super) struct AdmittedCandidate {
@@ -189,12 +190,12 @@ pub(super) fn try_admit_rule<'a>(
             {
                 continue;
             }
-            if rule.peak_only
-                && ctx.sustain_hours.is_some_and(|hours| {
-                    !claim_control_pins_sustain(&candidate_anchors, hours, ctx.mood_model)
-                })
-            {
-                continue;
+            if rule.peak_only {
+                if let Some(hours) = ctx.sustain_hours {
+                    if !claim_control_pins_sustain(&candidate_anchors, hours, ctx.mood_model)? {
+                        continue;
+                    }
+                }
             }
             let mut candidate_reserves = Vec::new();
             if let Some((_, gates)) = conditional_pack {

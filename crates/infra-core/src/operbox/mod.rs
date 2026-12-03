@@ -256,7 +256,7 @@ impl OperBox {
             for (name, progress) in &self.owned {
                 if !crate::mood::auto_roster_room_fits(
                     model, blueprint, room, instances, name, *progress, hours,
-                ) {
+                )? {
                     result
                         .facility_eta_exclusions
                         .entry(key.to_string())

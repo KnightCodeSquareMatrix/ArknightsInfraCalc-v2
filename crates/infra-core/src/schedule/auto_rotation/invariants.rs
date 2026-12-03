@@ -580,12 +580,12 @@ pub(super) fn auto_work_duration_issues_with_model(
                 {
                     continue;
                 }
-                if !crate::mood::fits_work_budget(
+                if !crate::mood::try_fits_work_budget(
                     model,
                     model.mood_cap,
                     member.drain_per_hour,
                     hours,
-                ) {
+                )? {
                     issues.push(format!(
                         "自动轮换心情不足：{} {} 需工作 {hours} 小时，预计可工作 {:?} 小时",
                         member.room_id, member.name, member.workable_hours,
@@ -606,12 +606,12 @@ pub(super) fn auto_work_duration_issues_with_model(
             if blueprint
                 .room(&RoomId::from(member.room_id.as_str()))
                 .is_some_and(|room| room.kind == FacilityKind::ControlCenter)
-                && !crate::mood::fits_work_budget(
+                && !crate::mood::try_fits_work_budget(
                     model,
                     model.mood_cap,
                     member.drain_per_hour,
                     hours,
-                )
+                )?
             {
                 issues.push(format!(
                     "自动轮换混搭中枢心情不足：{} 需工作 {hours} 小时，预计可工作 {:?} 小时",

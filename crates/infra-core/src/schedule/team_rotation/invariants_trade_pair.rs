@@ -38,13 +38,10 @@ pub(super) fn prepare_rotation_trade_final_facts(
     let mut outcomes = Vec::with_capacity(report.shifts.len());
     for shift in &report.shifts {
         let outcome = if shift.transition == ShiftTransition::FiammettaOnly {
-            let Some(action) = shift.fiammetta.as_ref() else {
-                outcomes.push(TradeFinalFactOutcome::Issue(format!(
-                    "assert-invariants rotation_trade_final_efficiency: FiammettaOnly shift {} has no action",
-                    shift.index + 1
-                )));
-                continue;
-            };
+            let target_room = shift
+                .fiammetta
+                .as_ref()
+                .map(|action| action.room_id.0.as_str());
             match (
                 direct_trade_final_facts(
                     blueprint,
@@ -82,14 +79,15 @@ pub(super) fn prepare_rotation_trade_final_facts(
                             ));
                             break;
                         };
-                        let (final_efficiency, paper_efficiency) = if room_id == action.room_id.0 {
-                            (first_final, first_paper)
-                        } else {
-                            (
-                                try_continuation_efficiency(total_final, first_final)?,
-                                try_continuation_efficiency(total_paper, first_paper)?,
-                            )
-                        };
+                        let (final_efficiency, paper_efficiency) =
+                            if target_room == Some(room_id.as_str()) {
+                                (first_final, first_paper)
+                            } else {
+                                (
+                                    try_continuation_efficiency(total_final, first_final)?,
+                                    try_continuation_efficiency(total_paper, first_paper)?,
+                                )
+                            };
                         combined.insert(room_id, (count, final_efficiency, paper_efficiency));
                     }
                     match missing_issue {

@@ -320,10 +320,15 @@ pub(super) fn assign_office_for_shift(
         blueprint,
         candidates,
         |_, trial, room, candidate| {
-            !bound_names.contains(&candidate.name)
-                && budget.is_none_or(|budget| budget.fits_room(trial, &room.id))
+            if bound_names.contains(&candidate.name) {
+                return Ok(false);
+            }
+            match budget {
+                Some(budget) => budget.try_fits_room(trial, &room.id),
+                None => Ok(true),
+            }
         },
-    );
+    )?;
     Ok(())
 }
 

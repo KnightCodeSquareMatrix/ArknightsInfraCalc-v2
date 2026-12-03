@@ -216,14 +216,19 @@ pub(super) fn assert_main_backup_24_24_final_state(
                 repeated_shifts.push(repeated);
             }
         }
-        fiammetta_events::validate_actions(&repeated_shifts, model, blueprint, instances).map_err(
-            |error| match error {
-                Error::ScheduleQuality(message) => Error::ScheduleQuality(format!(
-                    "assert-invariants main_backup_24_24_fiammetta_ready failed: {message}"
-                )),
-                other => other,
-            },
-        )?;
+        fiammetta_events::validate_actions(
+            &repeated_shifts,
+            model,
+            blueprint,
+            instances,
+            report.auxiliary_initial_mood,
+        )
+        .map_err(|error| match error {
+            Error::ScheduleQuality(message) => Error::ScheduleQuality(format!(
+                "assert-invariants main_backup_24_24_fiammetta_ready failed: {message}"
+            )),
+            other => other,
+        })?;
     }
     let mut cycle_workers = HashSet::new();
     for ((index, shift), shift_facts) in report.shifts.iter().enumerate().zip(&facts.shifts) {

@@ -278,18 +278,18 @@ pub(super) fn collect_mechanism_issues(
                 )));
             }
         });
+        let power_increments = shift
+            .efficiencies
+            .room_lines
+            .iter()
+            .filter(|line| {
+                blueprint
+                    .room(&RoomId::new(line.room_id.clone()))
+                    .is_some_and(|room| room.kind == FacilityKind::PowerPlant)
+            })
+            .map(|line| line.power_efficiency);
+        let expected_power = crate::power::try_aggregate_power_efficiency(power_increments)?;
         check!("power_aggregate", {
-            let power_increments = shift
-                .efficiencies
-                .room_lines
-                .iter()
-                .filter(|line| {
-                    blueprint
-                        .room(&RoomId::new(line.room_id.clone()))
-                        .is_some_and(|room| room.kind == FacilityKind::PowerPlant)
-                })
-                .map(|line| line.power_efficiency);
-            let expected_power = crate::power::try_aggregate_power_efficiency(power_increments)?;
             if shift.efficiencies.power_efficiency != expected_power {
                 return Err(Error::msg(format!(
             "assert-invariants power_shared_base_once failed in shift {}: expected {}, got {}",

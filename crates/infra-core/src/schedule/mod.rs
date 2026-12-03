@@ -18,6 +18,7 @@ mod team_rotation;
 
 pub(crate) use base_rotation::evaluate_base_assignment_efficiencies_with_model;
 pub use base_rotation::{average_assignment_production, evaluate_base_assignment_efficiencies};
+pub(crate) use rotation_types::try_cycle_weighted_totals;
 pub use rotation_types::{
     AutoRotationTiming, DailyProduction, DailyTotals, DormRestPlan, DroneAction, FacilityHalf,
     FiammettaShiftAction, GenericRotationTiming, RoomEfficiencyLine, RotationRequest,

@@ -334,7 +334,7 @@ fn layout_test_cmd(args: &[String]) -> Result<(), Error> {
     if explain_systems {
         let empty_seed = BaseAssignment::default();
         let seed = seed_assignment.as_ref().unwrap_or(&empty_seed);
-        let report = explain_assignment_systems(&blueprint, &operbox, AssignShiftMode::Peak, seed);
+        let report = explain_assignment_systems(&blueprint, &operbox, AssignShiftMode::Peak, seed)?;
         if out.format == OutputFormat::Json {
             println!("{}", serde_json::to_string_pretty(&report)?);
             return Ok(());
@@ -558,7 +558,7 @@ fn layout_eval_cmd(args: &[String]) -> Result<(), Error> {
         );
     }
 
-    let mut trade_total = infra_core::Efficiency::ZERO;
+    let mut trade_total_millis: i128 = 0;
     let mut trade_explain = Vec::new();
     for room in &resolved.trade_rooms {
         if room.operators.is_empty() {
@@ -585,7 +585,7 @@ fn layout_eval_cmd(args: &[String]) -> Result<(), Error> {
             active_order_kind: room.order,
         };
         let result = solve_trade_with_shift(&input, &table, 24.0)?;
-        trade_total += result.efficiency.total_efficiency;
+        trade_total_millis += i128::from(result.efficiency.total_efficiency.millis());
         if explain_json {
             trade_explain.push(serde_json::json!({
                 "room_id": room.id.0.clone(),
@@ -619,7 +619,8 @@ fn layout_eval_cmd(args: &[String]) -> Result<(), Error> {
         }
     }
 
-    let mut manu_total = infra_core::Efficiency::ZERO;
+    let trade_total = infra_core::Efficiency::try_from_millis(trade_total_millis)?;
+    let mut manu_total_millis: i128 = 0;
     let mut manu_explain = Vec::new();
     for room in &resolved.manu_rooms {
         if room.operators.is_empty() {
@@ -642,7 +643,7 @@ fn layout_eval_cmd(args: &[String]) -> Result<(), Error> {
             layout: Arc::new(room.layout.clone()),
         };
         let result = solve_manufacture(&input, &table)?;
-        manu_total += result.final_efficiency;
+        manu_total_millis += i128::from(result.final_efficiency.millis());
         if explain_json {
             manu_explain.push(serde_json::json!({
                 "room_id": room.id.0.clone(),
@@ -662,6 +663,7 @@ fn layout_eval_cmd(args: &[String]) -> Result<(), Error> {
         }
     }
 
+    let manu_total = infra_core::Efficiency::try_from_millis(manu_total_millis)?;
     let mut power_explain = Vec::new();
     let mut power_total = infra_core::Efficiency::ZERO;
     if explain_json {

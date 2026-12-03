@@ -3,8 +3,10 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::error::{Error, Result};
+use crate::global_resource::GlobalResourceKey;
+use crate::trade::segment::TradeSegmentCache;
 
-use super::schema::RuleCatalog;
+use super::schema::{GateSpec, RuleCatalog};
 
 fn parse_rule_catalog_str(raw: &str, label: &str) -> Result<RuleCatalog> {
     let catalog: RuleCatalog = serde_json::from_str(raw)
@@ -55,20 +57,143 @@ pub(super) fn parse_rule_catalogs_from_bytes(
     })
 }
 
+fn validate_gates_refs(
+    rule_id: &str,
+    scope_id: &str,
+    gates: &[GateSpec],
+    trade_segments: &TradeSegmentCache,
+) -> Result<()> {
+    for gate in gates {
+        match gate {
+            GateSpec::ResourceAtLeast { resource, value } => {
+                if GlobalResourceKey::parse(resource).is_none() {
+                    return Err(Error::msg(format!(
+                        "orchestration rule {rule_id:?} ({scope_id}) references unknown global resource {resource:?}"
+                    )));
+                }
+                if !value.is_finite() {
+                    return Err(Error::msg(format!(
+                        "orchestration rule {rule_id:?} ({scope_id}) has non-finite threshold for resource {resource:?}"
+                    )));
+                }
+            }
+            GateSpec::TradeRoleFeasible { role, .. } => {
+                if trade_segments.role(role).is_none() {
+                    return Err(Error::msg(format!(
+                        "orchestration rule {rule_id:?} ({scope_id}) references unknown trade role {role:?}"
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_rule_catalog(
+    catalog: &RuleCatalog,
+    trade_segments: &TradeSegmentCache,
+) -> Result<()> {
+    let mut rule_ids = HashSet::with_capacity(catalog.rules.len());
+    for rule in &catalog.rules {
+        if !rule_ids.insert(rule.id.as_str()) {
+            return Err(Error::msg(format!(
+                "duplicate orchestration rule id {:?}",
+                rule.id
+            )));
+        }
+    }
+    for rule in &catalog.rules {
+        if let Some(fallback_id) = rule.deferred_fallback_rule_id.as_deref() {
+            if !rule_ids.contains(fallback_id) {
+                return Err(Error::msg(format!(
+                    "orchestration rule {:?} references unknown deferred_fallback_rule_id {:?}",
+                    rule.id, fallback_id
+                )));
+            }
+        }
+        for skip_id in &rule.skip_rule_ids {
+            if !rule_ids.contains(skip_id.as_str()) {
+                return Err(Error::msg(format!(
+                    "orchestration rule {:?} references unknown skip_rule_id {:?}",
+                    rule.id, skip_id
+                )));
+            }
+        }
+        for alt in &rule.alternatives {
+            let scope = format!("alternative {}", alt.id);
+            validate_gates_refs(&rule.id, &scope, &alt.gates, trade_segments)?;
+            let base_roles: HashSet<&str> = alt.roles.iter().map(|r| r.id.as_str()).collect();
+            let mut all_roles = base_roles.clone();
+            for pack in &alt.conditional_packs {
+                let pack_scope = format!("alternative {} pack {}", alt.id, pack.id);
+                validate_gates_refs(&rule.id, &pack_scope, &pack.gates, trade_segments)?;
+                for rep in &pack.replace_roles {
+                    if !base_roles.contains(rep.as_str()) {
+                        return Err(Error::msg(format!(
+                            "orchestration rule {:?} ({pack_scope}) replace_roles references unknown role {:?}",
+                            rule.id, rep
+                        )));
+                    }
+                }
+                for role in &pack.roles {
+                    all_roles.insert(role.id.as_str());
+                }
+            }
+            for role_ref in alt
+                .bind_roles
+                .iter()
+                .chain(alt.continuous_role_ids.iter())
+                .chain(alt.bind_role_groups.iter().flat_map(|g| g.iter()))
+            {
+                if !all_roles.contains(role_ref.as_str()) {
+                    return Err(Error::msg(format!(
+                        "orchestration rule {:?} ({scope}) references unknown role id {:?}",
+                        rule.id, role_ref
+                    )));
+                }
+            }
+            for dep in &alt.active_dependencies {
+                for role_ref in dep.consumer_roles.iter().chain(dep.required_roles.iter()) {
+                    if !all_roles.contains(role_ref.as_str()) {
+                        return Err(Error::msg(format!(
+                            "orchestration rule {:?} ({scope}) active_dependencies references unknown role id {:?}",
+                            rule.id, role_ref
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::layout) fn validate_rule_catalogs(
+    prepared: &PreparedRuleCatalogs,
+    trade_segments: &TradeSegmentCache,
+) -> Result<()> {
+    validate_rule_catalog(&prepared.default_catalog, trade_segments)
+}
+
 pub(super) fn is_rule_catalogs_initialized() -> bool {
     DEFAULT_RULE_CATALOG.get().is_some() || AUTO_ROTATION_RULE_CATALOG.get().is_some()
 }
 
-pub(super) fn prepare_rule_catalogs_for_warmup_locked() -> Result<PendingRuleCatalogs> {
+pub(super) fn prepare_rule_catalogs_for_warmup_locked(
+    trade_segments: &TradeSegmentCache,
+) -> Result<PendingRuleCatalogs> {
     let mut pending = PendingRuleCatalogs {
         default_catalog: None,
         auto_catalog: None,
     };
     let default_ref = if let Some(catalog) = DEFAULT_RULE_CATALOG.get() {
+        validate_rule_catalog(catalog, trade_segments)?;
         Some(catalog)
     } else {
         let path = default_rule_catalog_path()?;
-        pending.default_catalog = Some(load_rule_catalog(&path)?);
+        let catalog = load_rule_catalog(&path)?;
+        validate_rule_catalog(&catalog, trade_segments)?;
+        pending.default_catalog = Some(catalog);
         None
     };
     if AUTO_ROTATION_RULE_CATALOG.get().is_none() {
@@ -119,8 +244,10 @@ fn default_rule_catalog_locked() -> Result<&'static RuleCatalog> {
     if let Some(catalog) = DEFAULT_RULE_CATALOG.get() {
         return Ok(catalog);
     }
+    let trade = crate::trade::segment::try_trade_registry_cache_locked()?;
     let path = default_rule_catalog_path()?;
     let catalog = load_rule_catalog(&path)?;
+    validate_rule_catalog(&catalog, &trade.segments)?;
     let _ = DEFAULT_RULE_CATALOG.set(catalog);
     Ok(DEFAULT_RULE_CATALOG
         .get()

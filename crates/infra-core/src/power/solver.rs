@@ -123,18 +123,19 @@ pub(crate) fn solve_power_with_layout_and_flags(
     let skill_efficiency = if zero_mood_work {
         Efficiency::ZERO
     } else {
-        Efficiency::from_percent_points(base)
+        Efficiency::try_from_percent_points(base)?
     };
     let ramp_efficiency = if zero_mood_work {
         Efficiency::ZERO
     } else {
-        Efficiency::from_percent_points(ramp)
+        Efficiency::try_from_percent_points(ramp)?
     };
+    let final_efficiency = skill_efficiency.try_add(ramp_efficiency)?;
     Ok(PowerResult {
         base_efficiency: Efficiency::ZERO,
         skill_efficiency,
         ramp_efficiency,
-        final_efficiency: skill_efficiency + ramp_efficiency,
+        final_efficiency,
         mood_drain_delta: ctx.operator.mood_drain_delta,
         virtual_power_produced: (after_vp - before_vp).max(0.0),
     })

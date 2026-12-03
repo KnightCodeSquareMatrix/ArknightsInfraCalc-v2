@@ -369,6 +369,7 @@ pub(super) fn apply_profile_fiammetta_rotation(
                 continue;
             };
             let mood_model = resolve_mood_model(options.mood_model.as_deref())?;
+            let initial_mood = options.resolved_mood(&mood_model)?;
             if !fiammetta_events::try_accept_action(
                 &mut trial,
                 slot,
@@ -377,6 +378,7 @@ pub(super) fn apply_profile_fiammetta_rotation(
                 &mood_model,
                 blueprint,
                 instances,
+                initial_mood,
             )? {
                 continue;
             }
@@ -502,6 +504,7 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
     if required_actions.len() > candidate_shifts.len() {
         return Ok(false);
     }
+    let initial_mood = options.resolved_mood(&mood_model)?;
     for (index, target) in required_actions.into_iter().enumerate() {
         if !fiammetta_events::try_accept_action(
             &mut candidate_shifts,
@@ -511,6 +514,7 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
             &mood_model,
             blueprint,
             instances,
+            initial_mood,
         )? {
             return Ok(false);
         }

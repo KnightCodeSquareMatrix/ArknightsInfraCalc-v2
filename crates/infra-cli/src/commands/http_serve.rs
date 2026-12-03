@@ -769,7 +769,7 @@ struct JobRegistry {
     by_id: HashMap<Arc<str>, Arc<JobEntry>>,
     id_by_key: HashMap<(Arc<str>, u64), Arc<str>>,
     active_job_ids: HashSet<Arc<str>>,
-    terminal_results: VecDeque<Arc<str>>,
+    terminal_jobs: VecDeque<Arc<str>>,
 }
 
 struct JobEntry {
@@ -779,6 +779,8 @@ struct JobEntry {
     attempt: u64,
     cancel: CancelToken,
     cancel_notify: Notify,
+    has_result: AtomicBool,
+    result_claimed: AtomicBool,
     snapshot: Mutex<JobSnapshot>,
 }
 
@@ -795,6 +797,9 @@ struct JobSnapshot {
 impl JobEntry {
     fn to_status_response(&self) -> JobStatusResponse {
         let guard = lock_unpoison(&self.snapshot);
+        if guard.status == ContractJobState::Succeeded && guard.result.is_some() {
+            self.result_claimed.store(true, Ordering::Release);
+        }
         JobStatusResponse {
             job_id: self.job_id.to_string(),
             task_id: self.task_id.to_string(),
@@ -1607,6 +1612,8 @@ async fn submit_job_handler(
             attempt,
             cancel: CancelToken::new(),
             cancel_notify: Notify::new(),
+            has_result: AtomicBool::new(false),
+            result_claimed: AtomicBool::new(false),
             snapshot: Mutex::new(JobSnapshot {
                 status: ContractJobState::Queued,
                 cancel_requested: false,
@@ -1807,34 +1814,36 @@ fn record_terminal_job(state: &HttpAppState, entry: &JobEntry) {
             return;
         }
         snap.terminal_recorded = true;
-        snap.result.is_some()
+        snap.status == ContractJobState::Succeeded && snap.result.is_some()
     };
+    entry.has_result.store(has_result, Ordering::Release);
 
-    let mut evict_result_ids = Vec::new();
-    {
-        let mut jobs = lock_unpoison(&state.jobs);
-        jobs.active_job_ids.remove(&entry.job_id);
-        if has_result {
-            jobs.terminal_results.push_back(Arc::clone(&entry.job_id));
-            while jobs.terminal_results.len() > MAX_TERMINAL_JOBS {
-                if let Some(old_id) = jobs.terminal_results.pop_front() {
-                    evict_result_ids.push(old_id);
-                }
-            }
-        }
-    }
-
-    if !evict_result_ids.is_empty() {
-        let entries: Vec<Arc<JobEntry>> = {
-            let jobs = lock_unpoison(&state.jobs);
-            evict_result_ids
-                .into_iter()
-                .filter_map(|id| jobs.by_id.get(&id).cloned())
-                .collect()
+    let mut jobs = lock_unpoison(&state.jobs);
+    jobs.active_job_ids.remove(&entry.job_id);
+    jobs.terminal_jobs.push_back(Arc::clone(&entry.job_id));
+    while jobs.terminal_jobs.len() > MAX_TERMINAL_JOBS {
+        let evict_idx = jobs
+            .terminal_jobs
+            .iter()
+            .position(|id| {
+                jobs.by_id.get(id).is_none_or(|old| {
+                    !old.has_result.load(Ordering::Acquire)
+                        || old.result_claimed.load(Ordering::Acquire)
+                })
+            })
+            .unwrap_or(0);
+        let Some(old_id) = jobs.terminal_jobs.remove(evict_idx) else {
+            break;
         };
-        for old_entry in entries {
-            let mut snap = lock_unpoison(&old_entry.snapshot);
-            snap.result = None;
+        if let Some(old_entry) = jobs.by_id.remove(&old_id) {
+            let key = (Arc::clone(&old_entry.task_id), old_entry.attempt);
+            if jobs
+                .id_by_key
+                .get(&key)
+                .is_some_and(|mapped_id| mapped_id == &old_id)
+            {
+                jobs.id_by_key.remove(&key);
+            }
         }
     }
 }

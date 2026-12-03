@@ -116,18 +116,21 @@ impl ShiftEfficiencies {
     }
 
     pub fn weighted_trade_for_cycle(&self, shift_hours: f64, cycle_hours: f64) -> Efficiency {
-        weighted_for_cycle(self.trade_efficiency, shift_hours, cycle_hours)
+        try_weighted_for_cycle(self.trade_efficiency, shift_hours, cycle_hours)
+            .expect("weighted trade efficiency overflow")
     }
 
     pub fn weighted_manufacture_for_cycle(&self, shift_hours: f64, cycle_hours: f64) -> Efficiency {
-        weighted_for_cycle(self.manufacture_efficiency, shift_hours, cycle_hours)
+        try_weighted_for_cycle(self.manufacture_efficiency, shift_hours, cycle_hours)
+            .expect("weighted manufacture efficiency overflow")
     }
 
     pub fn weighted_power_for_cycle(&self, shift_hours: f64, cycle_hours: f64) -> Efficiency {
-        weighted_for_cycle(self.power_efficiency, shift_hours, cycle_hours)
+        try_weighted_for_cycle(self.power_efficiency, shift_hours, cycle_hours)
+            .expect("weighted power efficiency overflow")
     }
 
-    pub(crate) fn try_weighted_trade_for_cycle(
+    pub fn try_weighted_trade_for_cycle(
         &self,
         shift_hours: f64,
         cycle_hours: f64,
@@ -135,7 +138,7 @@ impl ShiftEfficiencies {
         try_weighted_for_cycle(self.trade_efficiency, shift_hours, cycle_hours)
     }
 
-    pub(crate) fn try_weighted_manufacture_for_cycle(
+    pub fn try_weighted_manufacture_for_cycle(
         &self,
         shift_hours: f64,
         cycle_hours: f64,
@@ -143,7 +146,7 @@ impl ShiftEfficiencies {
         try_weighted_for_cycle(self.manufacture_efficiency, shift_hours, cycle_hours)
     }
 
-    pub(crate) fn try_weighted_power_for_cycle(
+    pub fn try_weighted_power_for_cycle(
         &self,
         shift_hours: f64,
         cycle_hours: f64,
@@ -152,14 +155,87 @@ impl ShiftEfficiencies {
     }
 }
 
-fn weighted_for_hours(efficiency: Efficiency, hours: f64) -> Efficiency {
-    weighted_for_cycle(efficiency, hours, 24.0)
+const DURATION_WEIGHT_SCALE: f64 = 3_600_000.0;
+
+fn try_duration_weight_ms(hours: f64) -> Result<i128> {
+    if !hours.is_finite() || hours <= 0.0 {
+        return Err(Error::msg(format!(
+            "shift or cycle duration must be finite and positive, got {hours}"
+        )));
+    }
+    let ms = (hours * DURATION_WEIGHT_SCALE).round();
+    if !ms.is_finite() || ms < 1.0 || ms > (i64::MAX as f64) {
+        return Err(Error::msg(format!(
+            "shift or cycle duration out of arithmetic range: {hours}"
+        )));
+    }
+    Ok(ms as i128)
 }
 
-fn weighted_for_cycle(efficiency: Efficiency, hours: f64, cycle_hours: f64) -> Efficiency {
-    let minutes = (hours * 60.0).round() as i64;
-    let cycle_minutes = (cycle_hours * 60.0).round() as i64;
-    efficiency.scale_ratio(minutes, cycle_minutes)
+fn try_round_ratio_i128(numerator: i128, denominator: i128) -> Result<Efficiency> {
+    if denominator <= 0 {
+        return Err(Error::msg(format!(
+            "efficiency ratio denominator must be positive, got {denominator}"
+        )));
+    }
+    let half = denominator / 2;
+    let adjusted = if numerator >= 0 {
+        numerator
+            .checked_add(half)
+            .ok_or_else(|| Error::msg("efficiency ratio rounding overflow"))?
+    } else {
+        numerator
+            .checked_sub(half)
+            .ok_or_else(|| Error::msg("efficiency ratio rounding overflow"))?
+    };
+    Efficiency::try_from_millis(adjusted / denominator)
+}
+
+pub(crate) fn try_cycle_weighted_totals<'a>(
+    shifts: impl IntoIterator<Item = (f64, &'a ShiftEfficiencies)>,
+    cycle_hours: Option<f64>,
+) -> Result<(Efficiency, Efficiency, Efficiency)> {
+    let mut trade_num: i128 = 0;
+    let mut manu_num: i128 = 0;
+    let mut power_num: i128 = 0;
+    let mut sum_weight: i128 = 0;
+
+    for (hours, scores) in shifts {
+        let weight = try_duration_weight_ms(hours)?;
+        sum_weight = sum_weight
+            .checked_add(weight)
+            .ok_or_else(|| Error::msg("cycle duration weight overflow"))?;
+        trade_num = i128::from(scores.trade_efficiency.millis())
+            .checked_mul(weight)
+            .and_then(|term| trade_num.checked_add(term))
+            .ok_or_else(|| Error::msg("cycle weighted trade numerator overflow"))?;
+        manu_num = i128::from(scores.manufacture_efficiency.millis())
+            .checked_mul(weight)
+            .and_then(|term| manu_num.checked_add(term))
+            .ok_or_else(|| Error::msg("cycle weighted manufacture numerator overflow"))?;
+        power_num = i128::from(scores.power_efficiency.millis())
+            .checked_mul(weight)
+            .and_then(|term| power_num.checked_add(term))
+            .ok_or_else(|| Error::msg("cycle weighted power numerator overflow"))?;
+    }
+
+    let cycle_weight = match cycle_hours {
+        Some(hours) => try_duration_weight_ms(hours)?,
+        None => sum_weight,
+    };
+    if cycle_weight <= 0 {
+        return Err(Error::msg("cycle duration weight must be positive"));
+    }
+
+    Ok((
+        try_round_ratio_i128(trade_num, cycle_weight)?,
+        try_round_ratio_i128(manu_num, cycle_weight)?,
+        try_round_ratio_i128(power_num, cycle_weight)?,
+    ))
+}
+
+fn weighted_for_hours(efficiency: Efficiency, hours: f64) -> Efficiency {
+    try_weighted_for_cycle(efficiency, hours, 24.0).expect("weighted efficiency overflow")
 }
 
 fn try_weighted_for_cycle(
@@ -167,15 +243,9 @@ fn try_weighted_for_cycle(
     hours: f64,
     cycle_hours: f64,
 ) -> Result<Efficiency> {
-    if !hours.is_finite() || !cycle_hours.is_finite() {
-        return Err(Error::msg("non-finite shift or cycle hours"));
-    }
-    let minutes = (hours * 60.0).round();
-    let cycle_minutes = (cycle_hours * 60.0).round();
-    if !minutes.is_finite() || !cycle_minutes.is_finite() || cycle_minutes <= 0.0 {
-        return Err(Error::msg("invalid rounded shift or cycle minutes"));
-    }
-    efficiency.try_scale_ratio(minutes as i128, cycle_minutes as i128)
+    let weight = try_duration_weight_ms(hours)?;
+    let cycle_weight = try_duration_weight_ms(cycle_hours)?;
+    efficiency.try_scale_ratio(weight, cycle_weight)
 }
 
 // Both ratio terms and the denominator's rounding adjustment must fit in i64

@@ -759,7 +759,7 @@ pub(crate) fn choose(
     excluded: &HashSet<String>,
     groups: &[crate::layout::ControlCandidateRequirement],
     fixed_trade: bool,
-    accepts: impl Fn(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> bool,
+    accepts: impl Fn(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> Result<bool>,
 ) -> Result<Option<Choice>> {
     let occupancy = OccupancyState::from_legacy_used(bp, a, used);
     choose_with_occupancy(
@@ -802,7 +802,7 @@ pub(super) fn choose_with_occupancy(
     excluded: &HashSet<String>,
     groups: &[crate::layout::ControlCandidateRequirement],
     fixed_trade: bool,
-    accepts: impl Fn(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> bool,
+    accepts: impl Fn(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> Result<bool>,
 ) -> Result<Option<Choice>> {
     let mut stage = crate::profile::start_solver_stage("office_control", "paper_choice");
     let Some(room) = bp.rooms_of(FacilityKind::Office).into_iter().next() else {
@@ -921,7 +921,7 @@ pub(super) fn choose_with_occupancy(
                 if fixed.is_none() {
                     let mut trial = offer.assignment.clone();
                     trial.set_room(room.id.clone(), vec![op.clone()]);
-                    if !accepts(&trial, room, op) {
+                    if !accepts(&trial, room, op)? {
                         continue;
                     }
                 }

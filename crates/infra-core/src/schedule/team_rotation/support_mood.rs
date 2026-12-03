@@ -240,22 +240,18 @@ impl AuxiliaryShiftBudget<'_> {
         )
     }
 
-    pub(super) fn fits_room(&self, trial: &BaseAssignment, room: &RoomId) -> bool {
-        self.try_fits_room(trial, room).unwrap_or(false)
-    }
-
     /// 供 Wave 2 `abc_shifts.rs` 对实时写入候选后的 `trial` 做局部办公室心情预算校验。
-    pub(super) fn fits_office_room_trial(
+    pub(super) fn try_fits_office_room_trial(
         &self,
         trial: &BaseAssignment,
         room_id: &RoomId,
         candidate: &AssignedOperator,
-    ) -> bool {
+    ) -> Result<bool> {
         debug_assert!(trial
             .operators_in(room_id)
             .iter()
             .any(|op| op.name == candidate.name));
-        self.fits_room(trial, room_id)
+        self.try_fits_room(trial, room_id)
     }
 }
 
@@ -604,22 +600,22 @@ pub(super) fn rotation_vacancy_commit_with_model(
             if !crate::layout::plan_admits_workplace_candidate(
                 blueprint, plan, trial, room, candidate,
             ) {
-                return false;
+                return Ok(false);
             }
             if let Some(budget) = budget
                 .as_ref()
                 .filter(|_| matches!(room.kind, FacilityKind::Office | FacilityKind::MeetingRoom))
             {
-                if !budget.fits_room(trial, &room.id)
+                if !budget.try_fits_room(trial, &room.id)?
                     || report.teams.iter().any(|team| {
                         team.operators.contains(&candidate.name)
                             && !report.shifts[index].active_teams.contains(&team.label)
                     })
                 {
-                    return false;
+                    return Ok(false);
                 }
             } else if team_for(&candidate.name).is_none() {
-                return false;
+                return Ok(false);
             }
             let mut trial_report = report.clone();
             trial_report.shifts[index].assignment = trial.clone();
@@ -633,7 +629,7 @@ pub(super) fn rotation_vacancy_commit_with_model(
                     {
                         let next_assignment = &mut trial_report.shifts[*next].assignment;
                         let Some(spec) = blueprint.room(&added_room.room_id) else {
-                            return false;
+                            return Ok(false);
                         };
                         if next_assignment
                             .occupied_operator_names()
@@ -641,7 +637,7 @@ pub(super) fn rotation_vacancy_commit_with_model(
                             || next_assignment.operators_in(&spec.id).len()
                                 >= spec.operator_capacity()
                         {
-                            return false;
+                            return Ok(false);
                         }
                         let mut operators = next_assignment.operators_in(&spec.id).to_vec();
                         operators.push(added.clone());
@@ -654,12 +650,51 @@ pub(super) fn rotation_vacancy_commit_with_model(
                             table,
                             Some(model),
                         ) {
-                            return false;
+                            return Ok(false);
                         }
                     }
                 }
             }
-            true
+            if !continuation_indices.is_empty()
+                && matches!(room.kind, FacilityKind::Office | FacilityKind::MeetingRoom)
+            {
+                if let Some(mut cont_mood) = mood.clone() {
+                    advance_rotation_mood(
+                        model,
+                        blueprint,
+                        instances,
+                        &trial_report.shifts[index].assignment,
+                        trial_report.shifts[index].duration_hours,
+                        &mut cont_mood,
+                    )?;
+                    for &next in &continuation_indices {
+                        let cont_budget = AuxiliaryShiftBudget {
+                            blueprint,
+                            instances,
+                            model,
+                            mood: &cont_mood,
+                            hours: trial_report.shifts[next].duration_hours,
+                            previous: &trial_report.shifts[..next],
+                            last_shift: next + 1 == trial_report.shifts.len(),
+                            bound: &bound,
+                        };
+                        if !cont_budget
+                            .try_fits_room(&trial_report.shifts[next].assignment, &room.id)?
+                        {
+                            return Ok(false);
+                        }
+                        advance_rotation_mood(
+                            model,
+                            blueprint,
+                            instances,
+                            &trial_report.shifts[next].assignment,
+                            trial_report.shifts[next].duration_hours,
+                            &mut cont_mood,
+                        )?;
+                    }
+                }
+            }
+            Ok(true)
         },
     )?;
     let memberships: Vec<_> = placements

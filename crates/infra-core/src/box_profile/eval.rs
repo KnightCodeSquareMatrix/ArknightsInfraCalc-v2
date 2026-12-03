@@ -114,7 +114,7 @@ pub(crate) fn run_schedule_eval_probe_from_schedule_with_model(
     let durin_plan = operbox.durin_dorm_planning_count(instances);
     let ref_index = if schedule.plans.len() > 1 { 1 } else { 0 };
 
-    let mut daily = DailyTotals::default();
+    let mut shift_scores = Vec::with_capacity(schedule.plans.len());
     let mut reference_state = None;
     for (index, (plan, &hours)) in schedule.plans.iter().zip(SHIFT_HOURS.iter()).enumerate() {
         let assignment = assignment_from_maa_plan(plan, operbox);
@@ -127,15 +127,22 @@ pub(crate) fn run_schedule_eval_probe_from_schedule_with_model(
             Some(durin_plan),
             mood_model,
         )?;
-        daily.trade = daily.trade.try_add(scores.weighted_trade(hours))?;
-        daily.manufacture = daily
-            .manufacture
-            .try_add(scores.weighted_manufacture(hours))?;
-        daily.power = daily.power.try_add(scores.weighted_power(hours))?;
         if index == ref_index {
-            reference_state = Some((assignment, scores));
+            reference_state = Some((assignment, scores.clone()));
         }
+        shift_scores.push((hours, scores));
     }
+
+    let (daily_trade, daily_manufacture, daily_power) = crate::schedule::try_cycle_weighted_totals(
+        shift_scores.iter().map(|(hours, scores)| (*hours, scores)),
+        Some(24.0),
+    )?;
+    let daily = DailyTotals {
+        trade: daily_trade,
+        manufacture: daily_manufacture,
+        power: daily_power,
+        production: Default::default(),
+    };
 
     let (ref_assignment, ref_scores) =
         reference_state.ok_or_else(|| Error::msg("schedule_export: no plans"))?;
@@ -276,21 +283,23 @@ pub fn manu_report_from_shift_efficiencies(
         }
     }
 
-    let gold_line = average_manu_hit(&gold_hits);
-    let br_line = average_manu_hit(&br_hits);
-    let (breakdown, final_efficiency) = aggregate_unrounded_manu_groups(
-        &gold_hits,
-        scenario.gold_lines,
-        &br_hits,
-        scenario.battle_record_lines,
-    )?;
+    let gold_line = average_manu_hit(&gold_hits)?;
+    let br_line = average_manu_hit(&br_hits)?;
+    let (breakdown, final_efficiency) = aggregate_actual_manu_groups(&gold_hits, &br_hits)?;
     debug_assert_eq!(breakdown.final_efficiency, final_efficiency);
 
-    let best = ManuSearchHit {
-        names: gold_line
-            .as_ref()
+    let best_names = if gold_hits.len() + br_hits.len() == 1 {
+        gold_hits
+            .first()
+            .or_else(|| br_hits.first())
             .map(|h| h.names.clone())
-            .unwrap_or_default(),
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let best = ManuSearchHit {
+        names: best_names,
         gold_names: gold_line
             .as_ref()
             .map(|h| h.names.clone())
@@ -623,32 +632,23 @@ fn manu_hit_from_room_line(
     }
 }
 
-fn scale_i128_sum_rounded(sum: i128, station_count: u8, hit_count: usize) -> Result<i128> {
-    if hit_count == 0 || station_count == 0 {
-        return Ok(0);
+fn round_i128_div(sum: i128, count: i128) -> Result<i128> {
+    if count <= 0 {
+        return Err(Error::msg("manufacture average divisor must be positive"));
     }
-    let count = i128::from(station_count);
-    let len = hit_count as i128;
-    if count == len {
-        return Ok(sum);
-    }
-    let product = sum
-        .checked_mul(count)
-        .ok_or_else(|| Error::msg("manufacture station scaling overflow"))?;
-    let half = len / 2;
-    let adjusted = if product >= 0 {
-        product + half
+    let half = count / 2;
+    let adjusted = if sum >= 0 {
+        sum.checked_add(half)
     } else {
-        product - half
-    };
-    Ok(adjusted / len)
+        sum.checked_sub(half)
+    }
+    .ok_or_else(|| Error::msg("manufacture average rounding overflow"))?;
+    Ok(adjusted / count)
 }
 
-fn aggregate_unrounded_manu_groups(
+fn aggregate_actual_manu_groups(
     gold_hits: &[ManuSearchHit],
-    gold_lines: u8,
     br_hits: &[ManuSearchHit],
-    br_lines: u8,
 ) -> Result<(ManuEfficiencyBreakdown, Efficiency)> {
     let mut base_millis: i128 = 0;
     let mut occupancy_millis: i128 = 0;
@@ -657,35 +657,13 @@ fn aggregate_unrounded_manu_groups(
     let mut storage_limit: i128 = 0;
     let mut output_per_day: f64 = 0.0;
 
-    for (hits, station_count) in [(gold_hits, gold_lines), (br_hits, br_lines)] {
-        if hits.is_empty() || station_count == 0 {
-            continue;
-        }
-        let len = hits.len();
-        let sum_eff = |f: fn(&ManuEfficiencyBreakdown) -> Efficiency| -> i128 {
-            hits.iter()
-                .map(|hit| i128::from(f(&hit.breakdown).millis()))
-                .sum()
-        };
-        base_millis += scale_i128_sum_rounded(sum_eff(|b| b.base_efficiency), station_count, len)?;
-        occupancy_millis +=
-            scale_i128_sum_rounded(sum_eff(|b| b.occupancy_efficiency), station_count, len)?;
-        skill_millis +=
-            scale_i128_sum_rounded(sum_eff(|b| b.skill_efficiency), station_count, len)?;
-        final_millis += scale_i128_sum_rounded(
-            hits.iter()
-                .map(|hit| i128::from(hit.final_efficiency.millis()))
-                .sum(),
-            station_count,
-            len,
-        )?;
-        let storage_sum: i128 = hits
-            .iter()
-            .map(|hit| i128::from(hit.breakdown.storage_limit))
-            .sum();
-        storage_limit += scale_i128_sum_rounded(storage_sum, station_count, len)?;
-        let output_sum: f64 = hits.iter().map(|hit| hit.breakdown.output_per_day).sum();
-        output_per_day += (output_sum / len as f64) * f64::from(station_count);
+    for hit in gold_hits.iter().chain(br_hits.iter()) {
+        base_millis += i128::from(hit.breakdown.base_efficiency.millis());
+        occupancy_millis += i128::from(hit.breakdown.occupancy_efficiency.millis());
+        skill_millis += i128::from(hit.breakdown.skill_efficiency.millis());
+        final_millis += i128::from(hit.final_efficiency.millis());
+        storage_limit += i128::from(hit.breakdown.storage_limit);
+        output_per_day += hit.breakdown.output_per_day;
     }
 
     let base_efficiency = Efficiency::try_from_millis(base_millis)?;
@@ -715,25 +693,54 @@ fn aggregate_unrounded_manu_groups(
     ))
 }
 
-fn average_manu_hit(hits: &[ManuSearchHit]) -> Option<ManuSearchHit> {
+fn average_manu_hit(hits: &[ManuSearchHit]) -> Result<Option<ManuSearchHit>> {
     if hits.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let final_efficiency =
-        Efficiency::average(hits.iter().map(|h| h.final_efficiency)).expect("non-empty manu hits");
-    let average_efficiency = |value: fn(&ManuEfficiencyBreakdown) -> Efficiency| {
-        Efficiency::average(hits.iter().map(|hit| value(&hit.breakdown)))
-            .expect("non-empty manu hits")
+    if hits.len() == 1 {
+        return Ok(Some(hits[0].clone()));
+    }
+    let count = hits.len() as i128;
+    let avg_eff = |f: fn(&ManuEfficiencyBreakdown) -> Efficiency| -> Result<Efficiency> {
+        let sum: i128 = hits
+            .iter()
+            .map(|hit| i128::from(f(&hit.breakdown).millis()))
+            .sum();
+        Efficiency::try_from_millis(round_i128_div(sum, count)?)
     };
-    let base_efficiency = average_efficiency(|b| b.base_efficiency);
-    let occupancy_efficiency = average_efficiency(|b| b.occupancy_efficiency);
-    let skill_efficiency = average_efficiency(|b| b.skill_efficiency);
-    let global_efficiency = final_efficiency - base_efficiency - skill_efficiency;
-    let storage_limit = (hits
+    let final_sum: i128 = hits
+        .iter()
+        .map(|hit| i128::from(hit.final_efficiency.millis()))
+        .sum();
+    let final_efficiency = Efficiency::try_from_millis(round_i128_div(final_sum, count)?)?;
+    let base_efficiency = avg_eff(|b| b.base_efficiency)?;
+    let occupancy_efficiency = avg_eff(|b| b.occupancy_efficiency)?;
+    let skill_efficiency = avg_eff(|b| b.skill_efficiency)?;
+    let global_efficiency = Efficiency::try_from_millis(
+        i128::from(final_efficiency.millis())
+            - i128::from(base_efficiency.millis())
+            - i128::from(skill_efficiency.millis()),
+    )?;
+    let storage_sum: i128 = hits
         .iter()
         .map(|hit| i128::from(hit.breakdown.storage_limit))
-        .sum::<i128>()
-        / hits.len() as i128) as i32;
+        .sum();
+    let storage_limit = i32::try_from(round_i128_div(storage_sum, count)?)
+        .map_err(|_| Error::msg("manufacture average storage_limit overflow"))?;
+    let count_f64 = hits.len() as f64;
+    let unit_output_per_day = hits
+        .iter()
+        .map(|hit| hit.breakdown.unit_output_per_day)
+        .sum::<f64>()
+        / count_f64;
+    let output_per_day = hits
+        .iter()
+        .map(|hit| hit.breakdown.output_per_day)
+        .sum::<f64>()
+        / count_f64;
+    if !unit_output_per_day.is_finite() || !output_per_day.is_finite() {
+        return Err(Error::msg("manufacture average output overflow"));
+    }
     let breakdown = ManuEfficiencyBreakdown {
         base_efficiency,
         occupancy_efficiency,
@@ -742,24 +749,33 @@ fn average_manu_hit(hits: &[ManuSearchHit]) -> Option<ManuSearchHit> {
         final_efficiency,
         storage_limit,
         recipe: hits[0].breakdown.recipe.clone(),
-        unit_output_per_day: hits
-            .iter()
-            .map(|hit| hit.breakdown.unit_output_per_day)
-            .sum::<f64>()
-            / hits.len() as f64,
-        output_per_day: hits
-            .iter()
-            .map(|hit| hit.breakdown.output_per_day)
-            .sum::<f64>()
-            / hits.len() as f64,
+        unit_output_per_day,
+        output_per_day,
     };
-    Some(ManuSearchHit {
-        names: hits[0].names.clone(),
-        gold_names: hits[0].gold_names.clone(),
-        battle_record_names: hits[0].battle_record_names.clone(),
+    let mut per_station = ManuProdBreakdown::default();
+    let mut storage = ManuStorageBreakdown::default();
+    match hits[0].breakdown.recipe.as_str() {
+        "gold" => {
+            per_station.gold = final_efficiency;
+            storage.gold = storage_limit;
+        }
+        "battle_record" => {
+            per_station.battle_record = final_efficiency;
+            storage.battle_record = storage_limit;
+        }
+        "originium" => {
+            per_station.originium = final_efficiency;
+            storage.originium = storage_limit;
+        }
+        _ => {}
+    }
+    Ok(Some(ManuSearchHit {
+        names: Vec::new(),
+        gold_names: Vec::new(),
+        battle_record_names: Vec::new(),
         final_efficiency,
-        per_station: hits[0].per_station.clone(),
-        storage: hits[0].storage.clone(),
+        per_station,
+        storage,
         breakdown,
-    })
+    }))
 }

@@ -74,10 +74,40 @@ fn parse_canonical_u8_key(key: &str) -> Option<u8> {
 
 /// Deterministic, order-independent upper bound for summing non-negative finite floats:
 /// ascending magnitude accumulation avoids absorbing smaller terms before a potential overflow.
-fn conservative_nonneg_sum(values: impl Iterator<Item = f64>) -> f64 {
+pub(crate) fn conservative_nonneg_sum(values: impl Iterator<Item = f64>) -> f64 {
     let mut sorted: Vec<f64> = values.collect();
     sorted.sort_by(f64::total_cmp);
     sorted.into_iter().fold(0.0_f64, |acc, v| acc + v)
+}
+
+fn descending_nonneg_sum(values: impl Iterator<Item = f64>) -> f64 {
+    let mut sorted: Vec<f64> = values.collect();
+    sorted.sort_by(|left, right| right.total_cmp(left));
+    sorted.into_iter().fold(0.0_f64, |acc, v| acc + v)
+}
+
+fn conservative_nonneg_upper_bound(values: &[f64]) -> Option<f64> {
+    if values.iter().any(|v| !v.is_finite() || *v < 0.0) {
+        return None;
+    }
+    let asc = conservative_nonneg_sum(values.iter().copied());
+    let desc = descending_nonneg_sum(values.iter().copied());
+    if asc.is_finite() && desc.is_finite() {
+        Some(asc.max(desc))
+    } else {
+        None
+    }
+}
+
+fn max_finite_or_nan(values: impl Iterator<Item = f64>) -> f64 {
+    let mut best = 0.0_f64;
+    for v in values {
+        if v.is_nan() {
+            return f64::NAN;
+        }
+        best = best.max(v);
+    }
+    best
 }
 
 /// 干员工作心情技能条目（消耗侧）。`drain_delta` 原样保留游戏符号（负=减免）。
@@ -282,14 +312,14 @@ impl MoodModel {
         self.control_pair_recovery_for_operator_refs(facility, beneficiary, &refs)
     }
 
-    pub(crate) fn control_pair_recovery_for_operator_refs(
-        &self,
+    pub(crate) fn control_pair_recovery_terms_for_operator_refs<'a>(
+        &'a self,
         facility: FacilityKind,
         beneficiary: &str,
         room_ops: &[(&str, u8)],
-    ) -> f64 {
+    ) -> smallvec::SmallVec<[f64; 4]> {
         if facility != FacilityKind::ControlCenter {
-            return 0.0;
+            return smallvec::SmallVec::new();
         }
         let mut active: HashMap<(&str, &str), &ControlPairRecovery> = HashMap::new();
         for entry in &self.control_pair_recovery {
@@ -309,7 +339,18 @@ impl MoodModel {
                 active.insert(key, entry);
             }
         }
-        active.values().map(|entry| entry.value).sum()
+        active.values().map(|entry| entry.value).collect()
+    }
+
+    pub(crate) fn control_pair_recovery_for_operator_refs(
+        &self,
+        facility: FacilityKind,
+        beneficiary: &str,
+        room_ops: &[(&str, u8)],
+    ) -> f64 {
+        let terms =
+            self.control_pair_recovery_terms_for_operator_refs(facility, beneficiary, room_ops);
+        conservative_nonneg_sum(terms.into_iter())
     }
 
     /// Actual uniform recovery in one facility, without occupancy or individual
@@ -326,30 +367,59 @@ impl MoodModel {
         self.control_uniform_recovery_for_facility_refs(facility, &refs)
     }
 
+    pub(crate) fn try_control_uniform_recovery_terms_for_facility_refs(
+        &self,
+        facility: FacilityKind,
+        control_operators: &[(&str, u8)],
+    ) -> Result<[f64; 3]> {
+        let global = match facility_key(facility) {
+            None => 0.0,
+            Some(key) => {
+                let mut best = 0.0_f64;
+                for entry in self
+                    .control_global_recovery
+                    .iter()
+                    .filter(|entry| entry.covers.iter().any(|cover| cover == key))
+                    .filter(|entry| {
+                        control_operators
+                            .iter()
+                            .any(|&(name, elite)| name == entry.name && elite >= entry.elite)
+                    })
+                {
+                    let value = control_global_recovery_value_refs(entry, control_operators);
+                    if !value.is_finite() || value < 0.0 {
+                        return Err(Error::msg(format!(
+                            "non-finite control global recovery for {}",
+                            entry.name
+                        )));
+                    }
+                    best = best.max(value);
+                }
+                best
+            }
+        };
+        let smiley = self.control_smiley_recovery_for_facility_refs(facility, control_operators);
+        let faction = if facility == FacilityKind::ControlCenter {
+            self.control_faction_recovery_value_refs(control_operators)
+        } else {
+            0.0
+        };
+        if !smiley.is_finite() || !faction.is_finite() {
+            return Err(Error::msg("non-finite control uniform recovery component"));
+        }
+        Ok([global, smiley, faction])
+    }
+
     pub(crate) fn control_uniform_recovery_for_facility_refs(
         &self,
         facility: FacilityKind,
         control_operators: &[(&str, u8)],
     ) -> f64 {
-        let global = facility_key(facility).map_or(0.0, |key| {
-            self.control_global_recovery
-                .iter()
-                .filter(|entry| entry.covers.iter().any(|cover| cover == key))
-                .filter(|entry| {
-                    control_operators
-                        .iter()
-                        .any(|&(name, elite)| name == entry.name && elite >= entry.elite)
-                })
-                .map(|entry| control_global_recovery_value_refs(entry, control_operators))
-                .fold(0.0_f64, f64::max)
-        });
-        global
-            + self.control_smiley_recovery_for_facility_refs(facility, control_operators)
-            + if facility == FacilityKind::ControlCenter {
-                self.control_faction_recovery_value_refs(control_operators)
-            } else {
-                0.0
-            }
+        match self.try_control_uniform_recovery_terms_for_facility_refs(facility, control_operators)
+        {
+            Ok(terms) => conservative_nonneg_sum(terms.into_iter()),
+            Err(_) => f64::NAN,
+        }
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -466,7 +536,7 @@ impl MoodModel {
             }
         }
         let mut pair_tiers = HashSet::new();
-        let mut pair_sum = 0.0_f64;
+        let mut pair_terms = Vec::with_capacity(self.control_pair_recovery.len());
         for entry in &self.control_pair_recovery {
             if entry.source.trim().is_empty()
                 || entry.partner.trim().is_empty()
@@ -485,13 +555,13 @@ impl MoodModel {
                     "mood_model.control_pair_recovery: duplicate source/partner/elite",
                 ));
             }
-            pair_sum += entry.value;
-            if !pair_sum.is_finite() {
-                return Err(Error::msg(
-                    "mood_model.control_pair_recovery: non-finite total recovery",
-                ));
-            }
+            pair_terms.push(entry.value);
         }
+        let Some(pair_sum) = conservative_nonneg_upper_bound(&pair_terms) else {
+            return Err(Error::msg(
+                "mood_model.control_pair_recovery: non-finite total recovery",
+            ));
+        };
         if self.control_pair_recovery.len() != 2 {
             return Err(Error::msg(
                 "mood_model.control_pair_recovery: expected exactly two mappings",
@@ -550,7 +620,7 @@ impl MoodModel {
             max_global = max_global.max(combined);
         }
         let mut faction_ids = HashSet::new();
-        let mut max_faction = 0.0_f64;
+        let mut faction_terms = Vec::with_capacity(self.control_faction_recovery.len());
         for entry in &self.control_faction_recovery {
             if entry.id.trim().is_empty() || !faction_ids.insert(entry.id.as_str()) {
                 return Err(Error::msg(format!(
@@ -584,14 +654,19 @@ impl MoodModel {
             }
             let entry_max =
                 (entry.providers.len() as f64) * (entry.members.len() as f64) * entry.per_member;
-            max_faction += entry_max;
-            if !entry_max.is_finite() || !max_faction.is_finite() {
+            if !entry_max.is_finite() {
                 return Err(Error::msg(format!(
                     "mood_model.control_faction_recovery: recovery overflow for {}",
                     entry.id
                 )));
             }
+            faction_terms.push(entry_max);
         }
+        let Some(max_faction) = conservative_nonneg_upper_bound(&faction_terms) else {
+            return Err(Error::msg(
+                "mood_model.control_faction_recovery: recovery overflow",
+            ));
+        };
         let rainbow = self
             .control_faction_recovery
             .iter()
@@ -650,39 +725,34 @@ impl MoodModel {
             }
         }
         let max_smiley = smiley.per_provider * (smiley.providers.len() as f64);
-        let max_control_uniform = max_global + max_smiley + max_faction;
-        if !max_smiley.is_finite() || !max_control_uniform.is_finite() {
+        let max_control_uniform =
+            conservative_nonneg_upper_bound(&[max_global, max_smiley, max_faction]).ok_or_else(
+                || Error::msg("mood_model: combined control recovery exceeds finite range"),
+            )?;
+        if !max_smiley.is_finite() {
             return Err(Error::msg(
                 "mood_model: combined control recovery exceeds finite range",
             ));
         }
         // 校验宿舍恢复组合上界有限性（基线 + 群回 + 单回 + pool + 同干员各 kind 自身/自回修正，以及与全局中枢之和）。
         // 提供侧（group / also_group / single / pool）与运行期共用同一规则，不排除 no_external 干员对外提供的加成。
-        let max_dorm_base = self
-            .dorm_recovery_by_level
-            .values()
-            .copied()
-            .fold(0.0_f64, f64::max);
-        let max_dorm_group = self
-            .dorm_recovery_skills
-            .iter()
-            .flat_map(|s| {
-                [
-                    s.provided_group_recovery().unwrap_or(0.0),
-                    s.provided_also_group_recovery().unwrap_or(0.0),
-                ]
-            })
-            .fold(0.0_f64, f64::max);
-        let max_dorm_single = self
-            .dorm_recovery_skills
-            .iter()
-            .filter_map(DormRecoverySkill::provided_single_recovery)
-            .fold(0.0_f64, f64::max);
-        let max_dorm_pool = self
-            .dorm_recovery_skills
-            .iter()
-            .filter_map(DormRecoverySkill::provided_pool_recovery)
-            .fold(0.0_f64, f64::max);
+        let max_dorm_base = max_finite_or_nan(self.dorm_recovery_by_level.values().copied());
+        let max_dorm_group = max_finite_or_nan(self.dorm_recovery_skills.iter().flat_map(|s| {
+            [
+                s.provided_group_recovery().unwrap_or(0.0),
+                s.provided_also_group_recovery().unwrap_or(0.0),
+            ]
+        }));
+        let max_dorm_single = max_finite_or_nan(
+            self.dorm_recovery_skills
+                .iter()
+                .filter_map(DormRecoverySkill::provided_single_recovery),
+        );
+        let max_dorm_pool = max_finite_or_nan(
+            self.dorm_recovery_skills
+                .iter()
+                .filter_map(DormRecoverySkill::provided_pool_recovery),
+        );
         let mut dorm_self_by_op: BTreeMap<&str, BTreeMap<&str, (f64, f64)>> = BTreeMap::new();
         for s in self
             .dorm_recovery_skills
@@ -707,22 +777,44 @@ impl MoodModel {
         let mut max_dorm_self_pos = 0.0_f64;
         let mut max_dorm_self_neg = 0.0_f64;
         for by_kind in dorm_self_by_op.values() {
-            let op_pos = conservative_nonneg_sum(by_kind.values().map(|(pos, _)| *pos));
-            let op_neg = conservative_nonneg_sum(by_kind.values().map(|(_, neg)| *neg));
-            if !op_pos.is_finite() || !op_neg.is_finite() {
+            let op_pos_terms: Vec<f64> = by_kind.values().map(|(pos, _)| *pos).collect();
+            let op_neg_terms: Vec<f64> = by_kind.values().map(|(_, neg)| *neg).collect();
+            let op_pos = conservative_nonneg_upper_bound(&op_pos_terms).ok_or_else(|| {
+                Error::msg("mood_model: per-operator dorm recovery exceeds finite range")
+            })?;
+            let op_neg = conservative_nonneg_upper_bound(&op_neg_terms).ok_or_else(|| {
+                Error::msg("mood_model: per-operator dorm recovery exceeds finite range")
+            })?;
+            let mut combined_op_terms = vec![
+                max_dorm_base,
+                max_dorm_group,
+                max_dorm_single,
+                max_dorm_pool,
+            ];
+            combined_op_terms.extend_from_slice(&op_pos_terms);
+            let combined_op =
+                conservative_nonneg_upper_bound(&combined_op_terms).ok_or_else(|| {
+                    Error::msg("mood_model: combined dorm recovery exceeds finite range")
+                })?;
+            if !(combined_op - op_neg).is_finite() {
                 return Err(Error::msg(
-                    "mood_model: per-operator dorm recovery exceeds finite range",
+                    "mood_model: combined dorm recovery exceeds finite range",
                 ));
             }
             max_dorm_self_pos = max_dorm_self_pos.max(op_pos);
             max_dorm_self_neg = max_dorm_self_neg.max(op_neg);
         }
-        let max_dorm_recovery =
-            max_dorm_base + max_dorm_group + max_dorm_single + max_dorm_pool + max_dorm_self_pos;
-        if !max_dorm_recovery.is_finite()
-            || !(max_dorm_base - max_dorm_self_neg).is_finite()
+        let max_dorm_recovery = conservative_nonneg_upper_bound(&[
+            max_dorm_base,
+            max_dorm_group,
+            max_dorm_single,
+            max_dorm_pool,
+            max_dorm_self_pos,
+        ])
+        .ok_or_else(|| Error::msg("mood_model: combined dorm recovery exceeds finite range"))?;
+        if !(max_dorm_base - max_dorm_self_neg).is_finite()
             || !(max_dorm_recovery - max_dorm_self_neg).is_finite()
-            || !(max_dorm_recovery + max_control_uniform).is_finite()
+            || conservative_nonneg_upper_bound(&[max_dorm_recovery, max_control_uniform]).is_none()
         {
             return Err(Error::msg(
                 "mood_model: combined dorm recovery exceeds finite range",
@@ -734,14 +826,14 @@ impl MoodModel {
                 .facility_occupancy_reduction
                 .get(facility)
                 .map_or(0.0_f64, |by_occ| {
-                    by_occ.values().copied().fold(0.0_f64, f64::max)
+                    max_finite_or_nan(by_occ.values().copied())
                 });
-            let max_global_fac = self
-                .control_global_recovery
-                .iter()
-                .filter(|entry| entry.covers.iter().any(|cover| cover == facility))
-                .map(|entry| entry.value + entry.bonus_value)
-                .fold(0.0_f64, f64::max);
+            let max_global_fac = max_finite_or_nan(
+                self.control_global_recovery
+                    .iter()
+                    .filter(|entry| entry.covers.iter().any(|cover| cover == facility))
+                    .map(|entry| entry.value + entry.bonus_value),
+            );
             let max_smiley_fac = if facility == "control"
                 || (facility != "recycle"
                     && self
@@ -758,7 +850,13 @@ impl MoodModel {
             } else {
                 0.0
             };
-            let uniform_fac = max_global_fac + max_smiley_fac + max_faction_fac;
+            let uniform_fac =
+                conservative_nonneg_upper_bound(&[max_global_fac, max_smiley_fac, max_faction_fac])
+                    .ok_or_else(|| {
+                        Error::msg(format!(
+                            "mood_model: combined work drain exceeds finite range for {facility}"
+                        ))
+                    })?;
             let pair_fac = if facility == "control" { pair_sum } else { 0.0 };
 
             let mut self_by_op: BTreeMap<&str, BTreeMap<u8, (f64, f64)>> = BTreeMap::new();
@@ -783,34 +881,97 @@ impl MoodModel {
                     entry.1 = entry.1.max(neg);
                 }
             }
+            let room_pos_terms: Vec<f64> = room_by_peer.values().map(|(pos, _)| *pos).collect();
+            let room_neg_terms: Vec<f64> = room_by_peer.values().map(|(_, neg)| *neg).collect();
+            let max_room_pos =
+                conservative_nonneg_upper_bound(&room_pos_terms).ok_or_else(|| {
+                    Error::msg(format!(
+                        "mood_model: combined work drain exceeds finite range for {facility}"
+                    ))
+                })?;
+            let max_room_neg =
+                conservative_nonneg_upper_bound(&room_neg_terms).ok_or_else(|| {
+                    Error::msg(format!(
+                        "mood_model: combined work drain exceeds finite range for {facility}"
+                    ))
+                })?;
             let mut max_self_pos = 0.0_f64;
             let mut max_self_neg = 0.0_f64;
             for by_slot in self_by_op.values() {
-                let op_pos = conservative_nonneg_sum(by_slot.values().map(|(pos, _)| *pos));
-                let op_neg = conservative_nonneg_sum(by_slot.values().map(|(_, neg)| *neg));
-                if !op_pos.is_finite() || !op_neg.is_finite() {
-                    return Err(Error::msg(format!(
+                let op_pos_terms: Vec<f64> = by_slot.values().map(|(pos, _)| *pos).collect();
+                let op_neg_terms: Vec<f64> = by_slot.values().map(|(_, neg)| *neg).collect();
+                let op_pos = conservative_nonneg_upper_bound(&op_pos_terms).ok_or_else(|| {
+                    Error::msg(format!(
                         "mood_model: self drain skills exceed finite range for {facility}"
+                    ))
+                })?;
+                let op_neg = conservative_nonneg_upper_bound(&op_neg_terms).ok_or_else(|| {
+                    Error::msg(format!(
+                        "mood_model: self drain skills exceed finite range for {facility}"
+                    ))
+                })?;
+                let mut flat_pos_terms =
+                    Vec::with_capacity(1 + op_pos_terms.len() + room_pos_terms.len());
+                flat_pos_terms.push(self.base_drain_per_hour);
+                flat_pos_terms.extend_from_slice(&op_pos_terms);
+                flat_pos_terms.extend_from_slice(&room_pos_terms);
+                let flat_pos =
+                    conservative_nonneg_upper_bound(&flat_pos_terms).ok_or_else(|| {
+                        Error::msg(format!(
+                            "mood_model: combined work drain exceeds finite range for {facility}"
+                        ))
+                    })?;
+                let mut flat_neg_terms = Vec::with_capacity(
+                    5 + pair_terms.len() + op_neg_terms.len() + room_neg_terms.len(),
+                );
+                flat_neg_terms.push(self.full_control_reduction);
+                flat_neg_terms.push(max_occ_reduction);
+                flat_neg_terms.push(max_global_fac);
+                flat_neg_terms.push(max_smiley_fac);
+                flat_neg_terms.push(max_faction_fac);
+                if facility == "control" {
+                    flat_neg_terms.extend_from_slice(&pair_terms);
+                }
+                flat_neg_terms.extend_from_slice(&op_neg_terms);
+                flat_neg_terms.extend_from_slice(&room_neg_terms);
+                let flat_neg =
+                    conservative_nonneg_upper_bound(&flat_neg_terms).ok_or_else(|| {
+                        Error::msg(format!(
+                            "mood_model: combined work drain exceeds finite range for {facility}"
+                        ))
+                    })?;
+                if !(flat_pos - flat_neg).is_finite() {
+                    return Err(Error::msg(format!(
+                        "mood_model: combined work drain exceeds finite range for {facility}"
                     )));
                 }
                 max_self_pos = max_self_pos.max(op_pos);
                 max_self_neg = max_self_neg.max(op_neg);
             }
-            let max_room_pos = conservative_nonneg_sum(room_by_peer.values().map(|(pos, _)| *pos));
-            let max_room_neg = conservative_nonneg_sum(room_by_peer.values().map(|(_, neg)| *neg));
-            let max_pos = self.base_drain_per_hour + max_self_pos + max_room_pos;
-            let max_neg = self.full_control_reduction
-                + max_occ_reduction
-                + uniform_fac
-                + pair_fac
-                + max_self_neg
-                + max_room_neg;
-            if !max_room_pos.is_finite()
-                || !max_room_neg.is_finite()
-                || !max_pos.is_finite()
-                || !max_neg.is_finite()
-                || !(max_pos - max_neg).is_finite()
-            {
+            let max_pos = conservative_nonneg_upper_bound(&[
+                self.base_drain_per_hour,
+                max_self_pos,
+                max_room_pos,
+            ])
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "mood_model: combined work drain exceeds finite range for {facility}"
+                ))
+            })?;
+            let max_neg = conservative_nonneg_upper_bound(&[
+                self.full_control_reduction,
+                max_occ_reduction,
+                uniform_fac,
+                pair_fac,
+                max_self_neg,
+                max_room_neg,
+            ])
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "mood_model: combined work drain exceeds finite range for {facility}"
+                ))
+            })?;
+            if !(max_pos - max_neg).is_finite() {
                 return Err(Error::msg(format!(
                     "mood_model: combined work drain exceeds finite range for {facility}"
                 )));
@@ -855,10 +1016,11 @@ impl MoodModel {
                     .any(|(name, elite)| name == &entry.name && *elite >= entry.elite)
             })
             .collect();
-        let effective_value = active
-            .iter()
-            .map(|entry| control_global_recovery_value(entry, control_operators))
-            .fold(0.0_f64, f64::max);
+        let effective_value = max_finite_or_nan(
+            active
+                .iter()
+                .map(|entry| control_global_recovery_value(entry, control_operators)),
+        );
         let effective_owner_count = active
             .iter()
             .filter(|entry| {
@@ -1171,25 +1333,21 @@ pub(crate) fn control_roster_fits(
     elite: u8,
     initial_mood: f64,
     hours: f64,
-) -> bool {
+) -> Result<bool> {
     let room_ops = vec![(name.to_string(), elite)];
-    fits_work_budget(
+    let drain = drain::try_operator_net_drain(
         model,
-        initial_mood.min(model.mood_cap),
-        operator_net_drain(
-            model,
-            &DrainInputs {
-                name,
-                elite,
-                facility: FacilityKind::ControlCenter,
-                room_ops: &room_ops,
-                full_control: true,
-                control_ops: &[],
-                recipe: None,
-            },
-        ),
-        hours,
-    )
+        &DrainInputs {
+            name,
+            elite,
+            facility: FacilityKind::ControlCenter,
+            room_ops: &room_ops,
+            full_control: true,
+            control_ops: &[],
+            recipe: None,
+        },
+    )?;
+    eta::try_fits_work_budget(model, initial_mood.min(model.mood_cap), drain, hours)
 }
 
 /// 自动排班的初始工作候选试算。空姓名只表达计划满房人数，不提供同房技能。
@@ -1201,7 +1359,7 @@ pub(crate) fn auto_roster_room_fits(
     name: &str,
     progress: crate::roster::OperatorProgress,
     hours: f64,
-) -> bool {
+) -> Result<bool> {
     let mut room_ops = vec![(name.to_string(), progress.elite)];
     room_ops.resize(room.operator_capacity(), (String::new(), 0));
     let recipe = match &room.product {
@@ -1217,7 +1375,7 @@ pub(crate) fn auto_roster_room_fits(
         .tags_for(name, crate::tier::PromotionTier::from_progress(progress))
         .iter()
         .any(|tag| tag == "cc.g.sui");
-    let drain = drain::operator_net_drain_with_sui(
+    let drain = drain::try_operator_net_drain_with_sui(
         model,
         &DrainInputs {
             name,
@@ -1231,6 +1389,6 @@ pub(crate) fn auto_roster_room_fits(
             recipe,
         },
         sui,
-    );
-    fits_work_budget(model, model.mood_cap, drain, hours)
+    )?;
+    eta::try_fits_work_budget(model, model.mood_cap, drain, hours)
 }

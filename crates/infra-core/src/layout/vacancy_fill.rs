@@ -263,6 +263,7 @@ fn auto_room_baseline_and_gain(
     mood_model: &crate::mood::MoodModel,
     mood: f64,
     shift_hours: f64,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<Option<(f64, f64)>> {
     use crate::layout::blueprint::RoomProduct;
     use std::sync::Arc;
@@ -355,7 +356,7 @@ fn auto_room_baseline_and_gain(
             let mut cand_ops = base_ops;
             cand_ops.push(to_manu_op(candidate));
             let eval_manu = |ops| {
-                crate::manufacture::solve_manufacture_with_shift_with_model(
+                crate::manufacture::solve_manufacture_with_shift_with_model_and_cancel(
                     &crate::manufacture::ManuRoomInput {
                         level: room.level,
                         operators: ops,
@@ -366,6 +367,7 @@ fn auto_room_baseline_and_gain(
                     table,
                     shift_hours,
                     Some(mood_model),
+                    cancel,
                 )
                 .map(|res| (res.final_efficiency.as_f64(), res.storage_limit as f64))
             };
@@ -575,7 +577,7 @@ pub(crate) fn fill_workplace_vacancies(
     table: &SkillTable,
     plan: Option<&super::AssignmentPlan>,
     cancel: &crate::cancel::CancelToken,
-    admits: impl FnMut(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> bool,
+    admits: impl FnMut(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> Result<bool>,
 ) -> Result<Vec<(RoomId, AssignedOperator)>> {
     fill_workplace_vacancies_with_model(
         blueprint, assignment, candidates, instances, table, plan, None, cancel, admits,
@@ -592,7 +594,7 @@ pub(crate) fn fill_workplace_vacancies_with_model(
     plan: Option<&super::AssignmentPlan>,
     mood_model: Option<&crate::mood::MoodModel>,
     cancel: &crate::cancel::CancelToken,
-    mut admits: impl FnMut(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> bool,
+    mut admits: impl FnMut(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> Result<bool>,
 ) -> Result<Vec<(RoomId, AssignedOperator)>> {
     cancel.check()?;
     let registry = SupportRegistry::load_default_shared()?;
@@ -670,7 +672,7 @@ pub(crate) fn fill_workplace_vacancies_with_model(
                         instances,
                         table,
                         Some(model),
-                    ) || !admits(&trial, room, candidate)
+                    ) || !admits(&trial, room, candidate)?
                     {
                         continue;
                     }
@@ -686,6 +688,7 @@ pub(crate) fn fill_workplace_vacancies_with_model(
                         model,
                         mood,
                         shift_hours,
+                        cancel,
                     )?
                     else {
                         continue;
@@ -829,7 +832,7 @@ pub(crate) fn fill_workplace_vacancies_with_model(
                     instances,
                     table,
                     Some(model),
-                ) || !admits(&trial, room, candidate)
+                ) || !admits(&trial, room, candidate)?
                 {
                     continue;
                 }

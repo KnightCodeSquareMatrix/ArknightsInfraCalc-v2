@@ -120,10 +120,12 @@ impl SolverCoreData {
             &trade_segments,
             &trade_shortcuts,
         )?;
+        crate::trade::segment::validate_trade_segments_against_table(&trade_segments, &table)?;
         let rule_catalogs = crate::layout::parse_orchestration_rule_catalogs_from_bytes(
             catalog.bytes("orchestration_rules.json")?,
             catalog.label("orchestration_rules.json"),
         )?;
+        crate::layout::validate_orchestration_rule_catalogs(&rule_catalogs, &trade_segments)?;
         let standalone_roster = crate::pool::parse_standalone_roster_from_bytes(
             catalog.bytes("standalone_roster.json")?,
             catalog.label("standalone_roster.json"),
@@ -141,7 +143,6 @@ impl SolverCoreData {
             } else {
                 if crate::mood::is_default_mood_model_initialized()
                     || crate::response_dependency::is_producer_rule_catalog_initialized()
-                    || crate::support_facility::is_default_registry_initialized()
                     || crate::trade::segment::is_trade_registry_initialized()
                     || crate::layout::is_orchestration_rule_catalogs_initialized()
                     || crate::pool::is_standalone_roster_initialized()
@@ -222,6 +223,9 @@ impl SolverCoreData {
             )));
         }
         self.mood_model.validate()?;
+        crate::training_advice::validate_training_advice_knowledge(
+            &self.training_advice_knowledge,
+        )?;
         crate::schedule::control_rotation::validate_control_mood_runtime_config(
             &self.instances,
             &self.table,
@@ -257,13 +261,33 @@ impl SolverCoreData {
             } else {
                 None
             };
-            let pending_trade = if !crate::trade::segment::is_trade_registry_initialized() {
-                Some(crate::trade::segment::load_and_validate_default_trade_registries()?)
-            } else {
-                None
-            };
+            let (pending_trade, existing_trade_segments) =
+                if crate::trade::segment::is_trade_registry_initialized() {
+                    let existing = crate::trade::segment::try_trade_registry_cache_locked()?;
+                    crate::trade::segment::validate_trade_segments_against_table(
+                        &existing.segments,
+                        &self.table,
+                    )?;
+                    (None, Some(&existing.segments))
+                } else {
+                    let (shortcuts, segments) =
+                        crate::trade::segment::load_and_validate_default_trade_registries()?;
+                    crate::trade::segment::validate_trade_segments_against_table(
+                        &segments,
+                        &self.table,
+                    )?;
+                    (Some((shortcuts, segments)), None)
+                };
+            let active_trade_segments = existing_trade_segments.unwrap_or_else(|| {
+                &pending_trade
+                    .as_ref()
+                    .expect("pending trade registries prepared")
+                    .1
+            });
             let pending_rules =
-                crate::layout::prepare_orchestration_rule_catalogs_for_warmup_locked()?;
+                crate::layout::prepare_orchestration_rule_catalogs_for_warmup_locked(
+                    active_trade_segments,
+                )?;
             let pending_roster = if !crate::pool::is_standalone_roster_initialized() {
                 Some(crate::pool::load_default_standalone_roster()?)
             } else {
@@ -788,6 +812,18 @@ fn hash_custom_parts(
     let advice_bytes = serde_json::to_vec(training_advice_knowledge)
         .unwrap_or_else(|_| format!("{training_advice_knowledge:?}").into_bytes());
 
+    fn read_active_auxiliary_bytes(name: &str) -> Vec<u8> {
+        match data_path(name) {
+            Ok(path) => match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) => format!("read-error:{}:{err}", path.display()).into_bytes(),
+            },
+            Err(err) => crate::skill_table::embedded_fixture_bytes(name)
+                .map(|bytes| bytes.to_vec())
+                .unwrap_or_else(|| format!("path-error:{name}:{err}").into_bytes()),
+        }
+    }
+
     let mut hasher = Sha256::new();
     hasher.update(CUSTOM_PARTS_FINGERPRINT_SCOPE.as_bytes());
     hasher.update(b"\0");
@@ -806,6 +842,17 @@ fn hash_custom_parts(
     );
     update_section(&mut hasher, "baseline_operbox", baseline_operbox_bytes);
     update_section(&mut hasher, "baseline_schedule", baseline_schedule_bytes);
+    for aux_name in [
+        "mood_model.json",
+        "orchestration_rules.json",
+        "producer_rules.json",
+        "standalone_roster.json",
+        "trade_segments.json",
+        "trade_shortcuts.json",
+    ] {
+        let aux_bytes = read_active_auxiliary_bytes(aux_name);
+        update_section(&mut hasher, aux_name, &aux_bytes);
+    }
     hasher.finalize_hex()
 }
 

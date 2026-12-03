@@ -53,6 +53,14 @@ pub struct TradeManufactureWeightedEfficiencyEvaluation {
     pub sort_key_millis: i64,
 }
 
+pub fn evaluate_trade_manufacture_weighted_efficiency_millis(
+    trade_millis: i128,
+    manufacture_millis: i128,
+    weights: TradeManufactureEfficiencyWeights,
+) -> i128 {
+    trade_millis * i128::from(weights.trade) + manufacture_millis * i128::from(weights.manufacture)
+}
+
 pub fn evaluate_trade_manufacture_weighted_efficiency(
     trade_total: Efficiency,
     manufacture_total: Efficiency,

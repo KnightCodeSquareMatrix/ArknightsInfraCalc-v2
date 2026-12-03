@@ -228,21 +228,27 @@ impl Timeline {
         }
     }
 
-    fn new(model: &MoodModel, shifts: &[TeamShiftResult]) -> Self {
+    fn new(model: &MoodModel, shifts: &[TeamShiftResult], initial_mood: f64) -> Result<Self> {
+        if !initial_mood.is_finite() {
+            return Err(Error::msg(format!(
+                "non-finite initial mood for Fiammetta timeline: {initial_mood}"
+            )));
+        }
+        let start_mood = initial_mood.clamp(0.0, model.mood_cap);
         let mut target_moods = HashMap::new();
         for shift in shifts {
             if let Some(action) = &shift.fiammetta {
                 target_moods
                     .entry(action.target.clone())
-                    .or_insert(model.mood_cap);
+                    .or_insert(start_mood);
             }
         }
-        Self {
+        Ok(Self {
             cap: model.mood_cap,
             recovery_rate: recovery_rate(model).max(0.0),
             fiammetta_mood: model.mood_cap,
             target_moods,
-        }
+        })
     }
 
     fn swap(&mut self, target: &str, eta: &ShiftEta, shift_index: usize) -> Result<()> {
@@ -349,12 +355,16 @@ pub(super) fn validate_actions(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    initial_mood: f64,
 ) -> Result<()> {
     if shifts.iter().all(|shift| shift.fiammetta.is_none()) {
         return Ok(());
     }
-    let mut timeline = Timeline::new(model, shifts);
+    let mut timeline = Timeline::new(model, shifts, initial_mood)?;
     for (index, shift) in shifts.iter().enumerate() {
+        if shifts[index..].iter().all(|s| s.fiammetta.is_none()) {
+            break;
+        }
         let eta = try_shift_eta_with_instances(model, blueprint, &shift.assignment, instances)?;
         if let Some(action) = &shift.fiammetta {
             timeline.swap(&action.target, &eta, index)?;
@@ -369,22 +379,33 @@ pub(super) fn retain_ready_actions(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    initial_mood: f64,
 ) -> Result<Vec<String>> {
-    let mut timeline = Timeline::new(model, shifts);
+    if shifts.iter().all(|shift| shift.fiammetta.is_none()) {
+        return Ok(Vec::new());
+    }
+    let mut timeline = Timeline::new(model, shifts, initial_mood)?;
     let mut warnings = Vec::new();
-    for (index, shift) in shifts.iter_mut().enumerate() {
-        let eta = try_shift_eta_with_instances(model, blueprint, &shift.assignment, instances)?;
-        if let Some(action) = &shift.fiammetta {
+    for index in 0..shifts.len() {
+        if shifts[index..].iter().all(|s| s.fiammetta.is_none()) {
+            break;
+        }
+        let eta =
+            try_shift_eta_with_instances(model, blueprint, &shifts[index].assignment, instances)?;
+        if let Some(action) = &shifts[index].fiammetta {
             match timeline.swap(&action.target, &eta, index) {
                 Ok(()) => {}
                 Err(Error::ScheduleQuality(error)) => {
                     warnings.push(format!("{error}; action omitted"));
-                    shift.fiammetta = None;
+                    shifts[index].fiammetta = None;
                 }
                 Err(error) => return Err(error),
             }
         }
-        timeline.try_advance(shift, &eta)?;
+        if shifts[index + 1..].iter().all(|s| s.fiammetta.is_none()) {
+            break;
+        }
+        timeline.try_advance(&shifts[index], &eta)?;
     }
     Ok(warnings)
 }
@@ -396,13 +417,14 @@ fn try_accept(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    initial_mood: f64,
 ) -> Result<bool> {
     if index >= shifts.len() || shifts[index].fiammetta.is_some() {
         return Ok(false);
     }
     let mut trial = shifts.to_vec();
     trial[index].fiammetta = Some(action.clone());
-    match validate_actions(&trial, model, blueprint, instances) {
+    match validate_actions(&trial, model, blueprint, instances, initial_mood) {
         Ok(()) => {}
         Err(Error::ScheduleQuality(_)) => return Ok(false),
         Err(error) => return Err(error),
@@ -411,6 +433,7 @@ fn try_accept(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_accept_action(
     shifts: &mut [TeamShiftResult],
     index: usize,
@@ -419,6 +442,7 @@ pub(super) fn try_accept_action(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    initial_mood: f64,
 ) -> Result<bool> {
     try_accept(
         shifts,
@@ -431,5 +455,6 @@ pub(super) fn try_accept_action(
         model,
         blueprint,
         instances,
+        initial_mood,
     )
 }

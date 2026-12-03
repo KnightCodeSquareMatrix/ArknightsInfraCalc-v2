@@ -119,13 +119,10 @@ pub fn try_dorm_recovery_rates(
             continue;
         }
 
-        let mut rate = base + group_max;
-        if !rate.is_finite() {
-            return Err(crate::error::Error::msg(format!(
-                "dorm recovery overflow for {}",
-                occ.name
-            )));
-        }
+        let mut pos_terms: smallvec::SmallVec<[f64; 16]> = smallvec::SmallVec::new();
+        let mut neg_terms: smallvec::SmallVec<[f64; 16]> = smallvec::SmallVec::new();
+        pos_terms.push(base);
+        pos_terms.push(group_max);
 
         // 自回以及各技能附带的自身回复修正；不同类型可以叠加。
         for s in &skills[i] {
@@ -136,13 +133,7 @@ pub fn try_dorm_recovery_rates(
                         occ.name
                     )));
                 }
-                rate += s.value;
-                if !rate.is_finite() {
-                    return Err(crate::error::Error::msg(format!(
-                        "dorm self recovery overflow for {}",
-                        occ.name
-                    )));
-                }
+                pos_terms.push(s.value);
             }
             if let Some(sd) = s.self_delta {
                 if !sd.is_finite() {
@@ -151,12 +142,10 @@ pub fn try_dorm_recovery_rates(
                         occ.name
                     )));
                 }
-                rate += sd;
-                if !rate.is_finite() {
-                    return Err(crate::error::Error::msg(format!(
-                        "dorm self_delta recovery overflow for {}",
-                        occ.name
-                    )));
+                if sd >= 0.0 {
+                    pos_terms.push(sd);
+                } else {
+                    neg_terms.push(-sd);
                 }
             }
         }
@@ -164,13 +153,13 @@ pub fn try_dorm_recovery_rates(
         // 单回：仅锁定的受益者吃。
         if let Some((idx, val)) = single_beneficiary {
             if idx == i {
-                rate += val;
-                if !rate.is_finite() {
+                if !val.is_finite() || val < 0.0 {
                     return Err(crate::error::Error::msg(format!(
                         "dorm single recovery overflow for {}",
                         occ.name
                     )));
                 }
+                pos_terms.push(val);
             }
         }
 
@@ -184,14 +173,25 @@ pub fn try_dorm_recovery_rates(
             let receivers = n.saturating_sub(providers).max(1);
             let is_provider = skills[i].iter().any(|s| s.is_pool());
             if !is_provider {
-                rate += pool_total / receivers as f64;
-                if !rate.is_finite() {
+                let share = pool_total / receivers as f64;
+                if !share.is_finite() || share < 0.0 {
                     return Err(crate::error::Error::msg(format!(
                         "dorm pool recovery overflow for {}",
                         occ.name
                     )));
                 }
+                pos_terms.push(share);
             }
+        }
+
+        let pos = super::conservative_nonneg_sum(pos_terms.into_iter());
+        let neg = super::conservative_nonneg_sum(neg_terms.into_iter());
+        let rate = pos - neg;
+        if !pos.is_finite() || !neg.is_finite() || !rate.is_finite() {
+            return Err(crate::error::Error::msg(format!(
+                "dorm recovery overflow for {}",
+                occ.name
+            )));
         }
 
         out.insert(occ.name.clone(), rate);

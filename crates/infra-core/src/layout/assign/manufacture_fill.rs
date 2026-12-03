@@ -246,7 +246,7 @@ pub(super) fn prune_auto_zero_marginal_manu_hit(
     };
     let effective_mood = options.effective_mood()?;
     let eval_ops = |ops: Vec<crate::manufacture::ManuOperator>| -> Result<(f64, i32)> {
-        let solved = crate::manufacture::solve_manufacture_with_shift_with_model(
+        let solved = crate::manufacture::solve_manufacture_with_shift_with_model_and_cancel(
             &ManuRoomInput {
                 level: room_level,
                 operators: ops,
@@ -257,6 +257,7 @@ pub(super) fn prune_auto_zero_marginal_manu_hit(
             table,
             hours,
             options.mood_model.as_deref(),
+            &options.cancel,
         )?;
         Ok((solved.final_efficiency.as_f64(), solved.storage_limit))
     };
@@ -366,11 +367,12 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
             )));
         }
         let hours = input.layout.evaluation_hours(options.shift_hours)?;
-        let solved = crate::manufacture::solve_manufacture_with_shift_with_model(
+        let solved = crate::manufacture::solve_manufacture_with_shift_with_model_and_cancel(
             &input,
             table,
             hours,
             Some(model),
+            &options.cancel,
         )?;
         let operators = assignment.operators_in(&room.id).to_vec();
         let eval_context = crate::layout::assignment::SnapshotEvalContext {
@@ -824,11 +826,12 @@ fn score_manu_entries(
         mood: effective_mood,
         layout: Arc::clone(layout),
     };
-    let result = match crate::manufacture::solve_manufacture_with_shift_with_model(
+    let result = match crate::manufacture::solve_manufacture_with_shift_with_model_and_cancel(
         &input,
         table,
         hours,
         options.mood_model.as_deref(),
+        &options.cancel,
     ) {
         Ok(result) => result,
         Err(Error::NoCandidate(_)) => return Ok(None),
@@ -931,11 +934,12 @@ pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
         layout: Arc::new(layout.clone()),
     };
     let hours = layout.evaluation_hours(options.shift_hours)?;
-    let result = crate::manufacture::solve_manufacture_with_shift_with_model(
+    let result = crate::manufacture::solve_manufacture_with_shift_with_model_and_cancel(
         &input,
         table,
         hours,
         options.mood_model.as_deref(),
+        &options.cancel,
     )?;
     let names = entries.iter().map(|entry| entry.name.clone()).collect();
     let mut per_station = crate::manufacture::ManuProdBreakdown::default();

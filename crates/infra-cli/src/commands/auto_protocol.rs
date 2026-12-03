@@ -163,18 +163,22 @@ pub(super) fn compute_auto_result(
         .zip(auto.shift_hours)
         .enumerate()
         .map(
-            |(index, ((assignment, efficiencies), hours))| AutoShiftSummary {
-                index,
-                duration_hours: hours,
-                assignment,
-                efficiencies,
-                weighted_trade: efficiencies.weighted_trade_for_cycle(hours, total_hours),
-                weighted_manufacture: efficiencies
-                    .weighted_manufacture_for_cycle(hours, total_hours),
-                weighted_power: efficiencies.weighted_power_for_cycle(hours, total_hours),
+            |(index, ((assignment, efficiencies), hours))| -> Result<AutoShiftSummary<'_>, Error> {
+                Ok(AutoShiftSummary {
+                    index,
+                    duration_hours: hours,
+                    assignment,
+                    efficiencies,
+                    weighted_trade: efficiencies
+                        .try_weighted_trade_for_cycle(hours, total_hours)?,
+                    weighted_manufacture: efficiencies
+                        .try_weighted_manufacture_for_cycle(hours, total_hours)?,
+                    weighted_power: efficiencies
+                        .try_weighted_power_for_cycle(hours, total_hours)?,
+                })
             },
         )
-        .collect();
+        .collect::<Result<Vec<_>, Error>>()?;
 
     let metadata = AutoMetadata {
         mode: auto.report.mode,

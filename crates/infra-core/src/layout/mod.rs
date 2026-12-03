@@ -10,7 +10,7 @@ pub(crate) use orchestrate::{
     commit_orchestration_rule_catalogs_for_warmup_locked,
     is_orchestration_rule_catalogs_initialized, parse_orchestration_rule_catalogs_from_bytes,
     prepare_orchestration_rule_catalogs_for_warmup_locked,
-    publish_orchestration_rule_catalogs_locked,
+    publish_orchestration_rule_catalogs_locked, validate_orchestration_rule_catalogs,
 };
 mod resolve;
 mod shift;
