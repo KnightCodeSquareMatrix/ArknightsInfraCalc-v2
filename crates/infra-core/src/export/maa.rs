@@ -1364,10 +1364,10 @@ fn build_manual_maa_rooms(
                     || a.skip.is_some()
                     || a.use_groups == Some(true)
             });
+            let imported_slot = imported_plan
+                .and_then(|p| p.rooms.recycle.as_ref())
+                .and_then(|v| v.first());
             if has_ops || has_meta {
-                let imported_slot = imported_plan
-                    .and_then(|p| p.rooms.recycle.as_ref())
-                    .and_then(|v| v.first());
                 let baseline_slot = baseline_plan
                     .and_then(|p| p.rooms.recycle.as_ref())
                     .and_then(|v| v.first());
@@ -1383,8 +1383,20 @@ fn build_manual_maa_rooms(
                     lossy_notes,
                 )?;
                 rooms.recycle = Some(vec![slot]);
-            } else if shift.empty_recycle == Some(true) {
-                rooms.recycle = Some(Vec::new());
+            } else {
+                if let Some(imp) = imported_slot.filter(|imp| imp.use_operator_groups != Some(true))
+                {
+                    collect_lost_detailed_slot_notes(
+                        &imp.operators,
+                        &HashSet::new(),
+                        &room.id.0,
+                        shift_index,
+                        lossy_notes,
+                    );
+                }
+                if shift.empty_recycle == Some(true) {
+                    rooms.recycle = Some(Vec::new());
+                }
             }
             continue;
         }
@@ -1573,38 +1585,76 @@ pub(crate) fn normalize_occupied_slots<T>(
     }
 }
 
-fn resolve_positioned_entries(
+fn collect_lost_detailed_slot_notes(
+    imported_slot_ops: &[Option<ContractMaaOperatorEntry>],
+    reused_imp_indices: &HashSet<usize>,
+    room_id: &str,
+    shift_index: usize,
+    lossy_notes: &mut Vec<String>,
+) {
+    for (imp_idx, opt_entry) in imported_slot_ops.iter().enumerate() {
+        if reused_imp_indices.contains(&imp_idx) {
+            continue;
+        }
+        if let Some(ContractMaaOperatorEntry::Detailed {
+            name,
+            skill: Some(skill),
+        }) = opt_entry
+        {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                lossy_notes.push(format!(
+                    "班次 {} {} 槽位 {} 原导入干员「{}」的技能配置（skill={}）因槽位变更已无法保留。",
+                    shift_index + 1,
+                    room_id,
+                    imp_idx + 1,
+                    trimmed,
+                    skill
+                ));
+            }
+        }
+    }
+}
+
+fn resolve_non_group_entries(
     occupied_entries: &[(usize, String)],
     imported_slot_ops: Option<&[Option<ContractMaaOperatorEntry>]>,
     room_id: &str,
     shift_index: usize,
-) -> Result<Vec<(usize, ContractMaaOperatorEntry)>> {
-    occupied_entries
+    lossy_notes: &mut Vec<String>,
+) -> Vec<(usize, ContractMaaOperatorEntry)> {
+    let mut reused_imp_indices: HashSet<usize> = HashSet::new();
+    let resolved = occupied_entries
         .iter()
         .map(|(idx, expected_name)| {
-            let entry = match imported_slot_ops {
-                Some(ops) => ops
-                    .get(*idx)
-                    .and_then(|opt| opt.as_ref())
-                    .filter(|e| {
-                        let name = entry_name(e).trim();
-                        !name.is_empty() && name == expected_name
-                    })
-                    .cloned()
-                    .ok_or_else(|| {
-                        Error::msg(format!(
-                            "shift {} room {} imported operator slot {} mismatch for '{}'",
-                            shift_index + 1,
-                            room_id,
-                            idx,
-                            expected_name
-                        ))
-                    })?,
+            let reused = imported_slot_ops.and_then(|ops| {
+                ops.get(*idx).and_then(|opt| opt.as_ref()).filter(|e| {
+                    let name = entry_name(e).trim();
+                    !name.is_empty() && name == expected_name
+                })
+            });
+            let entry = match reused {
+                Some(e) => {
+                    reused_imp_indices.insert(*idx);
+                    e.clone()
+                }
                 None => ContractMaaOperatorEntry::Name(expected_name.clone()),
             };
-            Ok((*idx, entry))
+            (*idx, entry)
         })
-        .collect()
+        .collect();
+
+    if let Some(ops) = imported_slot_ops {
+        collect_lost_detailed_slot_notes(
+            ops,
+            &reused_imp_indices,
+            room_id,
+            shift_index,
+            lossy_notes,
+        );
+    }
+
+    resolved
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1796,14 +1846,16 @@ fn build_standard_room_slot(
         // Only compact leading empty slots when an occupied operator sits at index >= capacity
         // (e.g., 1-bed dorm receiving `[null, "芬"]`), and remap requested `autofill_slots`
         // before unrelated empty positions so explicit autofill targets are never dropped.
-        let imported_ops = (imported_matches && !imp_uses_groups).then(|| {
-            imported_slot
-                .expect("checked imported_matches")
-                .operators
-                .as_slice()
-        });
-        let positioned_entries =
-            resolve_positioned_entries(&occupied_entries, imported_ops, &room.id.0, shift_index)?;
+        let imported_ops = (!imp_uses_groups)
+            .then(|| imported_slot.map(|imp| imp.operators.as_slice()))
+            .flatten();
+        let positioned_entries = resolve_non_group_entries(
+            &occupied_entries,
+            imported_ops,
+            &room.id.0,
+            shift_index,
+            lossy_notes,
+        );
         let (ops_vec, fits_positionally) = normalize_occupied_slots(positioned_entries, capacity);
         if fits_positionally {
             let remap = (0..capacity).map(Some).collect();
@@ -2013,14 +2065,16 @@ fn build_recycle_slot(
             .operators
             .clone()
     } else {
-        let imported_ops = (imported_matches && !imp_uses_groups).then(|| {
-            imported_slot
-                .expect("checked imported_matches")
-                .operators
-                .as_slice()
-        });
-        let positioned_entries =
-            resolve_positioned_entries(&occupied_entries, imported_ops, room_id, shift_index)?;
+        let imported_ops = (!imp_uses_groups)
+            .then(|| imported_slot.map(|imp| imp.operators.as_slice()))
+            .flatten();
+        let positioned_entries = resolve_non_group_entries(
+            &occupied_entries,
+            imported_ops,
+            room_id,
+            shift_index,
+            lossy_notes,
+        );
         let (ops_vec, _) = normalize_occupied_slots(positioned_entries, capacity);
         ops_vec
     };

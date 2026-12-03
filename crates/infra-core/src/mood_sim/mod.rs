@@ -103,7 +103,7 @@ pub fn evaluate_mood_rates_snapshot(
                     "Invalid mood for {name}: must be finite"
                 )));
             }
-            sim_op.set_mood_f64(mood.clamp(0.0, 24.0));
+            sim_op.set_mood_f64(mood.clamp(0.0, 24.0))?;
             ops.push(sim_op);
             occupied_ids.push((idx, id));
         }
@@ -130,6 +130,11 @@ pub fn evaluate_mood_rates_snapshot(
         .get(&ContractGlobalResourceKey::MonsterCuisine)
         .copied()
         .unwrap_or(0.0);
+    if !monster_cuisine.is_finite() {
+        return Err(Error::msg(
+            "Invalid initial_global value for monster_cuisine: must be finite",
+        ));
+    }
     initial.insert(MONSTER_CUISINE.to_string(), monster_cuisine);
 
     let world = SimWorld { rooms, initial };
@@ -150,6 +155,7 @@ pub fn evaluate_mood_rates_snapshot(
             EvalBoundaryMode::ExactPoint,
             Some(&dorm_locks),
         );
+        engine::validate_ledger_finite(&op.name, &ledger)?;
         rates.insert(op.name.clone(), ledger);
     }
 

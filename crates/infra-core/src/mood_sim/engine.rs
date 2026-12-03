@@ -20,82 +20,59 @@ use super::catalog::{
     select_dorm_single_beneficiary, EvalBoundaryMode, ResolvedCatalog, SimOp, SimRoom, SimWorld,
     EPS, FIAMMETTA_OPERATOR, FIAMMETTA_SKILL_TEMPLATE, MONSTER_CUISINE,
 };
-use super::expansion::{
-    cmp_ratio, f64_next_down, f64_next_up, floor_div_f64, two_prod, ExpansionAccumulator,
-};
+use super::expansion::ExactRational;
 
 const MIN_GAP: f64 = 1e-6;
 const ALLOWED_CYCLE_HOURS: [f64; 3] = [24.0, 36.0, 48.0];
-const SNAP_GAP: f64 = 1e-12;
-const MAX_STEP: f64 = 0.25;
-const THRESHOLDS: [f64; 5] = [0.0, 12.0, 18.0, 20.0, 24.0];
+const THRESHOLDS_U64: [u64; 5] = [0, 12, 18, 20, 24];
 const MAX_ITERATIONS_PER_SHIFT: usize = 20_000;
 
 #[derive(Debug, Clone)]
 struct ShiftClock {
-    shift_start_acc: ExpansionAccumulator,
-    shift_start: f64,
-    end: f64,
-    elapsed: ExpansionAccumulator,
-    rem: ExpansionAccumulator,
+    shift_start_acc: ExactRational,
+    shift_end_acc: ExactRational,
+    elapsed: ExactRational,
+    rem: ExactRational,
 }
 
 impl ShiftClock {
     #[inline]
     fn new(
-        shift_start_acc: &ExpansionAccumulator,
-        shift_end_acc: &ExpansionAccumulator,
-        duration: f64,
+        shift_start_acc: &ExactRational,
+        shift_end_acc: &ExactRational,
+        duration: ExactRational,
     ) -> Self {
         Self {
             shift_start_acc: shift_start_acc.clone(),
-            shift_start: shift_start_acc.to_f64(),
-            end: shift_end_acc.to_f64(),
-            elapsed: ExpansionAccumulator::ZERO,
-            rem: ExpansionAccumulator::from_f64(duration),
+            shift_end_acc: shift_end_acc.clone(),
+            elapsed: ExactRational::ZERO,
+            rem: duration,
         }
     }
 
     #[inline]
     fn has_remaining(&self) -> bool {
-        self.rem.signum() > 0 && self.rem.floor_f64() > 0.0
-    }
-
-    /// Exact product-residual comparison for `|gap| <= |rate| * self.rem` without dividing.
-    #[inline]
-    fn contains_exact(&self, gap: &ExpansionAccumulator, rate: f64) -> bool {
-        let rem_change = self.rem.mul_f64(rate.abs());
-        gap.abs().cmp(&rem_change) != Ordering::Greater
+        self.rem.signum() > 0
     }
 
     #[inline]
-    fn rem_cmp_f64(&self, dt: f64) -> Ordering {
-        self.rem.cmp_f64(dt)
-    }
-
-    #[inline]
-    fn rem_floor_f64(&self) -> f64 {
-        self.rem.floor_f64()
-    }
-
-    #[inline]
-    fn cap_step(&self, max_step: f64) -> f64 {
-        self.rem.floor_f64().min(max_step)
-    }
-
-    #[inline]
-    fn advance(&mut self, dt: f64, t_prev: f64) -> f64 {
-        self.elapsed.add_assign_f64(dt);
-        self.rem.add_assign_f64(-dt);
-        if !self.has_remaining() {
-            self.rem = ExpansionAccumulator::ZERO;
-            return self.end;
+    fn cap_step(&self, max_step: &ExactRational) -> ExactRational {
+        if self.rem.cmp(max_step) != Ordering::Greater {
+            self.rem.clone()
+        } else {
+            max_step.clone()
         }
-        let t_exact = self.shift_start_acc.add(&self.elapsed);
-        t_exact
-            .to_f64()
-            .clamp(self.shift_start, self.end)
-            .max(t_prev)
+    }
+
+    #[inline]
+    fn advance(&mut self, dt: &ExactRational) -> ExactRational {
+        self.elapsed = self.elapsed.add(dt);
+        self.rem = self.rem.sub(dt);
+        if self.rem.signum() <= 0 {
+            self.rem = ExactRational::ZERO;
+            return self.shift_end_acc.clone();
+        }
+        self.shift_start_acc.add(&self.elapsed)
     }
 }
 
@@ -361,6 +338,11 @@ fn world_for_shift(
         .get(&ContractGlobalResourceKey::MonsterCuisine)
         .copied()
         .unwrap_or(0.0);
+    if !monster_cuisine.is_finite() {
+        return Err(Error::msg(
+            "Invalid initial_global value for monster_cuisine: must be finite",
+        ));
+    }
     initial.insert(MONSTER_CUISINE.to_string(), monster_cuisine);
 
     Ok(SimWorld { rooms, initial })
@@ -510,13 +492,26 @@ impl DormSingleTracker {
     }
 }
 
+pub(crate) fn validate_ledger_finite(op_name: &str, ledger: &MoodOperatorRateLedger) -> Result<()> {
+    if !ledger.consume.is_finite()
+        || !ledger.recover.is_finite()
+        || !ledger.net.is_finite()
+        || ledger.items.iter().any(|item| !item.delta.is_finite())
+    {
+        return Err(Error::msg(format!(
+            "Non-finite mood rate ledger computed for {op_name}"
+        )));
+    }
+    Ok(())
+}
+
 fn evaluate_all_ledgers_with_mode(
     catalog: &ResolvedCatalog,
     world: &SimWorld,
     ops: &[SimOp],
     mode: EvalBoundaryMode<'_>,
     dorm_tracker: Option<&DormSingleTracker>,
-) -> BTreeMap<String, MoodOperatorRateLedger> {
+) -> Result<BTreeMap<String, MoodOperatorRateLedger>> {
     let vars = compute_variables_with_mode(catalog, world, ops, mode);
     let locks = dorm_tracker.map(DormSingleTracker::as_room_locks);
     let mut present = HashSet::new();
@@ -525,16 +520,17 @@ fn evaluate_all_ledgers_with_mode(
             present.insert(oid);
         }
     }
-    ops.iter()
-        .map(|op| {
-            let ledger = if present.contains(&op.id) {
-                compute_ledger_with_mode(catalog, world, ops, op.id, &vars, mode, locks.as_ref())
-            } else {
-                MoodOperatorRateLedger::default()
-            };
-            (op.name.clone(), ledger)
-        })
-        .collect()
+    let mut out = BTreeMap::new();
+    for op in ops {
+        let ledger = if present.contains(&op.id) {
+            compute_ledger_with_mode(catalog, world, ops, op.id, &vars, mode, locks.as_ref())
+        } else {
+            MoodOperatorRateLedger::default()
+        };
+        validate_ledger_finite(&op.name, &ledger)?;
+        out.insert(op.name.clone(), ledger);
+    }
+    Ok(out)
 }
 
 fn evaluate_all_ledgers(
@@ -542,7 +538,7 @@ fn evaluate_all_ledgers(
     world: &SimWorld,
     ops: &[SimOp],
     dorm_tracker: Option<&DormSingleTracker>,
-) -> BTreeMap<String, MoodOperatorRateLedger> {
+) -> Result<BTreeMap<String, MoodOperatorRateLedger>> {
     evaluate_all_ledgers_with_mode(
         catalog,
         world,
@@ -552,10 +548,10 @@ fn evaluate_all_ledgers(
     )
 }
 
-fn dir_from_rate(mood_acc: &ExpansionAccumulator, rate: f64) -> i8 {
-    if rate > 0.0 && mood_acc.cmp_f64(0.0) == Ordering::Greater {
+fn dir_from_rate(mood_acc: &ExactRational, rate: f64) -> i8 {
+    if rate > 0.0 && mood_acc.signum() > 0 {
         -1
-    } else if rate < 0.0 && mood_acc.cmp_f64(24.0) == Ordering::Less {
+    } else if rate < 0.0 && mood_acc.cmp_u64(24) == Ordering::Less {
         1
     } else {
         0
@@ -584,7 +580,7 @@ fn evaluate_open_interval_ledgers(
         let trial_vars = compute_variables_with_mode(catalog, world, ops, mode);
         trial_tracker.sync_world(catalog, world, ops, &trial_vars, mode);
         let ledgers =
-            evaluate_all_ledgers_with_mode(catalog, world, ops, mode, Some(&trial_tracker));
+            evaluate_all_ledgers_with_mode(catalog, world, ops, mode, Some(&trial_tracker))?;
         let next_dirs: Vec<i8> = ops
             .iter()
             .map(|op| {
@@ -611,7 +607,7 @@ fn evaluate_open_interval_ledgers(
                 ops,
                 clamped_mode,
                 Some(&final_tracker),
-            );
+            )?;
             let final_dirs: Vec<i8> = ops
                 .iter()
                 .map(|op| {
@@ -635,7 +631,7 @@ fn evaluate_open_interval_ledgers(
     let final_vars = compute_variables_with_mode(catalog, world, ops, mode);
     final_tracker.sync_world(catalog, world, ops, &final_vars, mode);
     let final_ledgers =
-        evaluate_all_ledgers_with_mode(catalog, world, ops, mode, Some(&final_tracker));
+        evaluate_all_ledgers_with_mode(catalog, world, ops, mode, Some(&final_tracker))?;
     let final_dirs: Vec<i8> = ops
         .iter()
         .map(|op| {
@@ -700,7 +696,7 @@ fn run_swap(
         .collect();
 
     for (o_id, r_idx) in entry_holders(world, ops) {
-        if swapped.contains(&o_id) || ops[o_id].mood_acc.cmp_f64(24.0) == Ordering::Less {
+        if swapped.contains(&o_id) || ops[o_id].mood_acc.cmp_u64(24) == Ordering::Less {
             continue;
         }
         let target_id: Option<usize> = match rule.mode {
@@ -815,7 +811,7 @@ fn apply_idle(
     let mut candidates: Vec<usize> = ops
         .iter()
         .filter(|o| {
-            if o.mood_acc.cmp_f64(24.0) != Ordering::Less {
+            if o.mood_acc.cmp_u64(24) != Ordering::Less {
                 return false;
             }
             match locate_room_index(world, o.id) {
@@ -836,14 +832,7 @@ fn apply_idle(
         let lb = u8::from(locate_room_index(world, b).is_some());
         fa.cmp(&fb)
             .then_with(|| la.cmp(&lb))
-            .then_with(|| {
-                let diff = ops[a].mood_acc.sub(&ops[b].mood_acc);
-                if diff.abs().cmp_f64(EPS) != Ordering::Greater {
-                    Ordering::Equal
-                } else {
-                    diff.signum().cmp(&0)
-                }
-            })
+            .then_with(|| ops[a].mood_acc.cmp(&ops[b].mood_acc))
             .then_with(|| ops[a].name.cmp(&ops[b].name))
     });
 
@@ -1002,7 +991,7 @@ fn apply_idle(
                 cancel.check()?;
                 Ok(!removed.contains(&p_id)
                     && !is_locked(p_id)
-                    && ops[p_id].mood_acc.cmp_f64(24.0) != Ordering::Less
+                    && ops[p_id].mood_acc.cmp_u64(24) != Ordering::Less
                     && !is_pendant(p_id)?)
             };
 
@@ -1157,67 +1146,39 @@ fn ledgers_equal(
     })
 }
 
-#[inline]
-fn product_reaches_gap(gap_abs: &ExpansionAccumulator, rate_abs: f64, dt: f64) -> bool {
-    let (p, e) = two_prod(rate_abs, dt);
-    let mut adv = ExpansionAccumulator::from_f64(p);
-    adv.add_assign_f64(e);
-    gap_abs.cmp(&adv) != Ordering::Greater
-}
-
 fn advance_ops_with_snaps(
     ops: &mut [SimOp],
     interval_ledgers: &BTreeMap<String, MoodOperatorRateLedger>,
-    dt: f64,
-    snaps: &HashMap<usize, f64>,
-) -> Vec<(usize, MoodEventKind)> {
+    dt: &ExactRational,
+    snaps: &HashMap<usize, u64>,
+) -> Result<Vec<(usize, MoodEventKind)>> {
     let mut boundary_hits: Vec<(usize, MoodEventKind)> = Vec::new();
     for op in ops {
-        let prev_cmp_0 = op.mood_acc.cmp_f64(0.0);
-        let prev_cmp_24 = op.mood_acc.cmp_f64(24.0);
+        let prev_cmp_0 = op.mood_acc.signum().cmp(&0);
+        let prev_cmp_24 = op.mood_acc.cmp_u64(24);
         if let Some(&h) = snaps.get(&op.id) {
-            op.set_mood_f64(h);
-            if h == 0.0 && prev_cmp_0 == Ordering::Greater {
+            op.set_mood_exact(ExactRational::from_u64(h));
+            if h == 0 && prev_cmp_0 == Ordering::Greater {
                 boundary_hits.push((op.id, MoodEventKind::MoodZero));
-            } else if h == 24.0 && prev_cmp_24 == Ordering::Less {
+            } else if h == 24 && prev_cmp_24 == Ordering::Less {
                 boundary_hits.push((op.id, MoodEventKind::MoodFull));
             }
         } else {
             let rate = interval_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
             if rate != 0.0 {
-                let (p, e) = two_prod(rate, dt);
-                let mut next_acc = op.mood_acc.clone();
-                next_acc.add_assign_f64(-p);
-                next_acc.add_assign_f64(-e);
-                if next_acc.cmp_f64(0.0) == Ordering::Less {
-                    next_acc = ExpansionAccumulator::ZERO;
-                } else if next_acc.cmp_f64(24.0) == Ordering::Greater {
-                    next_acc = ExpansionAccumulator::from_f64(24.0);
-                }
-                if rate > 0.0 {
-                    for &h in THRESHOLDS.iter().rev() {
-                        if op.mood_acc.cmp_f64(h) == Ordering::Greater
-                            && next_acc.cmp_f64(h) != Ordering::Greater
-                        {
-                            next_acc = ExpansionAccumulator::from_f64(f64_next_up(h));
-                            break;
-                        }
-                    }
-                } else {
-                    for &h in &THRESHOLDS {
-                        if op.mood_acc.cmp_f64(h) == Ordering::Less
-                            && next_acc.cmp_f64(h) != Ordering::Less
-                        {
-                            next_acc = ExpansionAccumulator::from_f64(f64_next_down(h));
-                            break;
-                        }
-                    }
+                let rate_exact = ExactRational::from_f64(rate)?;
+                let delta = rate_exact.mul(dt);
+                let mut next_acc = op.mood_acc.sub(&delta);
+                if next_acc.signum() < 0 {
+                    next_acc = ExactRational::ZERO;
+                } else if next_acc.cmp_u64(24) == Ordering::Greater {
+                    next_acc = ExactRational::from_u64(24);
                 }
                 op.set_mood_exact(next_acc);
             }
         }
     }
-    boundary_hits
+    Ok(boundary_hits)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1268,7 +1229,8 @@ pub(crate) fn simulate_mood_trajectory_impl(
     if request.shifts.is_empty() {
         return Err(Error::msg("Invalid shift duration"));
     }
-    let mut cycle_hours_acc = ExpansionAccumulator::ZERO;
+    let mut cycle_hours_acc = ExactRational::ZERO;
+    let mut shift_durations_exact = Vec::with_capacity(request.shifts.len());
     for shift in &request.shifts {
         if !shift.duration_hours.is_finite()
             || shift.duration_hours <= 0.0
@@ -1276,7 +1238,9 @@ pub(crate) fn simulate_mood_trajectory_impl(
         {
             return Err(Error::msg("Invalid shift duration"));
         }
-        cycle_hours_acc.add_assign_f64(shift.duration_hours);
+        let dur_exact = ExactRational::from_f64(shift.duration_hours)?;
+        cycle_hours_acc = cycle_hours_acc.add(&dur_exact);
+        shift_durations_exact.push(dur_exact);
     }
     let cycle_hours = cycle_hours_acc.to_f64();
     if !cycle_hours.is_finite()
@@ -1312,11 +1276,11 @@ pub(crate) fn simulate_mood_trajectory_impl(
     let names: Vec<String> = ops.iter().map(|o| o.name.clone()).collect();
     let total_shifts = usize::from(request.cycles) * request.shifts.len();
     let mut timeline_boundaries_acc = Vec::with_capacity(total_shifts + 1);
-    let mut cursor_acc = ExpansionAccumulator::ZERO;
+    let mut cursor_acc = ExactRational::ZERO;
     timeline_boundaries_acc.push(cursor_acc.clone());
     for _cycle in 0..request.cycles {
-        for shift in &request.shifts {
-            let next_acc = cursor_acc.add_f64(shift.duration_hours);
+        for dur_exact in &shift_durations_exact {
+            let next_acc = cursor_acc.add(dur_exact);
             let next_t = next_acc.to_f64();
             if !next_t.is_finite() || next_acc.cmp(&cursor_acc) != Ordering::Greater {
                 return Err(Error::msg("Invalid shift duration"));
@@ -1344,6 +1308,9 @@ pub(crate) fn simulate_mood_trajectory_impl(
     let mut last_world: Option<SimWorld> = None;
     let mut dorm_tracker = DormSingleTracker::default();
 
+    let max_step_rational = ExactRational::new_u64(1, 4);
+    let threshold_rationals = THRESHOLDS_U64.map(ExactRational::from_u64);
+
     points.push(MoodTimelinePoint {
         time: 0.0,
         moods: snapshot_moods(&ops),
@@ -1357,10 +1324,12 @@ pub(crate) fn simulate_mood_trajectory_impl(
             let mut world = world_for_shift(&request.layout, shift_input, shift_idx, &name_to_id)?;
             let shift_start_acc = &timeline_boundaries_acc[global_shift_idx];
             let shift_end_acc = &timeline_boundaries_acc[global_shift_idx + 1];
-            let shift_start = shift_start_acc.to_f64();
-            let mut t = shift_start;
-            let mut clock =
-                ShiftClock::new(shift_start_acc, shift_end_acc, shift_input.duration_hours);
+            let mut t = shift_start_acc.to_f64();
+            let mut clock = ShiftClock::new(
+                shift_start_acc,
+                shift_end_acc,
+                shift_durations_exact[shift_idx].clone(),
+            );
             global_shift_idx += 1;
             let shift_vars = compute_variables(&catalog, &world, &ops);
             dorm_tracker.sync_world(
@@ -1417,7 +1386,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
             if request.fiammetta_enabled && rule.enabled {
                 let pre_swap_moods = snapshot_moods(&ops);
                 let pre_swap_rates =
-                    evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker));
+                    evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker))?;
                 let success = run_swap(
                     &world,
                     &mut ops,
@@ -1461,7 +1430,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 }
                 let holders_waiting = entry_holders(&world, &ops)
                     .into_iter()
-                    .any(|(oid, _)| ops[oid].mood_acc.cmp_f64(24.0) == Ordering::Less);
+                    .any(|(oid, _)| ops[oid].mood_acc.cmp_u64(24) == Ordering::Less);
                 pending = !success && rule.wait && holders_waiting;
             }
 
@@ -1512,7 +1481,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                                 EvalBoundaryMode::ExactPoint,
                             );
                             let pt =
-                                evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker));
+                                evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker))?;
                             let iv = evaluate_open_interval_ledgers(
                                 &catalog,
                                 &world,
@@ -1523,257 +1492,6 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             (pt, iv)
                         }
                     };
-
-                // Use the consistent right-limit open-interval rates (`interval_ledgers`) to detect
-                // all sub-`SNAP_GAP` threshold/0/24 crossings, and commit ONLY the earliest
-                // crossing(s) (`min_dt`) before re-evaluating right-limit rates so downstream
-                // events cancelled by an earlier state change are never emitted spuriously.
-                let mut sub_snap_candidates: Vec<(usize, f64, ExpansionAccumulator, f64)> =
-                    Vec::new();
-                for op in &ops {
-                    let rate = interval_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
-                    if rate == 0.0 {
-                        continue;
-                    }
-                    let snap_change = ExpansionAccumulator::from_f64(rate.abs()).mul_f64(SNAP_GAP);
-                    let mut best: Option<(f64, ExpansionAccumulator)> = None;
-                    for &h in &THRESHOLDS {
-                        let cmp_h = op.mood_acc.cmp_f64(h);
-                        let crosses = (rate > 0.0 && cmp_h == Ordering::Greater)
-                            || (rate < 0.0 && cmp_h == Ordering::Less);
-                        if !crosses {
-                            continue;
-                        }
-                        let gap = op.mood_acc.sub_f64(h);
-                        if gap.abs().cmp(&snap_change) == Ordering::Less
-                            && clock.contains_exact(&gap, rate)
-                        {
-                            if best.as_ref().is_none_or(|(_, bgap)| {
-                                cmp_ratio(&gap, rate, bgap, rate) == Ordering::Less
-                            }) {
-                                best = Some((h, gap));
-                            }
-                        }
-                    }
-                    if let Some((h, gap)) = best {
-                        sub_snap_candidates.push((op.id, h, gap, rate));
-                    }
-                }
-
-                if !sub_snap_candidates.is_empty() {
-                    let mut min_idx = 0usize;
-                    for i in 1..sub_snap_candidates.len() {
-                        if cmp_ratio(
-                            &sub_snap_candidates[i].2,
-                            sub_snap_candidates[i].3,
-                            &sub_snap_candidates[min_idx].2,
-                            sub_snap_candidates[min_idx].3,
-                        ) == Ordering::Less
-                        {
-                            min_idx = i;
-                        }
-                    }
-                    let min_gap = sub_snap_candidates[min_idx].2.abs();
-                    let min_rate = sub_snap_candidates[min_idx].3.abs();
-                    let earliest_targets: HashMap<usize, f64> = sub_snap_candidates
-                        .iter()
-                        .filter(|(_, _, gap, rate)| {
-                            cmp_ratio(gap, *rate, &min_gap, min_rate) == Ordering::Equal
-                        })
-                        .map(|(oid, h, _, _)| (*oid, *h))
-                        .collect();
-                    let dt_round = (min_gap.to_f64() / min_rate).abs();
-                    let overshoots_rem = clock.rem_cmp_f64(dt_round) == Ordering::Less;
-                    let overshoots_other = !overshoots_rem
-                        && ops.iter().any(|op| {
-                            let rate = interval_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
-                            if rate == 0.0 {
-                                return false;
-                            }
-                            let snapped_h = earliest_targets.get(&op.id).copied();
-                            THRESHOLDS.iter().any(|&h| {
-                                if snapped_h == Some(h) {
-                                    return false;
-                                }
-                                let cmp_h = op.mood_acc.cmp_f64(h);
-                                let crosses = (rate > 0.0 && cmp_h == Ordering::Greater)
-                                    || (rate < 0.0 && cmp_h == Ordering::Less);
-                                crosses
-                                    && product_reaches_gap(
-                                        &op.mood_acc.sub_f64(h).abs(),
-                                        rate.abs(),
-                                        dt_round,
-                                    )
-                            })
-                        });
-                    let min_dt = if overshoots_rem || overshoots_other {
-                        floor_div_f64(&min_gap, min_rate).min(clock.rem_floor_f64())
-                    } else {
-                        dt_round
-                    };
-                    let t_prev = t;
-                    let t_next = clock.advance(min_dt, t_prev);
-                    let dt_actual = t_next - t_prev;
-
-                    if dt_actual > 0.0 {
-                        if let Some(last) = points.last_mut() {
-                            if last.time == t && last.rates.is_empty() {
-                                last.rates = point_ledgers.clone();
-                            }
-                        }
-
-                        dorm_tracker = interval_tracker;
-                        let boundary_hits = advance_ops_with_snaps(
-                            &mut ops,
-                            &interval_ledgers,
-                            min_dt,
-                            &earliest_targets,
-                        );
-
-                        t = t_next;
-                        let moods_at_t = snapshot_moods(&ops);
-                        for (oid, kind) in boundary_hits {
-                            let room_id = locate_room_index(&world, oid)
-                                .map(|idx| world.rooms[idx].id.clone());
-                            let seq = events.len();
-                            events.push(MoodTimelineEvent {
-                                seq,
-                                time: t,
-                                cycle,
-                                shift: shift_idx,
-                                kind,
-                                operator: ops[oid].name.clone(),
-                                target: None,
-                                room: room_id,
-                                reason: None,
-                                moods_before: moods_at_t.clone(),
-                                moods_after: moods_at_t.clone(),
-                                rooms_before: rooms_map.clone(),
-                                rooms_after: rooms_map.clone(),
-                            });
-                        }
-
-                        push_or_merge_segment(
-                            &mut segments,
-                            can_merge_next_segment,
-                            t_prev,
-                            t,
-                            cycle,
-                            shift_idx,
-                            &rooms_map,
-                            &interval_ledgers,
-                        );
-                        can_merge_next_segment = false;
-
-                        let boundary_vars = compute_variables(&catalog, &world, &ops);
-                        dorm_tracker.sync_world(
-                            &catalog,
-                            &world,
-                            &ops,
-                            &boundary_vars,
-                            EvalBoundaryMode::ExactPoint,
-                        );
-                        let point_rates =
-                            evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker));
-                        points.push(MoodTimelinePoint {
-                            time: t,
-                            moods: moods_at_t,
-                            rates: point_rates,
-                        });
-                    } else {
-                        if let Some(last) = points.last_mut() {
-                            if last.time == t && last.rates.is_empty() {
-                                last.rates = point_ledgers.clone();
-                            }
-                        }
-
-                        dorm_tracker = interval_tracker;
-                        let moods_before_snap = snapshot_moods(&ops);
-                        let boundary_hits = advance_ops_with_snaps(
-                            &mut ops,
-                            &interval_ledgers,
-                            min_dt,
-                            &earliest_targets,
-                        );
-                        let moods_after_snap = snapshot_moods(&ops);
-
-                        for (oid, kind) in boundary_hits {
-                            let room_id = locate_room_index(&world, oid)
-                                .map(|idx| world.rooms[idx].id.clone());
-                            let seq = events.len();
-                            events.push(MoodTimelineEvent {
-                                seq,
-                                time: t,
-                                cycle,
-                                shift: shift_idx,
-                                kind,
-                                operator: ops[oid].name.clone(),
-                                target: None,
-                                room: room_id,
-                                reason: None,
-                                moods_before: moods_before_snap.clone(),
-                                moods_after: moods_after_snap.clone(),
-                                rooms_before: rooms_map.clone(),
-                                rooms_after: rooms_map.clone(),
-                            });
-                        }
-
-                        let snap_vars = compute_variables(&catalog, &world, &ops);
-                        dorm_tracker.sync_world(
-                            &catalog,
-                            &world,
-                            &ops,
-                            &snap_vars,
-                            EvalBoundaryMode::ExactPoint,
-                        );
-                        let post_point_ledgers =
-                            evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker));
-                        points.push(MoodTimelinePoint {
-                            time: t,
-                            moods: moods_after_snap,
-                            rates: post_point_ledgers,
-                        });
-                        can_merge_next_segment = false;
-                    }
-
-                    let holder_ready_now = pending
-                        && entry_holders(&world, &ops)
-                            .into_iter()
-                            .any(|(oid, _)| ops[oid].mood_acc.cmp_f64(24.0) != Ordering::Less);
-                    if holder_ready_now {
-                        pending = false;
-                        if run_swap(
-                            &world,
-                            &mut ops,
-                            &rule,
-                            shift_input.fiammetta_target.as_deref(),
-                            &mut swapped,
-                            t,
-                            cycle,
-                            shift_idx,
-                            &rooms_map,
-                            &mut events,
-                        ) {
-                            let post_swap_vars = compute_variables(&catalog, &world, &ops);
-                            dorm_tracker.sync_world(
-                                &catalog,
-                                &world,
-                                &ops,
-                                &post_swap_vars,
-                                EvalBoundaryMode::ExactPoint,
-                            );
-                            points.push(MoodTimelinePoint {
-                                time: t,
-                                moods: snapshot_moods(&ops),
-                                rates: BTreeMap::new(),
-                            });
-                            can_merge_next_segment = false;
-                        }
-                    }
-
-                    cached_interval_ledgers = None;
-                    continue;
-                }
 
                 // Attach exact point-evaluated rates at `t` to current boundary point.
                 if let Some(last) = points.last_mut() {
@@ -1787,7 +1505,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 let holder_ready_now = pending
                     && entry_holders(&world, &ops)
                         .into_iter()
-                        .any(|(oid, _)| ops[oid].mood_acc.cmp_f64(24.0) != Ordering::Less);
+                        .any(|(oid, _)| ops[oid].mood_acc.cmp_u64(24) != Ordering::Less);
                 if holder_ready_now {
                     pending = false;
                     can_merge_next_segment = false;
@@ -1823,167 +1541,115 @@ pub(crate) fn simulate_mood_trajectory_impl(
 
                 dorm_tracker = interval_tracker;
 
-                let max_dt = clock.cap_step(MAX_STEP);
+                let max_dt = clock.cap_step(&max_step_rational);
 
-                let mut threshold_candidates: Vec<(usize, f64, ExpansionAccumulator, f64)> =
-                    Vec::new();
-                let mut min_threshold_idx: Option<usize> = None;
+                // Exact rational event selection across all threshold crossings and same-room
+                // crossings within `(0, max_dt]`: zero intermediate f64 division or rounding.
+                let mut threshold_candidates: Vec<(usize, u64, ExactRational)> = Vec::new();
+                let mut min_threshold_dt: Option<ExactRational> = None;
                 for op in &ops {
                     let rate = interval_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
                     if rate == 0.0 {
                         continue;
                     }
-                    let snap_change = ExpansionAccumulator::from_f64(rate.abs()).mul_f64(SNAP_GAP);
-                    for &h in &THRESHOLDS {
-                        let cmp_h = op.mood_acc.cmp_f64(h);
+                    let rate_exact = ExactRational::from_f64(rate)?;
+                    for (&h_u64, h_rat) in THRESHOLDS_U64.iter().zip(threshold_rationals.iter()) {
+                        let cmp_h = op.mood_acc.cmp(h_rat);
                         let crosses = (rate > 0.0 && cmp_h == Ordering::Greater)
                             || (rate < 0.0 && cmp_h == Ordering::Less);
                         if !crosses {
                             continue;
                         }
-                        let gap = op.mood_acc.sub_f64(h);
-                        if gap.abs().cmp(&snap_change) != Ordering::Less
-                            && clock.contains_exact(&gap, rate)
-                        {
-                            let idx = threshold_candidates.len();
-                            if min_threshold_idx.is_none_or(|bidx| {
-                                cmp_ratio(
-                                    &gap,
-                                    rate,
-                                    &threshold_candidates[bidx].2,
-                                    threshold_candidates[bidx].3,
-                                ) == Ordering::Less
-                            }) {
-                                min_threshold_idx = Some(idx);
+                        let gap = op.mood_acc.sub(h_rat);
+                        let dt = gap.div(&rate_exact)?;
+                        if dt.cmp(&max_dt) != Ordering::Greater {
+                            if min_threshold_dt
+                                .as_ref()
+                                .is_none_or(|best| dt.cmp(best) == Ordering::Less)
+                            {
+                                min_threshold_dt = Some(dt.clone());
                             }
-                            threshold_candidates.push((op.id, h, gap, rate));
+                            threshold_candidates.push((op.id, h_u64, dt));
                         }
                     }
                 }
 
                 // Same-room crossing check: solve `a - ra*dt == b - rb*dt` -> `dt = (a - b) / (ra - rb)`.
-                let mut room_cross_candidates: Vec<(ExpansionAccumulator, f64)> = Vec::new();
-                let mut min_room_cross_idx: Option<usize> = None;
+                let mut min_room_cross_dt: Option<ExactRational> = None;
                 for r in &world.rooms {
                     for i in 0..r.op_ids.len() {
                         for j in (i + 1)..r.op_ids.len() {
                             let a = &ops[r.op_ids[i]];
                             let b = &ops[r.op_ids[j]];
-                            let ra = interval_ledgers.get(&a.name).map(|l| l.net).unwrap_or(0.0);
-                            let rb = interval_ledgers.get(&b.name).map(|l| l.net).unwrap_or(0.0);
-                            let dv = ra - rb;
-                            if dv.abs() <= EPS {
+                            let ra = ExactRational::from_f64(
+                                interval_ledgers.get(&a.name).map(|l| l.net).unwrap_or(0.0),
+                            )?;
+                            let rb = ExactRational::from_f64(
+                                interval_ledgers.get(&b.name).map(|l| l.net).unwrap_or(0.0),
+                            )?;
+                            let dv = ra.sub(&rb);
+                            if dv.is_zero() {
                                 continue;
                             }
                             let diff_mood = a.mood_acc.sub(&b.mood_acc);
                             let diff_sig = diff_mood.signum();
-                            if (dv > 0.0 && diff_sig <= 0) || (dv < 0.0 && diff_sig >= 0) {
+                            let dv_sig = dv.signum();
+                            if (dv_sig > 0 && diff_sig <= 0) || (dv_sig < 0 && diff_sig >= 0) {
                                 continue;
                             }
-                            let snap_dv =
-                                ExpansionAccumulator::from_f64(dv.abs()).mul_f64(SNAP_GAP);
-                            if diff_mood.abs().cmp(&snap_dv) != Ordering::Less
-                                && clock.contains_exact(&diff_mood, dv)
+                            let dt = diff_mood.div(&dv)?;
+                            if dt.cmp(&max_dt) != Ordering::Greater
+                                && min_room_cross_dt
+                                    .as_ref()
+                                    .is_none_or(|best| dt.cmp(best) == Ordering::Less)
                             {
-                                let idx = room_cross_candidates.len();
-                                if min_room_cross_idx.is_none_or(|bidx| {
-                                    cmp_ratio(
-                                        &diff_mood,
-                                        dv,
-                                        &room_cross_candidates[bidx].0,
-                                        room_cross_candidates[bidx].1,
-                                    ) == Ordering::Less
-                                }) {
-                                    min_room_cross_idx = Some(idx);
-                                }
-                                room_cross_candidates.push((diff_mood, dv));
+                                min_room_cross_dt = Some(dt);
                             }
                         }
                     }
                 }
 
-                let best_event: Option<(ExpansionAccumulator, f64)> =
-                    match (min_threshold_idx, min_room_cross_idx) {
-                        (Some(t_idx), Some(r_idx)) => {
-                            let (ref tg, tr) = (
-                                &threshold_candidates[t_idx].2,
-                                threshold_candidates[t_idx].3,
-                            );
-                            let (ref rg, rd) = room_cross_candidates[r_idx];
-                            if cmp_ratio(tg, tr, rg, rd) != Ordering::Greater {
-                                Some((tg.abs(), tr.abs()))
-                            } else {
-                                Some((rg.abs(), rd.abs()))
-                            }
+                let best_dt: Option<ExactRational> = match (&min_threshold_dt, &min_room_cross_dt) {
+                    (Some(tdt), Some(rdt)) => {
+                        if tdt.cmp(rdt) != Ordering::Greater {
+                            Some(tdt.clone())
+                        } else {
+                            Some(rdt.clone())
                         }
-                        (Some(t_idx), None) => Some((
-                            threshold_candidates[t_idx].2.abs(),
-                            threshold_candidates[t_idx].3.abs(),
-                        )),
-                        (None, Some(r_idx)) => Some((
-                            room_cross_candidates[r_idx].0.abs(),
-                            room_cross_candidates[r_idx].1.abs(),
-                        )),
-                        (None, None) => None,
-                    };
+                    }
+                    (Some(tdt), None) => Some(tdt.clone()),
+                    (None, Some(rdt)) => Some(rdt.clone()),
+                    (None, None) => None,
+                };
 
-                let mut snaps: HashMap<usize, f64> = HashMap::new();
-                let (dt_advance, same_room_crossing, event_fired) = match best_event {
-                    Some((best_num, best_den))
-                        if best_num
-                            .cmp(&ExpansionAccumulator::from_f64(best_den).mul_f64(max_dt))
-                            != Ordering::Greater =>
-                    {
-                        if let Some(t_idx) = min_threshold_idx {
-                            let (ref tg, tr) = (
-                                &threshold_candidates[t_idx].2,
-                                threshold_candidates[t_idx].3,
-                            );
-                            if cmp_ratio(tg, tr, &best_num, best_den) == Ordering::Equal {
-                                for (oid, h, gap, rate) in &threshold_candidates {
-                                    if cmp_ratio(gap, *rate, &best_num, best_den) == Ordering::Equal
-                                    {
-                                        snaps.insert(*oid, *h);
-                                    }
+                let mut snaps: HashMap<usize, u64> = HashMap::new();
+                let (dt_advance, same_room_crossing, event_fired) = match best_dt {
+                    Some(dt) => {
+                        if min_threshold_dt.as_ref().is_some_and(|tdt| tdt == &dt) {
+                            for (oid, h_u64, cand_dt) in &threshold_candidates {
+                                if cand_dt == &dt {
+                                    snaps.insert(*oid, *h_u64);
                                 }
                             }
                         }
-                        let same_room_crossing = min_room_cross_idx.is_some_and(|r_idx| {
-                            let (ref rg, rd) = room_cross_candidates[r_idx];
-                            cmp_ratio(rg, rd, &best_num, best_den) == Ordering::Equal
-                        });
-                        let dt_round = (best_num.to_f64() / best_den).abs();
-                        let overshoots_max = dt_round > max_dt;
-                        let overshoots_thresh = !overshoots_max
-                            && threshold_candidates.iter().any(|(oid, h, gap, rate)| {
-                                snaps.get(oid).copied() != Some(*h)
-                                    && product_reaches_gap(&gap.abs(), rate.abs(), dt_round)
-                            });
-                        let overshoots_room = !overshoots_max
-                            && !overshoots_thresh
-                            && room_cross_candidates.iter().any(|(rg, rd)| {
-                                cmp_ratio(rg, *rd, &best_num, best_den) == Ordering::Greater
-                                    && product_reaches_gap(&rg.abs(), rd.abs(), dt_round)
-                            });
-                        let dt_advance = if overshoots_max || overshoots_thresh || overshoots_room {
-                            floor_div_f64(&best_num, best_den).min(max_dt)
-                        } else {
-                            dt_round
-                        };
-                        (dt_advance, same_room_crossing, true)
+                        let same_room_crossing =
+                            min_room_cross_dt.as_ref().is_some_and(|rdt| rdt == &dt);
+                        (dt, same_room_crossing, true)
                     }
-                    _ => (max_dt, false, false),
+                    None => (max_dt, false, false),
                 };
 
                 let t_prev = t;
-                let next = clock.advance(dt_advance, t_prev);
+                let next_t = clock.advance(&dt_advance).to_f64();
+                let moods_before_sub_ulp = (next_t <= t_prev).then(|| snapshot_moods(&ops));
                 let boundary_hits =
-                    advance_ops_with_snaps(&mut ops, &interval_ledgers, dt_advance, &snaps);
+                    advance_ops_with_snaps(&mut ops, &interval_ledgers, &dt_advance, &snaps)?;
 
-                t = next;
+                t = next_t;
 
                 let moods_at_t = snapshot_moods(&ops);
                 let had_boundary_hits = !boundary_hits.is_empty();
+                let moods_before_event = moods_before_sub_ulp.unwrap_or_else(|| moods_at_t.clone());
                 for (oid, kind) in boundary_hits {
                     let room_id =
                         locate_room_index(&world, oid).map(|idx| world.rooms[idx].id.clone());
@@ -1998,7 +1664,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         target: None,
                         room: room_id,
                         reason: None,
-                        moods_before: moods_at_t.clone(),
+                        moods_before: moods_before_event.clone(),
                         moods_after: moods_at_t.clone(),
                         rooms_before: rooms_map.clone(),
                         rooms_after: rooms_map.clone(),
@@ -2008,7 +1674,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 let holder_ready = pending
                     && entry_holders(&world, &ops)
                         .into_iter()
-                        .any(|(oid, _)| ops[oid].mood_acc.cmp_f64(24.0) != Ordering::Less);
+                        .any(|(oid, _)| ops[oid].mood_acc.cmp_u64(24) != Ordering::Less);
                 if t > t_prev {
                     push_or_merge_segment(
                         &mut segments,
@@ -2039,7 +1705,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             &boundary_vars,
                             EvalBoundaryMode::ExactPoint,
                         );
-                        evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker))
+                        evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker))?
                     } else {
                         interval_ledgers.clone()
                     };
@@ -2094,7 +1760,8 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     &end_vars,
                     EvalBoundaryMode::ExactPoint,
                 );
-                let end_ledgers = evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker));
+                let end_ledgers =
+                    evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker))?;
                 if let Some(last) = points.last_mut() {
                     last.rates = end_ledgers;
                 }
@@ -2115,7 +1782,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
             &final_vars,
             EvalBoundaryMode::ExactPoint,
         );
-        let final_ledgers = evaluate_all_ledgers(&catalog, world, &ops, Some(&dorm_tracker));
+        let final_ledgers = evaluate_all_ledgers(&catalog, world, &ops, Some(&dorm_tracker))?;
         if let Some(last) = points.last_mut() {
             last.rates = final_ledgers;
         }

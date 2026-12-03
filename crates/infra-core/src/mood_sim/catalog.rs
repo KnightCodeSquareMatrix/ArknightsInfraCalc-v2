@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::expansion::ExpansionAccumulator;
+use super::expansion::ExactRational;
 
 use crate::contracts::{
     ContractFacilityKind, ContractFactoryRecipeKind, ContractRoomProduct, MoodOperatorRateLedger,
@@ -36,20 +36,30 @@ pub(crate) enum EvalBoundaryMode<'a> {
 }
 
 #[inline]
+fn cmp_mood_thresh(mood_acc: &ExactRational, thresh: f64) -> Ordering {
+    if thresh >= 0.0 && thresh <= 24.0 && thresh.fract() == 0.0 {
+        mood_acc.cmp_u64(thresh as u64)
+    } else if let Ok(r) = ExactRational::from_f64(thresh) {
+        mood_acc.cmp(&r)
+    } else {
+        Ordering::Equal
+    }
+}
+
+#[inline]
 pub(crate) fn is_op_active(op: &SimOp, mode: EvalBoundaryMode<'_>) -> bool {
     match mode {
-        EvalBoundaryMode::ExactPoint => op.mood_acc.cmp_f64(0.0) == Ordering::Greater,
+        EvalBoundaryMode::ExactPoint => op.mood_acc.signum() > 0,
         EvalBoundaryMode::RightLimit { dirs } => {
-            op.mood_acc.cmp_f64(0.0) == Ordering::Greater
-                || (op.mood_acc.cmp_f64(0.0) != Ordering::Less
-                    && dirs.get(op.id).copied().unwrap_or(0) > 0)
+            op.mood_acc.signum() > 0
+                || (op.mood_acc.signum() >= 0 && dirs.get(op.id).copied().unwrap_or(0) > 0)
         }
     }
 }
 
 #[inline]
 pub(crate) fn mood_lt(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
-    let cmp = op.mood_acc.cmp_f64(thresh);
+    let cmp = cmp_mood_thresh(&op.mood_acc, thresh);
     match mode {
         EvalBoundaryMode::ExactPoint => cmp == Ordering::Less,
         EvalBoundaryMode::RightLimit { dirs } => match cmp {
@@ -62,7 +72,7 @@ pub(crate) fn mood_lt(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bo
 
 #[inline]
 pub(crate) fn mood_le(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
-    let cmp = op.mood_acc.cmp_f64(thresh);
+    let cmp = cmp_mood_thresh(&op.mood_acc, thresh);
     match mode {
         EvalBoundaryMode::ExactPoint => cmp != Ordering::Greater,
         EvalBoundaryMode::RightLimit { dirs } => match cmp {
@@ -75,7 +85,7 @@ pub(crate) fn mood_le(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bo
 
 #[inline]
 pub(crate) fn mood_gt(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
-    let cmp = op.mood_acc.cmp_f64(thresh);
+    let cmp = cmp_mood_thresh(&op.mood_acc, thresh);
     match mode {
         EvalBoundaryMode::ExactPoint => cmp == Ordering::Greater,
         EvalBoundaryMode::RightLimit { dirs } => match cmp {
@@ -88,7 +98,7 @@ pub(crate) fn mood_gt(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bo
 
 #[inline]
 pub(crate) fn mood_ge(op: &SimOp, thresh: f64, mode: EvalBoundaryMode<'_>) -> bool {
-    let cmp = op.mood_acc.cmp_f64(thresh);
+    let cmp = cmp_mood_thresh(&op.mood_acc, thresh);
     match mode {
         EvalBoundaryMode::ExactPoint => cmp != Ordering::Less,
         EvalBoundaryMode::RightLimit { dirs } => match cmp {
@@ -144,19 +154,20 @@ pub(crate) struct SimOp {
     pub(crate) elite: u8,
     pub(crate) level: u32,
     pub(crate) mood: f64,
-    pub(crate) mood_acc: ExpansionAccumulator,
+    pub(crate) mood_acc: ExactRational,
     pub(crate) skills: Vec<MoodSimSkill>,
 }
 
 impl SimOp {
     #[inline]
-    pub(crate) fn set_mood_f64(&mut self, value: f64) {
-        self.mood_acc = ExpansionAccumulator::from_f64(value);
+    pub(crate) fn set_mood_f64(&mut self, value: f64) -> Result<()> {
+        self.mood_acc = ExactRational::from_f64(value)?;
         self.mood = self.mood_acc.to_f64();
+        Ok(())
     }
 
     #[inline]
-    pub(crate) fn set_mood_exact(&mut self, acc: ExpansionAccumulator) {
+    pub(crate) fn set_mood_exact(&mut self, acc: ExactRational) {
         self.mood = acc.to_f64();
         self.mood_acc = acc;
     }
@@ -1741,7 +1752,7 @@ impl ResolvedCatalog {
             elite,
             level,
             mood: 24.0,
-            mood_acc: ExpansionAccumulator::from_f64(24.0),
+            mood_acc: ExactRational::from_u64(24),
             skills: active_skills,
         })
     }
