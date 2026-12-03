@@ -555,6 +555,7 @@ pub(super) fn refresh_resolved_trade_efficiencies(
     durin_plan: Option<u8>,
 ) -> Result<()> {
     for room in rooms {
+        options.cancel.check()?;
         if room.operators.is_empty() || assignment.operators_in(&room.id).is_empty() {
             assignment.clear_room_efficiency(&room.id);
             continue;

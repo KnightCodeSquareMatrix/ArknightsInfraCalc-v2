@@ -313,6 +313,12 @@ impl MoodModel {
         Ok(model)
     }
 
+    pub(crate) fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let raw =
+            std::str::from_utf8(bytes).map_err(|e| Error::msg(format!("mood_model utf8: {e}")))?;
+        Self::from_json(raw)
+    }
+
     pub fn load_default() -> Result<Self> {
         Self::load(&crate::skill_table::data_path("mood_model.json")?)
     }
@@ -644,9 +650,19 @@ pub(crate) fn control_global_recovery_value_refs(
     entry.value + if bonus_active { entry.bonus_value } else { 0.0 }
 }
 
+static DEFAULT_MOOD_MODEL: OnceLock<std::result::Result<MoodModel, String>> = OnceLock::new();
+
+pub(crate) fn warmup_default_mood_model(model: &MoodModel) -> Result<()> {
+    match DEFAULT_MOOD_MODEL.get_or_init(|| Ok(model.clone())) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(Error::msg(error.clone())),
+    }
+}
+
 pub fn default_mood_model() -> Result<&'static MoodModel> {
-    static MODEL: OnceLock<std::result::Result<MoodModel, String>> = OnceLock::new();
-    match MODEL.get_or_init(|| MoodModel::load_default().map_err(|error| error.to_string())) {
+    match DEFAULT_MOOD_MODEL
+        .get_or_init(|| MoodModel::load_default().map_err(|error| error.to_string()))
+    {
         Ok(model) => Ok(model),
         Err(error) => Err(Error::msg(error.clone())),
     }

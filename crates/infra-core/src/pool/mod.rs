@@ -6,7 +6,7 @@ mod standalone;
 mod trade;
 
 pub(crate) use control::admit_control_roster;
-pub(crate) use standalone::ensure_standalone_roster_loaded;
+pub(crate) use standalone::{ensure_standalone_roster_loaded, warmup_standalone_roster_from_bytes};
 
 pub use base::{filter_pool, HasName, HasProgress, PoolCore, TierTagged};
 pub use control::{

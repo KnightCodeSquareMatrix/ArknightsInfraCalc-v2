@@ -19,7 +19,11 @@ struct TradeShortcutFile {
 pub fn load_trade_shortcuts(path: &Path) -> Result<Vec<TradeShortcutEntry>> {
     crate::profile::record_shortcut_json_load();
     let raw = std::fs::read_to_string(path)?;
-    let file: TradeShortcutFile = serde_json::from_str(&raw)?;
+    parse_trade_shortcuts_str(&raw)
+}
+
+fn parse_trade_shortcuts_str(raw: &str) -> Result<Vec<TradeShortcutEntry>> {
+    let file: TradeShortcutFile = serde_json::from_str(raw)?;
     if file.version != 4 {
         return Err(crate::error::Error::msg(format!(
             "unsupported trade_shortcuts version {}, expected 4",
@@ -140,6 +144,19 @@ fn trade_shortcut_cache_result() -> Result<&'static TradeShortcutCache> {
 
 pub(crate) fn ensure_trade_shortcuts_loaded() -> Result<()> {
     trade_shortcut_cache_result().map(|_| ())
+}
+
+pub(crate) fn warmup_trade_shortcuts_from_bytes(bytes: &[u8]) -> Result<()> {
+    TRADE_SHORTCUT_CACHE
+        .get_or_init(|| {
+            let raw =
+                std::str::from_utf8(bytes).map_err(|err| format!("trade_shortcuts utf8: {err}"))?;
+            let entries = parse_trade_shortcuts_str(raw).map_err(|err| err.to_string())?;
+            Ok(TradeShortcutCache::build(entries))
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(|message| crate::error::Error::msg(message.clone()))
 }
 
 pub(crate) fn trade_shortcut_cache() -> Option<&'static TradeShortcutCache> {

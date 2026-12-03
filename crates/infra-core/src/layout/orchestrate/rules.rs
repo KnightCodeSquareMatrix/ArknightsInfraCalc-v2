@@ -13,7 +13,7 @@ mod schema;
 
 use crate::error::{Error, Result};
 
-use catalog::auto_rotation_rule_catalog;
+use catalog::{auto_rotation_rule_catalog, init_default_rule_catalog_from_bytes};
 pub(super) use catalog::{
     configure_support_admission, default_rule_catalog, restrict_auto_rotation_catalog,
     validate_rule_preferences,
@@ -21,6 +21,12 @@ pub(super) use catalog::{
 
 pub(crate) fn warmup_rule_catalogs() -> Result<()> {
     let _ = default_rule_catalog()?;
+    let _ = auto_rotation_rule_catalog()?;
+    Ok(())
+}
+
+pub(crate) fn warmup_rule_catalogs_from_bytes(bytes: &[u8], label: &str) -> Result<()> {
+    init_default_rule_catalog_from_bytes(bytes, label)?;
     let _ = auto_rotation_rule_catalog()?;
     Ok(())
 }

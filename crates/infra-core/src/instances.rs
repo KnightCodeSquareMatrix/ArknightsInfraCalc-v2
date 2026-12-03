@@ -96,7 +96,17 @@ fn merge_stepwise(t0: &[String], up: &[String]) -> Vec<String> {
 impl OperatorInstances {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
-        let file: OperatorInstancesFile = serde_json::from_str(&raw)?;
+        Self::from_json_str(&raw)
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|err| Error::msg(format!("operator_instances utf8: {err}")))?;
+        Self::from_json_str(raw)
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        let file: OperatorInstancesFile = serde_json::from_str(raw)?;
         // Index exact legacy keys rather than trusting the payload's name/tier fields.
         // This keeps get(name, tier) equivalent to its former name@tier lookup.
         let mut entries: Vec<_> = file.instances.into_iter().collect();

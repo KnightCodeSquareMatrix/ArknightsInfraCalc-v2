@@ -7,6 +7,7 @@ pub(crate) use occupancy::*;
 mod orchestrate;
 pub(crate) use orchestrate::{
     assert_auto_rotation_plan_policy, assert_support_combination_policy, warmup_rule_catalogs,
+    warmup_rule_catalogs_from_bytes,
 };
 mod resolve;
 mod shift;

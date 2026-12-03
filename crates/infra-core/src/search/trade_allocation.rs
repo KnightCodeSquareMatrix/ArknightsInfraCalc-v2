@@ -458,16 +458,15 @@ pub(crate) fn search_trade_allocation(
             .enumerate()
             .map(|(group_index, group)| -> Result<_> {
                 request.cancel.check()?;
-                let mut sorted: Vec<_> = group
-                    .lex_order
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(rank, &slot)| {
-                        scores_by_group[group_index][slot]
-                            .0
-                            .map(|score| (Reverse(score), rank))
-                    })
-                    .collect();
+                let mut sorted = Vec::new();
+                for (rank, &slot) in group.lex_order.iter().enumerate() {
+                    if (rank & 255) == 0 {
+                        request.cancel.check()?;
+                    }
+                    if let Some(score) = scores_by_group[group_index][slot].0 {
+                        sorted.push((Reverse(score), rank));
+                    }
+                }
                 // The rank makes every key unique, including equal scores.
                 // Preserving the exact traversal order while remaining cancellable.
                 cancellable_merge_sort_by(&mut sorted, &request.cancel, &|a, b| a.cmp(b))?;
@@ -560,9 +559,9 @@ fn cancellable_merge_sort_by<T: Copy, F>(
 where
     F: Fn(&T, &T) -> std::cmp::Ordering,
 {
+    cancel.check()?;
     let len = slice.len();
     if len <= 1 {
-        cancel.check()?;
         return Ok(());
     }
     let mut scratch = slice.to_vec();

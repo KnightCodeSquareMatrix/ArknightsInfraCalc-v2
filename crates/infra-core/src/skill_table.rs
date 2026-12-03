@@ -31,9 +31,19 @@ pub struct SkillTable {
 
 impl SkillTable {
     pub fn load(path: &Path) -> Result<Self> {
-        static NEXT_IDENTITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let raw = std::fs::read_to_string(path)?;
-        let file: SkillTableFile = serde_json::from_str(&raw)?;
+        Self::from_json_str(&raw)
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|err| Error::msg(format!("skill_table utf8: {err}")))?;
+        Self::from_json_str(raw)
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        static NEXT_IDENTITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let file: SkillTableFile = serde_json::from_str(raw)?;
         let mut by_id = HashMap::new();
         let mut compiled_atoms = Vec::with_capacity(file.skills.len());
         for (index, skill) in file.skills.iter().enumerate() {

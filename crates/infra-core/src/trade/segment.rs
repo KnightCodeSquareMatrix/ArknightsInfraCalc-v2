@@ -135,6 +135,16 @@ pub(crate) fn ensure_trade_segments_loaded() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn warmup_trade_segments_from_bytes(bytes: &[u8]) -> Result<()> {
+    if TRADE_SEGMENT_CACHE.get().is_none() {
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|err| Error::msg(format!("trade_segments utf8: {err}")))?;
+        let file: TradeSegmentFile = serde_json::from_str(raw)?;
+        let _ = TRADE_SEGMENT_CACHE.set(Some(TradeSegmentCache::build(file)));
+    }
+    ensure_trade_segments_loaded()
+}
+
 pub fn segment_producer_active(
     producer: &SegmentProducerDef,
     inject: &GlobalInjectManifest,

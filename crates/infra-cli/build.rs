@@ -83,6 +83,21 @@ fn discover_git_repo_paths(manifest_dir: &Path) -> Option<(PathBuf, GitRepoPaths
     ))
 }
 
+fn nearest_existing_ref_ancestor(base: &Path, ref_name: &str) -> Option<PathBuf> {
+    let ref_path = base.join(ref_name);
+    let mut cur = ref_path.parent();
+    while let Some(dir) = cur {
+        if dir == base {
+            break;
+        }
+        if dir.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 fn register_git_rerun_hints(manifest_dir: &Path) {
     let Some((dot_git, paths)) = discover_git_repo_paths(manifest_dir) else {
         return;
@@ -106,9 +121,16 @@ fn register_git_rerun_hints(manifest_dir: &Path) {
                     }
                 }
                 if !registered_loose_ref {
-                    if let Some(parent) = paths.common_dir.join(ref_name).parent() {
-                        if parent.is_dir() {
-                            println!("cargo:rerun-if-changed={}", parent.display());
+                    if let Some(ancestor) =
+                        nearest_existing_ref_ancestor(&paths.common_dir, ref_name)
+                    {
+                        println!("cargo:rerun-if-changed={}", ancestor.display());
+                    }
+                    if paths.git_dir != paths.common_dir {
+                        if let Some(ancestor) =
+                            nearest_existing_ref_ancestor(&paths.git_dir, ref_name)
+                        {
+                            println!("cargo:rerun-if-changed={}", ancestor.display());
                         }
                     }
                 }

@@ -45,6 +45,28 @@ pub fn producer_rule_catalog(table: &SkillTable) -> Result<&'static ProducerRule
     Ok(catalog)
 }
 
+pub(crate) fn warmup_producer_rule_catalog_from_bytes(
+    bytes: &[u8],
+    table: &SkillTable,
+    label: &str,
+) -> Result<()> {
+    let catalog = PRODUCER_RULE_CATALOG
+        .get_or_init(|| {
+            let raw = std::str::from_utf8(bytes)
+                .map_err(|error| format!("producer rules utf8 {label}: {error}"))?;
+            serde_json::from_str(raw)
+                .map_err(|error| format!("producer rules parse {label}: {error}"))
+        })
+        .as_ref()
+        .map_err(|message| Error::msg(message.clone()))?;
+    table
+        .default_producer_validation
+        .get_or_init(|| validate_producer_rule_catalog(catalog, table))
+        .as_ref()
+        .map_err(|message| Error::msg(message.clone()))?;
+    Ok(())
+}
+
 fn validate_producer_rule_catalog(
     catalog: &ProducerRuleCatalog,
     table: &SkillTable,

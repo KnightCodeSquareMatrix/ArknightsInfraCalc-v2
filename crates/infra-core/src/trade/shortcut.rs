@@ -11,7 +11,7 @@ use crate::trade::order_mechanic::{OrderMechanicResult, SpecialOrderKind};
 pub use cache::{default_shortcuts_path, load_trade_shortcuts};
 pub(crate) use cache::{
     ensure_trade_shortcuts_loaded, required_community_unit_trade_per_day_by_id,
-    trade_shortcut_cache,
+    trade_shortcut_cache, warmup_trade_shortcuts_from_bytes,
 };
 
 pub(crate) use exclusivity::trade_station_exclusive_violation_refs;

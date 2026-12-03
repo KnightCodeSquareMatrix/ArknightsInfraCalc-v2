@@ -8,13 +8,11 @@ use std::sync::Arc;
 use crate::box_profile::BaselineSnapshot;
 use crate::error::{Error, Result};
 use crate::export::maa::parse_maa_schedule_bytes;
-use crate::instances::{default_instances_path, OperatorInstances};
+use crate::instances::OperatorInstances;
 use crate::mood::{default_mood_model, MoodModel};
 use crate::operbox::OperBox;
-use crate::skill_table::{data_path, default_skill_table_path, SkillTable};
-use crate::training_advice::{
-    default_training_advice_knowledge_path, load_training_advice_knowledge, TrainingAdviceKnowledge,
-};
+use crate::skill_table::{data_path, SkillTable};
+use crate::training_advice::{load_training_advice_knowledge_from_bytes, TrainingAdviceKnowledge};
 
 const DATA_FINGERPRINT_SCOPE: &str = "arkinfra_runtime_data_v1";
 const BASELINE_OPERBOX_FILE: &str = "fixtures/243/operbox_full_e2.json";
@@ -48,23 +46,8 @@ pub struct SolverCoreData {
 impl SolverCoreData {
     /// Load all required runtime datasets fail-fast from the configured data directory and warm up OnceLocks.
     pub fn load_default() -> Result<Self> {
-        let skill_table_path = default_skill_table_path()?;
-        let instances = OperatorInstances::load(&default_instances_path()?)?;
-        let table = SkillTable::load(&skill_table_path)?;
-        let mood_model = default_mood_model()?.clone();
-        let training_advice_knowledge =
-            load_training_advice_knowledge(&default_training_advice_knowledge_path()?)?;
-        let (data_fingerprint, baseline_snapshot) = load_default_catalog_snapshot()?;
-        let core = Self {
-            instances,
-            table,
-            mood_model,
-            training_advice_knowledge,
-            baseline_snapshot: Some(Arc::new(baseline_snapshot)),
-            data_fingerprint,
-        };
-        core.warmup_once_locks()?;
-        Ok(core)
+        let catalog = read_default_catalog_files()?;
+        Self::from_catalog_files(&catalog)
     }
 
     /// Load all required runtime datasets fail-fast from an explicit `data_dir` and warm up OnceLocks.
@@ -75,12 +58,46 @@ impl SolverCoreData {
                 data_dir.display()
             )));
         }
-        let instances = OperatorInstances::load(&data_dir.join("operator_instances.json"))?;
-        let table = SkillTable::load(&data_dir.join("skill_table.json"))?;
-        let mood_model = MoodModel::load(&data_dir.join("mood_model.json"))?;
-        let training_advice_knowledge =
-            load_training_advice_knowledge(&data_dir.join("training_advice_knowledge.json"))?;
-        let (data_fingerprint, baseline_snapshot) = load_data_dir_catalog_snapshot(data_dir)?;
+        let catalog = read_data_dir_catalog_files(data_dir)?;
+        Self::from_catalog_files(&catalog)
+    }
+
+    fn from_catalog_files(catalog: &LoadedCatalogFiles) -> Result<Self> {
+        let (data_fingerprint, baseline_snapshot) =
+            build_fingerprint_and_baseline(&catalog.files, catalog.schedule_display_path.clone())?;
+        let instances =
+            OperatorInstances::from_json_bytes(catalog.bytes("operator_instances.json")?)?;
+        let table = SkillTable::from_json_bytes(catalog.bytes("skill_table.json")?)?;
+        let mood_model = MoodModel::from_json_bytes(catalog.bytes("mood_model.json")?)?;
+        let training_advice_knowledge = load_training_advice_knowledge_from_bytes(
+            catalog.bytes("training_advice_knowledge.json")?,
+            &instances,
+            &table,
+            catalog.label("training_advice_knowledge.json"),
+        )?;
+
+        crate::mood::warmup_default_mood_model(&mood_model)?;
+        crate::response_dependency::warmup_producer_rule_catalog_from_bytes(
+            catalog.bytes("producer_rules.json")?,
+            &table,
+            catalog.label("producer_rules.json"),
+        )?;
+        crate::support_facility::ensure_default_registry_loaded()?;
+        crate::trade::shortcut::warmup_trade_shortcuts_from_bytes(
+            catalog.bytes("trade_shortcuts.json")?,
+        )?;
+        crate::trade::segment::warmup_trade_segments_from_bytes(
+            catalog.bytes("trade_segments.json")?,
+        )?;
+        crate::layout::warmup_rule_catalogs_from_bytes(
+            catalog.bytes("orchestration_rules.json")?,
+            catalog.label("orchestration_rules.json"),
+        )?;
+        crate::pool::warmup_standalone_roster_from_bytes(
+            catalog.bytes("standalone_roster.json")?,
+            catalog.label("standalone_roster.json"),
+        )?;
+
         let core = Self {
             instances,
             table,
@@ -100,10 +117,13 @@ impl SolverCoreData {
         mood_model: MoodModel,
         training_advice_knowledge: TrainingAdviceKnowledge,
     ) -> Self {
-        let (data_fingerprint, baseline_snapshot) = match load_default_catalog_snapshot() {
-            Ok((fp, snap)) => (fp, Some(Arc::new(snap))),
-            Err(_) => (sha256_hex(b"custom_parts_v1"), None),
-        };
+        let (data_fingerprint, baseline_snapshot) =
+            match read_default_catalog_files().and_then(|catalog| {
+                build_fingerprint_and_baseline(&catalog.files, catalog.schedule_display_path)
+            }) {
+                Ok((fp, snap)) => (fp, Some(Arc::new(snap))),
+                Err(_) => (sha256_hex(b"custom_parts_v1"), None),
+            };
         Self {
             instances,
             table,
@@ -192,12 +212,35 @@ impl IsolatedLanePool {
     }
 }
 
-fn load_data_dir_catalog_snapshot(data_dir: &Path) -> Result<(String, BaselineSnapshot)> {
+struct LoadedCatalogFiles {
+    files: BTreeMap<String, Vec<u8>>,
+    labels: BTreeMap<String, String>,
+    schedule_display_path: Option<PathBuf>,
+}
+
+impl LoadedCatalogFiles {
+    fn bytes(&self, name: &str) -> Result<&[u8]> {
+        self.files
+            .get(name)
+            .map(Vec::as_slice)
+            .ok_or_else(|| Error::msg(format!("missing catalog {name}")))
+    }
+
+    fn label<'a>(&'a self, name: &'a str) -> &'a str {
+        self.labels.get(name).map(String::as_str).unwrap_or(name)
+    }
+}
+
+fn read_data_dir_catalog_files(data_dir: &Path) -> Result<LoadedCatalogFiles> {
     let mut files = BTreeMap::<String, Vec<u8>>::new();
+    let mut labels = BTreeMap::<String, String>::new();
     let mut schedule_display_path: Option<PathBuf> = None;
     for name in RUNTIME_CATALOG_FILES {
-        let bytes = if *name == "support_skill_registry.json" {
-            crate::support_facility::support_registry_source_bytes().to_vec()
+        let (bytes, label) = if *name == "support_skill_registry.json" {
+            (
+                crate::support_facility::support_registry_source_bytes().to_vec(),
+                (*name).to_string(),
+            )
         } else {
             let path = data_dir.join(name);
             if !path.is_file() {
@@ -209,31 +252,47 @@ fn load_data_dir_catalog_snapshot(data_dir: &Path) -> Result<(String, BaselineSn
             if *name == BASELINE_SCHEDULE_FILE {
                 schedule_display_path = Some(path.clone());
             }
-            fs::read(&path)
-                .map_err(|err| Error::msg(format!("read catalog {}: {err}", path.display())))?
+            let bytes = fs::read(&path)
+                .map_err(|err| Error::msg(format!("read catalog {}: {err}", path.display())))?;
+            (bytes, path.display().to_string())
         };
         files.insert((*name).to_string(), bytes);
+        labels.insert((*name).to_string(), label);
     }
-    build_fingerprint_and_baseline(&files, schedule_display_path)
+    Ok(LoadedCatalogFiles {
+        files,
+        labels,
+        schedule_display_path,
+    })
 }
 
-fn load_default_catalog_snapshot() -> Result<(String, BaselineSnapshot)> {
+fn read_default_catalog_files() -> Result<LoadedCatalogFiles> {
     let mut files = BTreeMap::<String, Vec<u8>>::new();
+    let mut labels = BTreeMap::<String, String>::new();
     let mut schedule_display_path: Option<PathBuf> = None;
     for name in RUNTIME_CATALOG_FILES {
-        let bytes = if *name == "support_skill_registry.json" {
-            crate::support_facility::support_registry_source_bytes().to_vec()
+        let (bytes, label) = if *name == "support_skill_registry.json" {
+            (
+                crate::support_facility::support_registry_source_bytes().to_vec(),
+                (*name).to_string(),
+            )
         } else {
             let path = data_path(name)?;
             if *name == BASELINE_SCHEDULE_FILE {
                 schedule_display_path = Some(path.clone());
             }
-            fs::read(&path)
-                .map_err(|err| Error::msg(format!("read catalog {}: {err}", path.display())))?
+            let bytes = fs::read(&path)
+                .map_err(|err| Error::msg(format!("read catalog {}: {err}", path.display())))?;
+            (bytes, path.display().to_string())
         };
         files.insert((*name).to_string(), bytes);
+        labels.insert((*name).to_string(), label);
     }
-    build_fingerprint_and_baseline(&files, schedule_display_path)
+    Ok(LoadedCatalogFiles {
+        files,
+        labels,
+        schedule_display_path,
+    })
 }
 
 fn build_fingerprint_and_baseline(

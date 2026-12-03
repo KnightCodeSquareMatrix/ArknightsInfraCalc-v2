@@ -842,25 +842,27 @@ fn is_length_limit_rejection(rejection: &BytesRejection) -> bool {
     false
 }
 
+fn map_bytes_rejection(rejection: BytesRejection) -> ApiFailure {
+    if is_length_limit_rejection(&rejection) {
+        api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "PAYLOAD_TOO_LARGE",
+            format!("request body exceeded the {MAX_HTTP_BODY_BYTES} byte limit"),
+            false,
+        )
+    } else {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_BODY",
+            "failed to read request body",
+            false,
+        )
+    }
+}
+
 fn map_json_rejection(rejection: JsonRejection) -> ApiFailure {
     match rejection {
-        JsonRejection::BytesRejection(bytes_rejection) => {
-            if is_length_limit_rejection(&bytes_rejection) {
-                api_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "PAYLOAD_TOO_LARGE",
-                    format!("request body exceeded the {MAX_HTTP_BODY_BYTES} byte limit"),
-                    false,
-                )
-            } else {
-                api_error(
-                    StatusCode::BAD_REQUEST,
-                    "INVALID_BODY",
-                    "failed to read request body",
-                    false,
-                )
-            }
-        }
+        JsonRejection::BytesRejection(bytes_rejection) => map_bytes_rejection(bytes_rejection),
         other => api_error(
             StatusCode::BAD_REQUEST,
             "INVALID_JSON",
@@ -1193,15 +1195,110 @@ fn parse_client_job_key(key: &str) -> Result<(&str, u64), ApiFailure> {
     Ok((task_id, attempt))
 }
 
-fn is_job_cancelled_or_shutting_down(
-    snap: &JobSnapshot,
-    entry: &JobEntry,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExternalCancelCause {
+    Shutdown,
+    ClientDelete,
+}
+
+fn external_cancel_cause(snap: &JobSnapshot, state: &HttpAppState) -> Option<ExternalCancelCause> {
+    if state.shutting_down.load(Ordering::Acquire) {
+        Some(ExternalCancelCause::Shutdown)
+    } else if snap.cancel_requested || snap.status == ContractJobState::Cancelled {
+        Some(ExternalCancelCause::ClientDelete)
+    } else {
+        None
+    }
+}
+
+enum JobExecutionOutcome {
+    Solved(SolveResponse),
+    CoreError(Error),
+    WorkerPanicked,
+    WorkerJoinFailed,
+    TimedOut,
+}
+
+fn finalize_job_snapshot(
+    snap: &mut JobSnapshot,
     state: &HttpAppState,
-) -> bool {
-    snap.cancel_requested
-        || entry.cancel.is_cancelled()
-        || snap.status == ContractJobState::Cancelled
-        || state.shutting_down.load(Ordering::Acquire)
+    outcome: JobExecutionOutcome,
+    elapsed_ms: u64,
+) {
+    if let Some(cause) = external_cancel_cause(snap, state) {
+        snap.status = ContractJobState::Cancelled;
+        snap.result = None;
+        snap.error = Some(ApiErrorResponse {
+            code: "CANCELLED".to_string(),
+            message: match cause {
+                ExternalCancelCause::Shutdown => "job cancelled during server shutdown".to_string(),
+                ExternalCancelCause::ClientDelete => "job cancelled".to_string(),
+            },
+            retryable: false,
+        });
+        snap.elapsed_ms = Some(elapsed_ms);
+        return;
+    }
+
+    match outcome {
+        JobExecutionOutcome::Solved(solve_resp) => {
+            if let Some(plan_err) = solve_resp.error.clone() {
+                snap.status = ContractJobState::Failed;
+                snap.result = Some(solve_resp);
+                snap.error = Some(ApiErrorResponse {
+                    code: "PLAN_FAILED".to_string(),
+                    message: plan_err.message,
+                    retryable: false,
+                });
+            } else {
+                snap.status = ContractJobState::Succeeded;
+                snap.result = Some(solve_resp);
+                snap.error = None;
+            }
+        }
+        JobExecutionOutcome::CoreError(Error::Cancelled) => {
+            snap.status = ContractJobState::Cancelled;
+            snap.result = None;
+            snap.error = Some(ApiErrorResponse {
+                code: "CANCELLED".to_string(),
+                message: "job cancelled".to_string(),
+                retryable: false,
+            });
+        }
+        JobExecutionOutcome::CoreError(err) => {
+            snap.status = ContractJobState::Failed;
+            snap.result = None;
+            snap.error = Some(map_core_error_to_api(err).body);
+        }
+        JobExecutionOutcome::WorkerPanicked => {
+            snap.status = ContractJobState::Failed;
+            snap.result = None;
+            snap.error = Some(ApiErrorResponse {
+                code: "SOLVER_PANIC".to_string(),
+                message: "solver panicked during job execution".to_string(),
+                retryable: false,
+            });
+        }
+        JobExecutionOutcome::WorkerJoinFailed => {
+            snap.status = ContractJobState::Failed;
+            snap.result = None;
+            snap.error = Some(ApiErrorResponse {
+                code: "WORKER_JOIN_FAILED".to_string(),
+                message: "job worker failed unexpectedly".to_string(),
+                retryable: false,
+            });
+        }
+        JobExecutionOutcome::TimedOut => {
+            snap.status = ContractJobState::Failed;
+            snap.result = None;
+            snap.error = Some(ApiErrorResponse {
+                code: "SOLVE_TIMEOUT".to_string(),
+                message: format!("job timed out after {} ms", state.solve_timeout.as_millis()),
+                retryable: true,
+            });
+        }
+    }
+    snap.elapsed_ms = Some(elapsed_ms);
 }
 
 async fn submit_job_handler(
@@ -1306,15 +1403,18 @@ async fn submit_job_handler(
                             | ContractJobState::Failed
                             | ContractJobState::Cancelled
                     ) {
-                        if is_job_cancelled_or_shutting_down(&snap, &self.entry, &self.state) {
+                        if let Some(cause) = external_cancel_cause(&snap, &self.state) {
                             snap.status = ContractJobState::Cancelled;
                             snap.result = None;
                             snap.error = Some(ApiErrorResponse {
                                 code: "CANCELLED".to_string(),
-                                message: if self.state.shutting_down.load(Ordering::Acquire) {
-                                    "job cancelled during server shutdown".to_string()
-                                } else {
-                                    "job cancelled".to_string()
+                                message: match cause {
+                                    ExternalCancelCause::Shutdown => {
+                                        "job cancelled during server shutdown".to_string()
+                                    }
+                                    ExternalCancelCause::ClientDelete => {
+                                        "job cancelled".to_string()
+                                    }
                                 },
                                 retryable: false,
                             });
@@ -1352,17 +1452,17 @@ async fn submit_job_handler(
             Err(failure) => {
                 {
                     let mut snap = lock_unpoison(&entry_bg.snapshot);
-                    if is_job_cancelled_or_shutting_down(&snap, &entry_bg, &state_bg)
-                        || failure.body.code == "CANCELLED"
-                    {
+                    let cause = external_cancel_cause(&snap, &state_bg);
+                    if cause.is_some() || failure.body.code == "CANCELLED" {
                         snap.status = ContractJobState::Cancelled;
                         snap.result = None;
                         snap.error = Some(ApiErrorResponse {
                             code: "CANCELLED".to_string(),
-                            message: if state_bg.shutting_down.load(Ordering::Acquire) {
-                                "job cancelled during server shutdown".to_string()
-                            } else {
-                                "job cancelled while waiting in queue".to_string()
+                            message: match cause {
+                                Some(ExternalCancelCause::Shutdown) => {
+                                    "job cancelled during server shutdown".to_string()
+                                }
+                                _ => "job cancelled while waiting in queue".to_string(),
                             },
                             retryable: false,
                         });
@@ -1380,15 +1480,18 @@ async fn submit_job_handler(
 
         {
             let mut snap = lock_unpoison(&entry_bg.snapshot);
-            if is_job_cancelled_or_shutting_down(&snap, &entry_bg, &state_bg) {
+            if let Some(cause) = external_cancel_cause(&snap, &state_bg) {
                 snap.status = ContractJobState::Cancelled;
                 snap.result = None;
                 snap.error = Some(ApiErrorResponse {
                     code: "CANCELLED".to_string(),
-                    message: if state_bg.shutting_down.load(Ordering::Acquire) {
-                        "job cancelled during server shutdown".to_string()
-                    } else {
-                        "job cancelled before execution started".to_string()
+                    message: match cause {
+                        ExternalCancelCause::Shutdown => {
+                            "job cancelled during server shutdown".to_string()
+                        }
+                        ExternalCancelCause::ClientDelete => {
+                            "job cancelled before execution started".to_string()
+                        }
                     },
                     retryable: false,
                 });
@@ -1416,145 +1519,26 @@ async fn submit_job_handler(
         .await;
 
         let outcome = tokio::time::timeout(state_bg.solve_timeout, &mut rx).await;
-        match outcome {
-            Ok(Ok(Ok(Ok(solve_resp)))) => {
-                let mut snap = lock_unpoison(&entry_bg.snapshot);
-                if snap.cancel_requested || entry_bg.cancel.is_cancelled() {
-                    snap.status = ContractJobState::Cancelled;
-                    snap.result = None;
-                    snap.error = Some(ApiErrorResponse {
-                        code: "CANCELLED".to_string(),
-                        message: "job cancelled".to_string(),
-                        retryable: false,
-                    });
-                } else if let Some(plan_err) = solve_resp.error.clone() {
-                    snap.status = ContractJobState::Failed;
-                    snap.result = Some(solve_resp);
-                    snap.error = Some(ApiErrorResponse {
-                        code: "PLAN_FAILED".to_string(),
-                        message: plan_err.message,
-                        retryable: false,
-                    });
-                } else {
-                    snap.status = ContractJobState::Succeeded;
-                    snap.result = Some(solve_resp);
-                    snap.error = None;
-                }
-                snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-            }
-            Ok(Ok(Ok(Err(Error::Cancelled)))) => {
-                let mut snap = lock_unpoison(&entry_bg.snapshot);
-                snap.status = ContractJobState::Cancelled;
-                snap.result = None;
-                snap.error = Some(ApiErrorResponse {
-                    code: "CANCELLED".to_string(),
-                    message: if state_bg.shutting_down.load(Ordering::Acquire) {
-                        "job cancelled during server shutdown".to_string()
-                    } else {
-                        "job cancelled".to_string()
-                    },
-                    retryable: false,
-                });
-                snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-            }
-            Ok(Ok(Ok(Err(err)))) => {
-                let mut snap = lock_unpoison(&entry_bg.snapshot);
-                if is_job_cancelled_or_shutting_down(&snap, &entry_bg, &state_bg) {
-                    snap.status = ContractJobState::Cancelled;
-                    snap.result = None;
-                    snap.error = Some(ApiErrorResponse {
-                        code: "CANCELLED".to_string(),
-                        message: if state_bg.shutting_down.load(Ordering::Acquire) {
-                            "job cancelled during server shutdown".to_string()
-                        } else {
-                            "job cancelled".to_string()
-                        },
-                        retryable: false,
-                    });
-                } else {
-                    snap.status = ContractJobState::Failed;
-                    snap.error = Some(map_core_error_to_api(err).body);
-                }
-                snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-            }
-            Ok(Ok(Err(_panic))) => {
-                let mut snap = lock_unpoison(&entry_bg.snapshot);
-                if is_job_cancelled_or_shutting_down(&snap, &entry_bg, &state_bg) {
-                    snap.status = ContractJobState::Cancelled;
-                    snap.result = None;
-                    snap.error = Some(ApiErrorResponse {
-                        code: "CANCELLED".to_string(),
-                        message: if state_bg.shutting_down.load(Ordering::Acquire) {
-                            "job cancelled during server shutdown".to_string()
-                        } else {
-                            "job cancelled".to_string()
-                        },
-                        retryable: false,
-                    });
-                } else {
-                    snap.status = ContractJobState::Failed;
-                    snap.error = Some(ApiErrorResponse {
-                        code: "SOLVER_PANIC".to_string(),
-                        message: "solver panicked during job execution".to_string(),
-                        retryable: false,
-                    });
-                }
-                snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-            }
-            Ok(Err(_)) => {
-                let mut snap = lock_unpoison(&entry_bg.snapshot);
-                if is_job_cancelled_or_shutting_down(&snap, &entry_bg, &state_bg) {
-                    snap.status = ContractJobState::Cancelled;
-                    snap.result = None;
-                    snap.error = Some(ApiErrorResponse {
-                        code: "CANCELLED".to_string(),
-                        message: if state_bg.shutting_down.load(Ordering::Acquire) {
-                            "job cancelled during server shutdown".to_string()
-                        } else {
-                            "job cancelled".to_string()
-                        },
-                        retryable: false,
-                    });
-                } else {
-                    snap.status = ContractJobState::Failed;
-                    snap.error = Some(ApiErrorResponse {
-                        code: "WORKER_JOIN_FAILED".to_string(),
-                        message: "job worker failed unexpectedly".to_string(),
-                        retryable: false,
-                    });
-                }
-                snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-            }
+        let exec_outcome = match outcome {
+            Ok(Ok(Ok(Ok(solve_resp)))) => JobExecutionOutcome::Solved(solve_resp),
+            Ok(Ok(Ok(Err(err)))) => JobExecutionOutcome::CoreError(err),
+            Ok(Ok(Err(_panic))) => JobExecutionOutcome::WorkerPanicked,
+            Ok(Err(_)) => JobExecutionOutcome::WorkerJoinFailed,
             Err(_elapsed) => {
                 cancel.cancel();
                 state_bg.log_lifecycle("cancel_set", &tag);
                 let _ = rx.await;
-                let mut snap = lock_unpoison(&entry_bg.snapshot);
-                if is_job_cancelled_or_shutting_down(&snap, &entry_bg, &state_bg) {
-                    snap.status = ContractJobState::Cancelled;
-                    snap.result = None;
-                    snap.error = Some(ApiErrorResponse {
-                        code: "CANCELLED".to_string(),
-                        message: if state_bg.shutting_down.load(Ordering::Acquire) {
-                            "job cancelled during server shutdown".to_string()
-                        } else {
-                            "job cancelled".to_string()
-                        },
-                        retryable: false,
-                    });
-                } else {
-                    snap.status = ContractJobState::Failed;
-                    snap.error = Some(ApiErrorResponse {
-                        code: "SOLVE_TIMEOUT".to_string(),
-                        message: format!(
-                            "job timed out after {} ms",
-                            state_bg.solve_timeout.as_millis()
-                        ),
-                        retryable: true,
-                    });
-                }
-                snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+                JobExecutionOutcome::TimedOut
             }
+        };
+        {
+            let mut snap = lock_unpoison(&entry_bg.snapshot);
+            finalize_job_snapshot(
+                &mut snap,
+                &state_bg,
+                exec_outcome,
+                started.elapsed().as_millis() as u64,
+            );
         }
         finalize_guard.done = true;
         record_terminal_job(&state_bg, &entry_bg);
@@ -1641,7 +1625,9 @@ async fn delete_job_handler(
     Path(id): Path<String>,
     Query(query): Query<DeleteJobQuery>,
     headers: HeaderMap,
+    body: std::result::Result<axum::body::Bytes, BytesRejection>,
 ) -> std::result::Result<Json<JobStatusResponse>, ApiFailure> {
+    let _ = body.map_err(map_bytes_rejection)?;
     let header_key = match headers.get("x-expected-client-job-key") {
         Some(raw) => {
             let s = raw.to_str().map_err(|_| {

@@ -6,7 +6,10 @@ pub use runtime::{
     deferred_producer_rules_for_buffs, load_producer_rule_catalog, producer_rule_catalog,
     resolve_assignment_producer_dependencies,
 };
-pub(crate) use runtime::{control_buffs_have_karlan_precision, karlan_precision_consumer_rooms};
+pub(crate) use runtime::{
+    control_buffs_have_karlan_precision, karlan_precision_consumer_rooms,
+    warmup_producer_rule_catalog_from_bytes,
+};
 pub use types::{
     ProducerAdmission, ProducerRule, ProducerRuleCatalog, ResolvedProducerDependency,
     ScheduleDependencyRelation,

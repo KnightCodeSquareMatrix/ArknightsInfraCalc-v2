@@ -6,22 +6,21 @@ use crate::error::{Error, Result};
 
 use super::schema::RuleCatalog;
 
-fn load_rule_catalog(path: &Path) -> Result<RuleCatalog> {
-    let raw = std::fs::read_to_string(path)?;
-    let catalog: RuleCatalog = serde_json::from_str(&raw).map_err(|error| {
-        Error::msg(format!(
-            "orchestration rules parse {}: {error}",
-            path.display()
-        ))
-    })?;
+fn parse_rule_catalog_str(raw: &str, label: &str) -> Result<RuleCatalog> {
+    let catalog: RuleCatalog = serde_json::from_str(raw)
+        .map_err(|error| Error::msg(format!("orchestration rules parse {label}: {error}")))?;
     if catalog.version != 1 {
         return Err(Error::msg(format!(
-            "unsupported orchestration rules version {} in {}",
-            catalog.version,
-            path.display()
+            "unsupported orchestration rules version {} in {label}",
+            catalog.version
         )));
     }
     Ok(catalog)
+}
+
+fn load_rule_catalog(path: &Path) -> Result<RuleCatalog> {
+    let raw = std::fs::read_to_string(path)?;
+    parse_rule_catalog_str(&raw, &path.display().to_string())
 }
 
 fn default_rule_catalog_path() -> Result<std::path::PathBuf> {
@@ -41,6 +40,16 @@ pub(in crate::layout::orchestrate) fn default_rule_catalog() -> Result<&'static 
     Ok(DEFAULT_RULE_CATALOG
         .get()
         .expect("rule catalog OnceLock initialized"))
+}
+
+pub(super) fn init_default_rule_catalog_from_bytes(bytes: &[u8], label: &str) -> Result<()> {
+    if DEFAULT_RULE_CATALOG.get().is_none() {
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|error| Error::msg(format!("orchestration rules utf8 {label}: {error}")))?;
+        let catalog = parse_rule_catalog_str(raw, label)?;
+        let _ = DEFAULT_RULE_CATALOG.set(catalog);
+    }
+    Ok(())
 }
 
 pub(super) fn auto_rotation_rule_catalog() -> Result<&'static RuleCatalog> {

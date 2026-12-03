@@ -156,40 +156,55 @@ fn facility_label(facility: FacilityKind) -> &'static str {
 
 static ROSTER_CACHE: OnceLock<Option<StandaloneRoster>> = OnceLock::new();
 
+fn parse_standalone_roster_str(raw: &str, label: &str) -> Option<StandaloneRoster> {
+    let file: StandaloneRosterFile = serde_json::from_str(raw).ok()?;
+    let ops = file.operators;
+    let roster = StandaloneRoster {
+        trade_post: entry_map(ops.trade_post),
+        factory: entry_map(ops.factory),
+        power_plant: entry_map(ops.power_plant),
+        control_center: entry_map(ops.control_center),
+    };
+    let total = roster.trade_post.len()
+        + roster.factory.len()
+        + roster.power_plant.len()
+        + roster.control_center.len();
+    if total == 0 {
+        eprintln!("[工具人表] 已加载 {} 但所有设施列表为空", label);
+        return None;
+    }
+    eprintln!(
+        "[工具人表] 已加载 (v{}) {}: 贸易{}人, 制造{}人, 发电{}人, 中枢{}人",
+        file.version,
+        label,
+        roster.trade_post.len(),
+        roster.factory.len(),
+        roster.power_plant.len(),
+        roster.control_center.len(),
+    );
+    Some(roster)
+}
+
 /// 加载并缓存工具人表（惰性，首次调用后常驻）。
 fn load_standalone_roster() -> Option<&'static StandaloneRoster> {
     ROSTER_CACHE
         .get_or_init(|| {
             let path = data_path("standalone_roster.json").ok()?;
             let raw = std::fs::read_to_string(&path).ok()?;
-            let file: StandaloneRosterFile = serde_json::from_str(&raw).ok()?;
-            let ops = file.operators;
-            let roster = StandaloneRoster {
-                trade_post: entry_map(ops.trade_post),
-                factory: entry_map(ops.factory),
-                power_plant: entry_map(ops.power_plant),
-                control_center: entry_map(ops.control_center),
-            };
-            let total = roster.trade_post.len()
-                + roster.factory.len()
-                + roster.power_plant.len()
-                + roster.control_center.len();
-            if total == 0 {
-                eprintln!("[工具人表] 已加载 {} 但所有设施列表为空", path.display());
-                return None;
-            }
-            eprintln!(
-                "[工具人表] 已加载 (v{}) {}: 贸易{}人, 制造{}人, 发电{}人, 中枢{}人",
-                file.version,
-                path.display(),
-                roster.trade_post.len(),
-                roster.factory.len(),
-                roster.power_plant.len(),
-                roster.control_center.len(),
-            );
-            Some(roster)
+            parse_standalone_roster_str(&raw, &path.display().to_string())
         })
         .as_ref()
+}
+
+pub(crate) fn warmup_standalone_roster_from_bytes(bytes: &[u8], label: &str) -> Result<()> {
+    if ROSTER_CACHE.get().is_none() {
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|err| Error::msg(format!("standalone_roster utf8 {label}: {err}")))?;
+        let roster = parse_standalone_roster_str(raw, label)
+            .ok_or_else(|| Error::msg(format!("failed to parse {label}")))?;
+        let _ = ROSTER_CACHE.set(Some(roster));
+    }
+    ensure_standalone_roster_loaded()
 }
 
 pub(crate) fn ensure_standalone_roster_loaded() -> Result<()> {

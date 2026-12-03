@@ -6,6 +6,7 @@ mod rules;
 mod types;
 
 pub use evaluate::build_training_advice;
+pub(crate) use knowledge::load_training_advice_knowledge_from_bytes;
 pub use knowledge::{
     default_training_advice_knowledge_path, load_training_advice_knowledge,
     validate_training_advice_knowledge, AcquisitionInfo, AcquisitionKind, ChoiceGroup,
