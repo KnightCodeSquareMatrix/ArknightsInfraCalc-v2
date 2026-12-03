@@ -21,6 +21,7 @@ use super::catalog::{
 };
 
 const MIN_GAP: f64 = 1e-6;
+const ALLOWED_CYCLE_HOURS: [f64; 3] = [24.0, 36.0, 48.0];
 const SNAP_GAP: f64 = 1e-12;
 const MAX_STEP: f64 = 0.25;
 const THRESHOLDS: [f64; 5] = [0.0, 12.0, 18.0, 20.0, 24.0];
@@ -637,25 +638,25 @@ fn run_swap(
                 .min_by(|&a, &b| ops[a].mood.total_cmp(&ops[b].mood)),
             MoodFiammettaMode::Previous => {
                 let r = &world.rooms[r_idx];
-                r.op_ids
+                let previous = r
+                    .op_ids
                     .iter()
                     .position(|&id| id == o_id)
-                    .and_then(|pos| pos.checked_sub(1).map(|prev| r.op_ids[prev]))
-            }
-            MoodFiammettaMode::Specified => {
-                if let Some(tn) = trimmed_target {
-                    all_occupants
-                        .iter()
-                        .copied()
-                        .find(|&other| other != o_id && ops[other].name == tn)
-                } else {
-                    let r = &world.rooms[r_idx];
+                    .and_then(|pos| pos.checked_sub(1).map(|prev| r.op_ids[prev]));
+                previous.or_else(|| {
                     r.op_ids
                         .iter()
-                        .position(|&id| id == o_id)
-                        .and_then(|pos| pos.checked_sub(1).map(|prev| r.op_ids[prev]))
-                }
+                        .copied()
+                        .filter(|&other| other != o_id)
+                        .min_by(|&a, &b| ops[a].mood.total_cmp(&ops[b].mood))
+                })
             }
+            MoodFiammettaMode::Specified => trimmed_target.and_then(|tn| {
+                all_occupants
+                    .iter()
+                    .copied()
+                    .find(|&other| other != o_id && ops[other].name == tn)
+            }),
         };
 
         let Some(tid) = target_id else {
@@ -1179,8 +1180,12 @@ pub(crate) fn simulate_mood_trajectory_impl(
         }
     }
     let cycle_hours: f64 = request.shifts.iter().map(|s| s.duration_hours).sum();
-    if !cycle_hours.is_finite() || (cycle_hours - 24.0).abs() > MIN_GAP {
-        return Err(Error::msg("Shift durations must total 24 hours"));
+    if !cycle_hours.is_finite()
+        || !ALLOWED_CYCLE_HOURS
+            .iter()
+            .any(|&allowed| (cycle_hours - allowed).abs() <= MIN_GAP)
+    {
+        return Err(Error::msg("Shift durations must total 24, 36, or 48 hours"));
     }
 
     validate_sim_blueprint(&request.layout)?;
@@ -1288,12 +1293,16 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 rooms_after: initial_rooms.clone(),
             });
 
+            let has_fiammetta_target = shift_input
+                .fiammetta_target
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
             let rule = request
                 .fiammetta_rules
                 .get(&(shift_idx as u32))
                 .cloned()
                 .unwrap_or(MoodFiammettaRuleInput {
-                    enabled: true,
+                    enabled: has_fiammetta_target,
                     mode: MoodFiammettaMode::Specified,
                     wait: false,
                 });
