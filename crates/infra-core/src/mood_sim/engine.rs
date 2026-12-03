@@ -1228,7 +1228,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 if success {
                     if points
                         .last()
-                        .is_some_and(|p| (p.time - t).abs() <= 1e-12 && p.rates.is_empty())
+                        .is_some_and(|p| (p.time - t).abs() <= 1e-15 && p.rates.is_empty())
                     {
                         if let Some(last) = points.last_mut() {
                             last.rates = pre_swap_rates;
@@ -1319,9 +1319,10 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     };
 
                 // Use the consistent right-limit open-interval rates (`interval_ledgers`) to detect
-                // all sub-`SNAP_GAP` threshold/0/24 crossings so no `0 < dt < SNAP_GAP` crossing is
-                // dropped between differing ExactPoint and RightLimit rates.
-                let mut immediate_snaps: Vec<(usize, f64)> = Vec::new();
+                // all sub-`SNAP_GAP` threshold/0/24 crossings, and commit ONLY the earliest
+                // crossing(s) (`min_dt`) before re-evaluating right-limit rates so downstream
+                // events cancelled by an earlier state change are never emitted spuriously.
+                let mut sub_snap_candidates: Vec<(usize, f64, f64)> = Vec::new();
                 let rem = end - t;
                 for op in &ops {
                     let rate = interval_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
@@ -1341,30 +1342,52 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             }
                         }
                     }
-                    if let Some((_, h)) = best {
-                        immediate_snaps.push((op.id, h));
+                    if let Some((dt, h)) = best {
+                        sub_snap_candidates.push((op.id, h, dt));
                     }
                 }
 
-                let snapped = !immediate_snaps.is_empty();
-                if snapped {
-                    for (oid, h) in immediate_snaps {
-                        let prev_mood = ops[oid].mood;
-                        let event_kind = if prev_mood > 0.0 && h == 0.0 {
-                            Some(MoodEventKind::MoodZero)
-                        } else if prev_mood < 24.0 && h == 24.0 {
-                            Some(MoodEventKind::MoodFull)
-                        } else {
-                            None
-                        };
-                        let moods_before = event_kind.map(|_| snapshot_moods(&ops));
-                        ops[oid].mood = h;
+                if !sub_snap_candidates.is_empty() {
+                    let min_dt = sub_snap_candidates
+                        .iter()
+                        .map(|&(_, _, dt)| dt)
+                        .fold(f64::INFINITY, f64::min);
+                    let earliest_targets: HashMap<usize, f64> = sub_snap_candidates
+                        .iter()
+                        .filter(|&&(_, _, dt)| dt == min_dt)
+                        .map(|&(oid, h, _)| (oid, h))
+                        .collect();
+                    let t_next = (t + min_dt).min(end);
+                    let dt_actual = t_next - t;
+
+                    if dt_actual > 0.0 {
                         if let Some(last) = points.last_mut() {
-                            if (last.time - t).abs() <= 1e-12 {
-                                last.moods.insert(ops[oid].name.clone(), h);
+                            if (last.time - t).abs() <= 1e-15 && last.rates.is_empty() {
+                                last.rates = point_ledgers.clone();
                             }
                         }
-                        if let (Some(kind), Some(mb)) = (event_kind, moods_before) {
+
+                        dorm_tracker = interval_tracker;
+                        let t_prev = t;
+                        let mut boundary_hits: Vec<(usize, MoodEventKind)> = Vec::new();
+                        for op in &mut ops {
+                            let prev_mood = op.mood;
+                            let rate = interval_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
+                            let mut new_mood = (prev_mood - rate * dt_actual).clamp(0.0, 24.0);
+                            if let Some(&h) = earliest_targets.get(&op.id) {
+                                new_mood = h;
+                            }
+                            op.mood = new_mood;
+                            if prev_mood > 0.0 && new_mood <= 0.0 {
+                                boundary_hits.push((op.id, MoodEventKind::MoodZero));
+                            } else if prev_mood < 24.0 && new_mood >= 24.0 {
+                                boundary_hits.push((op.id, MoodEventKind::MoodFull));
+                            }
+                        }
+
+                        t = t_next;
+                        let moods_at_t = snapshot_moods(&ops);
+                        for (oid, kind) in boundary_hits {
                             let room_id = locate_room_index(&world, oid)
                                 .map(|idx| world.rooms[idx].id.clone());
                             let seq = events.len();
@@ -1378,34 +1401,166 @@ pub(crate) fn simulate_mood_trajectory_impl(
                                 target: None,
                                 room: room_id,
                                 reason: None,
-                                moods_before: mb,
-                                moods_after: snapshot_moods(&ops),
+                                moods_before: moods_at_t.clone(),
+                                moods_after: moods_at_t.clone(),
                                 rooms_before: rooms_map.clone(),
                                 rooms_after: rooms_map.clone(),
                             });
                         }
+
+                        if let Some(last_seg) = segments.last_mut() {
+                            if last_seg.cycle == cycle
+                                && last_seg.shift == shift_idx
+                                && (last_seg.end - t_prev).abs() <= 1e-15
+                                && last_seg.rooms == rooms_map
+                                && ledgers_equal(&last_seg.rates, &interval_ledgers)
+                            {
+                                last_seg.end = t;
+                            } else {
+                                segments.push(MoodTimelineSegment {
+                                    start: t_prev,
+                                    end: t,
+                                    cycle,
+                                    shift: shift_idx,
+                                    rooms: rooms_map.clone(),
+                                    rates: interval_ledgers.clone(),
+                                });
+                            }
+                        } else {
+                            segments.push(MoodTimelineSegment {
+                                start: t_prev,
+                                end: t,
+                                cycle,
+                                shift: shift_idx,
+                                rooms: rooms_map.clone(),
+                                rates: interval_ledgers.clone(),
+                            });
+                        }
+
+                        let boundary_vars = compute_variables(&catalog, &world, &ops);
+                        dorm_tracker.sync_world(
+                            &catalog,
+                            &world,
+                            &ops,
+                            &boundary_vars,
+                            EvalBoundaryMode::ExactPoint,
+                        );
+                        let point_rates =
+                            evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker));
+                        points.push(MoodTimelinePoint {
+                            time: t,
+                            moods: moods_at_t,
+                            rates: point_rates,
+                        });
+                    } else {
+                        let mut boundary_hits: Vec<(usize, MoodEventKind)> = Vec::new();
+                        let moods_before_snap = snapshot_moods(&ops);
+                        for op in &mut ops {
+                            let prev_mood = op.mood;
+                            let rate = interval_ledgers.get(&op.name).map(|l| l.net).unwrap_or(0.0);
+                            let mut new_mood = (prev_mood - rate * min_dt).clamp(0.0, 24.0);
+                            if let Some(&h) = earliest_targets.get(&op.id) {
+                                new_mood = h;
+                            }
+                            op.mood = new_mood;
+                            if let Some(last) = points.last_mut() {
+                                if (last.time - t).abs() <= 1e-15 {
+                                    last.moods.insert(op.name.clone(), new_mood);
+                                }
+                            }
+                            if prev_mood > 0.0 && new_mood <= 0.0 {
+                                boundary_hits.push((op.id, MoodEventKind::MoodZero));
+                            } else if prev_mood < 24.0 && new_mood >= 24.0 {
+                                boundary_hits.push((op.id, MoodEventKind::MoodFull));
+                            }
+                        }
+                        if !boundary_hits.is_empty() {
+                            let moods_after_snap = snapshot_moods(&ops);
+                            for (oid, kind) in boundary_hits {
+                                let room_id = locate_room_index(&world, oid)
+                                    .map(|idx| world.rooms[idx].id.clone());
+                                let seq = events.len();
+                                events.push(MoodTimelineEvent {
+                                    seq,
+                                    time: t,
+                                    cycle,
+                                    shift: shift_idx,
+                                    kind,
+                                    operator: ops[oid].name.clone(),
+                                    target: None,
+                                    room: room_id,
+                                    reason: None,
+                                    moods_before: moods_before_snap.clone(),
+                                    moods_after: moods_after_snap.clone(),
+                                    rooms_before: rooms_map.clone(),
+                                    rooms_after: rooms_map.clone(),
+                                });
+                            }
+                        }
+                        let snap_vars = compute_variables(&catalog, &world, &ops);
+                        dorm_tracker.sync_world(
+                            &catalog,
+                            &world,
+                            &ops,
+                            &snap_vars,
+                            EvalBoundaryMode::ExactPoint,
+                        );
+                        point_ledgers =
+                            evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker));
+                        if let Some(last) = points.last_mut() {
+                            if (last.time - t).abs() <= 1e-15 {
+                                last.rates = point_ledgers.clone();
+                            }
+                        }
                     }
-                    let snap_vars = compute_variables(&catalog, &world, &ops);
-                    dorm_tracker.sync_world(
-                        &catalog,
-                        &world,
-                        &ops,
-                        &snap_vars,
-                        EvalBoundaryMode::ExactPoint,
-                    );
-                    point_ledgers =
-                        evaluate_all_ledgers(&catalog, &world, &ops, Some(&dorm_tracker));
+
+                    let holder_ready_now = pending
+                        && entry_holders(&world, &ops)
+                            .into_iter()
+                            .any(|(oid, _)| ops[oid].mood >= 24.0);
+                    if holder_ready_now {
+                        pending = false;
+                        if run_swap(
+                            &world,
+                            &mut ops,
+                            &rule,
+                            shift_input.fiammetta_target.as_deref(),
+                            &mut swapped,
+                            t,
+                            cycle,
+                            shift_idx,
+                            &rooms_map,
+                            &mut events,
+                        ) {
+                            let post_swap_vars = compute_variables(&catalog, &world, &ops);
+                            dorm_tracker.sync_world(
+                                &catalog,
+                                &world,
+                                &ops,
+                                &post_swap_vars,
+                                EvalBoundaryMode::ExactPoint,
+                            );
+                            points.push(MoodTimelinePoint {
+                                time: t,
+                                moods: snapshot_moods(&ops),
+                                rates: BTreeMap::new(),
+                            });
+                        }
+                    }
+
+                    cached_interval_ledgers = None;
+                    continue;
                 }
 
                 // Attach exact point-evaluated rates at `t` to current boundary point.
                 if let Some(last) = points.last_mut() {
-                    if (last.time - t).abs() <= 1e-12 && (last.rates.is_empty() || snapped) {
+                    if (last.time - t).abs() <= 1e-15 && last.rates.is_empty() {
                         last.rates = point_ledgers.clone();
                     }
                 }
 
-                // Execute pending Fiammetta swap immediately if a holder just reached 24.0 at `t`
-                // (e.g. via `immediate_snaps`) before integrating the next open interval.
+                // Execute pending Fiammetta swap immediately if a holder is already at 24.0 at `t`
+                // before integrating the next open interval.
                 let holder_ready_now = pending
                     && entry_holders(&world, &ops)
                         .into_iter()
@@ -1440,11 +1595,6 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         cached_interval_ledgers = None;
                         continue;
                     }
-                }
-
-                if snapped {
-                    cached_interval_ledgers = None;
-                    continue;
                 }
 
                 dorm_tracker = interval_tracker;
@@ -1498,11 +1648,11 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     }
                 }
 
-                let mut event_fired = !snaps.is_empty() || snapped || next < end - 1e-12;
+                let mut event_fired = !snaps.is_empty() || next < end - 1e-12;
                 if next - t > MAX_STEP + 1e-12 {
                     next = t + MAX_STEP;
                     snaps.clear();
-                    event_fired = snapped;
+                    event_fired = false;
                 }
                 if (end - next).abs() <= 1e-12 {
                     next = end;
@@ -1510,7 +1660,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 if next <= t + 1e-14 {
                     next = end.min(t + MAX_STEP);
                     snaps.clear();
-                    event_fired = snapped;
+                    event_fired = false;
                 }
 
                 let t_prev = t;
@@ -1560,7 +1710,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 if let Some(last_seg) = segments.last_mut() {
                     if last_seg.cycle == cycle
                         && last_seg.shift == shift_idx
-                        && (last_seg.end - t_prev).abs() <= 1e-12
+                        && (last_seg.end - t_prev).abs() <= 1e-15
                         && last_seg.rooms == rooms_map
                         && ledgers_equal(&last_seg.rates, &interval_ledgers)
                     {
@@ -1684,10 +1834,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
 
     let mut breakpoints = Vec::with_capacity(points.len());
     for p in &points {
-        if breakpoints
-            .last()
-            .is_none_or(|&prev: &f64| (prev - p.time).abs() > 1e-12)
-        {
+        if breakpoints.last().is_none_or(|&prev: &f64| p.time > prev) {
             breakpoints.push(p.time);
         }
     }

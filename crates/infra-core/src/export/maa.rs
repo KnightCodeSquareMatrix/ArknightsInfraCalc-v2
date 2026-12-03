@@ -1310,25 +1310,6 @@ fn match_imported_group(
     })
 }
 
-fn imported_group_matches(
-    imp_operators: &[Option<ContractMaaOperatorEntry>],
-    imported_groups: &HashMap<String, Vec<Option<String>>>,
-    baseline_operators: Option<&[Option<ContractMaaOperatorEntry>]>,
-    baseline_uses_groups: Option<bool>,
-    raw_slots: &[Option<String>],
-    capacity: usize,
-) -> bool {
-    match_imported_group(
-        imp_operators,
-        imported_groups,
-        baseline_operators,
-        baseline_uses_groups,
-        raw_slots,
-        capacity,
-    )
-    .is_some()
-}
-
 fn build_manual_maa_rooms(
     blueprint: &BaseBlueprint,
     shift: &crate::contracts::ManualShiftInput,
@@ -1342,6 +1323,28 @@ fn build_manual_maa_rooms(
     let mut rooms = ContractMaaRooms::default();
     let mut had_lock = false;
     let imported_groups = extract_imported_groups(imported_plan);
+    let locked_in_shift: BTreeSet<String> = effective_locks
+        .iter()
+        .filter(|(c, s, _)| *c == cycle && *s == shift_index)
+        .map(|(_, _, op)| op.clone())
+        .collect();
+    let mut locked_dorm_by_op: HashMap<String, String> = HashMap::new();
+    if !locked_in_shift.is_empty() {
+        for room in &blueprint.rooms {
+            if room.kind != FacilityKind::Dormitory {
+                continue;
+            }
+            if let Some(assignment) = shift.rooms.get(&room.id.0) {
+                for opt in &assignment.operators {
+                    if let Some(name) = opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        if locked_in_shift.contains(name) {
+                            locked_dorm_by_op.insert(name.to_string(), room.id.0.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut group_indices: BTreeMap<&'static str, usize> = BTreeMap::new();
 
@@ -1373,6 +1376,7 @@ fn build_manual_maa_rooms(
                     shift_index,
                     room.operator_capacity(),
                     assignment,
+                    &locked_in_shift,
                     imported_slot,
                     baseline_slot,
                     &imported_groups,
@@ -1444,6 +1448,8 @@ fn build_manual_maa_rooms(
             shift_index,
             cycle,
             effective_locks,
+            &locked_in_shift,
+            &locked_dorm_by_op,
             imported_slot,
             baseline_slot,
             &imported_groups,
@@ -1521,12 +1527,15 @@ fn manual_room_capacity(room: &crate::layout::RoomBlueprint) -> usize {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_standard_room_slot(
     room: &crate::layout::RoomBlueprint,
     assignment: Option<&ManualRoomAssignmentInput>,
     shift_index: usize,
     cycle: u8,
     effective_locks: &BTreeSet<(u8, usize, String)>,
+    locked_in_shift: &BTreeSet<String>,
+    locked_dorm_by_op: &HashMap<String, String>,
     imported_slot: Option<&ImportedMaaRoomSlot>,
     baseline_slot: Option<&ImportedMaaRoomSlot>,
     imported_groups: &HashMap<String, Vec<Option<String>>>,
@@ -1633,16 +1642,29 @@ fn build_standard_room_slot(
             .iter()
             .any(|idx| m.candidate_occupied_slots.contains(idx))
     });
-    let group_dorm_lock_conflict = has_locked
+    let group_dorm_lock_conflict = !locked_in_shift.is_empty()
         && matched_group.as_ref().is_some_and(|m| {
             m.has_unknown_group
                 || m.candidate_members.iter().any(|members| {
-                    locked_in_room.iter().any(|locked| {
-                        !members
-                            .iter()
-                            .take(capacity)
-                            .any(|opt| opt.as_deref().map(str::trim) == Some(*locked))
-                    })
+                    let missing_room_lock = is_dorm
+                        && locked_in_room.iter().any(|locked| {
+                            !members
+                                .iter()
+                                .take(capacity)
+                                .any(|opt| opt.as_deref().map(str::trim) == Some(*locked))
+                        });
+                    let occupies_other_dorm_lock = members.iter().any(|opt| {
+                        opt.as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|name| {
+                                locked_in_shift.contains(name)
+                                    && (!is_dorm
+                                        || locked_dorm_by_op.get(name).map(String::as_str)
+                                            != Some(room.id.0.as_str()))
+                            })
+                    });
+                    missing_room_lock || occupies_other_dorm_lock
                 })
         });
     let preserve_group_refs = want_groups
@@ -1653,7 +1675,7 @@ fn build_standard_room_slot(
     if want_groups && !preserve_group_refs {
         if group_dorm_lock_conflict {
             lossy_notes.push(format!(
-                "班次 {} {} 的候选分组存在不包含锁定宿舍干员的备选组，无法在保留分组引用的同时满足宿舍锁约束；已退回导出当前具体干员。",
+                "班次 {} {} 的候选分组存在与宿舍锁约束冲突的备选组（未包含本宿舍锁定干员或占用了锁定在宿舍的干员），无法在保留分组引用的同时满足宿舍锁约束；已退回导出当前具体干员。",
                 shift_index + 1,
                 room.id.0
             ));
@@ -1825,11 +1847,13 @@ fn build_standard_room_slot(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_recycle_slot(
     room_id: &str,
     shift_index: usize,
     capacity: usize,
     assignment: Option<&ManualRoomAssignmentInput>,
+    locked_in_shift: &BTreeSet<String>,
     imported_slot: Option<&ImportedMaaRecycleSlot>,
     baseline_slot: Option<&ImportedMaaRecycleSlot>,
     imported_groups: &HashMap<String, Vec<Option<String>>>,
@@ -1856,9 +1880,9 @@ fn build_recycle_slot(
         .and_then(|a| a.use_groups)
         .unwrap_or(imp_uses_groups);
 
-    let imported_matches = imported_slot.is_some_and(|imp| {
+    let matched_group: Option<ImportedGroupMatch> = imported_slot.and_then(|imp| {
         if imp.use_operator_groups == Some(true) {
-            imported_group_matches(
+            match_imported_group(
                 &imp.operators,
                 imported_groups,
                 baseline_slot.map(|b| b.operators.as_slice()),
@@ -1867,6 +1891,13 @@ fn build_recycle_slot(
                 capacity,
             )
         } else {
+            None
+        }
+    });
+    let imported_matches = imported_slot.is_some_and(|imp| {
+        if imp.use_operator_groups == Some(true) {
+            matched_group.is_some()
+        } else {
             let imp_slots =
                 trimmed_slot_slice(imp.operators.iter().map(|opt| opt.as_ref().map(entry_name)));
             let current_slots = trimmed_slot_slice(raw_slots.iter().map(|opt| opt.as_deref()));
@@ -1874,13 +1905,34 @@ fn build_recycle_slot(
         }
     });
 
-    let preserve_group_refs = want_groups && imp_uses_groups && imported_matches;
+    let group_dorm_lock_conflict = !locked_in_shift.is_empty()
+        && matched_group.as_ref().is_some_and(|m| {
+            m.has_unknown_group
+                || m.candidate_members.iter().any(|members| {
+                    members.iter().any(|opt| {
+                        opt.as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|name| locked_in_shift.contains(name))
+                    })
+                })
+        });
+    let preserve_group_refs =
+        want_groups && imp_uses_groups && imported_matches && !group_dorm_lock_conflict;
     if want_groups && !preserve_group_refs {
-        lossy_notes.push(format!(
-            "班次 {} {} 的干员或分组映射已变更，无法保留原 MAA 分组引用；已改为导出具体干员并关闭 use_operator_groups。",
-            shift_index + 1,
-            room_id
-        ));
+        if group_dorm_lock_conflict {
+            lossy_notes.push(format!(
+                "班次 {} {} 的候选分组存在与宿舍锁约束冲突的备选组（占用了锁定在宿舍的干员），无法在保留分组引用的同时满足宿舍锁约束；已退回导出当前具体干员。",
+                shift_index + 1,
+                room_id
+            ));
+        } else {
+            lossy_notes.push(format!(
+                "班次 {} {} 的干员或分组映射已变更，无法保留原 MAA 分组引用；已改为导出具体干员并关闭 use_operator_groups。",
+                shift_index + 1,
+                room_id
+            ));
+        }
     }
 
     let operators = if preserve_group_refs || (imported_matches && !imp_uses_groups) {
