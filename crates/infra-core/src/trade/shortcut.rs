@@ -55,8 +55,7 @@ pub struct ShortcutMatchRule {
     pub station_bonus_efficiency_anchor: Option<Efficiency>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TradeShortcutEntry {
     pub id: String,
     pub label: String,
@@ -77,6 +76,16 @@ pub struct TradeShortcutEntry {
     /// 区分原始精确单位产出与从取整等效效率反算的派生值。
     #[serde(default)]
     pub unit_output_precision: Option<CommunityValuePrecision>,
+}
+
+impl<'de> Deserialize<'de> for TradeShortcutEntry {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = cache::RawTradeShortcutEntry::deserialize(deserializer)?;
+        cache::validate_and_convert_trade_shortcut_entry(raw).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

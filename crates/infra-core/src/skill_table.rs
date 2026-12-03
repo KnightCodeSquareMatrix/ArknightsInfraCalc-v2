@@ -415,6 +415,10 @@ fn materialize_embedded_data(
     Ok(path)
 }
 
+pub(crate) fn embedded_fixture_bytes(name: &str) -> Option<&'static [u8]> {
+    exact_embedded_data(name).map(|(_, bytes)| bytes)
+}
+
 fn embedded_data(name: &str) -> Option<(&'static str, &'static [u8])> {
     exact_embedded_data(name).or_else(|| {
         if is_layout_json(name) {

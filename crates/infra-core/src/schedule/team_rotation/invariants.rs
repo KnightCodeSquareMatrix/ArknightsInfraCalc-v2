@@ -468,16 +468,21 @@ pub fn collect_final_rotation_issues(
     issues.extend(
         super::super::control_rotation::collect_control_mood_mapping_issues(
             blueprint, instances, table, report,
-        ),
+        )?,
     );
     check!("main_24", {
         if report.profile == TimedRotationProfile::MainBackup24_24 {
             assert_main_backup_24_24_final_state(blueprint, instances, report, &facts)?;
         }
     });
+    let trade_final_facts =
+        prepare_rotation_trade_final_facts(blueprint, operbox, instances, table, report)?;
     check!("trade", {
-        assert_rotation_trade_final_efficiency(
-            blueprint, operbox, instances, table, report, &facts,
+        assert_rotation_trade_final_efficiency_from_facts(
+            blueprint,
+            report,
+            &facts,
+            &trade_final_facts,
         )?;
     });
     check!("support", {

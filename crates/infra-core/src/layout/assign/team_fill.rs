@@ -469,20 +469,22 @@ fn assign_team_manu_rooms(
                 options.top_k,
             ) {
                 Ok(hit) => Ok(hit),
-                Err(Error::Cancelled) => Err(Error::Cancelled),
-                Err(_) => match pick_manu_hit(manu_pool, table, opts, &room_query, options.top_k) {
-                    Ok(hit) => Ok(hit),
-                    Err(Error::Cancelled) => Err(Error::Cancelled),
-                    Err(_) => pick_capacity_manu_hit(
-                        manu_pool,
-                        table,
-                        &current_layout,
-                        options,
-                        recipe,
-                        &room_query,
-                        room.level,
-                    ),
-                },
+                Err(Error::NoCandidate(_)) => {
+                    match pick_manu_hit(manu_pool, table, opts, &room_query, options.top_k) {
+                        Ok(hit) => Ok(hit),
+                        Err(Error::NoCandidate(_)) => pick_capacity_manu_hit(
+                            manu_pool,
+                            table,
+                            &current_layout,
+                            options,
+                            recipe,
+                            &room_query,
+                            room.level,
+                        ),
+                        Err(err) => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
             };
             let hit = match hit {
                 Ok(hit) => hit,

@@ -80,6 +80,13 @@ impl SolverCoreData {
         let instances =
             OperatorInstances::from_json_bytes(catalog.bytes("operator_instances.json")?)?;
         let table = SkillTable::from_json_bytes(catalog.bytes("skill_table.json")?)?;
+        let unresolved_refs = table.validate_operator_refs(&instances);
+        if !unresolved_refs.is_empty() {
+            return Err(Error::msg(format!(
+                "operator_instances references unknown skill_table ids:\n{}",
+                unresolved_refs.join("\n")
+            )));
+        }
         let mood_model = MoodModel::from_json_bytes(catalog.bytes("mood_model.json")?)?;
         let training_advice_knowledge = load_training_advice_knowledge_from_bytes(
             catalog.bytes("training_advice_knowledge.json")?,
@@ -164,21 +171,35 @@ impl SolverCoreData {
         Ok(core)
     }
 
-    /// Construct from preloaded runtime datasets.
+    /// Construct from preloaded runtime datasets with an in-memory frozen baseline snapshot.
     pub fn from_parts(
         instances: OperatorInstances,
         table: SkillTable,
         mood_model: MoodModel,
         training_advice_knowledge: TrainingAdviceKnowledge,
     ) -> Self {
-        let data_fingerprint =
-            hash_custom_parts(&instances, &table, &mood_model, &training_advice_knowledge);
+        let baseline_operbox_bytes =
+            crate::skill_table::embedded_fixture_bytes(BASELINE_OPERBOX_FILE)
+                .expect("embedded baseline operbox fixture");
+        let baseline_schedule_bytes =
+            crate::skill_table::embedded_fixture_bytes(BASELINE_SCHEDULE_FILE)
+                .expect("embedded baseline schedule fixture");
+        let baseline_snapshot =
+            build_embedded_baseline_snapshot(baseline_operbox_bytes, baseline_schedule_bytes);
+        let data_fingerprint = hash_custom_parts(
+            &instances,
+            &table,
+            &mood_model,
+            &training_advice_knowledge,
+            baseline_operbox_bytes,
+            baseline_schedule_bytes,
+        );
         Self {
             instances,
             table,
             mood_model,
             training_advice_knowledge,
-            baseline_snapshot: None,
+            baseline_snapshot: Some(Arc::new(baseline_snapshot)),
             data_fingerprint,
         }
     }
@@ -373,11 +394,32 @@ fn build_fingerprint_and_baseline(
     Ok((fingerprint, baseline))
 }
 
+fn build_embedded_baseline_snapshot(
+    operbox_bytes: &[u8],
+    schedule_bytes: &[u8],
+) -> BaselineSnapshot {
+    let operbox =
+        OperBox::from_json_bytes(operbox_bytes).expect("embedded baseline operbox fixture parses");
+    let schedule = parse_maa_schedule_bytes(schedule_bytes)
+        .expect("embedded baseline schedule fixture parses");
+    assert!(
+        !schedule.plans.is_empty(),
+        "embedded baseline schedule fixture must contain plans"
+    );
+    BaselineSnapshot {
+        operbox,
+        schedule,
+        baseline_label: format!("{BASELINE_SCHEDULE_FILE} (full_e2)"),
+    }
+}
+
 fn hash_custom_parts(
     instances: &OperatorInstances,
     table: &SkillTable,
     mood_model: &MoodModel,
     training_advice_knowledge: &TrainingAdviceKnowledge,
+    baseline_operbox_bytes: &[u8],
+    baseline_schedule_bytes: &[u8],
 ) -> String {
     #[derive(serde::Serialize)]
     struct CanonicalFacilityBinding<'a> {
@@ -681,6 +723,8 @@ fn hash_custom_parts(
         "support_skill_registry",
         crate::support_facility::support_registry_source_bytes(),
     );
+    update_section(&mut hasher, "baseline_operbox", baseline_operbox_bytes);
+    update_section(&mut hasher, "baseline_schedule", baseline_schedule_bytes);
     hasher.finalize_hex()
 }
 

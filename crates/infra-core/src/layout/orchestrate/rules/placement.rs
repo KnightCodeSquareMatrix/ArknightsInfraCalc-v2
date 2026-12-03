@@ -266,16 +266,15 @@ fn enumerate_role_placements<'a>(
         )?;
     }
     if matches!(role.selection, RoleSelection::RecycleObjective) {
-        let mut scored: Vec<_> = available
-            .into_iter()
-            .filter_map(|(candidate, progress)| {
-                let operator = AssignedOperator::from_progress(&candidate.name, progress);
-                crate::recycle::recycle_skill_efficiency(ctx.instances, ctx.table, &operator)
-                    .ok()
-                    .filter(|skill| !skill.is_zero())
-                    .map(|skill| (skill, candidate, progress))
-            })
-            .collect();
+        let mut scored = Vec::new();
+        for (candidate, progress) in available {
+            let operator = AssignedOperator::from_progress(&candidate.name, progress);
+            let skill =
+                crate::recycle::recycle_skill_efficiency(ctx.instances, ctx.table, &operator)?;
+            if !skill.is_zero() {
+                scored.push((skill, candidate, progress));
+            }
+        }
         scored.sort_by(|left, right| {
             right
                 .0
@@ -471,16 +470,14 @@ fn manufacture_objective_candidates<'a>(
     if required.len() >= room.operator_capacity() {
         return Ok(Vec::new());
     }
-    let Ok(layout) = crate::layout::resolve_layout_snapshot(
+    let layout = crate::layout::resolve_layout_snapshot(
         ctx.blueprint,
         &state.assignment,
         Some(ctx.instances),
         Some(ctx.table),
         ctx.mood,
         None,
-    ) else {
-        return Ok(Vec::new());
-    };
+    )?;
     let layout = Arc::new(layout);
     let eligible: Vec<_> = available
         .into_iter()

@@ -146,20 +146,22 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
                 options.top_k,
             ) {
                 Ok(hit) => Ok(hit),
-                Err(Error::Cancelled) => Err(Error::Cancelled),
-                Err(_) => match pick_manu_hit(pool, table, opts, &room_query, options.top_k) {
-                    Ok(hit) => Ok(hit),
-                    Err(Error::Cancelled) => Err(Error::Cancelled),
-                    Err(_) => pick_capacity_manu_hit(
-                        pool,
-                        table,
-                        &current_layout,
-                        options,
-                        recipe,
-                        &room_query,
-                        room.level,
-                    ),
-                },
+                Err(Error::NoCandidate(_)) => {
+                    match pick_manu_hit(pool, table, opts, &room_query, options.top_k) {
+                        Ok(hit) => Ok(hit),
+                        Err(Error::NoCandidate(_)) => pick_capacity_manu_hit(
+                            pool,
+                            table,
+                            &current_layout,
+                            options,
+                            recipe,
+                            &room_query,
+                            room.level,
+                        ),
+                        Err(err) => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
             }
         } else {
             let anchor = existing[0].name.clone();
@@ -295,14 +297,7 @@ pub(super) fn prune_auto_zero_marginal_manu_hit(
     let Some(entries) = entries else {
         return Ok(None);
     };
-    Ok(score_manu_entries(
-        &entries,
-        table,
-        &shared_layout,
-        options,
-        recipe,
-        room_level,
-    ))
+    score_manu_entries(&entries, table, &shared_layout, options, recipe, room_level)
 }
 
 pub(super) fn refresh_manufacture_efficiency_snapshots(
@@ -683,9 +678,9 @@ pub(crate) fn assign_manu_room_with_anchors_with_occupancy(
             &mut entries,
             &mut |entries| {
                 let Some(hit) =
-                    score_manu_entries(entries, table, &score_layout, options, recipe, room_level)
+                    score_manu_entries(entries, table, &score_layout, options, recipe, room_level)?
                 else {
-                    return;
+                    return Ok(());
                 };
                 let replace = best_hit.as_ref().is_none_or(|best: &ManuSearchHit| {
                     let ordering = hit
@@ -704,6 +699,7 @@ pub(crate) fn assign_manu_room_with_anchors_with_occupancy(
                 if replace {
                     best_hit = Some(hit);
                 }
+                Ok(())
             },
         )?;
         if best_hit.is_some() {
@@ -767,14 +763,14 @@ fn visit_manu_filler_combos<'a>(
     cancel: &crate::cancel::CancelToken,
     ticks: &mut usize,
     current: &mut Vec<&'a ManuPoolEntry>,
-    visit: &mut impl FnMut(&[&'a ManuPoolEntry]),
+    visit: &mut impl FnMut(&[&'a ManuPoolEntry]) -> Result<()>,
 ) -> Result<()> {
     if need == 0 {
         *ticks += 1;
         if (*ticks & 255) == 0 {
             cancel.check()?;
         }
-        visit(current);
+        visit(current)?;
         return Ok(());
     }
     for idx in start..entries.len() {
@@ -795,15 +791,15 @@ fn score_manu_entries(
     options: &AssignBaseOptions,
     recipe: RecipeKind,
     room_level: u8,
-) -> Option<ManuSearchHit> {
+) -> Result<Option<ManuSearchHit>> {
     let operators = entries
         .iter()
         .map(|entry| entry.to_manu_operator())
         .collect::<Vec<_>>();
     if !crate::search::manufacture_peers_compatible(&operators, table) {
-        return None;
+        return Ok(None);
     }
-    let hours = layout.evaluation_hours(options.shift_hours).ok()?;
+    let hours = layout.evaluation_hours(options.shift_hours)?;
     let input = ManuRoomInput {
         level: room_level,
         operators,
@@ -811,7 +807,11 @@ fn score_manu_entries(
         mood: options.mood,
         layout: Arc::clone(layout),
     };
-    let result = crate::manufacture::solve_manufacture_with_shift(&input, table, hours).ok()?;
+    let result = match crate::manufacture::solve_manufacture_with_shift(&input, table, hours) {
+        Ok(result) => result,
+        Err(Error::NoCandidate(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
     let names = entries.iter().map(|entry| entry.name.clone()).collect();
     let mut per_station = crate::manufacture::ManuProdBreakdown::default();
     let mut storage = crate::manufacture::ManuStorageBreakdown::default();
@@ -833,7 +833,7 @@ fn score_manu_entries(
         }
         RecipeKind::All => "all",
     };
-    Some(ManuSearchHit {
+    Ok(Some(ManuSearchHit {
         names,
         gold_names: vec![],
         battle_record_names: vec![],
@@ -851,7 +851,7 @@ fn score_manu_entries(
             storage_limit: result.storage_limit,
             recipe: recipe_label.to_string(),
         },
-    })
+    }))
 }
 
 pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
@@ -880,8 +880,8 @@ pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
                 "partial manufacture pool",
             ) {
                 Ok(hit) => return Ok(hit),
-                Err(Error::Cancelled) => return Err(Error::Cancelled),
-                Err(_) => {}
+                Err(Error::NoCandidate(_)) => {}
+                Err(err) => return Err(err),
             }
         }
         return Err(Error::no_candidate(
@@ -907,8 +907,8 @@ pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
         mood: options.mood,
         layout: Arc::new(layout.clone()),
     };
-    let result =
-        crate::manufacture::solve_manufacture_with_shift(&input, table, options.shift_hours)?;
+    let hours = layout.evaluation_hours(options.shift_hours)?;
+    let result = crate::manufacture::solve_manufacture_with_shift(&input, table, hours)?;
     let names = entries.iter().map(|entry| entry.name.clone()).collect();
     let mut per_station = crate::manufacture::ManuProdBreakdown::default();
     let mut storage = crate::manufacture::ManuStorageBreakdown::default();

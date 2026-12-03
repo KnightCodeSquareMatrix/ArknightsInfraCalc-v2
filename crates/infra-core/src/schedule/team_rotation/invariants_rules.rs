@@ -176,8 +176,16 @@ pub(super) fn collect_mechanism_issues(
                 )));
             }
         });
+        let prepared_gold_flow = prepare_gold_flow_final_state(blueprint, shift, instances, table)?;
         check!("gold_flow", {
-            assert_gold_flow_final_state(blueprint, shift, instances, table, facts)?;
+            assert_gold_flow_final_state(
+                blueprint,
+                shift,
+                instances,
+                table,
+                facts,
+                &prepared_gold_flow,
+            )?;
         });
         check!("gold_flow_geometry", {
             let durin_count = gold_flow_durin_count(blueprint, &shift.assignment, instances);
