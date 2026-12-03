@@ -165,12 +165,22 @@ impl TradeShortcutMatch {
 
     pub fn build_mechanic_result(&self, trade_level: u8) -> OrderMechanicResult {
         let dist = matchers::distribution_for_tier(self.entry.tailor_tier, trade_level);
-        let long_avg = matchers::long_invest_bonus_avg(self.entry.tailor_tier, &dist);
-        let (gold_avg, mpg) = matchers::expected_from_dist(&dist, long_avg);
+        let is_closure_shortcut = self
+            .entry
+            .r#match
+            .as_ref()
+            .is_some_and(|m| matches!(m.kind.as_str(), "closure" | "blackkey_closure"));
+        let (dominant_kind, gold_avg, mpg) = if is_closure_shortcut {
+            (SpecialOrderKind::ClosureSpecial, 2.0, 144.0 / 2.0)
+        } else {
+            let long_avg = matchers::long_invest_bonus_avg(self.entry.tailor_tier, &dist);
+            let (gold_avg, mpg) = matchers::expected_from_dist(&dist, long_avg);
+            (SpecialOrderKind::NormalGold, gold_avg, mpg)
+        };
 
         OrderMechanicResult {
             order_kind: TradeOrderKind::Gold,
-            dominant_kind: SpecialOrderKind::NormalGold,
+            dominant_kind,
             gold_distribution: dist,
             originium_distribution: None,
             mechanic_equivalent_efficiency: self.entry.mechanic_equivalent_efficiency,

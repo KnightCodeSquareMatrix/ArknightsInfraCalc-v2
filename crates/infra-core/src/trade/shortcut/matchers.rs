@@ -63,7 +63,11 @@ pub fn is_closure_station(ops: &[TradeOperator], table: &SkillTable) -> bool {
 }
 
 pub(crate) fn is_closure_station_refs(ops: &[TradeOperatorRef<'_>], table: &SkillTable) -> bool {
-    has_closure(ops, table) && !has_witch_e2(ops, table) && !room_has_docus_mechanic(ops, table)
+    has_closure(ops, table)
+        && !has_witch_e2(ops, table)
+        && !room_has_docus_mechanic(ops, table)
+        && !room_has_pepe_exclusive(ops, table)
+        && !room_has_eureka(ops, table)
 }
 
 /// **L3 组合短路**（机制边界见 `docs/机制防错与知识库引用.md`）：工具人表最优解查表。
@@ -110,12 +114,9 @@ fn resolve_trade_shortcut_inner(
         return None;
     }
     // 特殊订单优先级：PepeExclusive > ClosureSpecial > Eureka > Docus > Tequila。
-    // 佩佩独占及未同时在场可露希尔的尤里卡订单必须走 order_mechanic 优先级结算，
-    // 不得被常规/但书/巫恋/企鹅快捷路径拦截。
-    if room_has_pepe_exclusive(ops, table) {
-        return None;
-    }
-    if room_has_eureka(ops, table) && !has_closure(ops, table) {
+    // 佩佩独占或尤里卡订单（含与可露希尔同场）必须走 order_mechanic 优先级结算，
+    // 不得被常规/但书/巫恋/企鹅/黑键可露希尔等快捷路径拦截。
+    if room_has_pepe_exclusive(ops, table) || room_has_eureka(ops, table) {
         return None;
     }
     if let Some(m) = crate::trade::segment::match_registered_trade_segment_refs(ops, table, inject)
@@ -160,6 +161,8 @@ pub(crate) fn is_blackkey_closure_station_refs(
         && has_closure(ops, table)
         && !room_has_witch_side_group_refs(ops, table)
         && !room_has_docus_mechanic(ops, table)
+        && !room_has_pepe_exclusive(ops, table)
+        && !room_has_eureka(ops, table)
 }
 
 pub fn match_blackkey_closure_shortcut(
@@ -299,19 +302,24 @@ pub(crate) fn match_penguin_exusiai_lemuen_shortcut_refs(
 }
 
 /// 推王组：推进之王 + 摩根 + 维娜·维多利亚（需中枢戴菲恩 E2 producer）。
-pub fn is_vina_lungmen_station(ops: &[TradeOperator], _table: &SkillTable) -> bool {
+pub fn is_vina_lungmen_station(ops: &[TradeOperator], table: &SkillTable) -> bool {
     let ops: SmallVec<[_; 5]> = ops.iter().map(TradeOperator::as_ref).collect();
-    is_vina_lungmen_station_refs(&ops, _table)
+    is_vina_lungmen_station_refs(&ops, table)
 }
 
 pub(crate) fn is_vina_lungmen_station_refs(
     ops: &[TradeOperatorRef<'_>],
-    _table: &SkillTable,
+    table: &SkillTable,
 ) -> bool {
     ops.len() >= 3
         && ops.iter().any(|o| o.name == "推进之王")
         && ops.iter().any(|o| o.name == "摩根")
         && ops.iter().any(|o| o.name == "维娜·维多利亚")
+        && !room_has_pepe_exclusive(ops, table)
+        && !room_has_eureka(ops, table)
+        && !has_closure(ops, table)
+        && !room_has_docus_mechanic(ops, table)
+        && !room_has_witch_side_group_refs(ops, table)
 }
 
 pub fn match_vina_lungmen_shortcut(
@@ -552,8 +560,12 @@ fn match_closure_shortcut(
     if !has_closure(ops, table) {
         return None;
     }
-    // 低语清零：同房有精二巫恋时不得按可露希尔分档短路。
-    if has_witch_e2(ops, table) || room_has_docus_mechanic(ops, table) {
+    // 低语清零 / 违约互斥 / 佩佩独占 / 尤里卡同场时不得按可露希尔分档短路。
+    if has_witch_e2(ops, table)
+        || room_has_docus_mechanic(ops, table)
+        || room_has_pepe_exclusive(ops, table)
+        || room_has_eureka(ops, table)
+    {
         return None;
     }
     let cache = trade_shortcut_cache()?;
