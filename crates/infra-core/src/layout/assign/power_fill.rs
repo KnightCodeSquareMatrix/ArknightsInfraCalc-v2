@@ -143,9 +143,10 @@ pub(super) fn assign_power_rooms_with_occupancy(
         return Ok(());
     }
 
+    let effective_mood = options.effective_mood()?;
     let power_opts = PowerSearchOptions {
         station_count: total_stations.min(255) as u8,
-        mood: options.mood,
+        mood: effective_mood,
         shift_hours: options.shift_hours,
         layout: layout.clone(),
         cancel: options.cancel.clone(),

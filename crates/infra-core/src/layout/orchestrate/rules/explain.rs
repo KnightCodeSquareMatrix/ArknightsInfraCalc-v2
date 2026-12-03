@@ -34,13 +34,16 @@ pub(crate) fn explain_orchestration_rules(
     let preferences = HashMap::new();
     let disabled_conditional_packs = HashSet::new();
     let cancel = crate::cancel::CancelToken::none();
+    let default_mood = crate::mood::default_mood_model()
+        .map(|model| model.mood_cap)
+        .unwrap_or(24.0);
     let ctx = RuleCompileContext {
         blueprint,
         operbox,
         instances,
         table,
         mode,
-        mood: 24.0,
+        mood: default_mood,
         shift_hours: seed.work_hours.unwrap_or(24.0),
         sustain_hours: None,
         preferences: &preferences,

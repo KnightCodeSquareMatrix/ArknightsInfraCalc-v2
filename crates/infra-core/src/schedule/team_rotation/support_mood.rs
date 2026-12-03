@@ -7,7 +7,8 @@ use crate::layout::{
     AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
 };
 use crate::mood::{
-    resolve_mood_model, shift_eta_with_instances, try_dorm_recovery_rates, DormOccupant, MoodModel,
+    resolve_mood_model, try_dorm_recovery_rates, try_shift_eta_with_instances, DormOccupant,
+    MoodModel,
 };
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
@@ -34,7 +35,7 @@ pub(super) fn advance_rotation_mood(
             "rotation mood advance requires finite non-negative hours, got {hours}"
         )));
     }
-    let eta = shift_eta_with_instances(model, blueprint, assignment, instances);
+    let eta = try_shift_eta_with_instances(model, blueprint, assignment, instances)?;
     for op in eta.per_op {
         if !op.drain_per_hour.is_finite() {
             return Err(Error::msg(format!(
@@ -78,7 +79,7 @@ pub(super) fn advance_rotation_mood(
                     "mood recovery time-integration overflow for {name}"
                 )));
             }
-            *value = next.min(model.mood_cap);
+            *value = next.clamp(0.0, model.mood_cap);
         }
     }
     Ok(())
@@ -154,15 +155,15 @@ impl AuxiliaryShiftBudget<'_> {
             })
     }
 
-    pub(super) fn fits_room_members_with_control_and_rested(
+    pub(super) fn try_fits_room_members_with_control_and_rested(
         &self,
         room: &RoomId,
         operators: &[AssignedOperator],
         full_control: bool,
         control_ops: &[(String, u8)],
         mut rested_for: impl FnMut(&str) -> bool,
-    ) -> bool {
-        let Some(drains) = crate::mood::room_operators_drain_per_hour_with_context(
+    ) -> Result<bool> {
+        let Some(drains) = crate::mood::try_room_operators_drain_per_hour_with_context(
             self.model,
             self.blueprint,
             self.instances,
@@ -170,67 +171,77 @@ impl AuxiliaryShiftBudget<'_> {
             operators,
             full_control,
             control_ops,
-        ) else {
-            return operators.iter().all(|op| self.bound.contains(&op.name));
+        )?
+        else {
+            return Ok(operators.iter().all(|op| self.bound.contains(&op.name)));
         };
-        operators
-            .iter()
-            .zip(drains)
-            .all(|(operator, drain_per_hour)| {
-                if self.bound.contains(&operator.name) {
-                    return true;
-                }
-                rested_for(&operator.name)
-                    && crate::mood::fits_work_budget(
-                        self.model,
-                        self.mood
-                            .get(&operator.name)
-                            .copied()
-                            .unwrap_or(self.model.mood_cap),
-                        drain_per_hour,
-                        self.hours,
-                    )
-            })
+        for (operator, drain_per_hour) in operators.iter().zip(drains) {
+            if self.bound.contains(&operator.name) {
+                continue;
+            }
+            if !rested_for(&operator.name)
+                || !crate::mood::try_fits_work_budget(
+                    self.model,
+                    self.mood
+                        .get(&operator.name)
+                        .copied()
+                        .unwrap_or(self.model.mood_cap),
+                    drain_per_hour,
+                    self.hours,
+                )?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
-    pub(super) fn fits_room(&self, trial: &BaseAssignment, room: &RoomId) -> bool {
+    pub(super) fn try_fits_room(&self, trial: &BaseAssignment, room: &RoomId) -> Result<bool> {
         if room.0 == "control"
             || self
                 .blueprint
                 .room(room)
                 .is_some_and(|bp| bp.kind == FacilityKind::ControlCenter)
         {
-            let eta = shift_eta_with_instances(self.model, self.blueprint, trial, self.instances);
-            return trial.operators_in(room).iter().all(|operator| {
+            let eta =
+                try_shift_eta_with_instances(self.model, self.blueprint, trial, self.instances)?;
+            for operator in trial.operators_in(room) {
                 if self.bound.contains(&operator.name) {
-                    return true;
+                    continue;
                 }
-                let rested = self.is_rested(&operator.name);
-                rested
-                    && eta
-                        .operator_in_room(&operator.name, &room.0)
-                        .is_some_and(|operator_eta| {
-                            crate::mood::fits_work_budget(
-                                self.model,
-                                self.mood
-                                    .get(&operator.name)
-                                    .copied()
-                                    .unwrap_or(self.model.mood_cap),
-                                operator_eta.drain_per_hour,
-                                self.hours,
-                            )
-                        })
-            });
+                if !self.is_rested(&operator.name) {
+                    return Ok(false);
+                }
+                let Some(operator_eta) = eta.operator_in_room(&operator.name, &room.0) else {
+                    return Ok(false);
+                };
+                if !crate::mood::try_fits_work_budget(
+                    self.model,
+                    self.mood
+                        .get(&operator.name)
+                        .copied()
+                        .unwrap_or(self.model.mood_cap),
+                    operator_eta.drain_per_hour,
+                    self.hours,
+                )? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
         }
         let (full_control, control_ops) =
             crate::mood::control_context_for_eta(self.blueprint, trial);
-        self.fits_room_members_with_control_and_rested(
+        self.try_fits_room_members_with_control_and_rested(
             room,
             trial.operators_in(room),
             full_control,
             &control_ops,
             |name| self.is_rested(name),
         )
+    }
+
+    pub(super) fn fits_room(&self, trial: &BaseAssignment, room: &RoomId) -> bool {
+        self.try_fits_room(trial, room).unwrap_or(false)
     }
 
     /// 供 Wave 2 `abc_shifts.rs` 对实时写入候选后的 `trial` 做局部办公室心情预算校验。

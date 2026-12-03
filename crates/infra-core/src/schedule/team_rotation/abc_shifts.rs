@@ -65,12 +65,13 @@ fn assign_shift_control_and_aux(
         &dirs.office_ranked_pool,
     );
     *used = a.operator_names();
+    let initial_mood = options.resolved_mood(&scaffold.mood_model)?;
     let current_layout = crate::layout::resolve_control_input_layout(
         blueprint,
         a,
         instances,
         table,
-        control_options.mood,
+        control_options.resolved_mood(&scaffold.mood_model)?,
         Some(scaffold.durin_plan),
     )?;
     let selection_exclusions =
@@ -146,7 +147,7 @@ fn assign_shift_control_and_aux(
         a,
         instances,
         table,
-        options.mood,
+        initial_mood,
         Some(scaffold.durin_plan),
     )?;
     assign_meetings_for_shift(
@@ -486,13 +487,14 @@ pub(super) fn assemble_abc_shifts(
     let mut control_options = options.clone();
     control_options.skip_standalone_control = true;
     let mut warmup_sticky_rooms: HashMap<String, RoomId> = HashMap::new();
+    let initial_mood = options.resolved_mood(&scaffold.mood_model)?;
     let mut rotation_mood = preview_auxiliary_mood_at_with_model(
         blueprint,
         operbox,
         instances,
         &[],
         0,
-        options.mood,
+        initial_mood,
         Some(&scaffold.mood_model),
     )?;
     let auxiliary_bound: HashSet<_> = peak_plan
@@ -530,7 +532,7 @@ pub(super) fn assemble_abc_shifts(
             bound: &auxiliary_bound,
         };
         // Control candidates were admitted and frozen before entering the shift loop.
-        control_options.mood = options.mood;
+        control_options.mood = Some(initial_mood);
         control_options.shift_hours = hours;
         let shift = if index == 1 && abyssal_policy == AbyssalShortShiftPolicy::Opportunistic {
             assemble_abc_s2_abyssal_shift(
@@ -577,7 +579,7 @@ pub(super) fn assemble_abc_shifts(
             instances,
             &shifts,
             shifts.len(),
-            options.mood,
+            initial_mood,
             Some(&scaffold.mood_model),
         )?;
         let shift_after = crate::profile::solver_perf_snapshot();

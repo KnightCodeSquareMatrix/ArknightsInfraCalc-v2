@@ -625,13 +625,14 @@ fn completions(
     registry: &SupportRegistry,
     completion_cache: &mut HashMap<CompletionCacheKey, CompletionCacheValue>,
 ) -> Result<Vec<Offer>> {
+    let effective_mood = options.effective_mood()?;
     let lists = match pre {
         Some(precomputed) => paper_with_precomputed(
             precomputed,
             locked,
             skip,
             table,
-            options.mood,
+            effective_mood,
             options.shift_hours,
             fixed_trade,
             registry,
@@ -812,6 +813,7 @@ pub(super) fn choose_with_occupancy(
     let registry = SupportRegistry::load_default_shared()?;
     let pinned_saileach =
         a.control_operators().iter().any(|o| o.name == "琴柳") || required_saileach(plan);
+    let effective_mood = options.effective_mood()?;
     let mut precomputed = build_paper_precomputed(
         bp,
         a,
@@ -820,7 +822,7 @@ pub(super) fn choose_with_occupancy(
         pool,
         table,
         layout,
-        options.mood,
+        effective_mood,
         options.shift_hours,
         offices,
         occupancy,
@@ -871,7 +873,7 @@ pub(super) fn choose_with_occupancy(
                 .iter()
                 .filter_map(|op| pool.entry(&op.name).map(|e| e.to_control_operator()))
                 .collect();
-            let projected = projection(layout, &ops, options.mood, table);
+            let projected = projection(layout, &ops, effective_mood, table);
             let footprint =
                 crate::search::project_control_inject(&projected, bp, &offer.assignment, instances);
             let trade = units(footprint.room_trade);
@@ -879,7 +881,7 @@ pub(super) fn choose_with_occupancy(
             let mut input = ControlRoomInput {
                 operators: ops,
                 layout: layout.clone(),
-                mood: options.mood,
+                mood: effective_mood,
             };
             input.layout.control_office_hire_spd_pct = 0.;
             let mut scores = HashMap::new();
@@ -896,7 +898,7 @@ pub(super) fn choose_with_occupancy(
                     op,
                     room,
                     &projected,
-                    options.mood,
+                    effective_mood,
                     options.shift_hours,
                     &registry,
                 )?;

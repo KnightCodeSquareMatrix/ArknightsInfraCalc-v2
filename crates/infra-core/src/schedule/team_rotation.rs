@@ -142,6 +142,9 @@ pub(crate) fn execute_timed_rotation_request(
     if let Some(model) = options.mood_model.as_deref() {
         model.validate()?;
     }
+    let mood_model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;
+    let normalized_options = options.with_resolved_mood(mood_model)?;
+    let options = &normalized_options;
     request.validate_duration_input()?;
     let request = request.preserve_named_timing();
     let started = Instant::now();
@@ -242,12 +245,13 @@ fn schedule_timed_rotation_inner(
             None,
         ),
     };
+    let initial_mood = options.effective_mood()?;
     let mut report = complete_timed_rotation(
         blueprint,
         operbox,
         instances,
         table,
-        options.mood,
+        initial_mood,
         options.fiammetta_enable,
         report,
         &options.cancel,
@@ -357,12 +361,13 @@ fn schedule_generic_main_backup(
         options,
     )?;
     restore_input_shift_order(&mut report, alpha_offset)?;
+    let initial_mood = options.effective_mood()?;
     complete_timed_rotation(
         blueprint,
         operbox,
         instances,
         table,
-        options.mood,
+        initial_mood,
         options.fiammetta_enable,
         report,
         &options.cancel,

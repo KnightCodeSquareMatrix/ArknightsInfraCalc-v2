@@ -28,11 +28,20 @@ pub struct PowerResult {
 
 /// 汇总物理发电站的岗位增量，并只注入一次全基建共享基础效率。
 pub fn aggregate_power_efficiency(increments: impl IntoIterator<Item = Efficiency>) -> Efficiency {
-    let total = increments.into_iter().sum::<Efficiency>();
-    if total.is_zero() {
-        Efficiency::ZERO
+    try_aggregate_power_efficiency(increments).expect("power efficiency aggregation overflow")
+}
+
+pub fn try_aggregate_power_efficiency(
+    increments: impl IntoIterator<Item = Efficiency>,
+) -> Result<Efficiency> {
+    let mut total_millis: i128 = 0;
+    for increment in increments {
+        total_millis += i128::from(increment.millis());
+    }
+    if total_millis == 0 {
+        Ok(Efficiency::ZERO)
     } else {
-        Efficiency::ONE + total
+        Efficiency::try_from_millis(i128::from(Efficiency::ONE.millis()) + total_millis)
     }
 }
 

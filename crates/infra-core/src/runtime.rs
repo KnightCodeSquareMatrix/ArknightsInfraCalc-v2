@@ -9,7 +9,7 @@ use crate::box_profile::BaselineSnapshot;
 use crate::error::{Error, Result};
 use crate::export::maa::parse_maa_schedule_bytes;
 use crate::instances::OperatorInstances;
-use crate::mood::{default_mood_model, MoodModel};
+use crate::mood::MoodModel;
 use crate::operbox::OperBox;
 use crate::skill_table::{data_path, SkillTable};
 use crate::training_advice::{load_training_advice_knowledge_from_bytes, TrainingAdviceKnowledge};
@@ -105,6 +105,7 @@ impl SolverCoreData {
                 &table,
                 catalog.label("producer_rules.json"),
             )?;
+        crate::response_dependency::validate_producer_catalog_for_table(&producer_rules, &table)?;
         let support_registry =
             crate::support_facility::SupportRegistry::parse_and_validate_from_bytes(
                 catalog.bytes("support_skill_registry.json")?,
@@ -140,6 +141,7 @@ impl SolverCoreData {
             } else {
                 if crate::mood::is_default_mood_model_initialized()
                     || crate::response_dependency::is_producer_rule_catalog_initialized()
+                    || crate::support_facility::is_default_registry_initialized()
                     || crate::trade::segment::is_trade_registry_initialized()
                     || crate::layout::is_orchestration_rule_catalogs_initialized()
                     || crate::pool::is_standalone_roster_initialized()
@@ -225,13 +227,73 @@ impl SolverCoreData {
             &self.table,
             &self.mood_model,
         )?;
-        let _ = default_mood_model()?;
-        let _ = crate::response_dependency::producer_rule_catalog(&self.table)?;
-        crate::support_facility::ensure_default_registry_loaded()?;
-        crate::trade::shortcut::ensure_trade_shortcuts_loaded()?;
-        crate::trade::segment::ensure_trade_segments_loaded()?;
-        crate::layout::warmup_rule_catalogs()?;
-        crate::pool::ensure_standalone_roster_loaded()?;
+        let roster_label = {
+            let _guard = lock_registry_init();
+            let pending_mood = if !crate::mood::is_default_mood_model_initialized() {
+                Some(MoodModel::load_default()?)
+            } else {
+                None
+            };
+            let pending_producer =
+                if let Some(existing) = crate::response_dependency::get_producer_rule_catalog() {
+                    crate::response_dependency::validate_producer_catalog_for_table(
+                        existing,
+                        &self.table,
+                    )?;
+                    None
+                } else {
+                    Some(
+                        crate::response_dependency::load_and_validate_default_producer_rule_catalog(
+                            &self.table,
+                        )?,
+                    )
+                };
+            let pending_support = if !crate::support_facility::is_default_registry_initialized() {
+                Some(
+                    crate::support_facility::SupportRegistry::parse_and_validate_from_bytes(
+                        crate::support_facility::support_registry_source_bytes(),
+                    )?,
+                )
+            } else {
+                None
+            };
+            let pending_trade = if !crate::trade::segment::is_trade_registry_initialized() {
+                Some(crate::trade::segment::load_and_validate_default_trade_registries()?)
+            } else {
+                None
+            };
+            let pending_rules =
+                crate::layout::prepare_orchestration_rule_catalogs_for_warmup_locked()?;
+            let pending_roster = if !crate::pool::is_standalone_roster_initialized() {
+                Some(crate::pool::load_default_standalone_roster()?)
+            } else {
+                None
+            };
+
+            if let Some(mood) = pending_mood {
+                crate::mood::publish_default_mood_model_locked(mood)?;
+            }
+            if let Some(catalog) = pending_producer {
+                crate::response_dependency::publish_producer_rule_catalog_locked(catalog)?;
+                let _ = self.table.default_producer_validation.set(Ok(()));
+            }
+            if let Some(support) = pending_support {
+                crate::support_facility::publish_default_registry_locked(support)?;
+            }
+            if let Some((shortcuts, segments)) = pending_trade {
+                crate::trade::segment::publish_trade_registries_locked(shortcuts, segments)?;
+            }
+            crate::layout::commit_orchestration_rule_catalogs_for_warmup_locked(pending_rules)?;
+            if let Some((roster, label)) = pending_roster {
+                crate::pool::publish_standalone_roster_locked(roster)?;
+                Some(label)
+            } else {
+                None
+            }
+        };
+        if let Some(label) = roster_label {
+            crate::pool::log_standalone_roster_loaded(&label);
+        }
         Ok(())
     }
 }

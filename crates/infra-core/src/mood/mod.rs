@@ -13,14 +13,17 @@ pub use drain::{
     operator_net_drain, try_operator_net_drain, try_workable_hours, workable_hours, DrainInputs,
 };
 pub(crate) use drain::{try_operator_net_drain_refs, DrainInputsRef};
-pub(crate) use eta::{control_context_for_eta, room_operators_drain_per_hour_with_context};
+pub(crate) use eta::{
+    control_context_for_eta, try_fits_work_budget, try_room_operators_drain_per_hour_with_context,
+};
 pub use eta::{
     fits_work_budget, room_operator_drains_with_instances, shift_eta, shift_eta_in_context,
-    shift_eta_with_instances, OperatorEta, ShiftEta,
+    shift_eta_with_instances, try_room_operator_drains_with_instances, try_shift_eta,
+    try_shift_eta_in_context, try_shift_eta_with_instances, OperatorEta, ShiftEta,
 };
 pub use recovery::{dorm_recovery_rates, try_dorm_recovery_rates, DormOccupant};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -57,6 +60,24 @@ const MODELED_WORK_FACILITIES: [&str; 7] = [
 
 fn is_valid_mood_facility_key(key: &str) -> bool {
     MODELED_WORK_FACILITIES.contains(&key)
+}
+
+fn parse_canonical_u8_key(key: &str) -> Option<u8> {
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if key.len() > 1 && key.starts_with('0') {
+        return None;
+    }
+    key.parse::<u8>().ok()
+}
+
+/// Deterministic, order-independent upper bound for summing non-negative finite floats:
+/// ascending magnitude accumulation avoids absorbing smaller terms before a potential overflow.
+fn conservative_nonneg_sum(values: impl Iterator<Item = f64>) -> f64 {
+    let mut sorted: Vec<f64> = values.collect();
+    sorted.sort_by(f64::total_cmp);
+    sorted.into_iter().fold(0.0_f64, |acc, v| acc + v)
 }
 
 /// 干员工作心情技能条目（消耗侧）。`drain_delta` 原样保留游戏符号（负=减免）。
@@ -199,6 +220,21 @@ impl DormRecoverySkill {
     /// 该干员是否为「宿管」（提供群回/单回，倾向最后回满）。
     pub fn is_manager(&self) -> bool {
         self.is_single() || self.is_group() || self.is_pool()
+    }
+    pub(super) fn provided_group_recovery(&self) -> Option<f64> {
+        self.is_group().then_some(self.value)
+    }
+    pub(super) fn provided_also_group_recovery(&self) -> Option<f64> {
+        self.also_group
+    }
+    pub(super) fn provided_single_recovery(&self) -> Option<f64> {
+        self.is_single().then_some(self.value)
+    }
+    pub(super) fn provided_pool_recovery(&self) -> Option<f64> {
+        self.is_pool().then_some(self.value)
+    }
+    pub(super) fn receives_external_recovery(&self) -> bool {
+        !self.no_external
     }
 }
 
@@ -365,7 +401,7 @@ impl MoodModel {
                 )));
             }
             for (occupancy, &value) in by_occupancy {
-                if !occupancy.parse::<u8>().is_ok_and(|n| (1..=3).contains(&n))
+                if !parse_canonical_u8_key(occupancy).is_some_and(|n| (1..=3).contains(&n))
                     || !value.is_finite()
                     || value < 0.0
                 {
@@ -376,7 +412,7 @@ impl MoodModel {
             }
         }
         for (level, &value) in &self.dorm_recovery_by_level {
-            if level.parse::<u8>().is_err() || !value.is_finite() || value < 0.0 {
+            if parse_canonical_u8_key(level).is_none() || !value.is_finite() || value < 0.0 {
                 return Err(Error::msg(format!(
                     "mood_model.dorm_recovery_by_level: invalid recovery for level {level}"
                 )));
@@ -403,6 +439,9 @@ impl MoodModel {
                     .recipe
                     .as_deref()
                     .is_some_and(|recipe| !matches!(recipe, "gold" | "battle_record" | "originium"))
+                || (entry.recipe.is_some() && entry.facility != "factory")
+                || (entry.scope != "self"
+                    && (entry.recipe.is_some() || entry.min_room_occupancy > 0 || entry.slot != 0))
                 || !entry.drain_delta.is_finite()
             {
                 return Err(Error::msg(format!(
@@ -618,6 +657,7 @@ impl MoodModel {
             ));
         }
         // 校验宿舍恢复组合上界有限性（基线 + 群回 + 单回 + pool + 同干员各 kind 自身/自回修正，以及与全局中枢之和）。
+        // 提供侧（group / also_group / single / pool）与运行期共用同一规则，不排除 no_external 干员对外提供的加成。
         let max_dorm_base = self
             .dorm_recovery_by_level
             .values()
@@ -626,28 +666,29 @@ impl MoodModel {
         let max_dorm_group = self
             .dorm_recovery_skills
             .iter()
-            .filter(|s| !s.no_external)
             .flat_map(|s| {
                 [
-                    if s.is_group() { s.value } else { 0.0 },
-                    s.also_group.unwrap_or(0.0),
+                    s.provided_group_recovery().unwrap_or(0.0),
+                    s.provided_also_group_recovery().unwrap_or(0.0),
                 ]
             })
             .fold(0.0_f64, f64::max);
         let max_dorm_single = self
             .dorm_recovery_skills
             .iter()
-            .filter(|s| !s.no_external && s.is_single())
-            .map(|s| s.value)
+            .filter_map(DormRecoverySkill::provided_single_recovery)
             .fold(0.0_f64, f64::max);
         let max_dorm_pool = self
             .dorm_recovery_skills
             .iter()
-            .filter(|s| !s.no_external && s.is_pool())
-            .map(|s| s.value)
+            .filter_map(DormRecoverySkill::provided_pool_recovery)
             .fold(0.0_f64, f64::max);
-        let mut dorm_self_by_op: HashMap<&str, HashMap<&str, (f64, f64)>> = HashMap::new();
-        for s in self.dorm_recovery_skills.iter().filter(|s| !s.no_external) {
+        let mut dorm_self_by_op: BTreeMap<&str, BTreeMap<&str, (f64, f64)>> = BTreeMap::new();
+        for s in self
+            .dorm_recovery_skills
+            .iter()
+            .filter(|s| s.receives_external_recovery())
+        {
             let self_val = if s.is_self() { s.value } else { 0.0 };
             let self_delta = s.self_delta.unwrap_or(0.0);
             let pos = self_val + self_delta.max(0.0);
@@ -666,8 +707,8 @@ impl MoodModel {
         let mut max_dorm_self_pos = 0.0_f64;
         let mut max_dorm_self_neg = 0.0_f64;
         for by_kind in dorm_self_by_op.values() {
-            let op_pos: f64 = by_kind.values().map(|(pos, _)| *pos).sum();
-            let op_neg: f64 = by_kind.values().map(|(_, neg)| *neg).sum();
+            let op_pos = conservative_nonneg_sum(by_kind.values().map(|(pos, _)| *pos));
+            let op_neg = conservative_nonneg_sum(by_kind.values().map(|(_, neg)| *neg));
             if !op_pos.is_finite() || !op_neg.is_finite() {
                 return Err(Error::msg(
                     "mood_model: per-operator dorm recovery exceeds finite range",
@@ -720,8 +761,8 @@ impl MoodModel {
             let uniform_fac = max_global_fac + max_smiley_fac + max_faction_fac;
             let pair_fac = if facility == "control" { pair_sum } else { 0.0 };
 
-            let mut self_by_op: HashMap<&str, HashMap<u8, (f64, f64)>> = HashMap::new();
-            let mut room_by_peer: HashMap<&str, (f64, f64)> = HashMap::new();
+            let mut self_by_op: BTreeMap<&str, BTreeMap<u8, (f64, f64)>> = BTreeMap::new();
+            let mut room_by_peer: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
             for skill in self
                 .operator_mood_skills
                 .iter()
@@ -745,8 +786,8 @@ impl MoodModel {
             let mut max_self_pos = 0.0_f64;
             let mut max_self_neg = 0.0_f64;
             for by_slot in self_by_op.values() {
-                let op_pos: f64 = by_slot.values().map(|(pos, _)| *pos).sum();
-                let op_neg: f64 = by_slot.values().map(|(_, neg)| *neg).sum();
+                let op_pos = conservative_nonneg_sum(by_slot.values().map(|(pos, _)| *pos));
+                let op_neg = conservative_nonneg_sum(by_slot.values().map(|(_, neg)| *neg));
                 if !op_pos.is_finite() || !op_neg.is_finite() {
                     return Err(Error::msg(format!(
                         "mood_model: self drain skills exceed finite range for {facility}"
@@ -755,8 +796,8 @@ impl MoodModel {
                 max_self_pos = max_self_pos.max(op_pos);
                 max_self_neg = max_self_neg.max(op_neg);
             }
-            let max_room_pos: f64 = room_by_peer.values().map(|(pos, _)| *pos).sum();
-            let max_room_neg: f64 = room_by_peer.values().map(|(_, neg)| *neg).sum();
+            let max_room_pos = conservative_nonneg_sum(room_by_peer.values().map(|(pos, _)| *pos));
+            let max_room_neg = conservative_nonneg_sum(room_by_peer.values().map(|(_, neg)| *neg));
             let max_pos = self.base_drain_per_hour + max_self_pos + max_room_pos;
             let max_neg = self.full_control_reduction
                 + max_occ_reduction
@@ -978,7 +1019,7 @@ impl MoodModel {
         let mut entries: Vec<(u8, f64)> = self
             .dorm_recovery_by_level
             .iter()
-            .filter_map(|(k, v)| k.parse::<u8>().ok().map(|lv| (lv, *v)))
+            .filter_map(|(k, v)| parse_canonical_u8_key(k).map(|lv| (lv, *v)))
             .collect();
         entries.sort_by_key(|(lv, _)| *lv);
         match entries.first() {

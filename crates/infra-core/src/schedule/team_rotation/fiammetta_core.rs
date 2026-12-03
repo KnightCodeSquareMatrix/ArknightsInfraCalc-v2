@@ -377,7 +377,7 @@ pub(super) fn apply_profile_fiammetta_rotation(
                 &mood_model,
                 blueprint,
                 instances,
-            ) {
+            )? {
                 continue;
             }
             if validate_fiammetta_continuous_targets(blueprint, profile, &trial).is_err() {
@@ -511,7 +511,7 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
             &mood_model,
             blueprint,
             instances,
-        ) {
+        )? {
             return Ok(false);
         }
     }

@@ -142,6 +142,10 @@ pub(crate) fn encode_deterministic_layout(layout: &LayoutContext) -> Result<Vec<
     encode(&DeterministicLayoutKey::from_layout(layout))
 }
 
+pub(crate) fn encode_deterministic_mood_model(model: &MoodModel) -> Result<Vec<u8>> {
+    encode(&DeterministicMoodModelKey::from_model(model))
+}
+
 impl MemoState {
     fn layout_id(&mut self, layout: &SharedLayout) -> Result<usize> {
         let pointer = Arc::as_ptr(layout) as usize;
@@ -161,9 +165,8 @@ impl MemoState {
 
     fn mood_model_id(&mut self, model: &Arc<MoodModel>) -> Result<usize> {
         let pointer = (Arc::as_ptr(model) as usize, 0);
-        self.mood_models.intern(model, pointer, |model| {
-            encode(&DeterministicMoodModelKey::from_model(model))
-        })
+        self.mood_models
+            .intern(model, pointer, encode_deterministic_mood_model)
     }
 }
 

@@ -32,6 +32,10 @@ pub(crate) fn support_registry_source_bytes() -> &'static [u8] {
     SUPPORT_SKILL_REGISTRY_RAW.as_bytes()
 }
 
+pub(crate) fn is_default_registry_initialized() -> bool {
+    DEFAULT_SUPPORT_REGISTRY.get().is_some()
+}
+
 pub(crate) fn ensure_default_registry_loaded() -> Result<()> {
     SupportRegistry::get_or_init_default()?;
     Ok(())

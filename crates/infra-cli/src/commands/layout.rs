@@ -684,9 +684,9 @@ fn layout_eval_cmd(args: &[String]) -> Result<(), Error> {
                 "result": result,
             }));
         }
-        power_total = infra_core::aggregate_power_efficiency(
+        power_total = infra_core::try_aggregate_power_efficiency(
             power_results.iter().map(|result| result.final_efficiency),
-        );
+        )?;
     }
 
     if text {

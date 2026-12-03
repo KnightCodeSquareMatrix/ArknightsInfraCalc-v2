@@ -486,7 +486,3 @@ pub(crate) fn load_trade_shortcuts_cache() -> Result<TradeShortcutCache> {
 pub(crate) fn trade_shortcut_cache_result() -> Result<&'static TradeShortcutCache> {
     crate::trade::segment::try_trade_shortcut_cache()
 }
-
-pub(crate) fn ensure_trade_shortcuts_loaded() -> Result<()> {
-    trade_shortcut_cache_result().map(|_| ())
-}

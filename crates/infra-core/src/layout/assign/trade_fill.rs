@@ -94,12 +94,13 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
     while let Some(room) =
         take_next_trade_room_with_occupancy(&mut rooms, pool, assignment, occupancy)
     {
+        let effective_mood = options.effective_mood()?;
         let current_layout = crate::layout::resolve_layout_snapshot(
             blueprint,
             assignment,
             Some(instances),
             Some(table),
-            options.mood,
+            effective_mood,
             durin_dorm_planning,
         )?;
         let order = trade_order_from_room(room)?;
@@ -218,13 +219,14 @@ pub(super) fn prune_auto_zero_marginal_trade_hit(
                 compiled_atoms: Arc::from([]),
             })
     };
+    let effective_mood = options.effective_mood()?;
     let eval_ops = |ops: Vec<crate::trade::input::TradeOperator>| -> Result<(f64, f64, i32)> {
         let solved = crate::trade::solve_trade_with_shift(
             &crate::trade::TradeRoomInput {
                 level: room_level,
                 operators: ops,
                 order_count: None,
-                mood: options.mood,
+                mood: effective_mood,
                 gold_production_lines: Some(gold_lines),
                 durin_virtual_lines: None,
                 human_fireworks: None,
@@ -286,7 +288,7 @@ pub(super) fn prune_auto_zero_marginal_trade_hit(
     let Some(combo) = combo else {
         return Ok(None);
     };
-    let room_options = trade_room_options(layout, gold_lines, options, order, room_level);
+    let room_options = trade_room_options(layout, gold_lines, options, order, room_level)?;
     let Some((rebuilt, _)) =
         room_options.solve_trade_combo(pool, table, order, &combo, None, None)?
     else {
@@ -322,12 +324,13 @@ pub(crate) fn refill_trade_room_with_core(
     assignment.set_room(room_id.clone(), Vec::new());
     let mut used = assignment.operator_names();
     used.extend(forbidden_names.iter().cloned());
+    let effective_mood = options.effective_mood()?;
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_dorm_planning,
     )?;
     let role_id = match core {
@@ -349,7 +352,7 @@ pub(crate) fn refill_trade_room_with_core(
             options,
             TradeOrderKind::Gold,
             room.level,
-        ),
+        )?,
         &layout,
         &used,
         options.top_k,
@@ -420,12 +423,13 @@ pub(crate) fn refill_witch_room_with_tailor(
     });
     assignment.set_room(room_id.clone(), Vec::new());
     let used = assignment.operator_names();
+    let effective_mood = options.effective_mood()?;
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_dorm_planning,
     )?;
     let required = vec![
@@ -443,7 +447,7 @@ pub(crate) fn refill_witch_room_with_tailor(
             options,
             TradeOrderKind::Gold,
             room.level,
-        ),
+        )?,
         &layout,
         &used,
         options.top_k,
@@ -526,12 +530,13 @@ pub(super) fn refresh_trade_efficiency_snapshots(
     options: &AssignBaseOptions,
     durin_dorm_planning: Option<u8>,
 ) -> Result<()> {
+    let effective_mood = options.effective_mood()?;
     let resolved = crate::layout::resolve_base(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_dorm_planning,
     )?;
     let gold_lines = resolved.gold_manu_line_count();
@@ -553,6 +558,7 @@ pub(super) fn refresh_resolved_trade_efficiencies(
     options: &AssignBaseOptions,
     durin_plan: Option<u8>,
 ) -> Result<()> {
+    let effective_mood = options.effective_mood()?;
     for room in rooms {
         options.cancel.check()?;
         if room.operators.is_empty() || assignment.operators_in(&room.id).is_empty() {
@@ -568,7 +574,7 @@ pub(super) fn refresh_resolved_trade_efficiencies(
             level: room.level,
             operators: room.operators,
             order_count: None,
-            mood: options.mood,
+            mood: effective_mood,
             gold_production_lines: Some(gold_lines),
             durin_virtual_lines: None,
             human_fireworks: None,
@@ -590,7 +596,7 @@ pub(super) fn refresh_resolved_trade_efficiencies(
             },
             layout: input.layout,
             effective_hours: hours,
-            mood: options.mood,
+            mood: effective_mood,
             auto_rotation: options.auto_rotation,
             durin_plan,
         };
@@ -673,7 +679,7 @@ pub(super) fn pick_trade_meta_then_plain_readonly<U: BlockedNameLookup + ?Sized>
         TradeMetaPickOptions {
             trade_level: room_level,
             operator_capacity: station_operator_capacity(room_level),
-            mood: options.mood,
+            mood: options.effective_mood()?,
             shift_hours: options.shift_hours,
             top_k: options.top_k,
             gold_production_lines: gold_lines,
@@ -692,17 +698,17 @@ pub(super) fn trade_room_options(
     options: &AssignBaseOptions,
     order: TradeOrderKind,
     room_level: u8,
-) -> TradeSearchOptions {
-    TradeSearchOptions {
+) -> Result<TradeSearchOptions> {
+    Ok(TradeSearchOptions {
         trade_level: room_level,
         operator_capacity: station_operator_capacity(room_level),
         top_k: options.top_k,
-        mood: options.mood,
+        mood: options.effective_mood()?,
         shift_hours: options.shift_hours,
         layout: Arc::new(layout.clone()),
         gold_production_lines: gold_lines,
         order_mode: TradeSearchOrderMode::Single(order),
         cancel: options.cancel.clone(),
         ..TradeSearchOptions::default()
-    }
+    })
 }

@@ -201,6 +201,13 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
 ) -> Result<TeamRotationReport> {
     options.cancel.check()?;
     let _memo_scope = crate::search::ensure_search_memo_scope();
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
+    let mood_model = resolve_mood_model(options.mood_model.as_deref())?;
+    let normalized_options = options.with_resolved_mood(mood_model)?;
+    let options = &normalized_options;
+    let initial_mood = options.resolved_mood(mood_model)?;
     let a_eligible = fiammetta_a_eligible(blueprint, operbox);
     let b_eligible = fiammetta_b_eligible(blueprint, operbox, instances, table)?;
     let finish_candidate = |mut report: RotationDraft, fiammetta_enable: bool| {
@@ -212,7 +219,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
             operbox,
             instances,
             table,
-            options.mood,
+            initial_mood,
             fiammetta_enable,
             report,
             &options.cancel,
@@ -343,7 +350,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
                     operbox,
                     instances,
                     table,
-                    options.mood,
+                    initial_mood,
                     true,
                     candidate,
                     &options.cancel,
@@ -432,7 +439,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
                     operbox,
                     instances,
                     table,
-                    options.mood,
+                    initial_mood,
                     true,
                     candidate,
                     &options.cancel,
@@ -606,7 +613,7 @@ pub(super) fn attach_fiammetta_target_actions(
             &mood_model,
             blueprint,
             instances,
-        ) {
+        )? {
             continue;
         }
         consumed_shifts.insert(slot);

@@ -189,6 +189,16 @@ pub(crate) fn is_trade_registry_initialized() -> bool {
     TRADE_REGISTRY_CACHE.get().is_some()
 }
 
+pub(crate) fn load_and_validate_default_trade_registries(
+) -> Result<(TradeShortcutCache, TradeSegmentCache)> {
+    let path = default_segments_path()?;
+    let file = load_trade_segments(&path)?;
+    let segments_cache = TradeSegmentCache::build(file)?;
+    let shortcuts = load_trade_shortcuts_cache()?;
+    validate_trade_segments_against_shortcuts(&segments_cache, &shortcuts)?;
+    Ok((shortcuts, segments_cache))
+}
+
 pub(crate) fn publish_trade_registries_locked(
     shortcuts: TradeShortcutCache,
     segments: TradeSegmentCache,
@@ -209,11 +219,7 @@ pub(crate) fn try_trade_registry_cache() -> Result<&'static TradeRegistrySnapsho
     if let Some(snapshot) = TRADE_REGISTRY_CACHE.get() {
         return Ok(snapshot);
     }
-    let path = default_segments_path()?;
-    let file = load_trade_segments(&path)?;
-    let segments_cache = TradeSegmentCache::build(file)?;
-    let shortcuts = load_trade_shortcuts_cache()?;
-    validate_trade_segments_against_shortcuts(&segments_cache, &shortcuts)?;
+    let (shortcuts, segments_cache) = load_and_validate_default_trade_registries()?;
     publish_trade_registries_locked(shortcuts, segments_cache)?;
     Ok(TRADE_REGISTRY_CACHE
         .get()

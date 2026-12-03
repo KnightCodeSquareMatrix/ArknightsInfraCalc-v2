@@ -203,6 +203,14 @@ pub(crate) fn is_standalone_roster_initialized() -> bool {
     ROSTER_CACHE.get().is_some()
 }
 
+pub(crate) fn load_default_standalone_roster() -> Result<(StandaloneRoster, String)> {
+    let path = data_path("standalone_roster.json")?;
+    let label = path.display().to_string();
+    let bytes = std::fs::read(&path)?;
+    let roster = parse_standalone_roster_from_bytes(&bytes, &label)?;
+    Ok((roster, label))
+}
+
 pub(crate) fn publish_standalone_roster_locked(roster: StandaloneRoster) -> Result<()> {
     if ROSTER_CACHE.get().is_some() {
         return Err(Error::msg("standalone roster already initialized"));
@@ -246,10 +254,6 @@ fn try_load_standalone_roster() -> Result<&'static StandaloneRoster> {
 /// 加载并缓存工具人表（惰性，首次调用后常驻）。
 fn load_standalone_roster() -> Option<&'static StandaloneRoster> {
     try_load_standalone_roster().ok()
-}
-
-pub(crate) fn ensure_standalone_roster_loaded() -> Result<()> {
-    try_load_standalone_roster().map(|_| ())
 }
 
 #[derive(Debug, Clone, Copy, Default)]

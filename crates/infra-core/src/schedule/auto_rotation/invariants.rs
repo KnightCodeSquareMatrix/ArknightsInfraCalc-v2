@@ -315,10 +315,11 @@ pub(crate) fn assert_auto_rotation_invariants_with_model_and_cancel(
                 return Err(Error::msg("assert-invariants auto_plan_placement failed"));
             }
         }
-        let eta = crate::mood::shift_eta_with_instances(model, blueprint, assignment, instances);
+        let eta =
+            crate::mood::try_shift_eta_with_instances(model, blueprint, assignment, instances)?;
         let options = AssignBaseOptions {
             auto_rotation: true,
-            mood: model.mood_cap,
+            mood: Some(model.mood_cap),
             shift_hours: report.timing.shift_hours[index],
             mood_model: Some(std::sync::Arc::new(model.clone())),
             cancel: cancel.clone(),
@@ -562,7 +563,8 @@ pub(super) fn auto_work_duration_issues_with_model(
             {
                 trial.set_room(room.id.clone(), control.operators_in(&room.id).to_vec());
             }
-            let eta = crate::mood::shift_eta_with_instances(model, blueprint, &trial, instances);
+            let eta =
+                crate::mood::try_shift_eta_with_instances(model, blueprint, &trial, instances)?;
             for member in &eta.per_op {
                 if report
                     .fiammetta
@@ -599,7 +601,7 @@ pub(super) fn auto_work_duration_issues_with_model(
         {
             trial.set_room(room.id.clone(), assignment.operators_in(&room.id).to_vec());
         }
-        let eta = crate::mood::shift_eta_with_instances(model, blueprint, &trial, instances);
+        let eta = crate::mood::try_shift_eta_with_instances(model, blueprint, &trial, instances)?;
         for member in &eta.per_op {
             if blueprint
                 .room(&RoomId::from(member.room_id.as_str()))

@@ -36,12 +36,13 @@ pub(super) fn assign_meeting_rooms(
         .max()
         .unwrap_or(0);
     let elapsed_hours = options.shift_hours;
+    let effective_mood = options.effective_mood()?;
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         Some(operbox.durin_dorm_planning_count(instances)),
     )?;
 
@@ -146,14 +147,14 @@ pub(super) fn assign_meeting_rooms(
                                 elite: left_progress.elite,
                                 rarity: left_progress.rarity,
                                 level: left_progress.level,
-                                mood: options.mood.max(0.0),
+                                mood: effective_mood.max(0.0),
                             },
                             crate::support_facility::SupportOperator {
                                 name: right_name.to_string(),
                                 elite: right_progress.elite,
                                 rarity: right_progress.rarity,
                                 level: right_progress.level,
-                                mood: options.mood.max(0.0),
+                                mood: effective_mood.max(0.0),
                             },
                         ];
                         let candidate_hours = layout.evaluation_hours(elapsed_hours)?;
@@ -265,14 +266,14 @@ pub(super) fn assign_meeting_rooms(
                         elite: op.elite,
                         rarity: op.rarity,
                         level: op.level,
-                        mood: f64::from(op.work_mood.unwrap_or(options.mood.max(0.0) as u8)),
+                        mood: f64::from(op.work_mood.unwrap_or(effective_mood.max(0.0) as u8)),
                     })
                     .chain(std::iter::once(crate::support_facility::SupportOperator {
                         name: name.clone(),
                         elite: progress.elite,
                         rarity: progress.rarity,
                         level: progress.level,
-                        mood: options.mood.max(0.0),
+                        mood: effective_mood.max(0.0),
                     }))
                     .collect();
                 if support_ops.len() < room.operator_capacity() {
@@ -281,7 +282,7 @@ pub(super) fn assign_meeting_rooms(
                         elite: 0,
                         rarity: 0,
                         level: 1,
-                        mood: options.mood.max(0.0),
+                        mood: effective_mood.max(0.0),
                     });
                 }
                 let mut members = operators.clone();

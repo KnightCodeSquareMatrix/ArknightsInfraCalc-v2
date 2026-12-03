@@ -120,8 +120,19 @@ fn solve_manufacture_without_ramp_with_shift<const FULL: bool>(
     limit_depends_on_mood_gap: bool,
     mood_model: Option<&MoodModel>,
 ) -> Result<ManuResult> {
+    if !shift_hours.is_finite() {
+        return Err(Error::msg(format!(
+            "manufacture shift_hours must be finite, got {shift_hours}"
+        )));
+    }
     if shift_hours <= 0.0 {
         return solve_manufacture_at_gaps::<FULL>(input, table, &[]);
+    }
+    if !input.mood.is_finite() {
+        return Err(Error::msg(format!(
+            "manufacture start mood must be finite, got {}",
+            input.mood
+        )));
     }
 
     let model = resolve_mood_model(mood_model)?;
@@ -187,15 +198,17 @@ fn solve_manufacture_without_ramp_with_shift<const FULL: bool>(
             continue;
         }
         let elapsed = (window[0] + window[1]) / 2.0;
-        let gaps: SmallVec<[(&str, f64); 5]> = drains
-            .iter()
-            .map(|(name, drain)| {
-                (
-                    *name,
-                    (start_gap + drain * elapsed).clamp(0.0, model.mood_cap),
-                )
-            })
-            .collect();
+        let mut gaps: SmallVec<[(&str, f64); 5]> = SmallVec::with_capacity(drains.len());
+        for &(name, drain) in &drains {
+            let delta = drain * elapsed;
+            let raw_gap = start_gap + delta;
+            if !delta.is_finite() || !raw_gap.is_finite() {
+                return Err(Error::msg(format!(
+                    "manufacture mood gap arithmetic overflow for {name}"
+                )));
+            }
+            gaps.push((name, raw_gap.clamp(0.0, model.mood_cap)));
+        }
         let result = solve_manufacture_at_gaps::<FULL>(input, table, &gaps)?;
         base += result.base_efficiency.as_f64() * duration;
         skill += result.skill_efficiency.as_f64() * duration;
@@ -206,56 +219,80 @@ fn solve_manufacture_without_ramp_with_shift<const FULL: bool>(
             output += result.output_per_day * duration;
             mood_drain = result.mood_drain;
         }
+        if !base.is_finite()
+            || !skill.is_finite()
+            || !global.is_finite()
+            || !occupancy.is_finite()
+            || !output.is_finite()
+        {
+            return Err(Error::msg("manufacture time-weighted integration overflow"));
+        }
     }
 
     let storage_limit = if !FULL && !limit_depends_on_mood_gap {
         if let Some(limit) = last_storage_limit {
             limit
         } else {
-            let end_gaps: SmallVec<[(&str, f64); 5]> = drains
-                .iter()
-                .map(|(name, drain)| {
-                    (
-                        *name,
-                        (start_gap + drain * shift_hours).clamp(0.0, model.mood_cap),
-                    )
-                })
-                .collect();
+            let mut end_gaps: SmallVec<[(&str, f64); 5]> = SmallVec::with_capacity(drains.len());
+            for &(name, drain) in &drains {
+                let delta = drain * shift_hours;
+                let raw_gap = start_gap + delta;
+                if !delta.is_finite() || !raw_gap.is_finite() {
+                    return Err(Error::msg(format!(
+                        "manufacture end mood gap arithmetic overflow for {name}"
+                    )));
+                }
+                end_gaps.push((name, raw_gap.clamp(0.0, model.mood_cap)));
+            }
             solve_manufacture_at_gaps::<false>(input, table, &end_gaps)?.storage_limit
         }
     } else {
-        let end_gaps: SmallVec<[(&str, f64); 5]> = drains
-            .iter()
-            .map(|(name, drain)| {
-                (
-                    *name,
-                    (start_gap + drain * shift_hours).clamp(0.0, model.mood_cap),
-                )
-            })
-            .collect();
+        let mut end_gaps: SmallVec<[(&str, f64); 5]> = SmallVec::with_capacity(drains.len());
+        for &(name, drain) in &drains {
+            let delta = drain * shift_hours;
+            let raw_gap = start_gap + delta;
+            if !delta.is_finite() || !raw_gap.is_finite() {
+                return Err(Error::msg(format!(
+                    "manufacture end mood gap arithmetic overflow for {name}"
+                )));
+            }
+            end_gaps.push((name, raw_gap.clamp(0.0, model.mood_cap)));
+        }
         solve_manufacture_at_gaps::<FULL>(input, table, &end_gaps)?.storage_limit
     };
-    let base_efficiency = Efficiency::from_decimal(base / shift_hours);
+    let output_per_day = if FULL {
+        let avg_output = output / shift_hours;
+        if !avg_output.is_finite() {
+            return Err(Error::msg("manufacture average output is not finite"));
+        }
+        avg_output
+    } else {
+        0.0
+    };
+    let base_efficiency = Efficiency::try_from_decimal(base / shift_hours)?;
     let occupancy_efficiency = if FULL {
-        Efficiency::from_decimal(occupancy / shift_hours)
+        Efficiency::try_from_decimal(occupancy / shift_hours)?
     } else {
         Efficiency::ZERO
     };
-    let skill_efficiency = Efficiency::from_decimal(skill / shift_hours);
-    let global_efficiency = Efficiency::from_decimal(global / shift_hours);
+    let skill_efficiency = Efficiency::try_from_decimal(skill / shift_hours)?;
+    let global_efficiency = Efficiency::try_from_decimal(global / shift_hours)?;
+    let final_efficiency = base_efficiency
+        .try_add(skill_efficiency)?
+        .try_add(global_efficiency)?;
     Ok(ManuResult {
         active_recipe: input.active_recipe,
         base_efficiency,
         occupancy_efficiency,
         skill_efficiency,
         global_efficiency,
-        final_efficiency: base_efficiency + skill_efficiency + global_efficiency,
+        final_efficiency,
         unit_output_per_day: if FULL {
             unit_output_per_day(input.active_recipe)
         } else {
             0.0
         },
-        output_per_day: if FULL { output / shift_hours } else { 0.0 },
+        output_per_day,
         storage_limit,
         mood_drain,
     })
@@ -531,13 +568,19 @@ struct ManuMoodTimeline<'a> {
 }
 
 impl<'a> ManuMoodTimeline<'a> {
-    fn at(&self, elapsed: f64) -> impl Iterator<Item = (&'a str, f64)> + '_ {
-        self.drains.iter().map(move |(name, drain)| {
-            (
-                *name,
-                (self.start_gap + drain * elapsed).clamp(0.0, self.cap),
-            )
-        })
+    fn at(&self, elapsed: f64) -> Result<SmallVec<[(&'a str, f64); 5]>> {
+        let mut gaps = SmallVec::with_capacity(self.drains.len());
+        for &(name, drain) in &self.drains {
+            let delta = drain * elapsed;
+            let raw_gap = self.start_gap + delta;
+            if !delta.is_finite() || !raw_gap.is_finite() {
+                return Err(Error::msg(format!(
+                    "manufacture ramp mood gap arithmetic overflow for {name}"
+                )));
+            }
+            gaps.push((name, raw_gap.clamp(0.0, self.cap)));
+        }
+        Ok(gaps)
     }
 }
 
@@ -548,6 +591,17 @@ fn warm_mood_timeline<'a>(
     boundaries: &mut Vec<f64>,
     mood_model: Option<&MoodModel>,
 ) -> Result<ManuMoodTimeline<'a>> {
+    if !hours.is_finite() {
+        return Err(Error::msg(format!(
+            "manufacture ramp hours must be finite, got {hours}"
+        )));
+    }
+    if !input.mood.is_finite() {
+        return Err(Error::msg(format!(
+            "manufacture ramp start mood must be finite, got {}",
+            input.mood
+        )));
+    }
     let model = resolve_mood_model(mood_model)?;
     let start_gap = (model.mood_cap - input.mood).clamp(0.0, model.mood_cap);
     let room_ops: SmallVec<[(&str, u8); 5]> = input
@@ -615,16 +669,16 @@ fn timed_manufacture_context<'a, O: ManuObserver>(
     elapsed: f64,
     sample: ManuRampSample,
     observer: &mut O,
-) -> ManuContext<'a, &'a LayoutContext> {
+) -> Result<ManuContext<'a, &'a LayoutContext>> {
     let mut ctx = ManuContext::from_view(input);
     ctx.ramp_sample = sample;
     if let Some(timeline) = timeline {
-        for (operator, (_, gap)) in ctx.operators.iter_mut().zip(timeline.at(elapsed)) {
+        for (operator, (_, gap)) in ctx.operators.iter_mut().zip(timeline.at(elapsed)?) {
             operator.mood_gap = gap;
         }
     }
     apply_manu_phases_timed(&mut ctx, table, observer);
-    ctx
+    Ok(ctx)
 }
 
 fn trace_at(
@@ -632,7 +686,7 @@ fn trace_at(
     table: &SkillTable,
     timeline: Option<&ManuMoodTimeline<'_>>,
     time: f64,
-) -> Vec<ManuBucketTrace> {
+) -> Result<Vec<ManuBucketTrace>> {
     let mut trace = Vec::new();
     timed_manufacture_context(
         input,
@@ -641,8 +695,8 @@ fn trace_at(
         time,
         ManuRampSample::At(time),
         &mut trace,
-    );
-    trace
+    )?;
+    Ok(trace)
 }
 
 /// 优先内点；四分位舍入落到端点时，改用相邻可表示内点。
@@ -693,8 +747,8 @@ fn refine_peer_buckets(
                 // 不因舍入形成的端点伪根拒绝组合，也不把该段并入相邻段。
                 continue;
             };
-            let left_trace = trace_at(input, table, timeline, left_time);
-            let right_trace = trace_at(input, table, timeline, right_time);
+            let left_trace = trace_at(input, table, timeline, left_time)?;
+            let right_trace = trace_at(input, table, timeline, right_time)?;
             let left = left_trace.iter().find(|trace| trace.key == *key);
             let right = right_trace.iter().find(|trace| trace.key == *key);
             let (left, right) = match (left, right) {
@@ -849,6 +903,11 @@ fn integrate_manufacture_ramp<const FULL: bool>(
     mood_model: Option<&MoodModel>,
 ) -> Result<ManuWarmSummary> {
     let hours = shift_hours.unwrap_or(f64::from(MANU_RAMP_HOURS));
+    if !hours.is_finite() {
+        return Err(Error::msg(format!(
+            "manufacture ramp hours must be finite, got {hours}"
+        )));
+    }
     if hours <= 0.0 {
         let ctx = timed_manufacture_context(
             input,
@@ -857,7 +916,7 @@ fn integrate_manufacture_ramp<const FULL: bool>(
             0.0,
             ManuRampSample::At(0.0),
             &mut NoManuObserver,
-        );
+        )?;
         let occupancy = ctx.prod_base();
         let skill = ctx.prod_skill(input.active_recipe);
         let global = ctx.prod_total(input.active_recipe) - occupancy - skill;
@@ -882,7 +941,7 @@ fn integrate_manufacture_ramp<const FULL: bool>(
             hours / 2.0,
             ManuRampSample::Average(0.0, hours),
             &mut NoManuObserver,
-        );
+        )?;
         let occupancy = ctx.prod_base();
         let skill = ctx.prod_skill(input.active_recipe);
         let global = ctx.prod_total(input.active_recipe) - occupancy - skill;
@@ -953,7 +1012,7 @@ fn integrate_manufacture_ramp<const FULL: bool>(
             elapsed,
             sample,
             &mut NoManuObserver,
-        );
+        )?;
         let weight = (end - start) / hours;
         let raw_occupancy = ctx.prod_base();
         let raw_skill = ctx.prod_skill(input.active_recipe);
@@ -971,7 +1030,7 @@ fn integrate_manufacture_ramp<const FULL: bool>(
         hours,
         ManuRampSample::At(hours),
         &mut NoManuObserver,
-    );
+    )?;
     Ok(summarize_warm_averages(
         occupancy.total(),
         skill.total(),
@@ -1117,7 +1176,11 @@ pub fn evaluate_manufacture_lines(
         let mut room = input.clone();
         room.active_recipe = recipe;
         let result = solve_manufacture(&room, table)?;
-        final_efficiency += result.final_efficiency.scale_ratio(i64::from(lines), 1);
+        final_efficiency = final_efficiency.try_add(
+            result
+                .final_efficiency
+                .try_scale_ratio(i128::from(lines), 1)?,
+        )?;
         match recipe {
             RecipeKind::Gold => {
                 per_station.gold = result.final_efficiency;

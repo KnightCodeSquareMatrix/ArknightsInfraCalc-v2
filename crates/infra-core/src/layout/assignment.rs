@@ -153,6 +153,7 @@ pub(crate) enum SnapshotEvalDomain {
         level: u8,
         recipe: RecipeKind,
         operators: Vec<ResolvedOperatorKey>,
+        mood_model_key: Arc<[u8]>,
     },
     Power {
         operator: ResolvedOperatorKey,
@@ -469,6 +470,7 @@ impl RoomEfficiencySnapshot {
         mood: f64,
         effective_hours: f64,
         durin_plan: Option<u8>,
+        mood_model_key: &[u8],
         assigned_operators: &[AssignedOperator],
     ) -> bool {
         let Some(ctx) = &self.eval_context else {
@@ -489,12 +491,14 @@ impl RoomEfficiencySnapshot {
             level,
             recipe,
             operators,
+            mood_model_key: ctx_mood_model_key,
         } = &ctx.domain
         else {
             return false;
         };
         *level == room.level
             && *recipe == room.recipe
+            && ctx_mood_model_key.as_ref() == mood_model_key
             && operators.len() == room.operators.len()
             && operators
                 .iter()

@@ -424,12 +424,13 @@ pub(super) fn reconcile_peak_nomination(
             false
         }
     });
+    let effective_mood = run.options.effective_mood()?;
     let ctx = crate::layout::resolve_control_input_layout(
         run.blueprint,
         &trial_assignment,
         run.instances,
         run.table,
-        run.options.mood,
+        effective_mood,
         Some(run.durin_plan),
     )?;
     if let Some(choice) = super::super::office_control::choose_with_occupancy(
@@ -535,6 +536,7 @@ fn karlan_precision_trade_gain_pct(
         Some(run.table),
         layout,
     );
+    let effective_mood = run.options.effective_mood()?;
     let mut gain = crate::Efficiency::ZERO;
     for room in trade_rooms {
         if room.operators.is_empty() {
@@ -544,7 +546,7 @@ fn karlan_precision_trade_gain_pct(
             level: room.level,
             operators: room.operators,
             order_count: None,
-            mood: run.options.mood,
+            mood: effective_mood,
             gold_production_lines: Some(gold_lines),
             durin_virtual_lines: None,
             human_fireworks: None,

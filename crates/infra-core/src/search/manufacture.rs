@@ -8,7 +8,7 @@ use serde::Serialize;
 use smallvec::SmallVec;
 
 use crate::efficiency::Efficiency;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::layout::{LayoutContext, SharedLayout};
 use crate::manufacture::input::{
     ManuOperator, ManuOperatorRef, ManuRoomInput, ManuRoomView, ManuSearchRecipeMode,
@@ -56,22 +56,47 @@ pub struct ManuEfficiencyBreakdown {
 impl ManuEfficiencyBreakdown {
     /// Aggregate per-station breakdowns into a multi-line direct-efficiency breakdown.
     pub fn aggregate_lines(lines: &[(&Self, u8)]) -> Self {
-        let mut out = Self {
-            recipe: "lines".to_string(),
-            ..Self::default()
-        };
+        Self::try_aggregate_lines(lines).expect("manufacture breakdown aggregation overflow")
+    }
+
+    pub(crate) fn try_aggregate_lines(lines: &[(&Self, u8)]) -> Result<Self> {
+        let mut base_millis: i128 = 0;
+        let mut occupancy_millis: i128 = 0;
+        let mut skill_millis: i128 = 0;
+        let mut global_millis: i128 = 0;
+        let mut output_per_day: f64 = 0.0;
+        let mut storage_limit: i128 = 0;
         for (breakdown, count) in lines {
-            let count_i64 = i64::from(*count);
-            out.base_efficiency += breakdown.base_efficiency.scale_ratio(count_i64, 1);
-            out.occupancy_efficiency += breakdown.occupancy_efficiency.scale_ratio(count_i64, 1);
-            out.skill_efficiency += breakdown.skill_efficiency.scale_ratio(count_i64, 1);
-            out.global_efficiency += breakdown.global_efficiency.scale_ratio(count_i64, 1);
-            out.output_per_day += breakdown.output_per_day * f64::from(*count);
-            out.storage_limit += breakdown.storage_limit * i32::from(*count);
+            let count_i128 = i128::from(*count);
+            base_millis += i128::from(breakdown.base_efficiency.millis()) * count_i128;
+            occupancy_millis += i128::from(breakdown.occupancy_efficiency.millis()) * count_i128;
+            skill_millis += i128::from(breakdown.skill_efficiency.millis()) * count_i128;
+            global_millis += i128::from(breakdown.global_efficiency.millis()) * count_i128;
+            output_per_day += breakdown.output_per_day * f64::from(*count);
+            storage_limit += i128::from(breakdown.storage_limit) * count_i128;
         }
-        out.final_efficiency = out.base_efficiency + out.skill_efficiency + out.global_efficiency;
-        out.unit_output_per_day = 0.0;
-        out
+        let base_efficiency = Efficiency::try_from_millis(base_millis)?;
+        let occupancy_efficiency = Efficiency::try_from_millis(occupancy_millis)?;
+        let skill_efficiency = Efficiency::try_from_millis(skill_millis)?;
+        let global_efficiency = Efficiency::try_from_millis(global_millis)?;
+        let final_efficiency =
+            Efficiency::try_from_millis(base_millis + skill_millis + global_millis)?;
+        if !output_per_day.is_finite() {
+            return Err(Error::msg("manufacture breakdown output_per_day overflow"));
+        }
+        let storage_limit = i32::try_from(storage_limit)
+            .map_err(|_| Error::msg("manufacture breakdown storage_limit overflow"))?;
+        Ok(Self {
+            base_efficiency,
+            occupancy_efficiency,
+            skill_efficiency,
+            global_efficiency,
+            final_efficiency,
+            unit_output_per_day: 0.0,
+            output_per_day,
+            storage_limit,
+            recipe: "lines".to_string(),
+        })
     }
 }
 
@@ -194,20 +219,11 @@ fn search_manufacture_split_lines(
     let br_report = search_manufacture_single_recipe(pool, table, &br_opts)?;
     options.cancel.check()?;
 
-    let final_efficiency = gold_report
-        .best
-        .final_efficiency
-        .scale_ratio(i64::from(scenario.gold_lines), 1)
-        + br_report
-            .best
-            .final_efficiency
-            .scale_ratio(i64::from(scenario.battle_record_lines), 1);
-
-    let breakdown = ManuEfficiencyBreakdown::aggregate_lines(&[
+    let breakdown = ManuEfficiencyBreakdown::try_aggregate_lines(&[
         (&gold_report.best.breakdown, scenario.gold_lines),
         (&br_report.best.breakdown, scenario.battle_record_lines),
-    ]);
-    debug_assert_eq!(breakdown.final_efficiency, final_efficiency);
+    ])?;
+    let final_efficiency = breakdown.final_efficiency;
 
     let best = ManuSearchHit {
         names: vec![],

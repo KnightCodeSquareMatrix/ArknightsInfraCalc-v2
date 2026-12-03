@@ -51,7 +51,8 @@ pub struct AssignBaseOptions {
     /// 自动排班能力边界，沿用同一 Plan / 搜索 / 完成步骤。
     pub auto_rotation: bool,
     pub top_k: usize,
-    pub mood: f64,
+    /// 显式覆写初始心情；`None` 时自动同步为所用 `MoodModel.mood_cap`。
+    pub mood: Option<f64>,
     pub shift_hours: f64,
     /// Initial single-operator control roster ETA window for an explicit profile.
     /// No later search, fill or final-assignment mood admission is performed.
@@ -86,7 +87,7 @@ impl Default for AssignBaseOptions {
         Self {
             auto_rotation: false,
             top_k: 20,
-            mood: 24.0,
+            mood: None,
             shift_hours: 24.0,
             control_work_hours: None,
             registry_sustain_hours: None,
@@ -102,6 +103,33 @@ impl Default for AssignBaseOptions {
             mood_model: None,
             cancel: crate::cancel::CancelToken::none(),
         }
+    }
+}
+
+impl AssignBaseOptions {
+    pub(crate) fn resolved_mood(&self, model: &crate::mood::MoodModel) -> Result<f64> {
+        match self.mood {
+            Some(mood) => {
+                if !mood.is_finite() {
+                    return Err(Error::msg(format!(
+                        "AssignBaseOptions.mood must be finite, got {mood}"
+                    )));
+                }
+                Ok(mood)
+            }
+            None => Ok(model.mood_cap),
+        }
+    }
+
+    pub(crate) fn effective_mood(&self) -> Result<f64> {
+        let model = crate::mood::resolve_mood_model(self.mood_model.as_deref())?;
+        self.resolved_mood(model)
+    }
+
+    pub(crate) fn with_resolved_mood(&self, model: &crate::mood::MoodModel) -> Result<Self> {
+        let mut normalized = self.clone();
+        normalized.mood = Some(self.resolved_mood(model)?);
+        Ok(normalized)
     }
 }
 
@@ -329,6 +357,9 @@ pub fn assign_shift_with_plan(
     if let Some(model) = options.mood_model.as_deref() {
         model.validate()?;
     }
+    let mood_model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;
+    let normalized_options = options.with_resolved_mood(mood_model)?;
+    let options = &normalized_options;
     let admitted = operbox.with_roster_eta_with_model(
         blueprint,
         instances,
@@ -412,12 +443,13 @@ pub(crate) fn complete_standalone_assignment(
             .iter()
             .flat_map(|reserve| reserve.operators.iter().cloned()),
     );
+    let effective_mood = options.effective_mood()?;
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         &result.assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         Some(operbox.durin_dorm_planning_count(instances)),
     )?;
     excluded.extend(result.assignment.occupied_operator_names());
@@ -433,7 +465,7 @@ pub(crate) fn complete_standalone_assignment(
             blueprint,
             &office_operbox,
             &layout,
-            options.mood,
+            effective_mood,
             options.shift_hours,
             &excluded,
         )
@@ -442,7 +474,7 @@ pub(crate) fn complete_standalone_assignment(
             blueprint,
             &office_operbox,
             &layout,
-            options.mood,
+            effective_mood,
             options.shift_hours,
             &excluded,
         )
@@ -524,6 +556,7 @@ pub(crate) fn refresh_standalone_efficiency(
     )?;
     if options.auto_rotation {
         options.cancel.check()?;
+        let effective_mood = options.effective_mood()?;
         for room in blueprint.rooms_of(FacilityKind::PowerPlant) {
             assignment.clear_room_efficiency(&room.id);
         }
@@ -532,7 +565,7 @@ pub(crate) fn refresh_standalone_efficiency(
             assignment,
             Some(instances),
             Some(table),
-            options.mood,
+            effective_mood,
             None,
         )?;
         for room in resolved.power_rooms {
@@ -548,7 +581,7 @@ pub(crate) fn refresh_standalone_efficiency(
             let solved = crate::power::solve_power(
                 &crate::power::PowerRoomInput {
                     operator: room.operator,
-                    mood: options.mood,
+                    mood: effective_mood,
                     shift_hours: hours,
                     layout: room.layout,
                 },
@@ -564,7 +597,7 @@ pub(crate) fn refresh_standalone_efficiency(
                 },
                 layout: eval_layout,
                 effective_hours: hours,
-                mood: options.mood,
+                mood: effective_mood,
                 auto_rotation: options.auto_rotation,
                 durin_plan: None,
             };
@@ -599,12 +632,13 @@ fn refresh_production_efficiency_snapshots(
             assignment.clear_room_efficiency(&room.id);
         }
     }
+    let effective_mood = options.effective_mood()?;
     let resolved = crate::layout::resolve_base(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_dorm_planning,
     )?;
     let gold_lines = resolved.gold_manu_line_count();
@@ -862,6 +896,10 @@ where
     if let Some(model) = options.mood_model.as_deref() {
         model.validate()?;
     }
+    let mood_model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;
+    let normalized_options = options.with_resolved_mood(mood_model)?;
+    let options = &normalized_options;
+    let effective_mood = options.resolved_mood(mood_model)?;
     let admitted = operbox.with_roster_eta_with_model(
         blueprint,
         instances,
@@ -891,7 +929,7 @@ where
                 operbox,
                 instances,
                 table,
-                options.mood,
+                effective_mood,
                 &options.system_preferences,
                 &skipped_optional_trade_roles,
                 options.support_combinations_enable,

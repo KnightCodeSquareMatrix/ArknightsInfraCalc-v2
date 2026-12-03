@@ -197,7 +197,8 @@ pub(super) fn continuous_target_drains_with_model(
             {
                 trial.set_room(room.id.clone(), control.operators_in(&room.id).to_vec());
             }
-            let eta = crate::mood::shift_eta_with_instances(model, blueprint, &trial, instances);
+            let eta =
+                crate::mood::try_shift_eta_with_instances(model, blueprint, &trial, instances)?;
             for (index, (target, room)) in targets.iter().enumerate() {
                 let entry = eta
                     .per_op
@@ -267,7 +268,7 @@ pub fn schedule_auto_rotation(
     if options.mood_model.is_some() {
         model.validate()?;
     }
-    options.mood = model.mood_cap;
+    options.mood = Some(model.mood_cap);
     let source = operbox.excluding(&["菲亚梅塔".to_string()].into_iter().collect());
     let operbox = source.with_auto_roster_eta_with_model(
         blueprint,
@@ -515,15 +516,16 @@ pub fn schedule_auto_rotation(
         table,
     )?;
     let main_eta =
-        crate::mood::shift_eta_with_instances(model, blueprint, &main.assignment, instances);
+        crate::mood::try_shift_eta_with_instances(model, blueprint, &main.assignment, instances)?;
     let backup_eta =
-        crate::mood::shift_eta_with_instances(model, blueprint, &backup.assignment, instances);
+        crate::mood::try_shift_eta_with_instances(model, blueprint, &backup.assignment, instances)?;
+    let effective_mood = options.effective_mood()?;
     let main_resolved = crate::layout::resolve_base(
         blueprint,
         &main.assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         None,
     )?;
     let backup_resolved = crate::layout::resolve_base(
@@ -531,7 +533,7 @@ pub fn schedule_auto_rotation(
         &backup.assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         None,
     )?;
     let mut warnings = Vec::new();

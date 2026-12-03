@@ -67,12 +67,13 @@ pub(super) fn assign_trade_joint_with_occupancy(
     }
     let unavailable = query.to_excluded_set();
     let pool = filter_trade_pool(pool, &unavailable);
+    let effective_mood = options.effective_mood()?;
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         &fixed,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_plan,
     )?;
     if layout.global_inject.trade_tagged().iter().any(|rule| {
@@ -222,7 +223,7 @@ pub(super) fn assign_trade_joint_with_occupancy(
             &context,
             Some(instances),
             Some(table),
-            options.mood,
+            effective_mood,
             durin_plan,
         )?;
         let mut allowed = vec![true; pool.entries.len()];
@@ -248,7 +249,7 @@ pub(super) fn assign_trade_joint_with_occupancy(
                     options,
                     trade_order_from_room(room)?,
                     room.level,
-                ),
+                )?,
                 order: trade_order_from_room(room)?,
                 allowed: (0..pool.entries.len())
                     .map(|index| {

@@ -11,7 +11,7 @@ use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
 use super::super::control_rotation::assert_final_control_rotation;
-use super::super::cycle_mood::validate_cycle_mood_with_model;
+use super::super::cycle_mood::collect_cycle_mood_issue_with_model;
 use super::super::fiammetta_events;
 use super::super::rotation_types::{
     validate_rotation_duration_hours, DailyTotals, TeamLabel, TeamRotationReport, TeamShiftResult,
@@ -486,15 +486,18 @@ pub(super) fn collect_final_rotation_issues_with_model(
             }
         }
     });
-    check!("rotation_cycle_mood", {
-        validate_cycle_mood_with_model(
-            blueprint,
-            instances,
-            report,
-            initial_mood,
-            Some(mood_model),
-        )?;
-    });
+    if let Some(message) = collect_cycle_mood_issue_with_model(
+        blueprint,
+        instances,
+        report,
+        initial_mood,
+        Some(mood_model),
+    )? {
+        issues.push(RotationIssue {
+            rule: "rotation_cycle_mood",
+            message,
+        });
+    }
     check!("originium", {
         assert_final_originium_pair(blueprint, operbox, report)?;
     });
@@ -521,10 +524,14 @@ pub(super) fn collect_final_rotation_issues_with_model(
         validate_fiammetta_action_policy(report.profile, &report.shifts)
             .map_err(|error| Error::msg(format!("assert-invariants {error}")))?;
     });
-    check!("action_ready", {
-        fiammetta_events::validate_actions(&report.shifts, mood_model, blueprint, instances)
-            .map_err(|error| Error::msg(format!("assert-invariants {error}")))?;
-    });
+    match fiammetta_events::validate_actions(&report.shifts, mood_model, blueprint, instances) {
+        Ok(()) => {}
+        Err(Error::ScheduleQuality(message)) => issues.push(RotationIssue {
+            rule: "action_ready",
+            message: format!("assert-invariants {message}"),
+        }),
+        Err(error) => return Err(error),
+    }
     check!("control", {
         assert_final_control_rotation(blueprint, operbox, instances, report)?;
     });
@@ -537,11 +544,17 @@ pub(super) fn collect_final_rotation_issues_with_model(
             Some(mood_model),
         )?,
     );
-    check!("main_24", {
-        if report.profile == TimedRotationProfile::MainBackup24_24 {
-            assert_main_backup_24_24_final_state(blueprint, instances, report, &facts, mood_model)?;
+    if report.profile == TimedRotationProfile::MainBackup24_24 {
+        match assert_main_backup_24_24_final_state(blueprint, instances, report, &facts, mood_model)
+        {
+            Ok(()) => {}
+            Err(Error::ScheduleQuality(message)) => issues.push(RotationIssue {
+                rule: "main_24",
+                message,
+            }),
+            Err(error) => return Err(error),
         }
-    });
+    }
     let trade_final_facts = prepare_rotation_trade_final_facts(
         blueprint,
         operbox,
@@ -564,9 +577,11 @@ pub(super) fn collect_final_rotation_issues_with_model(
     issues.extend(collect_recycle_rotation_issues(
         blueprint, operbox, instances, table, report,
     )?);
-    check!("auxiliary_shift_budget", {
-        assert_auxiliary_shift_budgets(blueprint, operbox, instances, report, &facts, mood_model)?;
-    });
+    if let Some(issue) = collect_auxiliary_shift_budget_issue(
+        blueprint, operbox, instances, report, &facts, mood_model,
+    )? {
+        issues.push(issue);
+    }
     check!("ordinary_admission", {
         for shift in &report.shifts {
             let plan = report

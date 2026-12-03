@@ -6,10 +6,11 @@
 
 use serde::Serialize;
 
+use crate::error::{Error, Result};
 use crate::layout::{BaseAssignment, BaseBlueprint, FacilityKind, RoomProduct};
 use crate::types::RecipeKind;
 
-use super::drain::{operator_net_drain_with_sui, DrainInputs};
+use super::drain::{try_control_tag_drain, try_operator_net_drain_with_sui, DrainInputs};
 use super::{facility_key, MoodModel};
 
 const ABYSSAL_CONTROL_RECOVERY_BUFF: &str = "control_mp_aegir1[000]";
@@ -51,7 +52,15 @@ pub fn shift_eta(
     blueprint: &BaseBlueprint,
     assignment: &BaseAssignment,
 ) -> ShiftEta {
-    shift_eta_inner(model, blueprint, assignment, None)
+    try_shift_eta(model, blueprint, assignment).expect("shift_eta arithmetic must be finite")
+}
+
+pub fn try_shift_eta(
+    model: &MoodModel,
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+) -> Result<ShiftEta> {
+    try_shift_eta_inner(model, blueprint, assignment, None)
 }
 
 /// Contextual ETA used by scheduling. Operator capabilities and actual
@@ -62,7 +71,17 @@ pub fn shift_eta_with_instances(
     assignment: &BaseAssignment,
     instances: &crate::instances::OperatorInstances,
 ) -> ShiftEta {
-    shift_eta_inner(model, blueprint, assignment, Some(instances))
+    try_shift_eta_with_instances(model, blueprint, assignment, instances)
+        .expect("shift_eta_with_instances arithmetic must be finite")
+}
+
+pub fn try_shift_eta_with_instances(
+    model: &MoodModel,
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &crate::instances::OperatorInstances,
+) -> Result<ShiftEta> {
+    try_shift_eta_inner(model, blueprint, assignment, Some(instances))
 }
 
 /// ETA with optional operator-instance context. `None` skips instance-driven
@@ -73,7 +92,17 @@ pub fn shift_eta_in_context(
     assignment: &BaseAssignment,
     instances: Option<&crate::instances::OperatorInstances>,
 ) -> ShiftEta {
-    shift_eta_inner(model, blueprint, assignment, instances)
+    try_shift_eta_in_context(model, blueprint, assignment, instances)
+        .expect("shift_eta_in_context arithmetic must be finite")
+}
+
+pub fn try_shift_eta_in_context(
+    model: &MoodModel,
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: Option<&crate::instances::OperatorInstances>,
+) -> Result<ShiftEta> {
+    try_shift_eta_inner(model, blueprint, assignment, instances)
 }
 
 impl ShiftEta {
@@ -95,6 +124,32 @@ pub fn fits_work_budget(
 ) -> bool {
     let budget = (available_mood - model.rest_threshold).max(0.0);
     drain_per_hour * hours <= budget + 1e-9
+}
+
+pub(crate) fn try_fits_work_budget(
+    model: &MoodModel,
+    available_mood: f64,
+    drain_per_hour: f64,
+    hours: f64,
+) -> Result<bool> {
+    if !available_mood.is_finite()
+        || !model.rest_threshold.is_finite()
+        || !drain_per_hour.is_finite()
+        || !hours.is_finite()
+    {
+        return Err(Error::msg(format!(
+            "non-finite work budget inputs: available={available_mood}, rest_threshold={}, drain={drain_per_hour}, hours={hours}",
+            model.rest_threshold
+        )));
+    }
+    let needed = drain_per_hour * hours;
+    let budget = (available_mood - model.rest_threshold).max(0.0);
+    if !needed.is_finite() || !budget.is_finite() {
+        return Err(Error::msg(format!(
+            "work budget arithmetic overflow: drain={drain_per_hour}, hours={hours}, available={available_mood}"
+        )));
+    }
+    Ok(needed <= budget + 1e-9)
 }
 
 pub(crate) fn control_context_for_eta(
@@ -123,6 +178,7 @@ pub(crate) fn control_context_for_eta(
 /// 仅计算单个非中枢工作房（如会客室/办公室）内指定干员列表的每小时净心情消耗。
 /// 严格复刻 `shift_eta_with_instances` 的公式与浮点顺序；遇到 `ControlCenter` 或
 /// 非工作设施时返回 `None`，由调用方回退整班 ETA。
+#[allow(dead_code)]
 pub(crate) fn room_operators_drain_per_hour_with_context(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
@@ -132,12 +188,35 @@ pub(crate) fn room_operators_drain_per_hour_with_context(
     full_control: bool,
     control_ops: &[(String, u8)],
 ) -> Option<Vec<f64>> {
-    let bp = blueprint.room(room_id)?;
+    try_room_operators_drain_per_hour_with_context(
+        model,
+        blueprint,
+        instances,
+        room_id,
+        operators,
+        full_control,
+        control_ops,
+    )
+    .expect("room operator drain arithmetic must be finite")
+}
+
+pub(crate) fn try_room_operators_drain_per_hour_with_context(
+    model: &MoodModel,
+    blueprint: &BaseBlueprint,
+    instances: &crate::instances::OperatorInstances,
+    room_id: &crate::layout::RoomId,
+    operators: &[crate::layout::AssignedOperator],
+    full_control: bool,
+    control_ops: &[(String, u8)],
+) -> Result<Option<Vec<f64>>> {
+    let Some(bp) = blueprint.room(room_id) else {
+        return Ok(None);
+    };
     if facility_key(bp.kind).is_none()
         || bp.kind == FacilityKind::Dormitory
         || bp.kind == FacilityKind::ControlCenter
     {
-        return None;
+        return Ok(None);
     }
     let recipe = match bp.product.as_ref() {
         Some(RoomProduct::Factory { recipe }) => recipe_key(*recipe),
@@ -147,26 +226,24 @@ pub(crate) fn room_operators_drain_per_hour_with_context(
         .iter()
         .map(|o| (o.name.clone(), o.elite))
         .collect();
-    let drains = operators
-        .iter()
-        .map(|op| {
-            let inputs = DrainInputs {
-                name: &op.name,
-                elite: op.elite,
-                facility: bp.kind,
-                room_ops: &room_ops,
-                full_control,
-                control_ops,
-                recipe,
-            };
-            let sui_member = instances
-                .tags_for(&op.name, op.tier())
-                .iter()
-                .any(|tag| tag == "cc.g.sui");
-            operator_net_drain_with_sui(model, &inputs, sui_member)
-        })
-        .collect();
-    Some(drains)
+    let mut drains = Vec::with_capacity(operators.len());
+    for op in operators {
+        let inputs = DrainInputs {
+            name: &op.name,
+            elite: op.elite,
+            facility: bp.kind,
+            room_ops: &room_ops,
+            full_control,
+            control_ops,
+            recipe,
+        };
+        let sui_member = instances
+            .tags_for(&op.name, op.tier())
+            .iter()
+            .any(|tag| tag == "cc.g.sui");
+        drains.push(try_operator_net_drain_with_sui(model, &inputs, sui_member)?);
+    }
+    Ok(Some(drains))
 }
 
 /// 仅计算单个目标房间内干员的每小时净心情消耗（带实例上下文），
@@ -178,12 +255,25 @@ pub fn room_operator_drains_with_instances(
     instances: &crate::instances::OperatorInstances,
     room_id: &crate::layout::RoomId,
 ) -> Option<Vec<f64>> {
-    let bp = blueprint.room(room_id)?;
+    try_room_operator_drains_with_instances(model, blueprint, assignment, instances, room_id)
+        .expect("room_operator_drains_with_instances arithmetic must be finite")
+}
+
+pub fn try_room_operator_drains_with_instances(
+    model: &MoodModel,
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &crate::instances::OperatorInstances,
+    room_id: &crate::layout::RoomId,
+) -> Result<Option<Vec<f64>>> {
+    let Some(bp) = blueprint.room(room_id) else {
+        return Ok(None);
+    };
     if facility_key(bp.kind).is_none() || bp.kind == FacilityKind::Dormitory {
-        return None;
+        return Ok(None);
     }
     if bp.kind == FacilityKind::ControlCenter {
-        let eta = shift_eta_with_instances(model, blueprint, assignment, instances);
+        let eta = try_shift_eta_with_instances(model, blueprint, assignment, instances)?;
         let drains = assignment
             .operators_in(room_id)
             .iter()
@@ -192,10 +282,10 @@ pub fn room_operator_drains_with_instances(
                     .map(|detail| detail.drain_per_hour)
             })
             .collect();
-        return Some(drains);
+        return Ok(Some(drains));
     }
     let (full_control, control_ops) = control_context_for_eta(blueprint, assignment);
-    room_operators_drain_per_hour_with_context(
+    try_room_operators_drain_per_hour_with_context(
         model,
         blueprint,
         instances,
@@ -206,12 +296,12 @@ pub fn room_operator_drains_with_instances(
     )
 }
 
-fn shift_eta_inner(
+fn try_shift_eta_inner(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
     assignment: &BaseAssignment,
     instances: Option<&crate::instances::OperatorInstances>,
-) -> ShiftEta {
+) -> Result<ShiftEta> {
     // 中枢是否满 5 人 → 全局 −0.25。
     let full_control = assignment
         .iter_rooms()
@@ -290,22 +380,30 @@ fn shift_eta_inner(
                     .iter()
                     .any(|tag| tag == "cc.g.sui")
             });
-            let mut x = operator_net_drain_with_sui(model, &inputs, sui_member);
+            let mut x = try_operator_net_drain_with_sui(model, &inputs, sui_member)?;
             if bp.kind == FacilityKind::ControlCenter {
                 let buffs = instances
                     .map(|instances| instances.resolve_control_buff_ids(&op.name, op.tier()))
                     .unwrap_or_default();
-                x = super::drain::control_tag_drain(
+                x = try_control_tag_drain(
                     x,
                     abyssal_control_recovery,
                     &buffs,
                     abyssal_outside_dorm,
-                );
+                )?;
             }
             let hours = if x <= 0.0 {
                 None
             } else {
-                Some(model.workable_mood() / x)
+                let workable = model.workable_mood();
+                let h = workable / x;
+                if !workable.is_finite() || workable < 0.0 || !h.is_finite() {
+                    return Err(Error::msg(format!(
+                        "shift_eta workable hours overflow for {} in {} (workable={workable}, drain={x})",
+                        op.name, room.room_id.0
+                    )));
+                }
+                Some(h)
             };
             per_op.push(OperatorEta {
                 name: op.name.clone(),
@@ -327,9 +425,9 @@ fn shift_eta_inner(
         None => (None, None),
     };
 
-    ShiftEta {
+    Ok(ShiftEta {
         per_op,
         bottleneck,
         eta_hours,
-    }
+    })
 }

@@ -239,19 +239,40 @@ pub fn try_workable_hours(
     if x <= 0.0 {
         Ok(f64::INFINITY)
     } else {
-        Ok(model.workable_mood() / x)
+        let workable = model.workable_mood();
+        let hours = workable / x;
+        if !workable.is_finite() || workable < 0.0 || !hours.is_finite() {
+            return Err(crate::error::Error::msg(format!(
+                "workable_hours overflow for {} (workable={workable}, drain={x})",
+                inputs.name
+            )));
+        }
+        Ok(hours)
     }
 }
 
 /// 深海中枢修正；ETA与候选房窗口共享，名单统计由调用方提供。
+#[allow(dead_code)]
 pub(crate) fn control_tag_drain(
-    mut drain: f64,
+    drain: f64,
     recovery: bool,
     buffs: &[String],
     abyssal_outside_dorm: usize,
 ) -> f64 {
+    try_control_tag_drain(drain, recovery, buffs, abyssal_outside_dorm)
+        .expect("control_tag_drain result must be finite")
+}
+
+pub(crate) fn try_control_tag_drain(
+    mut drain: f64,
+    recovery: bool,
+    buffs: &[String],
+    abyssal_outside_dorm: usize,
+) -> crate::error::Result<f64> {
     if !drain.is_finite() {
-        panic!("control_tag_drain input must be finite");
+        return Err(crate::error::Error::msg(
+            "control_tag_drain input must be finite",
+        ));
     }
     if recovery {
         drain -= 0.05;
@@ -260,7 +281,9 @@ pub(crate) fn control_tag_drain(
         drain += abyssal_outside_dorm as f64 * 0.5;
     }
     if !drain.is_finite() {
-        panic!("control_tag_drain result must be finite");
+        return Err(crate::error::Error::msg(
+            "control_tag_drain result must be finite",
+        ));
     }
-    drain.max(0.0)
+    Ok(drain.max(0.0))
 }

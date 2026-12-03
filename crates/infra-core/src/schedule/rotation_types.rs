@@ -126,6 +126,30 @@ impl ShiftEfficiencies {
     pub fn weighted_power_for_cycle(&self, shift_hours: f64, cycle_hours: f64) -> Efficiency {
         weighted_for_cycle(self.power_efficiency, shift_hours, cycle_hours)
     }
+
+    pub(crate) fn try_weighted_trade_for_cycle(
+        &self,
+        shift_hours: f64,
+        cycle_hours: f64,
+    ) -> Result<Efficiency> {
+        try_weighted_for_cycle(self.trade_efficiency, shift_hours, cycle_hours)
+    }
+
+    pub(crate) fn try_weighted_manufacture_for_cycle(
+        &self,
+        shift_hours: f64,
+        cycle_hours: f64,
+    ) -> Result<Efficiency> {
+        try_weighted_for_cycle(self.manufacture_efficiency, shift_hours, cycle_hours)
+    }
+
+    pub(crate) fn try_weighted_power_for_cycle(
+        &self,
+        shift_hours: f64,
+        cycle_hours: f64,
+    ) -> Result<Efficiency> {
+        try_weighted_for_cycle(self.power_efficiency, shift_hours, cycle_hours)
+    }
 }
 
 fn weighted_for_hours(efficiency: Efficiency, hours: f64) -> Efficiency {
@@ -136,6 +160,22 @@ fn weighted_for_cycle(efficiency: Efficiency, hours: f64, cycle_hours: f64) -> E
     let minutes = (hours * 60.0).round() as i64;
     let cycle_minutes = (cycle_hours * 60.0).round() as i64;
     efficiency.scale_ratio(minutes, cycle_minutes)
+}
+
+fn try_weighted_for_cycle(
+    efficiency: Efficiency,
+    hours: f64,
+    cycle_hours: f64,
+) -> Result<Efficiency> {
+    if !hours.is_finite() || !cycle_hours.is_finite() {
+        return Err(Error::msg("non-finite shift or cycle hours"));
+    }
+    let minutes = (hours * 60.0).round();
+    let cycle_minutes = (cycle_hours * 60.0).round();
+    if !minutes.is_finite() || !cycle_minutes.is_finite() || cycle_minutes <= 0.0 {
+        return Err(Error::msg("invalid rounded shift or cycle minutes"));
+    }
+    efficiency.try_scale_ratio(minutes as i128, cycle_minutes as i128)
 }
 
 // Both ratio terms and the denominator's rounding adjustment must fit in i64

@@ -640,7 +640,7 @@ fn run_timed_probe_with_cancel(
         table,
         &AssignBaseOptions {
             top_k,
-            mood: initial_mood,
+            mood: Some(initial_mood),
             system_preferences: system_preferences.clone(),
             fiammetta_enable,
             support_combinations_enable,
@@ -706,7 +706,7 @@ fn execute_auto_with_resources(
         resources.table,
         &AssignBaseOptions {
             top_k: input.top_k,
-            mood: initial_mood,
+            mood: Some(initial_mood),
             system_preferences: input.system_preferences.clone(),
             fiammetta_enable: input.fiammetta_enable,
             support_combinations_enable: input.support_combinations_enable,

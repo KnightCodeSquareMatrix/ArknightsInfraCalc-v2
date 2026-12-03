@@ -682,9 +682,14 @@ pub(crate) fn collect_control_mood_mapping_issues(
             }
         }
     }
-    check!("control_pair_mapping", {
-        assert_control_pair_recovery_report(blueprint, instances, report, model)?;
-    });
+    match assert_control_pair_recovery_report(blueprint, instances, report, model) {
+        Ok(()) => {}
+        Err(Error::ScheduleQuality(message)) => issues.push(super::RotationIssue {
+            rule: "control_pair_mapping",
+            message,
+        }),
+        Err(error) => return Err(error),
+    }
     check!("control_actual_projection", {
         for shift in &report.shifts {
             let actual: Vec<_> = shift
@@ -808,17 +813,21 @@ fn assert_control_pair_recovery_report(
     let mut disabled = model.clone();
     disabled.control_pair_recovery.clear();
     for shift in &report.shifts {
-        let enabled_eta =
-            crate::mood::shift_eta_with_instances(model, blueprint, &shift.assignment, instances);
-        let disabled_eta = crate::mood::shift_eta_with_instances(
+        let enabled_eta = crate::mood::try_shift_eta_with_instances(
+            model,
+            blueprint,
+            &shift.assignment,
+            instances,
+        )?;
+        let disabled_eta = crate::mood::try_shift_eta_with_instances(
             &disabled,
             blueprint,
             &shift.assignment,
             instances,
-        );
+        )?;
         if enabled_eta.per_op.len() != disabled_eta.per_op.len() {
-            return Err(Error::msg(
-                "assert-invariants control_pair_recovery: working membership changed",
+            return Err(Error::ScheduleQuality(
+                "assert-invariants control_pair_recovery: working membership changed".into(),
             ));
         }
         for room in &blueprint.rooms {
@@ -848,7 +857,7 @@ fn assert_control_pair_recovery_report(
                 let projected =
                     model.control_pair_recovery_for_operator(room.kind, &op.name, &room_ops);
                 if !projected.is_finite() || (projected - expected).abs() > 1e-9 {
-                    return Err(Error::msg(format!(
+                    return Err(Error::ScheduleQuality(format!(
                         "assert-invariants control_pair_recovery: shift {} room {} operator {} projection {projected}, expected {expected}",
                         shift.index + 1, room.id.0, op.name
                     )));
@@ -859,7 +868,7 @@ fn assert_control_pair_recovery_report(
                 let enabled = enabled_eta.operator_in_room(&op.name, &room.id.0);
                 let baseline = disabled_eta.operator_in_room(&op.name, &room.id.0);
                 let (Some(enabled), Some(baseline)) = (enabled, baseline) else {
-                    return Err(Error::msg(format!(
+                    return Err(Error::ScheduleQuality(format!(
                         "assert-invariants control_pair_recovery: missing contextual ETA for {} in {}",
                         op.name, room.id.0
                     )));
@@ -869,14 +878,14 @@ fn assert_control_pair_recovery_report(
                     || baseline.drain_per_hour < 0.0
                     || enabled.drain_per_hour < 0.0
                 {
-                    return Err(Error::msg(format!(
+                    return Err(Error::ScheduleQuality(format!(
                         "assert-invariants control_pair_recovery: nonfinite or negative contextual drain for {} in {}",
                         op.name, room.id.0
                     )));
                 }
                 let expected_drain = (baseline.drain_per_hour - expected).max(0.0);
                 if (enabled.drain_per_hour - expected_drain).abs() > 1e-9 {
-                    return Err(Error::msg(format!(
+                    return Err(Error::ScheduleQuality(format!(
                         "assert-invariants control_pair_recovery: shift {} room {} operator {} contextual drain {}, disabled {}, recovery {expected}, expected {expected_drain}",
                         shift.index + 1, room.id.0, op.name,
                         enabled.drain_per_hour, baseline.drain_per_hour
@@ -888,7 +897,7 @@ fn assert_control_pair_recovery_report(
                             .workable_hours
                             .is_some_and(|hours| !hours.is_finite() || hours <= 0.0)
                     {
-                        return Err(Error::msg(format!(
+                        return Err(Error::ScheduleQuality(format!(
                             "assert-invariants control_pair_recovery: contextual ETA zero-drain contract failed for {} in {}",
                             op.name, room.id.0
                         )));

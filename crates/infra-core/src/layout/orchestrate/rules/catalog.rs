@@ -32,6 +32,11 @@ pub(crate) struct PreparedRuleCatalogs {
     auto_catalog: RuleCatalog,
 }
 
+pub(crate) struct PendingRuleCatalogs {
+    default_catalog: Option<RuleCatalog>,
+    auto_catalog: Option<RuleCatalog>,
+}
+
 static DEFAULT_RULE_CATALOG: OnceLock<RuleCatalog> = OnceLock::new();
 static AUTO_ROTATION_RULE_CATALOG: OnceLock<RuleCatalog> = OnceLock::new();
 
@@ -52,6 +57,47 @@ pub(super) fn parse_rule_catalogs_from_bytes(
 
 pub(super) fn is_rule_catalogs_initialized() -> bool {
     DEFAULT_RULE_CATALOG.get().is_some() || AUTO_ROTATION_RULE_CATALOG.get().is_some()
+}
+
+pub(super) fn prepare_rule_catalogs_for_warmup_locked() -> Result<PendingRuleCatalogs> {
+    let mut pending = PendingRuleCatalogs {
+        default_catalog: None,
+        auto_catalog: None,
+    };
+    let default_ref = if let Some(catalog) = DEFAULT_RULE_CATALOG.get() {
+        Some(catalog)
+    } else {
+        let path = default_rule_catalog_path()?;
+        pending.default_catalog = Some(load_rule_catalog(&path)?);
+        None
+    };
+    if AUTO_ROTATION_RULE_CATALOG.get().is_none() {
+        let mut auto_catalog = match default_ref {
+            Some(catalog) => catalog.clone(),
+            None => pending
+                .default_catalog
+                .as_ref()
+                .expect("default catalog prepared")
+                .clone(),
+        };
+        restrict_auto_rotation_catalog(&mut auto_catalog);
+        pending.auto_catalog = Some(auto_catalog);
+    }
+    Ok(pending)
+}
+
+pub(super) fn commit_rule_catalogs_for_warmup_locked(pending: PendingRuleCatalogs) -> Result<()> {
+    if let Some(default_catalog) = pending.default_catalog {
+        DEFAULT_RULE_CATALOG
+            .set(default_catalog)
+            .map_err(|_| Error::msg("default rule catalog already initialized"))?;
+    }
+    if let Some(auto_catalog) = pending.auto_catalog {
+        AUTO_ROTATION_RULE_CATALOG
+            .set(auto_catalog)
+            .map_err(|_| Error::msg("auto rotation rule catalog already initialized"))?;
+    }
+    Ok(())
 }
 
 pub(super) fn publish_rule_catalogs_locked(prepared: PreparedRuleCatalogs) -> Result<()> {

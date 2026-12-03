@@ -9,7 +9,7 @@ use crate::layout::{
     AssignBaseOptions, AssignShiftMode, AssignedOperator, AssignmentPlan, BaseAssignment,
     BaseBlueprint, BranchDisableScope, FacilityKind, LayoutContext, OccupancyState, RoomId,
 };
-use crate::mood::{default_mood_model, shift_eta_with_instances, MoodModel, ShiftEta};
+use crate::mood::{default_mood_model, try_shift_eta_with_instances, MoodModel, ShiftEta};
 use crate::operbox::OperBox;
 use crate::pool::{
     build_control_pool_with_fillers, build_manufacture_pool, build_power_pool_with_fillers,
@@ -265,12 +265,12 @@ fn solve_abc_peak_scaffold(
         Some(model) => Arc::clone(model),
         None => Arc::new(default_mood_model()?.clone()),
     };
-    let peak_mood_eta = Some(shift_eta_with_instances(
+    let peak_mood_eta = Some(try_shift_eta_with_instances(
         &mood_model,
         blueprint,
         &peak,
         instances,
-    ));
+    )?);
     let mut shared = pinned_assignment_excluding(&peak, blueprint, &excluded_shared_names);
     pin_active_dependency_required(
         &mut shared,
@@ -329,12 +329,13 @@ fn split_and_build_gamma_halves(
     gamma_h2_options.shift_hours = shift_hours[2];
 
     // 2) 以脚手架解算共享 layout；γ 生产搜索稍后按实际 bind 半区构造各自中枢上下文。
+    let initial_mood = options.resolved_mood(&scaffold.mood_model)?;
     let layout = resolve_layout_snapshot(
         blueprint,
         shared,
         Some(instances),
         Some(table),
-        options.mood,
+        initial_mood,
         Some(scaffold.durin_plan),
     )?;
 
@@ -496,7 +497,7 @@ fn split_and_build_gamma_halves(
         &gamma_h1_full_context,
         Some(instances),
         Some(table),
-        options.mood,
+        initial_mood,
         Some(scaffold.durin_plan),
     )?;
 
@@ -585,12 +586,13 @@ fn apply_abc_fiammetta_and_finalize_draft(
     // shifts to input order after attaching them; mood selection above already
     // followed that same input chronology.
     shifts.sort_by_key(|shift| shift.index);
+    let initial_mood = options.resolved_mood(&scaffold.mood_model)?;
     let mut report = RotationDraft {
         prepared: false,
         mood_model: Some(Arc::clone(&scaffold.mood_model)),
         report: TeamRotationReport {
             profile,
-            auxiliary_initial_mood: options.mood,
+            auxiliary_initial_mood: initial_mood,
             assignment_plans: vec![scaffold.peak_plan.clone()],
             peak_plan: scaffold.peak_plan.clone(),
             runtime_shift_binds: halves.shift_binds,

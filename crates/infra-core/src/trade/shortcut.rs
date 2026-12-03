@@ -10,9 +10,8 @@ use crate::trade::order_mechanic::{OrderMechanicResult, SpecialOrderKind};
 
 pub use cache::{default_shortcuts_path, load_trade_shortcuts};
 pub(crate) use cache::{
-    ensure_trade_shortcuts_loaded, load_trade_shortcuts_cache,
-    parse_trade_shortcuts_cache_from_bytes, required_community_unit_trade_per_day_by_id,
-    TradeShortcutCache,
+    load_trade_shortcuts_cache, parse_trade_shortcuts_cache_from_bytes,
+    required_community_unit_trade_per_day_by_id, TradeShortcutCache,
 };
 
 pub(crate) use exclusivity::trade_station_exclusive_violation_refs;

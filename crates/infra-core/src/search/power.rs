@@ -8,7 +8,7 @@ use crate::efficiency::Efficiency;
 use crate::error::Result;
 use crate::layout::LayoutContext;
 use crate::pool::PowerPool;
-use crate::power::aggregate_power_efficiency;
+use crate::power::try_aggregate_power_efficiency;
 use crate::skill_table::SkillTable;
 
 /// 虚拟发电站折算为制造纸面效率的历史解释系数。
@@ -170,11 +170,11 @@ pub fn search_power_assignment(
     }
 
     let report = PowerSearchReport {
-        total_efficiency: aggregate_power_efficiency(
+        total_efficiency: try_aggregate_power_efficiency(
             assignments
                 .iter()
                 .map(|assignment| assignment.hit.final_efficiency),
-        ),
+        )?,
         assignments,
         evaluated,
         elapsed: start.elapsed(),

@@ -9,7 +9,7 @@ use crate::layout::{
 use crate::manufacture::input::ManuRoomInput;
 use crate::manufacture::solve_manufacture_with_shift_with_model;
 use crate::mood::{resolve_mood_model, MoodModel};
-use crate::power::aggregate_power_efficiency;
+use crate::power::try_aggregate_power_efficiency;
 use crate::power::{solve_power, PowerRoomInput};
 use crate::recycle::evaluate_recycle;
 use crate::skill_table::SkillTable;
@@ -52,6 +52,7 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
     }
     let model = resolve_mood_model(mood_model)?;
     let full_mood = model.mood_cap;
+    let mood_model_key = crate::search::memo::encode_deterministic_mood_model(model)?;
     let mut evaluation_assignment = assignment.clone();
     evaluation_assignment.work_hours = Some(shift_hours);
     let resolved = resolve_base(
@@ -175,10 +176,12 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
                 full_mood,
                 shift_hours,
                 durin_plan,
+                &mood_model_key,
                 assignment.operators_in(&room.id),
             )
         }) {
-            manufacture_efficiency += snapshot.manufacture_final_efficiency;
+            manufacture_efficiency =
+                manufacture_efficiency.try_add(snapshot.manufacture_final_efficiency)?;
             line.manufacture_efficiency = snapshot.manufacture_final_efficiency;
             line.manufacture_skill_efficiency = snapshot.manufacture_skill_efficiency;
             line.operator_efficiency = snapshot.manufacture_skill_efficiency;
@@ -203,7 +206,7 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
             };
             let result =
                 solve_manufacture_with_shift_with_model(&input, table, shift_hours, Some(model))?;
-            manufacture_efficiency += result.final_efficiency;
+            manufacture_efficiency = manufacture_efficiency.try_add(result.final_efficiency)?;
             line.manufacture_efficiency = result.final_efficiency;
             line.manufacture_skill_efficiency = result.skill_efficiency;
             line.operator_efficiency = result.skill_efficiency;
@@ -266,7 +269,7 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
         });
     }
 
-    let power_efficiency = aggregate_power_efficiency(power_increments);
+    let power_efficiency = try_aggregate_power_efficiency(power_increments)?;
 
     Ok(ShiftEfficiencies {
         trade_efficiency,

@@ -153,7 +153,7 @@ pub(crate) fn run_user_rotation_probe_with_request_and_preferences_with_model(
         table,
         &AssignBaseOptions {
             top_k,
-            mood: initial_mood,
+            mood: Some(initial_mood),
             system_preferences: system_preferences.clone(),
             fiammetta_enable,
             support_combinations_enable,
@@ -219,7 +219,7 @@ pub fn run_layout_probe(
         table,
         &AssignBaseOptions {
             top_k,
-            mood: initial_mood,
+            mood: Some(initial_mood),
             ..AssignBaseOptions::default()
         },
     )?;
@@ -276,7 +276,7 @@ pub fn run_layout_probe(
         table,
         &AssignBaseOptions {
             top_k,
-            mood: initial_mood,
+            mood: Some(initial_mood),
             ..AssignBaseOptions::default()
         },
     )?;

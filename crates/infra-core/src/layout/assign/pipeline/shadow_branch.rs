@@ -481,7 +481,7 @@ fn pick_shadow_manufacture(
     room_level: u8,
     used: &HashSet<String>,
 ) -> Result<ManuSearchHit> {
-    let options = manu_options(layout, run.options, recipe, room_level);
+    let options = manu_options(layout, run.options, recipe, room_level)?;
     let top_k = options.top_k;
     let candidate_pool = if run.options.auto_rotation {
         crate::pool::filter_manufacture_pool(pool, used)

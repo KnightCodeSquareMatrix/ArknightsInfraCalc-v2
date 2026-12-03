@@ -409,12 +409,13 @@ pub(super) fn fill_owner_office_seats(
         options.mood_model.as_deref(),
     )?;
     let operbox = &admitted;
+    let effective_mood = options.effective_mood()?;
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         &owner.assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         Some(operbox.durin_dorm_planning_count(instances)),
     )?;
     let owner_used: HashSet<String> = owner.assignment.operator_names();
@@ -436,7 +437,7 @@ pub(super) fn fill_owner_office_seats(
         instances,
         table,
         &layout,
-        options.mood,
+        effective_mood,
         shift_hours,
         &excluded,
     );

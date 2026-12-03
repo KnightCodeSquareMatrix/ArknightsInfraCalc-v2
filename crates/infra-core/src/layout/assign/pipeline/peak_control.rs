@@ -62,13 +62,14 @@ pub(super) fn prepare_peak_control_groups<'a>(
         .expect("peak non-auto pools include dynamic_producers");
     let all_dynamic: HashSet<_> = dynamic_producers.iter().cloned().collect();
     let joint = !blueprint.rooms_of(FacilityKind::Office).is_empty();
+    let effective_mood = options.effective_mood()?;
     let producer_layout = if joint {
         crate::layout::resolve_control_input_layout(
             blueprint,
             &run.state.assignment,
             instances,
             table,
-            options.mood,
+            effective_mood,
             Some(run.durin_plan),
         )?
     } else {
@@ -172,6 +173,7 @@ pub(super) fn prepare_peak_control_groups<'a>(
                     trial.mark_production_dirty();
                     prepared_control(trial, &producer_layout, &initial_control_names, mask)
                 })
+                .transpose()?
             } else {
                 prepare_peak_control_candidate(
                     run,
@@ -207,7 +209,7 @@ pub(super) fn prepare_peak_control_groups<'a>(
 fn control_layout_for_upper_bound(
     run: &AssignmentRun<'_>,
     producer_layout: &crate::layout::LayoutContext,
-) -> crate::layout::LayoutContext {
+) -> Result<crate::layout::LayoutContext> {
     let operators: Vec<_> = run
         .state
         .assignment
@@ -224,14 +226,14 @@ fn control_layout_for_upper_bound(
         .collect();
     let result = crate::control::solve_control_with_layout(
         &operators,
-        run.options.mood,
+        run.options.effective_mood()?,
         producer_layout,
         run.table,
     );
     let mut layout = producer_layout.clone();
     layout.global = result.global;
     layout.global_inject = result.inject;
-    layout
+    Ok(layout)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -267,7 +269,7 @@ fn prepare_peak_control_candidate<'a>(
         producer_layout,
         initial_control_names,
         stable_order,
-    )))
+    )?))
 }
 
 fn has_optional_precision(
@@ -291,10 +293,10 @@ fn prepared_control<'a>(
     producer_layout: &crate::layout::LayoutContext,
     initial_control_names: &HashSet<String>,
     stable_order: usize,
-) -> PreparedPeakControlCandidate<'a> {
+) -> Result<PreparedPeakControlCandidate<'a>> {
     let optional_precision = has_optional_precision(&run, initial_control_names);
-    let control_layout = control_layout_for_upper_bound(&run, producer_layout);
-    PreparedPeakControlCandidate {
+    let control_layout = control_layout_for_upper_bound(&run, producer_layout)?;
+    Ok(PreparedPeakControlCandidate {
         policy_upper_bound: control_inject_policy_sort_key_upper_bound(
             &control_layout,
             run.blueprint,
@@ -303,7 +305,7 @@ fn prepared_control<'a>(
         stable_order,
         optional_precision,
         run,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

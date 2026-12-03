@@ -416,6 +416,7 @@ pub(super) fn meeting_candidates(
     operbox: &OperBox,
     layout: &LayoutContext,
     excluded: &HashSet<String>,
+    full_mood: f64,
 ) -> Vec<AssignedOperator> {
     let registry = crate::support_facility::SupportRegistry::load_default_shared()
         .expect("support registry loads in meeting candidate build");
@@ -433,7 +434,7 @@ pub(super) fn meeting_candidates(
         elite: 0,
         rarity: 0,
         level: 1,
-        mood: 24.0,
+        mood: full_mood,
     };
     let mut candidates: Vec<(f64, AssignedOperator)> = roster
         .names()
@@ -447,7 +448,7 @@ pub(super) fn meeting_candidates(
                     elite: progress.elite,
                     rarity: progress.rarity,
                     level: progress.level,
-                    mood: 24.0,
+                    mood: full_mood,
                 },
                 partner_sentinel.clone(),
             ];
@@ -484,6 +485,7 @@ pub(super) fn meeting_pair_score_with_registry(
     layout: &LayoutContext,
     hours: f64,
     mood_state: Option<&HashMap<String, f64>>,
+    full_mood: f64,
     extra_recruit_slots: u8,
     registry: &crate::support_facility::SupportRegistry,
 ) -> Result<f64> {
@@ -499,7 +501,7 @@ pub(super) fn meeting_pair_score_with_registry(
             level: member.level,
             mood: mood_state
                 .and_then(|mood| mood.get(&member.name).copied())
-                .unwrap_or(24.0),
+                .unwrap_or(full_mood),
         })
         .collect();
     Ok(crate::meeting::evaluate_meeting_view(
@@ -596,6 +598,7 @@ pub(super) fn assign_meetings_for_shift(
             layout,
             budget.hours,
             Some(budget.mood),
+            budget.model.mood_cap,
             extra_recruit_slots,
             &registry,
         )?;
@@ -607,7 +610,7 @@ pub(super) fn assign_meetings_for_shift(
                 return Ok(());
             }
             if use_frozen_control {
-                if !budget.fits_room_members_with_control_and_rested(
+                if !budget.try_fits_room_members_with_control_and_rested(
                     &room.id,
                     &members,
                     full_control,
@@ -618,13 +621,13 @@ pub(super) fn assign_meetings_for_shift(
                             .copied()
                             .unwrap_or_else(|| budget.is_rested(name))
                     },
-                ) {
+                )? {
                     return Ok(());
                 }
             } else {
                 let mut trial = assignment.clone();
                 trial.set_room(room.id.clone(), members.clone());
-                if !budget.fits_room(&trial, &room.id) {
+                if !budget.try_fits_room(&trial, &room.id)? {
                     return Ok(());
                 }
             }
@@ -633,6 +636,7 @@ pub(super) fn assign_meetings_for_shift(
                 layout,
                 budget.hours,
                 Some(budget.mood),
+                budget.model.mood_cap,
                 extra_recruit_slots,
                 &registry,
             )?;

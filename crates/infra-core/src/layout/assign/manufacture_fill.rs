@@ -97,15 +97,16 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
             Some(RoomProduct::Factory { recipe }) => *recipe,
             _ => continue,
         };
+        let effective_mood = options.effective_mood()?;
         let current_layout = crate::layout::resolve_layout_snapshot(
             blueprint,
             assignment,
             Some(instances),
             Some(table),
-            options.mood,
+            effective_mood,
             Some(operbox.durin_dorm_planning_count(instances)),
         )?;
-        let opts = manu_options(&current_layout, options, recipe, room.level);
+        let opts = manu_options(&current_layout, options, recipe, room.level)?;
         let existing = assignment.operators_in(&room.id);
         if existing.len() > 1 {
             let anchors: Vec<_> = existing
@@ -243,13 +244,14 @@ pub(super) fn prune_auto_zero_marginal_manu_hit(
                 compiled_atoms: Some(Arc::from([])),
             })
     };
+    let effective_mood = options.effective_mood()?;
     let eval_ops = |ops: Vec<crate::manufacture::ManuOperator>| -> Result<(f64, i32)> {
         let solved = crate::manufacture::solve_manufacture_with_shift_with_model(
             &ManuRoomInput {
                 level: room_level,
                 operators: ops,
                 active_recipe: recipe,
-                mood: options.mood,
+                mood: effective_mood,
                 layout: Arc::clone(&shared_layout),
             },
             table,
@@ -309,12 +311,13 @@ pub(super) fn refresh_manufacture_efficiency_snapshots(
     options: &AssignBaseOptions,
     durin_dorm_planning: Option<u8>,
 ) -> Result<()> {
+    let effective_mood = options.effective_mood()?;
     let final_resolved = crate::layout::resolve_base(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_dorm_planning,
     )?;
     refresh_resolved_manufacture_efficiencies(
@@ -334,6 +337,10 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
     options: &AssignBaseOptions,
     durin_plan: Option<u8>,
 ) -> Result<()> {
+    let model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;
+    let mood_model_key: Arc<[u8]> =
+        Arc::from(crate::search::memo::encode_deterministic_mood_model(model)?);
+    let effective_mood = options.resolved_mood(model)?;
     for room in rooms {
         options.cancel.check()?;
         if room.operators.is_empty() || assignment.operators_in(&room.id).is_empty() {
@@ -349,7 +356,7 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
             level: room.level,
             operators: room.operators,
             active_recipe: room.recipe,
-            mood: options.mood,
+            mood: effective_mood,
             layout: Arc::new(room.layout),
         };
         if !crate::search::manufacture_peers_compatible(&input.operators, table) {
@@ -363,7 +370,7 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
             &input,
             table,
             hours,
-            options.mood_model.as_deref(),
+            Some(model),
         )?;
         let operators = assignment.operators_in(&room.id).to_vec();
         let eval_context = crate::layout::assignment::SnapshotEvalContext {
@@ -374,10 +381,11 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
                 level: room.level,
                 recipe: room.recipe,
                 operators: resolved_operators,
+                mood_model_key: Arc::clone(&mood_model_key),
             },
             layout: input.layout,
             effective_hours: hours,
-            mood: options.mood,
+            mood: effective_mood,
             auto_rotation: options.auto_rotation,
             durin_plan,
         };
@@ -513,12 +521,13 @@ pub(crate) fn refill_manu_room_with_core(
     let forbidden: HashSet<String> = forbidden_names.iter().cloned().collect();
     let mut query = occupancy.query_for_room(Some(FacilityKind::Factory));
     query.forbid_names(forbidden.iter().cloned());
+    let effective_mood = options.effective_mood()?;
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_dorm_planning,
     )?;
     let hit = pick_manu_hit_with_anchor(
@@ -528,7 +537,7 @@ pub(crate) fn refill_manu_room_with_core(
             level: room.level,
             operator_capacity: room.operator_capacity(),
             top_k: options.top_k,
-            mood: options.mood,
+            mood: effective_mood,
             shift_hours: Some(options.shift_hours),
             layout: std::sync::Arc::new(layout),
             recipe_mode: crate::manufacture::ManuSearchRecipeMode::Single(*recipe),
@@ -807,11 +816,12 @@ fn score_manu_entries(
         return Ok(None);
     }
     let hours = layout.evaluation_hours(options.shift_hours)?;
+    let effective_mood = options.effective_mood()?;
     let input = ManuRoomInput {
         level: room_level,
         operators,
         active_recipe: recipe,
-        mood: options.mood,
+        mood: effective_mood,
         layout: Arc::clone(layout),
     };
     let result = match crate::manufacture::solve_manufacture_with_shift_with_model(
@@ -881,7 +891,7 @@ pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
         // 缺员兜底也枚举最终名单（包含自动化等完整合法池）；单人前缀撑不满，不能推出补齐后撑不满。
         for count in (1..=capacity.min(ready_pool.entries.len())).rev() {
             options.cancel.check()?;
-            let mut opts = manu_options(layout, options, recipe, room_level);
+            let mut opts = manu_options(layout, options, recipe, room_level)?;
             opts.operator_capacity = count;
             match search_manu_hit_in_pool(
                 &ready_pool,
@@ -900,6 +910,7 @@ pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
             "no admitted partial manufacture candidate",
         ));
     }
+    let effective_mood = options.effective_mood()?;
     let general_pool = filter_general_manufacture_search_pool(pool);
     let entries: Vec<_> = general_pool
         .entries
@@ -916,7 +927,7 @@ pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
         level: room_level,
         operators,
         active_recipe: recipe,
-        mood: options.mood,
+        mood: effective_mood,
         layout: Arc::new(layout.clone()),
     };
     let hours = layout.evaluation_hours(options.shift_hours)?;
@@ -1021,12 +1032,12 @@ pub(super) fn manu_options(
     options: &AssignBaseOptions,
     recipe: RecipeKind,
     room_level: u8,
-) -> ManuSearchOptions {
-    ManuSearchOptions {
+) -> Result<ManuSearchOptions> {
+    Ok(ManuSearchOptions {
         level: room_level,
         operator_capacity: station_operator_capacity(room_level),
         top_k: options.top_k,
-        mood: options.mood,
+        mood: options.effective_mood()?,
         shift_hours: Some(options.shift_hours),
         layout: Arc::new(layout.clone()),
         recipe_mode: ManuSearchRecipeMode::Single(recipe),
@@ -1034,5 +1045,5 @@ pub(super) fn manu_options(
         mood_model: options.mood_model.clone(),
         cancel: options.cancel.clone(),
         ..ManuSearchOptions::default()
-    }
+    })
 }

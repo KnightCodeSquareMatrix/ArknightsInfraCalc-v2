@@ -43,6 +43,33 @@ pub(crate) fn is_producer_rule_catalog_initialized() -> bool {
     PRODUCER_RULE_CATALOG.get().is_some()
 }
 
+pub(crate) fn get_producer_rule_catalog() -> Option<&'static ProducerRuleCatalog> {
+    PRODUCER_RULE_CATALOG.get()
+}
+
+pub(crate) fn load_and_validate_default_producer_rule_catalog(
+    table: &SkillTable,
+) -> Result<ProducerRuleCatalog> {
+    let path = default_producer_rules_path()?;
+    let raw = std::fs::read_to_string(&path)?;
+    let catalog: ProducerRuleCatalog = serde_json::from_str(&raw)
+        .map_err(|error| Error::msg(format!("producer rules parse {}: {error}", path.display())))?;
+    validate_producer_rule_catalog(&catalog, table).map_err(Error::msg)?;
+    Ok(catalog)
+}
+
+pub(crate) fn validate_producer_catalog_for_table(
+    catalog: &ProducerRuleCatalog,
+    table: &SkillTable,
+) -> Result<()> {
+    table
+        .default_producer_validation
+        .get_or_init(|| validate_producer_rule_catalog(catalog, table))
+        .as_ref()
+        .map_err(|message| Error::msg(message.clone()))
+        .map(|_| ())
+}
+
 pub(crate) fn publish_producer_rule_catalog_locked(catalog: ProducerRuleCatalog) -> Result<()> {
     PRODUCER_RULE_CATALOG
         .set(catalog)
@@ -57,23 +84,14 @@ pub fn producer_rule_catalog(table: &SkillTable) -> Result<&'static ProducerRule
         if let Some(catalog) = PRODUCER_RULE_CATALOG.get() {
             catalog
         } else {
-            let path = default_producer_rules_path()?;
-            let raw = std::fs::read_to_string(&path)?;
-            let catalog: ProducerRuleCatalog = serde_json::from_str(&raw).map_err(|error| {
-                Error::msg(format!("producer rules parse {}: {error}", path.display()))
-            })?;
-            validate_producer_rule_catalog(&catalog, table).map_err(Error::msg)?;
+            let catalog = load_and_validate_default_producer_rule_catalog(table)?;
             let _ = PRODUCER_RULE_CATALOG.set(catalog);
             PRODUCER_RULE_CATALOG
                 .get()
                 .expect("producer rule catalog initialized under registry lock")
         }
     };
-    table
-        .default_producer_validation
-        .get_or_init(|| validate_producer_rule_catalog(catalog, table))
-        .as_ref()
-        .map_err(|message| Error::msg(message.clone()))?;
+    validate_producer_catalog_for_table(catalog, table)?;
     Ok(catalog)
 }
 

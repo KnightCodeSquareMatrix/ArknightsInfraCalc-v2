@@ -289,7 +289,7 @@ pub(super) fn collect_mechanism_issues(
                         .is_some_and(|room| room.kind == FacilityKind::PowerPlant)
                 })
                 .map(|line| line.power_efficiency);
-            let expected_power = crate::power::aggregate_power_efficiency(power_increments);
+            let expected_power = crate::power::try_aggregate_power_efficiency(power_increments)?;
             if shift.efficiencies.power_efficiency != expected_power {
                 return Err(Error::msg(format!(
             "assert-invariants power_shared_base_once failed in shift {}: expected {}, got {}",

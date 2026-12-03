@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{BaseBlueprint, FacilityKind};
-use crate::mood::{resolve_mood_model, shift_eta_with_instances, MoodModel};
+use crate::mood::{resolve_mood_model, try_shift_eta_with_instances, MoodModel};
 
 use super::rotation_types::TeamRotationReport;
 
@@ -30,10 +30,27 @@ pub(crate) fn validate_cycle_mood_with_model(
     initial_mood: f64,
     mood_model: Option<&MoodModel>,
 ) -> Result<()> {
+    if let Some(message) =
+        collect_cycle_mood_issue_with_model(blueprint, instances, report, initial_mood, mood_model)?
+    {
+        return Err(Error::msg(message));
+    }
+    Ok(())
+}
+
+pub(crate) fn collect_cycle_mood_issue_with_model(
+    blueprint: &BaseBlueprint,
+    instances: &OperatorInstances,
+    report: &TeamRotationReport,
+    initial_mood: f64,
+    mood_model: Option<&MoodModel>,
+) -> Result<Option<String>> {
     let model = resolve_mood_model(mood_model)?;
     let count = report.shifts.len();
     if count == 0 || !initial_mood.is_finite() || initial_mood < model.rest_threshold {
-        return Err(Error::msg("rotation_cycle_mood invalid initial state"));
+        return Ok(Some(
+            "rotation_cycle_mood invalid initial state".to_string(),
+        ));
     }
     let mut work: BTreeMap<String, Vec<Option<WorkCost>>> = BTreeMap::new();
     for (index, shift) in report.shifts.iter().enumerate() {
@@ -44,12 +61,12 @@ pub(crate) fn validate_cycle_mood_with_model(
             )));
         }
         if let Some(assistant) = &shift.assignment.training_assist {
-            return Err(Error::msg(format!(
+            return Ok(Some(format!(
                 "rotation_cycle_mood_unsupported_activity: shift {} training_assist {} has no training activity budget",
                 index + 1, assistant.name
             )));
         }
-        let eta = shift_eta_with_instances(&model, blueprint, &shift.assignment, instances);
+        let eta = try_shift_eta_with_instances(&model, blueprint, &shift.assignment, instances)?;
         for room in shift.assignment.iter_rooms() {
             let spec = blueprint.room(&room.room_id).ok_or_else(|| {
                 Error::msg(format!(
@@ -98,7 +115,7 @@ pub(crate) fn validate_cycle_mood_with_model(
                     .entry(operator.name.clone())
                     .or_insert_with(|| vec![None; count]);
                 if entries[index].is_some() {
-                    return Err(Error::msg(format!(
+                    return Ok(Some(format!(
                         "rotation_cycle_mood duplicate operator {} in shift {}",
                         operator.name,
                         index + 1
@@ -113,6 +130,9 @@ pub(crate) fn validate_cycle_mood_with_model(
     }
 
     let capacity = model.workable_mood();
+    if !capacity.is_finite() {
+        return Err(Error::msg("rotation_cycle_mood non-finite workable mood"));
+    }
     for (name, entries) in work {
         let restores = |index: usize| {
             entries[index].is_none()
@@ -122,6 +142,11 @@ pub(crate) fn validate_cycle_mood_with_model(
                     .is_some_and(|action| action.target == name)
         };
         let cycle_cost: f64 = entries.iter().flatten().map(|entry| entry.cost).sum();
+        if !cycle_cost.is_finite() {
+            return Err(Error::msg(format!(
+                "rotation_cycle_mood cycle cost overflow for {name}"
+            )));
+        }
         let mut failure = if !(0..count).any(restores) && cycle_cost > 1e-9 {
             Some(format!(
                 "rotation_cycle_mood failed: {name} has no rest or recovery boundary in {}; cycle_cost={cycle_cost:.2}; positions={}",
@@ -165,6 +190,11 @@ pub(crate) fn validate_cycle_mood_with_model(
                     }
                     if let Some(entry) = &entries[index] {
                         consumed += entry.cost;
+                        if !consumed.is_finite() {
+                            return Err(Error::msg(format!(
+                                "rotation_cycle_mood continuous cost overflow for {name}"
+                            )));
+                        }
                         if consumed > capacity + 1e-9 {
                             failure = Some(format!(
                                 "rotation_cycle_mood failed: {name} in {}; continuous_cost={consumed:.2} available={capacity:.2}; positions={}",
@@ -179,10 +209,10 @@ pub(crate) fn validate_cycle_mood_with_model(
         }
 
         if let Some(message) = failure {
-            return Err(Error::msg(message));
+            return Ok(Some(message));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn positions(entries: &[Option<WorkCost>], start: usize, length: usize) -> String {

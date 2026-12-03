@@ -282,10 +282,11 @@ pub(super) fn assign_control_room_with_occupancy(
     if let Some(required_all) = required_all {
         must_include.extend(required_all.iter().cloned());
     }
+    let effective_mood = options.effective_mood()?;
     let control_opts = ControlSearchOptions {
         max_operators: 5,
         top_k: options.top_k,
-        mood: options.mood,
+        mood: effective_mood,
         layout: layout.clone(),
         matatabi_consumer_active: assignment_has_matatabi_consumer(assignment),
         must_include: must_include.clone(),

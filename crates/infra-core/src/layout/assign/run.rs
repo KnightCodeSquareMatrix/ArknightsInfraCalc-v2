@@ -125,12 +125,13 @@ impl<'a> AssignmentRun<'a> {
     /// `with_table = true` 复刻后续 consumer 搜索前的快照（含 skill table 解析效率）。
     pub(super) fn resolve_snapshot(&self, with_table: bool) -> Result<LayoutContext> {
         let table = if with_table { Some(self.table) } else { None };
+        let mood = self.options.effective_mood()?;
         resolve_layout_snapshot(
             self.blueprint,
             &self.state.assignment,
             Some(self.instances),
             table,
-            self.options.mood,
+            mood,
             Some(self.durin_plan),
         )
     }

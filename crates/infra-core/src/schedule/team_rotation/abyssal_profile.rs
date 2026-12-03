@@ -10,7 +10,8 @@ use crate::layout::{
     RoomProduct, SelectedRuleAlternative, ShiftBind, SystemAnchor,
 };
 use crate::mood::{
-    resolve_mood_model, shift_eta_with_instances, try_dorm_recovery_rates, DormOccupant, MoodModel,
+    resolve_mood_model, try_dorm_recovery_rates, try_shift_eta_with_instances, DormOccupant,
+    MoodModel,
 };
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
@@ -349,7 +350,7 @@ pub(super) fn plan_abyssal_dorm_rest(
                 .any(|buff_id| buff_id == ABYSSAL_CONTROL_BETA_BUFF)
         })
         .ok_or_else(|| Error::msg("abyssal dorm plan lost its control producer"))?;
-    let producer_eta = shift_eta_with_instances(&model, blueprint, main, instances)
+    let producer_eta = try_shift_eta_with_instances(&model, blueprint, main, instances)?
         .per_op
         .into_iter()
         .find(|operator| operator.name == producer.name)

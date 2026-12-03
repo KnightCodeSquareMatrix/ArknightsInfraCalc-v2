@@ -86,8 +86,8 @@ pub(super) fn prepare_rotation_trade_final_facts(
                             (first_final, first_paper)
                         } else {
                             (
-                                continuation_efficiency(total_final, first_final),
-                                continuation_efficiency(total_paper, first_paper),
+                                try_continuation_efficiency(total_final, first_final)?,
+                                try_continuation_efficiency(total_paper, first_paper)?,
                             )
                         };
                         combined.insert(room_id, (count, final_efficiency, paper_efficiency));

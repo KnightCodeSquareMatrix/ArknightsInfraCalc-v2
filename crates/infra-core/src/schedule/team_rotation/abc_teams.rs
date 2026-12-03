@@ -175,6 +175,7 @@ pub(super) fn partition_abc_control_and_auxiliary_teams(
     );
     let office_plan_excluded: HashSet<String> =
         peak_plan.excluded_operators.iter().cloned().collect();
+    let initial_mood = options.resolved_mood(&scaffold.mood_model)?;
     let auxiliary_operbox = operbox.with_auxiliary_shift_admission();
     let mut office_ranked_pool = office_candidates(
         blueprint,
@@ -182,7 +183,7 @@ pub(super) fn partition_abc_control_and_auxiliary_teams(
         instances,
         table,
         &halves.layout,
-        options.mood,
+        initial_mood,
         shift_hours[0],
         &office_plan_excluded,
     );
@@ -200,6 +201,7 @@ pub(super) fn partition_abc_control_and_auxiliary_teams(
         &auxiliary_operbox,
         &halves.layout,
         &peak_plan.excluded_operators.iter().cloned().collect(),
+        scaffold.mood_model.mood_cap,
     );
     reserved.extend(rotating_meeting_team.keys().cloned());
     // 回收站队伍归属与会客室同一时点冻结：在中枢目录建立之前，
@@ -273,7 +275,7 @@ pub(super) fn partition_abc_control_and_auxiliary_teams(
         &mut team_ctrl,
         &halves.control_pool,
         shift_hours,
-        options.mood,
+        initial_mood,
         &scaffold.mood_model,
         &protected_control_names,
     );

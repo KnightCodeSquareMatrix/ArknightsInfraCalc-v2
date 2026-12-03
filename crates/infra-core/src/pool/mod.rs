@@ -7,9 +7,8 @@ mod trade;
 
 pub(crate) use control::admit_control_roster_with_model;
 pub(crate) use standalone::{
-    ensure_standalone_roster_loaded, is_standalone_roster_initialized,
-    log_standalone_roster_loaded, parse_standalone_roster_from_bytes,
-    publish_standalone_roster_locked,
+    is_standalone_roster_initialized, load_default_standalone_roster, log_standalone_roster_loaded,
+    parse_standalone_roster_from_bytes, publish_standalone_roster_locked,
 };
 
 pub use base::{filter_pool, HasName, HasProgress, PoolCore, TierTagged};

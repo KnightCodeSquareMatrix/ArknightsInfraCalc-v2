@@ -120,6 +120,17 @@ impl Efficiency {
             .ok_or_else(|| crate::error::Error::msg("efficiency addition overflow"))
     }
 
+    pub(crate) fn try_sum<I>(iter: I) -> crate::error::Result<Self>
+    where
+        I: IntoIterator<Item = Self>,
+    {
+        let mut total: i128 = 0;
+        for value in iter {
+            total += i128::from(value.0);
+        }
+        Self::try_from_millis(total)
+    }
+
     pub(crate) fn try_sub(self, rhs: Self) -> crate::error::Result<Self> {
         self.0
             .checked_sub(rhs.0)
@@ -132,13 +143,34 @@ impl Efficiency {
             denominator > 0,
             "efficiency ratio denominator must be positive"
         );
-        let product = i64::from(self.0) * numerator;
-        let rounded = if product >= 0 {
-            (product + denominator / 2) / denominator
+        self.try_scale_ratio(i128::from(numerator), i128::from(denominator))
+            .expect("efficiency ratio overflow")
+    }
+
+    pub(crate) fn try_scale_ratio(
+        self,
+        numerator: i128,
+        denominator: i128,
+    ) -> crate::error::Result<Self> {
+        if denominator <= 0 {
+            return Err(crate::error::Error::msg(format!(
+                "efficiency ratio denominator must be positive, got {denominator}"
+            )));
+        }
+        let product = i128::from(self.0)
+            .checked_mul(numerator)
+            .ok_or_else(|| crate::error::Error::msg("efficiency ratio multiplication overflow"))?;
+        let half = denominator / 2;
+        let adjusted = if product >= 0 {
+            product
+                .checked_add(half)
+                .ok_or_else(|| crate::error::Error::msg("efficiency ratio rounding overflow"))?
         } else {
-            (product - denominator / 2) / denominator
+            product
+                .checked_sub(half)
+                .ok_or_else(|| crate::error::Error::msg("efficiency ratio rounding overflow"))?
         };
-        Self(i32::try_from(rounded).expect("efficiency ratio overflow"))
+        Self::try_from_millis(adjusted / denominator)
     }
 }
 
