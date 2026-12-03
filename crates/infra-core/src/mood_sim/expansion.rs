@@ -9,13 +9,15 @@ use crate::error::{Error, Result};
 pub(crate) const MAX_RATIONAL_BITS: usize = 4_096;
 pub(crate) const MAX_TOTAL_SIMULATION_STEPS: usize = 100_000;
 pub(crate) const MAX_ARITH_BUDGET_OPS: u64 = 50_000_000;
+pub(crate) const MAX_OUTPUT_BUDGET_ITEMS: u64 = 6_000_000;
 
-/// Simulation-wide arithmetic budget and rational bit-width cap to prevent
-/// unbounded denominator/step blowup while keeping generous margin for valid multi-day runs.
+/// Simulation-wide arithmetic budget, output allocation cap, and rational bit-width cap
+/// to prevent unbounded denominator/step/memory blowup while keeping generous margin for valid multi-day runs.
 #[derive(Debug, Clone)]
 pub(crate) struct SimBudget {
     pub(crate) max_rational_bits: usize,
     pub(crate) remaining_arith_ops: u64,
+    pub(crate) remaining_output_items: u64,
 }
 
 impl Default for SimBudget {
@@ -23,6 +25,7 @@ impl Default for SimBudget {
         Self {
             max_rational_bits: MAX_RATIONAL_BITS,
             remaining_arith_ops: MAX_ARITH_BUDGET_OPS,
+            remaining_output_items: MAX_OUTPUT_BUDGET_ITEMS,
         }
     }
 }
@@ -36,6 +39,15 @@ impl SimBudget {
             ));
         }
         self.remaining_arith_ops -= units;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn consume_output(&mut self, items: u64) -> Result<()> {
+        if self.remaining_output_items < items {
+            return Err(Error::msg("Mood simulation output size budget exceeded"));
+        }
+        self.remaining_output_items -= items;
         Ok(())
     }
 
@@ -344,13 +356,13 @@ impl BigUint {
         let mut rem = self.shr(shift + 1);
         let mut q = vec![0u64; (shift / 64) + 1];
         let mut step = 0usize;
-        let div_limb_cost = 256 * (divisor.limbs.len() as u64).max(1);
+        let div_limb_work = (divisor.limbs.len() as u64).max(1);
         for bit in (0..=shift).rev() {
             if let Some((cancel, budget)) = guard.as_mut() {
                 if (step & 255) == 0 {
                     cancel.check()?;
-                    budget.consume(div_limb_cost)?;
                 }
+                budget.consume(div_limb_work)?;
                 step += 1;
             }
             rem.shl1_assign();
@@ -411,9 +423,9 @@ impl BigUint {
             if let Some((cancel, budget)) = guard.as_mut() {
                 if (step & 255) == 0 {
                     cancel.check()?;
-                    let limb_cost = 256 * (a.limbs.len().max(b.limbs.len()) as u64).max(1);
-                    budget.consume(limb_cost)?;
                 }
+                let limb_work = (a.limbs.len().max(b.limbs.len()) as u64).max(1);
+                budget.consume(limb_work)?;
                 step += 1;
             }
             match a.cmp(&b) {
@@ -945,6 +957,45 @@ impl ExactRational {
             den: other.num.clone(),
         };
         self.mul_checked(&inv, cancel, budget)
+    }
+
+    pub(crate) fn floor_div_checked(
+        &self,
+        divisor: &Self,
+        cancel: &CancelToken,
+        budget: &mut SimBudget,
+    ) -> Result<Self> {
+        let q = self.div_checked(divisor, cancel, budget)?;
+        if q.sign == 0 || q.den.is_one() {
+            return Ok(q);
+        }
+        let (int_part, rem) = q.num.div_rem_checked(&q.den, cancel, budget)?;
+        if q.sign > 0 {
+            if int_part.is_zero() {
+                Ok(Self::ZERO)
+            } else {
+                let res = Self {
+                    sign: 1,
+                    num: int_part,
+                    den: BigUint::one(),
+                };
+                budget.check_rational(&res)?;
+                Ok(res)
+            }
+        } else {
+            let mag = if rem.is_zero() {
+                int_part
+            } else {
+                int_part.add(&BigUint::one())
+            };
+            let res = Self {
+                sign: -1,
+                num: mag,
+                den: BigUint::one(),
+            };
+            budget.check_rational(&res)?;
+            Ok(res)
+        }
     }
 
     pub(crate) fn cmp_checked(

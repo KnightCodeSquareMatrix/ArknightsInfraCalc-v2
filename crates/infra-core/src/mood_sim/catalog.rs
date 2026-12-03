@@ -23,7 +23,6 @@ use crate::support_facility::{SupportEffect, SupportFacility, SupportRegistry};
 use crate::tier::PromotionTier;
 use crate::types::{Action, Condition, MoodDrainScope, RecipeKind};
 
-pub(crate) const EPS: f64 = 1e-12;
 pub(crate) const FIAMMETTA_SKILL_TEMPLATE: &str = "M15a";
 pub(crate) const FIAMMETTA_OPERATOR: &str = "菲亚梅塔";
 pub(crate) const MONSTER_CUISINE: &str = "魔物料理";
@@ -2321,8 +2320,17 @@ pub(crate) fn compute_variables(
     catalog: &ResolvedCatalog,
     world: &SimWorld,
     ops: &[SimOp],
-) -> BTreeMap<String, f64> {
-    compute_variables_with_mode(catalog, world, ops, EvalBoundaryMode::ExactPoint)
+    cancel: &CancelToken,
+    budget: &mut SimBudget,
+) -> Result<BTreeMap<String, ExactRational>> {
+    compute_variables_with_mode(
+        catalog,
+        world,
+        ops,
+        EvalBoundaryMode::ExactPoint,
+        cancel,
+        budget,
+    )
 }
 
 pub(crate) fn compute_variables_with_mode(
@@ -2330,15 +2338,25 @@ pub(crate) fn compute_variables_with_mode(
     world: &SimWorld,
     ops: &[SimOp],
     mode: EvalBoundaryMode<'_>,
-) -> BTreeMap<String, f64> {
-    let mut out = world.initial.clone();
+    cancel: &CancelToken,
+    budget: &mut SimBudget,
+) -> Result<BTreeMap<String, ExactRational>> {
+    let mut out: BTreeMap<String, ExactRational> = BTreeMap::new();
+    for (k, &v) in &world.initial {
+        let r = ExactRational::from_f64(v)?;
+        budget.check_rational(&r)?;
+        out.insert(k.clone(), r);
+    }
     let mut by_name: HashMap<&str, (usize, &str)> = HashMap::new();
     for r in &world.rooms {
         for &oid in &r.op_ids {
             by_name.insert(ops[oid].name.as_str(), (oid, r.room_type.as_str()));
         }
     }
-    for producer in &catalog.producers {
+    for (p_idx, producer) in catalog.producers.iter().enumerate() {
+        if (p_idx & 63) == 0 {
+            cancel.check()?;
+        }
         for holder in &producer.holders {
             let Some(&(oid, room_type)) = by_name.get(holder.name.as_str()) else {
                 continue;
@@ -2368,10 +2386,24 @@ pub(crate) fn compute_variables_with_mode(
                 None,
                 mode,
             );
-            *out.entry(producer.var_name.clone()).or_insert(0.0) += producer.value * mult;
+            let prod_val = ExactRational::from_f64(producer.value)?;
+            let mult_val = ExactRational::from_f64(mult)?;
+            let term = prod_val.mul_checked(&mult_val, cancel, budget)?;
+            let entry = out
+                .entry(producer.var_name.clone())
+                .or_insert(ExactRational::ZERO);
+            *entry = entry.add_checked(&term, cancel, budget)?;
         }
     }
-    out
+    for (var_name, val) in &out {
+        let f = val.to_f64_checked(cancel, budget)?;
+        if !f.is_finite() {
+            return Err(Error::msg(format!(
+                "Non-finite mood simulation variable sum for {var_name}: {f}"
+            )));
+        }
+    }
+    Ok(out)
 }
 
 fn first_arg_text(cond: &MoodSimCondition) -> Option<&str> {
@@ -2452,7 +2484,7 @@ fn condition_met(
                 None,
                 None,
                 mode,
-            ) <= EPS
+            ) == 0.0
         }
         "_cond_dorm_abyssals_full_mood" => {
             if compute_basis(
@@ -2463,7 +2495,7 @@ fn condition_met(
                 None,
                 None,
                 mode,
-            ) > EPS
+            ) > 0.0
             {
                 return false;
             }
@@ -2489,32 +2521,40 @@ fn condition_met(
     }
 }
 
-fn scaled_value(
+#[allow(clippy::too_many_arguments)]
+fn scaled_value_exact(
     catalog: &ResolvedCatalog,
     skill: &MoodSimSkill,
     world: &SimWorld,
     ops: &[SimOp],
     room: &SimRoom,
     op_id: usize,
-    vars: &BTreeMap<String, f64>,
+    vars: &BTreeMap<String, ExactRational>,
     mode: EvalBoundaryMode<'_>,
-) -> Option<f64> {
-    let mut value = skill.value;
+    cancel: &CancelToken,
+    budget: &mut SimBudget,
+) -> Result<Option<(f64, ExactRational)>> {
+    let mut value = ExactRational::from_f64(skill.value)?;
+    budget.check_rational(&value)?;
     if let Some(var_name) = &skill.var_name {
-        let v = vars.get(var_name).copied().unwrap_or(0.0);
+        let zero = ExactRational::ZERO;
+        let v = vars.get(var_name).unwrap_or(&zero);
         if let Some(var_min) = skill.var_min {
-            if v < var_min - EPS {
-                return None;
+            let var_min_rat = ExactRational::from_f64(var_min)?;
+            if v.cmp_checked(&var_min_rat, cancel, budget)? == Ordering::Less {
+                return Ok(None);
             }
         }
         if let Some(var_per) = skill.var_per {
-            if var_per > 0.0 {
-                value *= ((v + EPS) / var_per).floor();
+            let var_per_rat = ExactRational::from_f64(var_per)?;
+            if var_per_rat.signum() > 0 {
+                let mult = v.floor_div_checked(&var_per_rat, cancel, budget)?;
+                value = value.mul_checked(&mult, cancel, budget)?;
             }
         }
     }
     if let Some(basis_key) = &skill.basis {
-        value *= compute_basis(
+        let basis_val = compute_basis(
             catalog,
             world,
             ops,
@@ -2523,8 +2563,17 @@ fn scaled_value(
             Some(op_id),
             mode,
         );
+        let basis_rat = ExactRational::from_f64(basis_val)?;
+        value = value.mul_checked(&basis_rat, cancel, budget)?;
     }
-    Some(value)
+    let value_f64 = value.to_f64_checked(cancel, budget)?;
+    if !value_f64.is_finite() {
+        return Err(Error::msg(format!(
+            "Non-finite scaled mood rate value for skill {}: {value_f64}",
+            skill.name
+        )));
+    }
+    Ok(Some((value_f64, value)))
 }
 
 #[derive(Debug, Clone)]
@@ -2533,6 +2582,7 @@ struct RawEntry {
     group: String,
     label: String,
     value: f64,
+    value_acc: ExactRational,
     owner: Option<String>,
     skill: Option<String>,
     aggregation: Option<String>,
@@ -2552,7 +2602,7 @@ pub(crate) fn compute_ledger_exact(
     world: &SimWorld,
     ops: &[SimOp],
     op_id: usize,
-    vars: &BTreeMap<String, f64>,
+    vars: &BTreeMap<String, ExactRational>,
     cancel: &CancelToken,
     budget: &mut SimBudget,
 ) -> Result<ExactRateLedger> {
@@ -2575,7 +2625,7 @@ pub(crate) fn compute_ledger_with_mode_exact(
     world: &SimWorld,
     ops: &[SimOp],
     op_id: usize,
-    vars: &BTreeMap<String, f64>,
+    vars: &BTreeMap<String, ExactRational>,
     mode: EvalBoundaryMode<'_>,
     dorm_single_locks: Option<&HashMap<String, usize>>,
     cancel: &CancelToken,
@@ -2601,7 +2651,7 @@ pub(crate) fn select_dorm_single_beneficiary(
     world: &SimWorld,
     ops: &[SimOp],
     room: &SimRoom,
-    vars: &BTreeMap<String, f64>,
+    vars: &BTreeMap<String, ExactRational>,
     mode: EvalBoundaryMode<'_>,
     candidate_subset: Option<&[usize]>,
     cancel: &CancelToken,
@@ -2658,7 +2708,7 @@ fn compute_ledger_inner_exact(
     world: &SimWorld,
     ops: &[SimOp],
     op_id: usize,
-    vars: &BTreeMap<String, f64>,
+    vars: &BTreeMap<String, ExactRational>,
     mode: EvalBoundaryMode<'_>,
     dorm_single_locks: Option<&HashMap<String, usize>>,
     skip_dorm_single: bool,
@@ -2679,13 +2729,14 @@ fn compute_ledger_inner_exact(
                 .is_none_or(|tf| op_factions.iter().any(|f| f == tf))
     };
 
-    let push_entry = |entries: &mut Vec<RawEntry>,
-                      side: MoodRateSide,
-                      group: &str,
-                      value: f64,
-                      owner: Option<&SimOp>,
-                      skill: Option<&MoodSimSkill>,
-                      aggregation: Option<String>| {
+    let push_entry_exact = |entries: &mut Vec<RawEntry>,
+                            side: MoodRateSide,
+                            group: &str,
+                            value: f64,
+                            value_acc: ExactRational,
+                            owner: Option<&SimOp>,
+                            skill: Option<&MoodSimSkill>,
+                            aggregation: Option<String>| {
         entries.push(RawEntry {
             side,
             group: group.to_string(),
@@ -2693,6 +2744,7 @@ fn compute_ledger_inner_exact(
                 .map(|s| s.name.clone())
                 .unwrap_or_else(|| group.to_string()),
             value,
+            value_acc,
             owner: owner.map(|o| o.name.clone()),
             skill: skill.map(|s| s.id.clone()),
             aggregation,
@@ -2700,32 +2752,60 @@ fn compute_ledger_inner_exact(
         });
     };
 
+    let push_f64_entry = |entries: &mut Vec<RawEntry>,
+                          side: MoodRateSide,
+                          group: &str,
+                          value: f64,
+                          owner: Option<&SimOp>,
+                          skill: Option<&MoodSimSkill>,
+                          aggregation: Option<String>|
+     -> Result<()> {
+        let value_acc = ExactRational::from_f64(value)?;
+        push_entry_exact(
+            entries,
+            side,
+            group,
+            value,
+            value_acc,
+            owner,
+            skill,
+            aggregation,
+        );
+        Ok(())
+    };
+
     let emit_skill = |entries: &mut Vec<RawEntry>,
                       side: MoodRateSide,
                       group: &str,
                       owner_id: usize,
                       s: &MoodSimSkill,
-                      aggregation: Option<String>| {
+                      aggregation: Option<String>,
+                      budget: &mut SimBudget|
+     -> Result<()> {
         if !condition_met(catalog, s, world, ops, owner_id, op_id, room, mode) {
-            return;
+            return Ok(());
         }
-        if let Some(value) = scaled_value(catalog, s, world, ops, room, op_id, vars, mode) {
-            push_entry(
+        if let Some((value, value_acc)) = scaled_value_exact(
+            catalog, s, world, ops, room, op_id, vars, mode, cancel, budget,
+        )? {
+            push_entry_exact(
                 entries,
                 side,
                 group,
                 value,
+                value_acc,
                 Some(&ops[owner_id]),
                 Some(s),
                 aggregation,
             );
         }
+        Ok(())
     };
 
     let center = control_center_room(world);
 
     if room.room_type != "dormitory" {
-        push_entry(
+        push_f64_entry(
             &mut entries,
             MoodRateSide::Consume,
             "base",
@@ -2737,10 +2817,10 @@ fn compute_ledger_inner_exact(
             None,
             None,
             None,
-        );
+        )?;
         if matches!(room.room_type.as_str(), "manufacturing" | "trading") {
             let red = -((room.op_ids.len().saturating_sub(1) * 5).min(10) as f64) / 100.0;
-            push_entry(
+            push_f64_entry(
                 &mut entries,
                 MoodRateSide::Consume,
                 "facility_reduction",
@@ -2748,11 +2828,11 @@ fn compute_ledger_inner_exact(
                 None,
                 None,
                 None,
-            );
+            )?;
         }
         if let Some(cc) = center {
             let cc_red = -((cc.op_ids.len().min(5)) as f64) * 0.05;
-            push_entry(
+            push_f64_entry(
                 &mut entries,
                 MoodRateSide::Consume,
                 "cc_reduction",
@@ -2760,7 +2840,7 @@ fn compute_ledger_inner_exact(
                 None,
                 None,
                 None,
-            );
+            )?;
         }
         for s in active_skills_of_kind(op, "self_consume", mode) {
             if scope_matches(s) {
@@ -2771,7 +2851,8 @@ fn compute_ledger_inner_exact(
                     op_id,
                     s,
                     None,
-                );
+                    budget,
+                )?;
             }
         }
         for &owner_id in &room.op_ids {
@@ -2785,7 +2866,8 @@ fn compute_ledger_inner_exact(
                         owner_id,
                         s,
                         None,
-                    );
+                        budget,
+                    )?;
                 }
             }
             if owner_id != op_id {
@@ -2793,7 +2875,7 @@ fn compute_ledger_inner_exact(
                     if scope_matches(s)
                         && condition_met(catalog, s, world, ops, owner_id, op_id, room, mode)
                     {
-                        push_entry(
+                        push_f64_entry(
                             &mut entries,
                             MoodRateSide::Consume,
                             "facility_consume",
@@ -2801,41 +2883,62 @@ fn compute_ledger_inner_exact(
                             Some(owner),
                             Some(s),
                             None,
-                        );
+                        )?;
                     }
                 }
             }
         }
 
         // `cc_reduce` (future-proof support)
-        let mut best_cc_reduce = 0.0_f64;
+        let mut best_cc_reduce = ExactRational::ZERO;
         let mut best_owner: Option<&SimOp> = None;
         let mut best_skill: Option<&MoodSimSkill> = None;
         if let Some(cc) = center {
             for &owner_id in &cc.op_ids {
                 let owner = &ops[owner_id];
-                let mut amount = 0.0;
+                let mut amount = ExactRational::ZERO;
+                let mut last_matching_skill: Option<&MoodSimSkill> = None;
                 for s in active_skills_of_kind(owner, "cc_reduce", mode) {
                     if (s.facility_types.is_empty()
                         || s.facility_types.iter().any(|ft| ft == &room.room_type))
                         && condition_met(catalog, s, world, ops, owner_id, op_id, room, mode)
                     {
-                        amount += s.value;
-                        if amount > best_cc_reduce {
-                            best_owner = Some(owner);
-                            best_skill = Some(s);
-                        }
+                        let s_val = ExactRational::from_f64(s.value)?;
+                        amount = amount.add_checked(&s_val, cancel, budget)?;
+                        last_matching_skill = Some(s);
                     }
                 }
-                best_cc_reduce = best_cc_reduce.max(amount);
+                if let Some(last_s) = last_matching_skill {
+                    let amount_f64 = amount.to_f64_checked(cancel, budget)?;
+                    if !amount_f64.is_finite() {
+                        return Err(Error::msg(format!(
+                            "Non-finite cc_reduce mood rate subtotal for {}: {amount_f64}",
+                            owner.name
+                        )));
+                    }
+                    if amount.cmp_checked(&best_cc_reduce, cancel, budget)? == Ordering::Greater {
+                        best_cc_reduce = amount;
+                        best_owner = Some(owner);
+                        best_skill = Some(last_s);
+                    }
+                }
             }
         }
-        if best_cc_reduce.abs() > EPS {
-            push_entry(
+        if best_cc_reduce.signum() > 0 {
+            let neg_best = best_cc_reduce.neg();
+            let neg_f64 = neg_best.to_f64_checked(cancel, budget)?;
+            if !neg_f64.is_finite() {
+                return Err(Error::msg(format!(
+                    "Non-finite cc_reduce mood rate value for {}: {neg_f64}",
+                    op.name
+                )));
+            }
+            push_entry_exact(
                 &mut entries,
                 MoodRateSide::Consume,
                 "cc_reduce",
-                -best_cc_reduce,
+                neg_f64,
+                neg_best,
                 best_owner,
                 best_skill,
                 None,
@@ -2869,7 +2972,8 @@ fn compute_ledger_inner_exact(
                         op_id,
                         s,
                         None,
-                    );
+                        budget,
+                    )?;
                 }
             }
             let spread = cc.op_ids.iter().any(|&oid| {
@@ -2889,20 +2993,34 @@ fn compute_ledger_inner_exact(
                     {
                         continue;
                     }
-                    let Some(mut amount) =
-                        scaled_value(catalog, s, world, ops, room, op_id, vars, mode)
+                    let Some((mut amount_f64, mut amount_acc)) = scaled_value_exact(
+                        catalog, s, world, ops, room, op_id, vars, mode, cancel, budget,
+                    )?
                     else {
                         continue;
                     };
                     if let Some(cf) = &s.count_faction {
-                        amount *= count_faction_in_ops(catalog, ops, &room.op_ids, cf) as f64;
+                        let cf_count = count_faction_in_ops(catalog, ops, &room.op_ids, cf) as u64;
+                        amount_acc = amount_acc.mul_checked(
+                            &ExactRational::from_u64(cf_count),
+                            cancel,
+                            budget,
+                        )?;
+                        amount_f64 = amount_acc.to_f64_checked(cancel, budget)?;
+                        if !amount_f64.is_finite() {
+                            return Err(Error::msg(format!(
+                                "Non-finite cc_recover mood rate value for {}: {amount_f64}",
+                                owner.name
+                            )));
+                        }
                     }
                     let agg = s.max_group.as_ref().map(|g| format!("owner:{g}"));
-                    push_entry(
+                    push_entry_exact(
                         &mut entries,
                         MoodRateSide::Recover,
                         "cc_recover",
-                        amount,
+                        amount_f64,
+                        amount_acc,
                         Some(owner),
                         Some(s),
                         agg,
@@ -2920,7 +3038,7 @@ fn compute_ledger_inner_exact(
             .filter(|s| s.kind == "dorm_self" && s.exclusive)
             .max_by(|a, b| a.value.total_cmp(&b.value));
         if let Some(excl) = exclusive {
-            push_entry(
+            push_f64_entry(
                 &mut entries,
                 MoodRateSide::Recover,
                 "exclusive",
@@ -2928,9 +3046,9 @@ fn compute_ledger_inner_exact(
                 Some(op),
                 Some(excl),
                 None,
-            );
+            )?;
         } else {
-            push_entry(
+            push_f64_entry(
                 &mut entries,
                 MoodRateSide::Recover,
                 "dorm_base",
@@ -2938,7 +3056,7 @@ fn compute_ledger_inner_exact(
                 None,
                 None,
                 None,
-            );
+            )?;
             if let Some(cc) = center {
                 for &owner_id in &cc.op_ids {
                     let owner = &ops[owner_id];
@@ -2948,19 +3066,34 @@ fn compute_ledger_inner_exact(
                         {
                             continue;
                         }
-                        let Some(mut value) =
-                            scaled_value(catalog, s, world, ops, room, op_id, vars, mode)
+                        let Some((mut value_f64, mut value_acc)) = scaled_value_exact(
+                            catalog, s, world, ops, room, op_id, vars, mode, cancel, budget,
+                        )?
                         else {
                             continue;
                         };
                         if let Some(cf) = &s.count_faction {
-                            value *= count_faction_in_ops(catalog, ops, &room.op_ids, cf) as f64;
+                            let cf_count =
+                                count_faction_in_ops(catalog, ops, &room.op_ids, cf) as u64;
+                            value_acc = value_acc.mul_checked(
+                                &ExactRational::from_u64(cf_count),
+                                cancel,
+                                budget,
+                            )?;
+                            value_f64 = value_acc.to_f64_checked(cancel, budget)?;
+                            if !value_f64.is_finite() {
+                                return Err(Error::msg(format!(
+                                    "Non-finite cc_dorm mood rate value for {}: {value_f64}",
+                                    owner.name
+                                )));
+                            }
                         }
-                        push_entry(
+                        push_entry_exact(
                             &mut entries,
                             MoodRateSide::Recover,
                             "cc_dorm",
-                            value,
+                            value_f64,
+                            value_acc,
                             Some(owner),
                             Some(s),
                             None,
@@ -2978,7 +3111,8 @@ fn compute_ledger_inner_exact(
                         op_id,
                         s,
                         Some("skill:dorm_self".to_string()),
-                    );
+                        budget,
+                    )?;
                 }
             }
 
@@ -2997,7 +3131,8 @@ fn compute_ledger_inner_exact(
                             owner_id,
                             s,
                             Some("skill:dorm_group".to_string()),
-                        );
+                            budget,
+                        )?;
                     }
                 }
             }
@@ -3041,7 +3176,8 @@ fn compute_ledger_inner_exact(
                                 provider_id,
                                 s,
                                 Some("skill:dorm_single".to_string()),
-                            );
+                                budget,
+                            )?;
                         }
                     }
                 }
@@ -3056,12 +3192,17 @@ fn compute_ledger_inner_exact(
                         owner_id,
                         s,
                         None,
-                    );
+                        budget,
+                    )?;
                 }
             }
 
+            let base_entries_len = entries.len();
+            let mut boost_entries: Vec<RawEntry> = Vec::new();
             for &owner_id in &room.op_ids {
+                cancel.check()?;
                 for s in active_skills_of_kind(&ops[owner_id], "dorm_meta", mode) {
+                    cancel.check()?;
                     if !condition_met(catalog, s, world, ops, owner_id, op_id, room, mode) {
                         continue;
                     }
@@ -3073,29 +3214,31 @@ fn compute_ledger_inner_exact(
                     }) {
                         continue;
                     }
-                    let Some(amount) =
-                        scaled_value(catalog, s, world, ops, room, op_id, vars, mode)
+                    let Some((amount_f64, amount_acc)) = scaled_value_exact(
+                        catalog, s, world, ops, room, op_id, vars, mode, cancel, budget,
+                    )?
                     else {
                         continue;
                     };
-                    if amount <= EPS {
+                    if amount_acc.signum() <= 0 {
                         continue;
                     }
-                    let extra: Vec<RawEntry> = entries
-                        .iter()
-                        .filter(|e| {
-                            e.side == MoodRateSide::Recover
-                                && e.owner.as_deref() == Some(boost_provider.as_str())
-                                && s.boost_group.as_deref().is_none_or(|bg| bg == e.group)
-                        })
-                        .map(|e| RawEntry {
-                            value: amount,
-                            ..e.clone()
-                        })
-                        .collect();
-                    entries.extend(extra);
+                    for e in &entries[..base_entries_len] {
+                        if e.side == MoodRateSide::Recover
+                            && e.owner.as_deref() == Some(boost_provider.as_str())
+                            && s.boost_group.as_deref().is_none_or(|bg| bg == e.group)
+                        {
+                            budget.consume(1)?;
+                            boost_entries.push(RawEntry {
+                                value: amount_f64,
+                                value_acc: amount_acc.clone(),
+                                ..e.clone()
+                            });
+                        }
+                    }
                 }
             }
+            entries.extend(boost_entries);
 
             if let Some(pool_skill) = pool {
                 let recipients: Vec<usize> = room
@@ -3105,7 +3248,7 @@ fn compute_ledger_inner_exact(
                     .filter(|&oid| mood_lt(&ops[oid], 24.0, mode))
                     .collect();
                 if !recipients.is_empty() && recipients.contains(&op_id) {
-                    push_entry(
+                    push_f64_entry(
                         &mut entries,
                         MoodRateSide::Recover,
                         "dorm_pool",
@@ -3113,7 +3256,7 @@ fn compute_ledger_inner_exact(
                         None,
                         Some(pool_skill),
                         None,
-                    );
+                    )?;
                 }
             }
         }
@@ -3198,17 +3341,23 @@ fn aggregate_side_exact(
     // Group by (aggregation_name, provider_key) in deterministic BTreeMap order,
     // preserving first-seen insertion order within each group for deterministic ties.
     let mut groups: BTreeMap<String, Vec<(String, ExactRational)>> = BTreeMap::new();
-    for e in entries.iter().filter(|e| e.side == side && e.applied) {
+    for (idx, e) in entries
+        .iter()
+        .filter(|e| e.side == side && e.applied)
+        .enumerate()
+    {
+        if (idx & 255) == 0 {
+            cancel.check()?;
+        }
         let Some(agg) = &e.aggregation else {
             continue;
         };
         let key = entry_agg_key(e, agg);
-        let val_exact = ExactRational::from_f64(e.value)?;
         let list = groups.entry(agg.clone()).or_default();
         if let Some(existing) = list.iter_mut().find(|(k, _)| k == &key) {
-            existing.1 = existing.1.add_checked(&val_exact, cancel, budget)?;
+            existing.1 = existing.1.add_checked(&e.value_acc, cancel, budget)?;
         } else {
-            list.push((key, val_exact));
+            list.push((key, e.value_acc.clone()));
         }
     }
 
@@ -3225,10 +3374,16 @@ fn aggregate_side_exact(
     }
 
     let mut sum = ExactRational::ZERO;
-    for e in entries.iter_mut().filter(|e| e.side == side && e.applied) {
+    for (idx, e) in entries
+        .iter_mut()
+        .filter(|e| e.side == side && e.applied)
+        .enumerate()
+    {
+        if (idx & 255) == 0 {
+            cancel.check()?;
+        }
         let Some(agg) = &e.aggregation else {
-            let val_exact = ExactRational::from_f64(e.value)?;
-            sum = sum.add_checked(&val_exact, cancel, budget)?;
+            sum = sum.add_checked(&e.value_acc, cancel, budget)?;
             continue;
         };
         let key = entry_agg_key(e, agg);

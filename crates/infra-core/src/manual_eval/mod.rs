@@ -120,6 +120,7 @@ pub fn evaluate_manual_schedule(
         cycles,
         &request.shifts,
         &base_blueprint,
+        cancel,
     )?;
 
     let total_hours: f64 = request.shifts.iter().map(|s| s.duration_hours).sum();
@@ -229,6 +230,7 @@ pub fn evaluate_manual_schedule(
             &owned_progress,
             &core.instances,
             &mut warnings,
+            cancel,
         )?;
 
         let efficiencies = evaluate_base_assignment_efficiencies(
@@ -498,19 +500,20 @@ pub(crate) fn resolve_training_room_slots(
     shift: &ManualShiftInput,
     shift_index: usize,
     room_id: &str,
+    cancel: &CancelToken,
 ) -> Result<ResolvedTrainingSlots> {
     if let Some(a) = assignment {
-        let extra_occupied = a
-            .operators
-            .iter()
-            .skip(2)
-            .any(|opt| opt.as_deref().is_some_and(|s| !s.trim().is_empty()));
-        if extra_occupied {
-            return Err(Error::msg(format!(
-                "shift {} room {} capacity 2 exceeded",
-                shift_index + 1,
-                room_id
-            )));
+        for (idx, opt) in a.operators.iter().skip(2).enumerate() {
+            if (idx & 255) == 0 {
+                cancel.check()?;
+            }
+            if opt.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                return Err(Error::msg(format!(
+                    "shift {} room {} capacity 2 exceeded",
+                    shift_index + 1,
+                    room_id
+                )));
+            }
         }
     }
     let trainee = assignment
@@ -542,80 +545,111 @@ pub(crate) fn normalize_dorm_locks_for_rooms(
     cycles: u8,
     shifts: &[ManualShiftInput],
     dorm_ids: &BTreeSet<&str>,
+    cancel: &CancelToken,
 ) -> Result<(BTreeSet<(u8, usize, String)>, Vec<String>)> {
+    cancel.check()?;
     let mut effective = BTreeSet::new();
-    for raw in raw_locks {
-        let parts: Vec<&str> = raw.split(':').collect();
-        match parts.as_slice() {
-            [shift_str, op] => {
-                let shift_idx = shift_str.trim().parse::<usize>().map_err(|_| {
-                    Error::msg(format!("invalid dorm_lock '{raw}': invalid shift index"))
-                })?;
-                if shift_idx >= shifts.len() {
-                    return Err(Error::msg(format!(
-                        "invalid dorm_lock '{raw}': shift index {shift_idx} out of range (shifts={})",
-                        shifts.len()
-                    )));
-                }
-                let op_name = op.trim();
-                if op_name.is_empty() {
-                    return Err(Error::msg(format!(
-                        "invalid dorm_lock '{raw}': operator name must not be empty"
-                    )));
-                }
-                if !is_in_shift_dorm(&shifts[shift_idx], dorm_ids, op_name) {
-                    return Err(Error::msg(format!(
-                        "invalid dorm_lock '{raw}': operator '{op_name}' is not assigned to any dormitory in shift {}",
-                        shift_idx + 1
-                    )));
-                }
-                for cycle in 0..cycles {
-                    effective.insert((cycle, shift_idx, op_name.to_string()));
-                }
-            }
-            [cycle_str, shift_str, op] => {
-                let cycle = cycle_str.trim().parse::<u8>().map_err(|_| {
-                    Error::msg(format!("invalid dorm_lock '{raw}': invalid cycle index"))
-                })?;
-                if cycle >= cycles {
-                    return Err(Error::msg(format!(
-                        "invalid dorm_lock '{raw}': cycle index {cycle} out of range (cycles={cycles})"
-                    )));
-                }
-                let shift_idx = shift_str.trim().parse::<usize>().map_err(|_| {
-                    Error::msg(format!("invalid dorm_lock '{raw}': invalid shift index"))
-                })?;
-                if shift_idx >= shifts.len() {
-                    return Err(Error::msg(format!(
-                        "invalid dorm_lock '{raw}': shift index {shift_idx} out of range (shifts={})",
-                        shifts.len()
-                    )));
-                }
-                let op_name = op.trim();
-                if op_name.is_empty() {
-                    return Err(Error::msg(format!(
-                        "invalid dorm_lock '{raw}': operator name must not be empty"
-                    )));
-                }
-                if !is_in_shift_dorm(&shifts[shift_idx], dorm_ids, op_name) {
-                    return Err(Error::msg(format!(
-                        "invalid dorm_lock '{raw}': operator '{op_name}' is not assigned to any dormitory in shift {}",
-                        shift_idx + 1
-                    )));
-                }
-                effective.insert((cycle, shift_idx, op_name.to_string()));
-            }
+    let mut dorm_occupants_by_shift: Vec<Option<HashSet<&str>>> = vec![None; shifts.len()];
+
+    for (lock_idx, raw) in raw_locks.iter().enumerate() {
+        if (lock_idx & 63) == 0 {
+            cancel.check()?;
+        }
+        let mut parts = raw.split(':');
+        let p0 = parts.next();
+        let p1 = parts.next();
+        let p2 = parts.next();
+        let p3 = parts.next();
+        let (cycle_opt, shift_str, op) = match (p0, p1, p2, p3) {
+            (Some(shift_str), Some(op), None, None) => (None, shift_str, op),
+            (Some(cycle_str), Some(shift_str), Some(op), None) => (Some(cycle_str), shift_str, op),
             _ => {
                 return Err(Error::msg(format!(
                     "invalid dorm_lock '{raw}': expected 'shift:operator' or 'cycle:shift:operator'"
                 )));
             }
+        };
+
+        let cycle = if let Some(cycle_str) = cycle_opt {
+            let c = cycle_str.trim().parse::<u8>().map_err(|_| {
+                Error::msg(format!("invalid dorm_lock '{raw}': invalid cycle index"))
+            })?;
+            if c >= cycles {
+                return Err(Error::msg(format!(
+                    "invalid dorm_lock '{raw}': cycle index {c} out of range (cycles={cycles})"
+                )));
+            }
+            Some(c)
+        } else {
+            None
+        };
+
+        let shift_idx = shift_str
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| Error::msg(format!("invalid dorm_lock '{raw}': invalid shift index")))?;
+        if shift_idx >= shifts.len() {
+            return Err(Error::msg(format!(
+                "invalid dorm_lock '{raw}': shift index {shift_idx} out of range (shifts={})",
+                shifts.len()
+            )));
+        }
+        let op_name = op.trim();
+        if op_name.is_empty() {
+            return Err(Error::msg(format!(
+                "invalid dorm_lock '{raw}': operator name must not be empty"
+            )));
+        }
+
+        if dorm_occupants_by_shift[shift_idx].is_none() {
+            let mut ops_set = HashSet::new();
+            let mut slot_scan = 0usize;
+            for (room_idx, (room_id, assignment)) in shifts[shift_idx].rooms.iter().enumerate() {
+                if (room_idx & 63) == 0 {
+                    cancel.check()?;
+                }
+                if !dorm_ids.contains(room_id.as_str()) {
+                    continue;
+                }
+                for raw_name in assignment.operators.iter().flatten() {
+                    if (slot_scan & 255) == 0 {
+                        cancel.check()?;
+                    }
+                    slot_scan += 1;
+                    let trimmed = raw_name.trim();
+                    if !trimmed.is_empty() {
+                        ops_set.insert(trimmed);
+                    }
+                }
+            }
+            dorm_occupants_by_shift[shift_idx] = Some(ops_set);
+        }
+
+        if !dorm_occupants_by_shift[shift_idx]
+            .as_ref()
+            .is_some_and(|set| set.contains(op_name))
+        {
+            return Err(Error::msg(format!(
+                "invalid dorm_lock '{raw}': operator '{op_name}' is not assigned to any dormitory in shift {}",
+                shift_idx + 1
+            )));
+        }
+
+        if let Some(c) = cycle {
+            effective.insert((c, shift_idx, op_name.to_string()));
+        } else {
+            for c in 0..cycles {
+                effective.insert((c, shift_idx, op_name.to_string()));
+            }
         }
     }
-    let formatted = effective
-        .iter()
-        .map(|(cycle, shift_idx, op)| format!("{cycle}:{shift_idx}:{op}"))
-        .collect();
+    let mut formatted = Vec::with_capacity(effective.len());
+    for (idx, (cycle, shift_idx, op)) in effective.iter().enumerate() {
+        if (idx & 255) == 0 {
+            cancel.check()?;
+        }
+        formatted.push(format!("{cycle}:{shift_idx}:{op}"));
+    }
     Ok((effective, formatted))
 }
 
@@ -624,24 +658,14 @@ fn normalize_dorm_locks(
     cycles: u8,
     shifts: &[ManualShiftInput],
     blueprint: &BaseBlueprint,
+    cancel: &CancelToken,
 ) -> Result<(BTreeSet<(u8, usize, String)>, Vec<String>)> {
     let dorm_ids: BTreeSet<&str> = blueprint
         .rooms_of(FacilityKind::Dormitory)
         .into_iter()
         .map(|r| r.id.0.as_str())
         .collect();
-    normalize_dorm_locks_for_rooms(raw_locks, cycles, shifts, &dorm_ids)
-}
-
-fn is_in_shift_dorm(shift: &ManualShiftInput, dorm_ids: &BTreeSet<&str>, op_name: &str) -> bool {
-    shift.rooms.iter().any(|(room_id, assignment)| {
-        dorm_ids.contains(room_id.as_str())
-            && assignment
-                .operators
-                .iter()
-                .flatten()
-                .any(|name| name.trim() == op_name)
-    })
+    normalize_dorm_locks_for_rooms(raw_locks, cycles, shifts, &dorm_ids, cancel)
 }
 
 fn shift_blueprint_with_overrides(
@@ -731,11 +755,13 @@ fn build_shift_assignment(
     owned: &HashMap<String, OperatorProgress>,
     instances: &OperatorInstances,
     warnings: &mut Vec<ManualEvaluationWarning>,
+    cancel: &CancelToken,
 ) -> Result<BaseAssignment> {
     let mut assignment = BaseAssignment::default();
     let mut assigned_in_shift = BTreeSet::new();
 
     for room in &blueprint.rooms {
+        cancel.check()?;
         let room_input = shift.rooms.get(&room.id.0);
         if room.kind == FacilityKind::TrainingRoom {
             if room_input.is_none()
@@ -747,7 +773,8 @@ fn build_shift_assignment(
             {
                 continue;
             }
-            let resolved = resolve_training_room_slots(room_input, shift, shift_index, &room.id.0)?;
+            let resolved =
+                resolve_training_room_slots(room_input, shift, shift_index, &room.id.0, cancel)?;
             if let Some(trainee_name) = resolved.trainee {
                 if !assigned_in_shift.insert(trainee_name.clone()) {
                     return Err(Error::msg(format!(
@@ -803,21 +830,23 @@ fn build_shift_assignment(
             continue;
         };
         let cap = room_capacity(room);
-        let names: Vec<String> = room_input
-            .operators
-            .iter()
-            .filter_map(|opt| opt.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-            .map(str::to_string)
-            .collect();
-
-        if names.len() > cap {
-            return Err(Error::msg(format!(
-                "shift {} room {} capacity {} exceeded: got {}",
-                shift_index + 1,
-                room.id.0,
-                cap,
-                names.len()
-            )));
+        let mut names: Vec<String> = Vec::with_capacity(cap);
+        for (idx, opt) in room_input.operators.iter().enumerate() {
+            if (idx & 255) == 0 {
+                cancel.check()?;
+            }
+            if let Some(trimmed) = opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if names.len() >= cap {
+                    return Err(Error::msg(format!(
+                        "shift {} room {} capacity {} exceeded: got >= {}",
+                        shift_index + 1,
+                        room.id.0,
+                        cap,
+                        cap + 1
+                    )));
+                }
+                names.push(trimmed.to_string());
+            }
         }
 
         let mut ops = Vec::with_capacity(names.len());

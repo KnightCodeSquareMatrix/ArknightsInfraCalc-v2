@@ -65,28 +65,23 @@ pub fn evaluate_mood_rates_snapshot(
         if (r_idx & 63) == 0 {
             cancel.check()?;
         }
-        let slots: Vec<Option<String>> = request
-            .rooms
-            .get(&r.id)
-            .map(|list| {
-                list.iter()
-                    .map(|s| {
-                        let trimmed = s.trim();
-                        (!trimmed.is_empty()).then(|| trimmed.to_string())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let occupied_entries: Vec<(usize, String)> = slots
-            .into_iter()
-            .enumerate()
-            .filter_map(|(idx, opt)| opt.map(|name| (idx, name)))
-            .collect();
-        let occupied_count = occupied_entries.len();
         let capacity = engine::room_capacity_from_blueprint(r.kind, r.level, r.dorm_beds);
-        if occupied_count > capacity {
-            return Err(Error::msg(format!("Room capacity exceeded: {}", r.id)));
+        let mut occupied_entries: Vec<(usize, String)> = Vec::with_capacity(capacity);
+        if let Some(list) = request.rooms.get(&r.id) {
+            for (idx, s) in list.iter().enumerate() {
+                if (idx & 255) == 0 {
+                    cancel.check()?;
+                }
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    if occupied_entries.len() >= capacity {
+                        return Err(Error::msg(format!("Room capacity exceeded: {}", r.id)));
+                    }
+                    occupied_entries.push((idx, trimmed.to_string()));
+                }
+            }
         }
+        let occupied_count = occupied_entries.len();
 
         let mut occupied_ids: Vec<(usize, usize)> = Vec::with_capacity(occupied_count);
         for (occ_idx, (idx, name)) in occupied_entries.into_iter().enumerate() {
@@ -148,8 +143,8 @@ pub fn evaluate_mood_rates_snapshot(
     initial.insert(MONSTER_CUISINE.to_string(), monster_cuisine);
 
     let world = SimWorld { rooms, initial };
-    let vars = compute_variables(&catalog, &world, &ops);
     let mut budget = SimBudget::default();
+    let vars = compute_variables(&catalog, &world, &ops, cancel, &mut budget)?;
     let mut dorm_tracker = engine::DormSingleTracker::default();
     dorm_tracker.sync_world(
         &catalog,
