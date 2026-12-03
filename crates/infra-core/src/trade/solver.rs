@@ -219,7 +219,7 @@ fn solve_trade_with_shift_inner<'a, 'layout, T>(
     ) -> T,
 ) -> Result<T> {
     crate::profile::record_trade_solve();
-    shortcut::ensure_trade_shortcuts_loaded()?;
+    crate::trade::segment::ensure_trade_segments_loaded()?;
     if input.active_order_kind == TradeOrderKind::Originium && input.level < 3 {
         return Err(crate::error::Error::msg(
             "originium trade orders require a level-3 trade post",
@@ -263,7 +263,7 @@ fn solve_trade_with_shift_inner<'a, 'layout, T>(
                 order_eff_pre,
                 input.level,
                 input.layout.inject(),
-            )
+            )?
         } else {
             shortcut::resolve_trade_shortcut_prevalidated_refs(
                 &input.operators,
@@ -271,7 +271,7 @@ fn solve_trade_with_shift_inner<'a, 'layout, T>(
                 order_eff_pre,
                 input.level,
                 input.layout.inject(),
-            )
+            )?
         };
         if let Some(sc) = sc {
             let mechanic = sc.build_mechanic_result(input.level);

@@ -137,6 +137,16 @@ pub(crate) fn parse_trade_shortcuts_cache_from_bytes(bytes: &[u8]) -> Result<Tra
     Ok(TradeShortcutCache::build(entries))
 }
 
+pub(crate) fn existing_trade_shortcut_cache() -> Option<&'static TradeShortcutCache> {
+    TRADE_SHORTCUT_CACHE.get()
+}
+
+pub(crate) fn load_trade_shortcuts_cache() -> Result<TradeShortcutCache> {
+    let path = default_shortcuts_path()?;
+    let entries = load_trade_shortcuts(&path)?;
+    Ok(TradeShortcutCache::build(entries))
+}
+
 pub(crate) fn is_trade_shortcut_cache_initialized() -> bool {
     TRADE_SHORTCUT_CACHE.get().is_some()
 }
@@ -151,13 +161,12 @@ pub(crate) fn trade_shortcut_cache_result() -> Result<&'static TradeShortcutCach
     if let Some(cache) = TRADE_SHORTCUT_CACHE.get() {
         return Ok(cache);
     }
+    let cache = load_trade_shortcuts_cache()?;
     let _guard = crate::runtime::lock_registry_init();
     if let Some(cache) = TRADE_SHORTCUT_CACHE.get() {
         return Ok(cache);
     }
-    let path = default_shortcuts_path()?;
-    let entries = load_trade_shortcuts(&path)?;
-    let _ = TRADE_SHORTCUT_CACHE.set(TradeShortcutCache::build(entries));
+    publish_trade_shortcuts_cache_locked(cache)?;
     Ok(TRADE_SHORTCUT_CACHE
         .get()
         .expect("trade shortcut cache initialized under registry lock"))

@@ -2992,6 +2992,32 @@
               }
             }
           },
+          "413": {
+            "description": "Request body exceeded the 8 MiB limit",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "503": {
             "content": {
               "application/json": {
@@ -3042,6 +3068,32 @@
               }
             },
             "description": "Capabilities and lane metrics",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeded the 8 MiB limit",
             "headers": {
               "x-solver-data-fingerprint": {
                 "description": "SHA-256 fingerprint of the active solver runtime datasets",
@@ -3787,6 +3839,32 @@
               }
             }
           },
+          "413": {
+            "description": "Request body exceeded the 8 MiB limit",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "500": {
             "content": {
               "application/json": {
@@ -4095,6 +4173,39 @@
               }
             }
           },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Manual evaluation unsupported (`UNSUPPORTED`)",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "503": {
             "content": {
               "application/json": {
@@ -4379,6 +4490,39 @@
               }
             },
             "description": "Internal solver error",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Mood simulation unsupported (`UNSUPPORTED`)",
             "headers": {
               "x-solver-data-fingerprint": {
                 "description": "SHA-256 fingerprint of the active solver runtime datasets",

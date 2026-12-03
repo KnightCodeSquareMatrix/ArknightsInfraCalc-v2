@@ -1,6 +1,7 @@
 use smallvec::SmallVec;
 
 use crate::efficiency::Efficiency;
+use crate::error::Result;
 use crate::global_resource::GlobalInjectManifest;
 use crate::skill_table::SkillTable;
 use crate::tier::PromotionTier;
@@ -70,7 +71,7 @@ pub fn resolve_trade_shortcut(
     order_eff_pre: f64,
     trade_level: u8,
     inject: &GlobalInjectManifest,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
     let ops: SmallVec<[_; 5]> = ops.iter().map(TradeOperator::as_ref).collect();
     resolve_trade_shortcut_refs(&ops, table, order_eff_pre, trade_level, inject)
 }
@@ -81,7 +82,7 @@ pub(crate) fn resolve_trade_shortcut_refs(
     order_eff_pre: f64,
     trade_level: u8,
     inject: &GlobalInjectManifest,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
     resolve_trade_shortcut_inner(ops, table, order_eff_pre, trade_level, inject, true)
 }
 
@@ -91,7 +92,7 @@ pub(crate) fn resolve_trade_shortcut_prevalidated_refs(
     order_eff_pre: f64,
     trade_level: u8,
     inject: &GlobalInjectManifest,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
     resolve_trade_shortcut_inner(ops, table, order_eff_pre, trade_level, inject, false)
 }
 
@@ -102,35 +103,40 @@ fn resolve_trade_shortcut_inner(
     trade_level: u8,
     inject: &GlobalInjectManifest,
     check_exclusivity: bool,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
     if check_exclusivity && trade_station_exclusive_violation_refs(ops, table) {
-        return None;
+        return Ok(None);
     }
-    if let Some(m) = crate::trade::segment::match_registered_trade_segment_refs(ops, table, inject)
+    if let Some(m) = crate::trade::segment::match_registered_trade_segment_refs(ops, table, inject)?
     {
-        return Some(m);
+        return Ok(Some(m));
     }
     if let Some(m) = match_docus_solo_shortcut_refs(ops, table) {
-        return Some(m);
+        return Ok(Some(m));
     }
     if let Some(m) = match_witch_group_shortcut_refs(ops, table, trade_level) {
-        return Some(m);
+        return Ok(Some(m));
     }
     if let Some(m) = match_blackkey_closure_shortcut_refs(ops, table) {
-        return Some(m);
+        return Ok(Some(m));
     }
     // 推王龙门的 135% 贸易效率是戴菲恩中枢 producer 激活后的 RIIC-knowledge 满配值，
     // 只能通过 trade_segments 的 producer-gated 路径命中；无戴菲恩 fallback 需另建锚点。
     if let Some(m) = match_penguin_exusiai_lemuen_shortcut_refs(ops, table) {
-        return Some(m);
+        return Ok(Some(m));
     }
     if let Some(m) = match_penguin_texangel_e2_shortcut_refs(ops, table) {
-        return Some(m);
+        return Ok(Some(m));
     }
     if let Some(m) = match_penguin_texlap_e0_shortcut_refs(ops, table) {
-        return Some(m);
+        return Ok(Some(m));
     }
-    match_closure_shortcut(ops, table, order_eff_pre, trade_level)
+    Ok(match_closure_shortcut(
+        ops,
+        table,
+        order_eff_pre,
+        trade_level,
+    ))
 }
 
 /// 公孙感知链贸站：黑键 E2（乐感）+ 可露希尔 closure，第三人任意高效散件；不与但书/巫恋同房。
@@ -359,7 +365,7 @@ pub fn match_docus_syracusa_shortcut(
     ops: &[TradeOperator],
     table: &SkillTable,
     inject: &GlobalInjectManifest,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
     let ops: SmallVec<[_; 5]> = ops.iter().map(TradeOperator::as_ref).collect();
     match_docus_syracusa_shortcut_refs(&ops, table, inject)
 }
@@ -368,9 +374,11 @@ pub(crate) fn match_docus_syracusa_shortcut_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
     inject: &GlobalInjectManifest,
-) -> Option<TradeShortcutMatch> {
-    crate::trade::segment::match_registered_trade_segment_refs(ops, table, inject)
-        .filter(|m| m.entry.id == "gsl_docus_syracusa")
+) -> Result<Option<TradeShortcutMatch>> {
+    Ok(
+        crate::trade::segment::match_registered_trade_segment_refs(ops, table, inject)?
+            .filter(|m| m.entry.id == "gsl_docus_syracusa"),
+    )
 }
 
 pub fn match_witch_group_shortcut(

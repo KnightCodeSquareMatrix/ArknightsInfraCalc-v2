@@ -15,9 +15,10 @@ use crate::global_resource::GlobalInjectManifest;
 use crate::skill_table::{data_path, SkillTable};
 use crate::trade::input::{TradeOperator, TradeOperatorRef};
 use crate::trade::shortcut::{
-    is_blackkey_closure_station_refs, is_docus_syracusa_station_refs,
-    is_penguin_exusiai_lemuen_station_refs, is_penguin_texangel_e2_station_refs,
-    is_penguin_texlap_e0_station_refs, is_vina_lungmen_station_refs, trade_shortcut_cache,
+    existing_trade_shortcut_cache, is_blackkey_closure_station_refs,
+    is_docus_syracusa_station_refs, is_penguin_exusiai_lemuen_station_refs,
+    is_penguin_texangel_e2_station_refs, is_penguin_texlap_e0_station_refs,
+    is_vina_lungmen_station_refs, load_trade_shortcuts_cache, publish_trade_shortcuts_cache_locked,
     trade_shortcut_cache_result, TradeShortcutCache, TradeShortcutMatch,
 };
 
@@ -147,22 +148,7 @@ pub(crate) fn validate_trade_segments_against_shortcuts(
     }
     for role in segments.roles.values() {
         for step in &role.pick_steps {
-            if let Some(shortcut_id) = step.shortcut_id.as_deref() {
-                if shortcuts.get_by_id(shortcut_id).is_none() {
-                    return Err(Error::msg(format!(
-                        "trade role {:?} step references missing trade shortcut {:?}",
-                        role.id, shortcut_id
-                    )));
-                }
-            }
-            if let Some(segment_id) = step.segment_id.as_deref() {
-                if segments.segment(segment_id).is_none() {
-                    return Err(Error::msg(format!(
-                        "trade role {:?} step references missing trade segment {:?}",
-                        role.id, segment_id
-                    )));
-                }
-            }
+            let _ = crate::search::resolve_role_pick_step(&role.id, step, segments, shortcuts)?;
         }
     }
     Ok(())
@@ -178,28 +164,40 @@ pub(crate) fn publish_trade_segments_cache_locked(cache: TradeSegmentCache) -> R
         .map_err(|_| Error::msg("trade segment cache already initialized"))
 }
 
-fn try_trade_segment_cache() -> Result<&'static TradeSegmentCache> {
+pub(crate) fn try_trade_segment_cache() -> Result<&'static TradeSegmentCache> {
     if let Some(cache) = TRADE_SEGMENT_CACHE.get() {
         return Ok(cache);
     }
-    let shortcuts = trade_shortcut_cache_result()?;
     let path = default_segments_path()?;
     let file = load_trade_segments(&path)?;
-    let cache = TradeSegmentCache::build(file);
-    validate_trade_segments_against_shortcuts(&cache, shortcuts)?;
+    let segments_cache = TradeSegmentCache::build(file);
+
+    let local_shortcuts = if let Some(existing) = existing_trade_shortcut_cache() {
+        validate_trade_segments_against_shortcuts(&segments_cache, existing)?;
+        None
+    } else {
+        let shortcuts = load_trade_shortcuts_cache()?;
+        validate_trade_segments_against_shortcuts(&segments_cache, &shortcuts)?;
+        Some(shortcuts)
+    };
 
     let _guard = crate::runtime::lock_registry_init();
     if let Some(cache) = TRADE_SEGMENT_CACHE.get() {
         return Ok(cache);
     }
-    let _ = TRADE_SEGMENT_CACHE.set(cache);
+    if let Some(existing) = existing_trade_shortcut_cache() {
+        validate_trade_segments_against_shortcuts(&segments_cache, existing)?;
+    } else if let Some(shortcuts) = local_shortcuts {
+        publish_trade_shortcuts_cache_locked(shortcuts)?;
+    } else {
+        unreachable!(
+            "existing_trade_shortcut_cache was Some before lock, so OnceLock remains Some"
+        );
+    }
+    publish_trade_segments_cache_locked(segments_cache)?;
     Ok(TRADE_SEGMENT_CACHE
         .get()
         .expect("trade segment cache initialized under registry lock"))
-}
-
-pub(crate) fn trade_segment_cache() -> Option<&'static TradeSegmentCache> {
-    try_trade_segment_cache().ok()
 }
 
 pub(crate) fn ensure_trade_segments_loaded() -> Result<()> {
@@ -238,7 +236,7 @@ pub fn match_registered_trade_segment(
     ops: &[TradeOperator],
     table: &SkillTable,
     inject: &GlobalInjectManifest,
-) -> Option<TradeShortcutMatch> {
+) -> Result<Option<TradeShortcutMatch>> {
     let ops: SmallVec<[_; 5]> = ops.iter().map(TradeOperator::as_ref).collect();
     match_registered_trade_segment_refs(&ops, table, inject)
 }
@@ -247,8 +245,8 @@ pub(crate) fn match_registered_trade_segment_refs(
     ops: &[TradeOperatorRef<'_>],
     table: &SkillTable,
     inject: &GlobalInjectManifest,
-) -> Option<TradeShortcutMatch> {
-    let cache = trade_segment_cache()?;
+) -> Result<Option<TradeShortcutMatch>> {
+    let cache = try_trade_segment_cache()?;
     for seg in cache.segments_by_priority() {
         if !segment_producer_active(&seg.producer, inject) {
             continue;
@@ -263,8 +261,17 @@ pub(crate) fn match_registered_trade_segment_refs(
         } else {
             seg.shortcut_id.as_str()
         };
-        let entry = trade_shortcut_cache()?.get_by_id(shortcut_id)?.clone();
-        return Some(TradeShortcutMatch { entry });
+        let shortcuts = trade_shortcut_cache_result()?;
+        let entry = shortcuts
+            .get_by_id(shortcut_id)
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "trade segment {:?} references missing trade shortcut {:?}",
+                    seg.id, shortcut_id
+                ))
+            })?
+            .clone();
+        return Ok(Some(TradeShortcutMatch { entry }));
     }
-    None
+    Ok(None)
 }

@@ -121,6 +121,7 @@ fn build_openapi_document() -> Value {
                 "summary": "Liveness and readiness probe",
                 "responses": {
                     "200": json_response("Service healthy", "HealthResponse"),
+                    "413": payload_too_large_response(),
                     "503": json_response("Service unavailable", "ApiErrorResponse")
                 }
             }
@@ -134,6 +135,7 @@ fn build_openapi_document() -> Value {
                 "summary": "Negotiate solver protocol versions, fingerprints, and lane capacities",
                 "responses": {
                     "200": json_response("Capabilities and lane metrics", "CapabilitiesResponse"),
+                    "413": payload_too_large_response(),
                     "500": json_response("Internal error", "ApiErrorResponse")
                 }
             }
@@ -199,6 +201,7 @@ fn build_openapi_document() -> Value {
                 "responses": {
                     "200": json_response("Job status", "JobStatusResponse"),
                     "404": json_response("Job not found", "ApiErrorResponse"),
+                    "413": payload_too_large_response(),
                     "500": json_response("Internal solver error", "ApiErrorResponse")
                 }
             },
@@ -258,6 +261,7 @@ fn build_openapi_document() -> Value {
                     "422": json_response("Domain validation failed", "ApiErrorResponse"),
                     "429": json_response("Fast lane queue limit exceeded", "ApiErrorResponse"),
                     "500": json_response("Internal solver error", "ApiErrorResponse"),
+                    "501": json_response("Manual evaluation unsupported (`UNSUPPORTED`)", "ApiErrorResponse"),
                     "503": json_response("Solver overloaded or shutting down", "ApiErrorResponse")
                 }
             }
@@ -279,6 +283,7 @@ fn build_openapi_document() -> Value {
                     "422": json_response("Domain validation failed", "ApiErrorResponse"),
                     "429": json_response("Fast lane queue limit exceeded", "ApiErrorResponse"),
                     "500": json_response("Internal solver error", "ApiErrorResponse"),
+                    "501": json_response("Mood simulation unsupported (`UNSUPPORTED`)", "ApiErrorResponse"),
                     "503": json_response("Solver overloaded or shutting down", "ApiErrorResponse")
                 }
             }

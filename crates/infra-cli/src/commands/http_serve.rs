@@ -913,25 +913,26 @@ fn is_http_token_byte(b: u8) -> bool {
     )
 }
 
-fn is_http_token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(is_http_token_byte)
+fn is_http_token(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().copied().all(is_http_token_byte)
 }
 
-fn parse_json_media_type(raw: &str) -> bool {
-    let Some((media_type, rest)) = raw.split_once('/') else {
+fn parse_json_media_type(raw: &[u8]) -> bool {
+    let Some(slash_pos) = raw.iter().position(|&b| b == b'/') else {
         return false;
     };
-    if !is_http_token(media_type) || !media_type.eq_ignore_ascii_case("application") {
+    let media_type = &raw[..slash_pos];
+    let bytes = &raw[slash_pos + 1..];
+    if !is_http_token(media_type) || !media_type.eq_ignore_ascii_case(b"application") {
         return false;
     }
-    let bytes = rest.as_bytes();
     let mut i = 0;
     while i < bytes.len() && is_http_token_byte(bytes[i]) {
         i += 1;
     }
-    let subtype = &rest[..i];
-    let is_json_subtype = subtype.eq_ignore_ascii_case("json")
-        || (subtype.len() > 5 && subtype[subtype.len() - 5..].eq_ignore_ascii_case("+json"));
+    let subtype = &bytes[..i];
+    let is_json_subtype = subtype.eq_ignore_ascii_case(b"json")
+        || (subtype.len() > 5 && subtype[subtype.len() - 5..].eq_ignore_ascii_case(b"+json"));
     if !is_json_subtype {
         return false;
     }
@@ -952,6 +953,9 @@ fn parse_json_media_type(raw: &str) -> bool {
         }
         if i == bytes.len() {
             return true;
+        }
+        if bytes[i] == b';' {
+            continue;
         }
         let name_start = i;
         while i < bytes.len() && is_http_token_byte(bytes[i]) {
@@ -1013,13 +1017,14 @@ fn parse_json_media_type(raw: &str) -> bool {
 }
 
 fn is_json_content_type(headers: &HeaderMap) -> bool {
-    let Some(value) = headers.get(axum::http::header::CONTENT_TYPE) else {
+    let mut values = headers.get_all(axum::http::header::CONTENT_TYPE).iter();
+    let Some(first) = values.next() else {
         return false;
     };
-    let Ok(raw) = value.to_str() else {
+    if values.next().is_some() {
         return false;
-    };
-    parse_json_media_type(raw)
+    }
+    parse_json_media_type(first.as_bytes())
 }
 
 async fn read_request_body_bounded(
