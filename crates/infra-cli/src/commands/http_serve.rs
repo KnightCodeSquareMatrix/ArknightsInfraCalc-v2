@@ -890,6 +890,128 @@ fn map_query_rejection(rejection: QueryRejection) -> ApiFailure {
     )
 }
 
+fn is_http_token_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+            | b'0'..=b'9'
+            | b'a'..=b'z'
+            | b'A'..=b'Z'
+    )
+}
+
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_http_token_byte)
+}
+
+fn parse_json_media_type(raw: &str) -> bool {
+    let Some((media_type, rest)) = raw.split_once('/') else {
+        return false;
+    };
+    if !is_http_token(media_type) || !media_type.eq_ignore_ascii_case("application") {
+        return false;
+    }
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && is_http_token_byte(bytes[i]) {
+        i += 1;
+    }
+    let subtype = &rest[..i];
+    let is_json_subtype = subtype.eq_ignore_ascii_case("json")
+        || (subtype.len() > 5 && subtype[subtype.len() - 5..].eq_ignore_ascii_case("+json"));
+    if !is_json_subtype {
+        return false;
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i == bytes.len() {
+        return true;
+    }
+    if bytes[i] != b';' {
+        return false;
+    }
+    while i < bytes.len() {
+        debug_assert_eq!(bytes[i], b';');
+        i += 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i == bytes.len() {
+            return true;
+        }
+        let name_start = i;
+        while i < bytes.len() && is_http_token_byte(bytes[i]) {
+            i += 1;
+        }
+        if i == name_start || i >= bytes.len() || bytes[i] != b'=' {
+            return false;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            return false;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    b'\\' => {
+                        i += 1;
+                        if i >= bytes.len() {
+                            return false;
+                        }
+                        if !matches!(bytes[i], b'\t' | b' ' | 0x21..=0x7E | 0x80..=0xFF) {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                    b'\t' | b' ' | 0x21 | 0x23..=0x5B | 0x5D..=0x7E | 0x80..=0xFF => {
+                        i += 1;
+                    }
+                    _ => return false,
+                }
+            }
+            if !closed {
+                return false;
+            }
+        } else {
+            let val_start = i;
+            while i < bytes.len() && is_http_token_byte(bytes[i]) {
+                i += 1;
+            }
+            if i == val_start {
+                return false;
+            }
+        }
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] != b';' {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_json_content_type(headers: &HeaderMap) -> bool {
     let Some(value) = headers.get(axum::http::header::CONTENT_TYPE) else {
         return false;
@@ -897,9 +1019,7 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
     let Ok(raw) = value.to_str() else {
         return false;
     };
-    let mime = raw.split(';').next().unwrap_or("").trim();
-    let lower = mime.to_ascii_lowercase();
-    lower == "application/json" || (lower.starts_with("application/") && lower.ends_with("+json"))
+    parse_json_media_type(raw)
 }
 
 async fn read_request_body_bounded(
@@ -962,8 +1082,8 @@ async fn read_json_body_bounded<T: serde::de::DeserializeOwned>(
     }
     if !is_json_content_type(request.headers()) {
         return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "INVALID_JSON",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "UNSUPPORTED_MEDIA_TYPE",
             "Expected request with `Content-Type: application/json`",
             false,
         ));
@@ -975,6 +1095,12 @@ async fn read_json_body_bounded<T: serde::de::DeserializeOwned>(
 
 fn map_json_rejection(rejection: JsonRejection) -> ApiFailure {
     match rejection {
+        JsonRejection::MissingJsonContentType(_) => api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "UNSUPPORTED_MEDIA_TYPE",
+            "Expected request with `Content-Type: application/json`",
+            false,
+        ),
         JsonRejection::BytesRejection(bytes_rejection) => map_bytes_rejection(bytes_rejection),
         other => api_error(
             StatusCode::BAD_REQUEST,

@@ -102,6 +102,10 @@ impl SolverCoreData {
         let trade_segments = crate::trade::segment::parse_trade_segments_cache_from_bytes(
             catalog.bytes("trade_segments.json")?,
         )?;
+        crate::trade::segment::validate_trade_segments_against_shortcuts(
+            &trade_segments,
+            &trade_shortcuts,
+        )?;
         let rule_catalogs = crate::layout::parse_orchestration_rule_catalogs_from_bytes(
             catalog.bytes("orchestration_rules.json")?,
             catalog.label("orchestration_rules.json"),
@@ -111,6 +115,7 @@ impl SolverCoreData {
             catalog.label("standalone_roster.json"),
         )?;
 
+        let mut newly_published = false;
         {
             let _guard = lock_registry_init();
             if let Some(published_fp) = PUBLISHED_RUNTIME_FINGERPRINT.get() {
@@ -137,12 +142,13 @@ impl SolverCoreData {
                 crate::trade::shortcut::publish_trade_shortcuts_cache_locked(trade_shortcuts)?;
                 crate::trade::segment::publish_trade_segments_cache_locked(trade_segments)?;
                 crate::layout::publish_orchestration_rule_catalogs_locked(rule_catalogs)?;
-                crate::pool::publish_standalone_roster_locked(
-                    standalone_roster,
-                    catalog.label("standalone_roster.json"),
-                )?;
+                crate::pool::publish_standalone_roster_locked(standalone_roster)?;
                 let _ = PUBLISHED_RUNTIME_FINGERPRINT.set(data_fingerprint.clone());
+                newly_published = true;
             }
+        }
+        if newly_published {
+            crate::pool::log_standalone_roster_loaded(catalog.label("standalone_roster.json"));
         }
 
         let core = Self {

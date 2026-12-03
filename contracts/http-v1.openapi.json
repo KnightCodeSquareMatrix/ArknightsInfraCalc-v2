@@ -3184,8 +3184,74 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Request body read timed out",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Request body exceeded the 8 MiB limit",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type (expected application/json)",
             "headers": {
               "x-solver-data-fingerprint": {
                 "description": "SHA-256 fingerprint of the active solver runtime datasets",
@@ -3421,7 +3487,7 @@
                 }
               }
             },
-            "description": "Invalid x-expected-client-job-key header",
+            "description": "Invalid query parameter, request body, or x-expected-client-job-key header",
             "headers": {
               "x-solver-data-fingerprint": {
                 "description": "SHA-256 fingerprint of the active solver runtime datasets",
@@ -3455,6 +3521,39 @@
               }
             },
             "description": "Job not found",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Request body read timed out",
             "headers": {
               "x-solver-data-fingerprint": {
                 "description": "SHA-256 fingerprint of the active solver runtime datasets",
@@ -3547,6 +3646,39 @@
               }
             },
             "description": "Internal solver error",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Service unavailable or shutting down",
             "headers": {
               "x-solver-data-fingerprint": {
                 "description": "SHA-256 fingerprint of the active solver runtime datasets",
@@ -3807,6 +3939,39 @@
           },
           "413": {
             "description": "Request body exceeded the 8 MiB limit",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type (expected application/json)",
             "headers": {
               "x-solver-data-fingerprint": {
                 "description": "SHA-256 fingerprint of the active solver runtime datasets",
@@ -4106,6 +4271,39 @@
               }
             }
           },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type (expected application/json)",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "422": {
             "content": {
               "application/json": {
@@ -4357,6 +4555,39 @@
           },
           "413": {
             "description": "Request body exceeded the 8 MiB limit",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type (expected application/json)",
             "headers": {
               "x-solver-data-fingerprint": {
                 "description": "SHA-256 fingerprint of the active solver runtime datasets",

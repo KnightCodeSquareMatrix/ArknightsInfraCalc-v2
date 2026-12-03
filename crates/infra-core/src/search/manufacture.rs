@@ -261,6 +261,7 @@ fn search_manufacture_single_recipe(
     if let Some(mut report) = cached_report {
         report.elapsed = leaf_started.elapsed();
         perf.finish(0, 0, 0, report.top.len() as u64, Default::default());
+        options.cancel.check()?;
         return Ok(report);
     }
     let prepare_started = Instant::now();
@@ -508,6 +509,7 @@ fn search_manufacture_single_recipe(
     options.cancel.check()?;
     if let Some(key) = memo_key {
         super::memo::manu_insert(key, &report);
+        options.cancel.check()?;
     }
     perf.finish(
         combinations,
@@ -520,6 +522,7 @@ fn search_manufacture_single_recipe(
             sort_topk: sort_topk_elapsed,
         },
     );
+    options.cancel.check()?;
     Ok(report)
 }
 

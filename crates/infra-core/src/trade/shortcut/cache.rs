@@ -147,7 +147,7 @@ pub(crate) fn publish_trade_shortcuts_cache_locked(cache: TradeShortcutCache) ->
         .map_err(|_| crate::error::Error::msg("trade shortcut cache already initialized"))
 }
 
-fn trade_shortcut_cache_result() -> Result<&'static TradeShortcutCache> {
+pub(crate) fn trade_shortcut_cache_result() -> Result<&'static TradeShortcutCache> {
     if let Some(cache) = TRADE_SHORTCUT_CACHE.get() {
         return Ok(cache);
     }

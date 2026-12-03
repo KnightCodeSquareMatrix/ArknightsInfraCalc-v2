@@ -268,7 +268,7 @@ pub(crate) fn search_trade_allocation(
     );
     if let Some(cached) = cached_result {
         perf.finish(0, 0, 0, 1, Default::default());
-        let result = Ok(cached);
+        let result = request.cancel.check().map(|()| cached);
         stage.record_result(&result);
         return result;
     }
@@ -542,11 +542,19 @@ pub(crate) fn search_trade_allocation(
             ..Default::default()
         },
     );
-    let result =
-        best.ok_or_else(|| Error::no_candidate("no joint trade allocation under Plan bindings"));
+    let result = match request.cancel.check() {
+        Ok(()) => {
+            best.ok_or_else(|| Error::no_candidate("no joint trade allocation under Plan bindings"))
+        }
+        Err(err) => Err(err),
+    };
     if let (Some(key), Ok(ref ok_result)) = (memo_key, &result) {
         super::memo::trade_allocation_insert(key, ok_result);
     }
+    let result = match request.cancel.check() {
+        Ok(()) => result,
+        Err(err) => Err(err),
+    };
     stage.record_result(&result);
     result
 }

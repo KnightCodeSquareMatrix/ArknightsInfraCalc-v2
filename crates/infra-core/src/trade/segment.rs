@@ -18,7 +18,7 @@ use crate::trade::shortcut::{
     is_blackkey_closure_station_refs, is_docus_syracusa_station_refs,
     is_penguin_exusiai_lemuen_station_refs, is_penguin_texangel_e2_station_refs,
     is_penguin_texlap_e0_station_refs, is_vina_lungmen_station_refs, trade_shortcut_cache,
-    TradeShortcutMatch,
+    trade_shortcut_cache_result, TradeShortcutCache, TradeShortcutMatch,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -125,6 +125,49 @@ pub(crate) fn parse_trade_segments_cache_from_bytes(bytes: &[u8]) -> Result<Trad
     Ok(TradeSegmentCache::build(file))
 }
 
+pub(crate) fn validate_trade_segments_against_shortcuts(
+    segments: &TradeSegmentCache,
+    shortcuts: &TradeShortcutCache,
+) -> Result<()> {
+    for seg in &segments.segments {
+        if shortcuts.get_by_id(&seg.shortcut_id).is_none() {
+            return Err(Error::msg(format!(
+                "trade segment {:?} references missing trade shortcut {:?}",
+                seg.id, seg.shortcut_id
+            )));
+        }
+        if seg.shortcut_id == "gsl_docus_syracusa"
+            && shortcuts.get_by_id("gsl_docus_solo_e0").is_none()
+        {
+            return Err(Error::msg(format!(
+                "trade segment {:?} requires fallback trade shortcut \"gsl_docus_solo_e0\"",
+                seg.id
+            )));
+        }
+    }
+    for role in segments.roles.values() {
+        for step in &role.pick_steps {
+            if let Some(shortcut_id) = step.shortcut_id.as_deref() {
+                if shortcuts.get_by_id(shortcut_id).is_none() {
+                    return Err(Error::msg(format!(
+                        "trade role {:?} step references missing trade shortcut {:?}",
+                        role.id, shortcut_id
+                    )));
+                }
+            }
+            if let Some(segment_id) = step.segment_id.as_deref() {
+                if segments.segment(segment_id).is_none() {
+                    return Err(Error::msg(format!(
+                        "trade role {:?} step references missing trade segment {:?}",
+                        role.id, segment_id
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn is_trade_segment_cache_initialized() -> bool {
     TRADE_SEGMENT_CACHE.get().is_some()
 }
@@ -139,13 +182,17 @@ fn try_trade_segment_cache() -> Result<&'static TradeSegmentCache> {
     if let Some(cache) = TRADE_SEGMENT_CACHE.get() {
         return Ok(cache);
     }
+    let shortcuts = trade_shortcut_cache_result()?;
+    let path = default_segments_path()?;
+    let file = load_trade_segments(&path)?;
+    let cache = TradeSegmentCache::build(file);
+    validate_trade_segments_against_shortcuts(&cache, shortcuts)?;
+
     let _guard = crate::runtime::lock_registry_init();
     if let Some(cache) = TRADE_SEGMENT_CACHE.get() {
         return Ok(cache);
     }
-    let path = default_segments_path()?;
-    let file = load_trade_segments(&path)?;
-    let _ = TRADE_SEGMENT_CACHE.set(TradeSegmentCache::build(file));
+    let _ = TRADE_SEGMENT_CACHE.set(cache);
     Ok(TRADE_SEGMENT_CACHE
         .get()
         .expect("trade segment cache initialized under registry lock"))

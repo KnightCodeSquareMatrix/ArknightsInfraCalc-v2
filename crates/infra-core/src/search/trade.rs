@@ -286,6 +286,7 @@ fn search_trade_single_order(
     if let Some(mut report) = cached_report {
         report.elapsed = leaf_started.elapsed();
         perf.finish(0, 0, 0, report.top.len() as u64, Default::default());
+        options.cancel.check()?;
         return Ok(report);
     }
     let setup_started = Instant::now();
@@ -487,6 +488,7 @@ fn search_trade_single_order(
     options.cancel.check()?;
     if let Some(key) = memo_key {
         super::memo::trade_insert(key, &report);
+        options.cancel.check()?;
     }
     perf.finish(
         combo_count,
@@ -499,6 +501,7 @@ fn search_trade_single_order(
             sort_topk: sort_topk_elapsed,
         },
     );
+    options.cancel.check()?;
     Ok(report)
 }
 

@@ -151,6 +151,7 @@ fn build_openapi_document() -> Value {
                     "400": json_response("Invalid JSON or protocol envelope", "ApiErrorResponse"),
                     "408": json_response("Solve request timed out or cancelled", "ApiErrorResponse"),
                     "413": payload_too_large_response(),
+                    "415": json_response("Unsupported Media Type (expected application/json)", "ApiErrorResponse"),
                     "422": json_response("Domain or schema validation failed", "ApiErrorResponse"),
                     "429": json_response("Slow lane queue limit exceeded", "ApiErrorResponse"),
                     "500": json_response("Internal solver error", "ApiErrorResponse"),
@@ -170,7 +171,9 @@ fn build_openapi_document() -> Value {
                 "responses": {
                     "202": json_response("Job accepted (or idempotent replay returning existing job_id for client_job_key)", "JobSubmitResponse"),
                     "400": json_response("Invalid JSON or protocol envelope", "ApiErrorResponse"),
+                    "408": json_response("Request body read timed out", "ApiErrorResponse"),
                     "413": payload_too_large_response(),
+                    "415": json_response("Unsupported Media Type (expected application/json)", "ApiErrorResponse"),
                     "422": json_response("Domain or schema validation failed", "ApiErrorResponse"),
                     "429": json_response("Slow lane queue limit exceeded", "ApiErrorResponse"),
                     "500": json_response("Internal solver error", "ApiErrorResponse"),
@@ -228,11 +231,13 @@ fn build_openapi_document() -> Value {
                 ],
                 "responses": {
                     "200": json_response("Job cancellation status (idempotent if already in terminal state)", "JobStatusResponse"),
-                    "400": json_response("Invalid x-expected-client-job-key header", "ApiErrorResponse"),
+                    "400": json_response("Invalid query parameter, request body, or x-expected-client-job-key header", "ApiErrorResponse"),
                     "404": json_response("Job not found", "ApiErrorResponse"),
+                    "408": json_response("Request body read timed out", "ApiErrorResponse"),
                     "409": json_response("Expected client_job_key conflicts with target job identity (`JOB_IDENTITY_MISMATCH`)", "ApiErrorResponse"),
                     "413": payload_too_large_response(),
-                    "500": json_response("Internal solver error", "ApiErrorResponse")
+                    "500": json_response("Internal solver error", "ApiErrorResponse"),
+                    "503": json_response("Service unavailable or shutting down", "ApiErrorResponse")
                 }
             }
         }),
@@ -249,6 +254,7 @@ fn build_openapi_document() -> Value {
                     "400": json_response("Invalid JSON or protocol envelope", "ApiErrorResponse"),
                     "408": json_response("Request timed out or cancelled", "ApiErrorResponse"),
                     "413": payload_too_large_response(),
+                    "415": json_response("Unsupported Media Type (expected application/json)", "ApiErrorResponse"),
                     "422": json_response("Domain validation failed", "ApiErrorResponse"),
                     "429": json_response("Fast lane queue limit exceeded", "ApiErrorResponse"),
                     "500": json_response("Internal solver error", "ApiErrorResponse"),
@@ -269,6 +275,7 @@ fn build_openapi_document() -> Value {
                     "400": json_response("Invalid JSON or protocol envelope", "ApiErrorResponse"),
                     "408": json_response("Request timed out or cancelled", "ApiErrorResponse"),
                     "413": payload_too_large_response(),
+                    "415": json_response("Unsupported Media Type (expected application/json)", "ApiErrorResponse"),
                     "422": json_response("Domain validation failed", "ApiErrorResponse"),
                     "429": json_response("Fast lane queue limit exceeded", "ApiErrorResponse"),
                     "500": json_response("Internal solver error", "ApiErrorResponse"),

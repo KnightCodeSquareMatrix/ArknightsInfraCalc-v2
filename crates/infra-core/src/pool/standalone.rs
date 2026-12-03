@@ -186,7 +186,9 @@ pub(crate) fn parse_standalone_roster_from_bytes(
 }
 
 fn log_roster_loaded(roster: &StandaloneRoster, label: &str) {
-    eprintln!(
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
         "[工具人表] 已加载 (v{}) {}: 贸易{}人, 制造{}人, 发电{}人, 中枢{}人",
         roster.version,
         label,
@@ -201,36 +203,44 @@ pub(crate) fn is_standalone_roster_initialized() -> bool {
     ROSTER_CACHE.get().is_some()
 }
 
-pub(crate) fn publish_standalone_roster_locked(
-    roster: StandaloneRoster,
-    label: &str,
-) -> Result<()> {
+pub(crate) fn publish_standalone_roster_locked(roster: StandaloneRoster) -> Result<()> {
     if ROSTER_CACHE.get().is_some() {
         return Err(Error::msg("standalone roster already initialized"));
     }
-    log_roster_loaded(&roster, label);
     ROSTER_CACHE
         .set(roster)
         .map_err(|_| Error::msg("standalone roster already initialized"))
+}
+
+pub(crate) fn log_standalone_roster_loaded(label: &str) {
+    if let Some(roster) = ROSTER_CACHE.get() {
+        log_roster_loaded(roster, label);
+    }
 }
 
 fn try_load_standalone_roster() -> Result<&'static StandaloneRoster> {
     if let Some(roster) = ROSTER_CACHE.get() {
         return Ok(roster);
     }
-    let _guard = crate::runtime::lock_registry_init();
-    if let Some(roster) = ROSTER_CACHE.get() {
-        return Ok(roster);
+    let (roster_ref, newly_set, label) = {
+        let _guard = crate::runtime::lock_registry_init();
+        if let Some(roster) = ROSTER_CACHE.get() {
+            return Ok(roster);
+        }
+        let path = data_path("standalone_roster.json")?;
+        let label = path.display().to_string();
+        let bytes = std::fs::read(&path)?;
+        let roster = parse_standalone_roster_from_bytes(&bytes, &label)?;
+        let newly_set = ROSTER_CACHE.set(roster).is_ok();
+        let roster_ref = ROSTER_CACHE
+            .get()
+            .expect("standalone roster initialized under registry lock");
+        (roster_ref, newly_set, label)
+    };
+    if newly_set {
+        log_roster_loaded(roster_ref, &label);
     }
-    let path = data_path("standalone_roster.json")?;
-    let label = path.display().to_string();
-    let bytes = std::fs::read(&path)?;
-    let roster = parse_standalone_roster_from_bytes(&bytes, &label)?;
-    log_roster_loaded(&roster, &label);
-    let _ = ROSTER_CACHE.set(roster);
-    Ok(ROSTER_CACHE
-        .get()
-        .expect("standalone roster initialized under registry lock"))
+    Ok(roster_ref)
 }
 
 /// 加载并缓存工具人表（惰性，首次调用后常驻）。

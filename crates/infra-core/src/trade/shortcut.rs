@@ -12,7 +12,8 @@ pub use cache::{default_shortcuts_path, load_trade_shortcuts};
 pub(crate) use cache::{
     ensure_trade_shortcuts_loaded, is_trade_shortcut_cache_initialized,
     parse_trade_shortcuts_cache_from_bytes, publish_trade_shortcuts_cache_locked,
-    required_community_unit_trade_per_day_by_id, trade_shortcut_cache,
+    required_community_unit_trade_per_day_by_id, trade_shortcut_cache, trade_shortcut_cache_result,
+    TradeShortcutCache,
 };
 
 pub(crate) use exclusivity::trade_station_exclusive_violation_refs;
