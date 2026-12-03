@@ -3,7 +3,9 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::expansion::ExactRational;
+use super::expansion::{ExactRational, SimBudget};
+
+use crate::cancel::CancelToken;
 
 use crate::contracts::{
     ContractFacilityKind, ContractFactoryRecipeKind, ContractRoomProduct, MoodOperatorRateLedger,
@@ -2537,14 +2539,24 @@ struct RawEntry {
     applied: bool,
 }
 
-pub(crate) fn compute_ledger(
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExactRateLedger {
+    pub(crate) ledger: MoodOperatorRateLedger,
+    pub(crate) consume_acc: ExactRational,
+    pub(crate) recover_acc: ExactRational,
+    pub(crate) net_acc: ExactRational,
+}
+
+pub(crate) fn compute_ledger_exact(
     catalog: &ResolvedCatalog,
     world: &SimWorld,
     ops: &[SimOp],
     op_id: usize,
     vars: &BTreeMap<String, f64>,
-) -> MoodOperatorRateLedger {
-    compute_ledger_with_mode(
+    cancel: &CancelToken,
+    budget: &mut SimBudget,
+) -> Result<ExactRateLedger> {
+    compute_ledger_with_mode_exact(
         catalog,
         world,
         ops,
@@ -2552,10 +2564,13 @@ pub(crate) fn compute_ledger(
         vars,
         EvalBoundaryMode::ExactPoint,
         None,
+        cancel,
+        budget,
     )
 }
 
-pub(crate) fn compute_ledger_with_mode(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_ledger_with_mode_exact(
     catalog: &ResolvedCatalog,
     world: &SimWorld,
     ops: &[SimOp],
@@ -2563,8 +2578,10 @@ pub(crate) fn compute_ledger_with_mode(
     vars: &BTreeMap<String, f64>,
     mode: EvalBoundaryMode<'_>,
     dorm_single_locks: Option<&HashMap<String, usize>>,
-) -> MoodOperatorRateLedger {
-    compute_ledger_inner(
+    cancel: &CancelToken,
+    budget: &mut SimBudget,
+) -> Result<ExactRateLedger> {
+    compute_ledger_inner_exact(
         catalog,
         world,
         ops,
@@ -2573,9 +2590,12 @@ pub(crate) fn compute_ledger_with_mode(
         mode,
         dorm_single_locks,
         false,
+        cancel,
+        budget,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn select_dorm_single_beneficiary(
     catalog: &ResolvedCatalog,
     world: &SimWorld,
@@ -2584,7 +2604,9 @@ pub(crate) fn select_dorm_single_beneficiary(
     vars: &BTreeMap<String, f64>,
     mode: EvalBoundaryMode<'_>,
     candidate_subset: Option<&[usize]>,
-) -> Option<usize> {
+    cancel: &CancelToken,
+    budget: &mut SimBudget,
+) -> Result<Option<usize>> {
     let providers: Vec<usize> = room
         .op_ids
         .iter()
@@ -2592,33 +2614,46 @@ pub(crate) fn select_dorm_single_beneficiary(
         .filter(|&oid| !active_skills_of_kind(&ops[oid], "dorm_single", mode).is_empty())
         .collect();
     if providers.is_empty() {
-        return None;
+        return Ok(None);
     }
     let pool: &[usize] = candidate_subset.unwrap_or(room.op_ids.as_slice());
-    pool.iter()
-        .copied()
-        .filter(|&oid| {
-            room.op_ids.contains(&oid)
-                && !providers.contains(&oid)
-                && mood_lt(&ops[oid], 24.0, mode)
-        })
-        .min_by(|&a, &b| {
-            ops[a].mood_acc.cmp(&ops[b].mood_acc).then_with(|| {
-                let net_a =
-                    compute_ledger_inner(catalog, world, ops, a, vars, mode, None, true).net;
-                let net_b =
-                    compute_ledger_inner(catalog, world, ops, b, vars, mode, None, true).net;
-                if (net_a - net_b).abs() > EPS {
-                    // Higher `net` recovers slower (or drains faster), so after dt > 0 it is lower.
-                    net_b.total_cmp(&net_a)
-                } else {
-                    std::cmp::Ordering::Equal
+    let mut best: Option<(usize, ExactRational)> = None;
+    for &oid in pool {
+        if !(room.op_ids.contains(&oid)
+            && !providers.contains(&oid)
+            && mood_lt(&ops[oid], 24.0, mode))
+        {
+            continue;
+        }
+        let net_acc = compute_ledger_inner_exact(
+            catalog, world, ops, oid, vars, mode, None, true, cancel, budget,
+        )?
+        .net_acc;
+        let replace = match &best {
+            None => true,
+            Some((best_id, best_net)) => {
+                match ops[oid]
+                    .mood_acc
+                    .cmp_checked(&ops[*best_id].mood_acc, cancel, budget)?
+                {
+                    Ordering::Less => true,
+                    Ordering::Greater => false,
+                    Ordering::Equal => {
+                        // Higher `net` recovers slower (or drains faster), so after dt > 0 it is lower.
+                        best_net.cmp_checked(&net_acc, cancel, budget)? == Ordering::Less
+                    }
                 }
-            })
-        })
+            }
+        };
+        if replace {
+            best = Some((oid, net_acc));
+        }
+    }
+    Ok(best.map(|(oid, _)| oid))
 }
 
-fn compute_ledger_inner(
+#[allow(clippy::too_many_arguments)]
+fn compute_ledger_inner_exact(
     catalog: &ResolvedCatalog,
     world: &SimWorld,
     ops: &[SimOp],
@@ -2627,9 +2662,11 @@ fn compute_ledger_inner(
     mode: EvalBoundaryMode<'_>,
     dorm_single_locks: Option<&HashMap<String, usize>>,
     skip_dorm_single: bool,
-) -> MoodOperatorRateLedger {
+    cancel: &CancelToken,
+    budget: &mut SimBudget,
+) -> Result<ExactRateLedger> {
     let Some(room) = world.rooms.iter().find(|r| r.op_ids.contains(&op_id)) else {
-        return MoodOperatorRateLedger::default();
+        return Ok(ExactRateLedger::default());
     };
     let op = &ops[op_id];
     let op_factions = catalog.factions_of(&op.name);
@@ -2982,17 +3019,17 @@ fn compute_ledger_inner(
                             && mood_lt(&ops[oid], 24.0, mode)
                     });
                 let beneficiary = if dorm_single_locks.is_some() {
-                    locked.or_else(|| {
-                        if providers.is_empty() {
-                            None
-                        } else {
-                            select_dorm_single_beneficiary(
-                                catalog, world, ops, room, vars, mode, None,
-                            )
-                        }
-                    })
+                    match locked {
+                        Some(oid) => Some(oid),
+                        None if providers.is_empty() => None,
+                        None => select_dorm_single_beneficiary(
+                            catalog, world, ops, room, vars, mode, None, cancel, budget,
+                        )?,
+                    }
                 } else {
-                    select_dorm_single_beneficiary(catalog, world, ops, room, vars, mode, None)
+                    select_dorm_single_beneficiary(
+                        catalog, world, ops, room, vars, mode, None, cancel, budget,
+                    )?
                 };
                 if beneficiary == Some(op_id) {
                     for provider_id in providers {
@@ -3082,9 +3119,49 @@ fn compute_ledger_inner(
         }
     }
 
-    let consume = aggregate_side(&mut entries, MoodRateSide::Consume).max(0.0);
-    let recover = aggregate_side(&mut entries, MoodRateSide::Recover);
-    let net = clean_zero(consume - recover);
+    for e in &entries {
+        if !e.value.is_finite() {
+            return Err(Error::msg(format!(
+                "Non-finite floating-point mood rate item rejected for {}: {}",
+                op.name, e.value
+            )));
+        }
+    }
+
+    let raw_consume_acc =
+        aggregate_side_exact(&mut entries, MoodRateSide::Consume, cancel, budget)?;
+    let raw_consume_f64 = raw_consume_acc.to_f64_checked(cancel, budget)?;
+    if !raw_consume_f64.is_finite() {
+        return Err(Error::msg(format!(
+            "Non-finite consume mood rate sum for {}: {raw_consume_f64}",
+            op.name
+        )));
+    }
+    let consume_acc = if raw_consume_acc.signum() < 0 {
+        ExactRational::ZERO
+    } else {
+        raw_consume_acc
+    };
+
+    let recover_acc = aggregate_side_exact(&mut entries, MoodRateSide::Recover, cancel, budget)?;
+    let recover = recover_acc.to_f64_checked(cancel, budget)?;
+    if !recover.is_finite() {
+        return Err(Error::msg(format!(
+            "Non-finite recover mood rate sum for {}: {recover}",
+            op.name
+        )));
+    }
+
+    let net_acc = consume_acc.sub_checked(&recover_acc, cancel, budget)?;
+    let consume = consume_acc.to_f64_checked(cancel, budget)?;
+    let net = net_acc.to_f64_checked(cancel, budget)?;
+    if !consume.is_finite() || !net.is_finite() {
+        return Err(Error::msg(format!(
+            "Non-finite mood rate ledger computed for {}",
+            op.name
+        )));
+    }
+
     let items = entries
         .into_iter()
         .map(|e| MoodRateItem {
@@ -3099,47 +3176,59 @@ fn compute_ledger_inner(
         })
         .collect();
 
-    MoodOperatorRateLedger {
-        consume: clean_zero(consume),
-        recover: clean_zero(recover),
-        net,
-        items,
-    }
+    Ok(ExactRateLedger {
+        ledger: MoodOperatorRateLedger {
+            consume,
+            recover,
+            net,
+            items,
+        },
+        consume_acc,
+        recover_acc,
+        net_acc,
+    })
 }
 
-fn aggregate_side(entries: &mut [RawEntry], side: MoodRateSide) -> f64 {
-    // Group by (aggregation_name, provider_key), keeping insertion order for deterministic ties.
-    let mut groups: HashMap<String, Vec<(String, f64)>> = HashMap::new();
+fn aggregate_side_exact(
+    entries: &mut [RawEntry],
+    side: MoodRateSide,
+    cancel: &CancelToken,
+    budget: &mut SimBudget,
+) -> Result<ExactRational> {
+    // Group by (aggregation_name, provider_key) in deterministic BTreeMap order,
+    // preserving first-seen insertion order within each group for deterministic ties.
+    let mut groups: BTreeMap<String, Vec<(String, ExactRational)>> = BTreeMap::new();
     for e in entries.iter().filter(|e| e.side == side && e.applied) {
         let Some(agg) = &e.aggregation else {
             continue;
         };
         let key = entry_agg_key(e, agg);
+        let val_exact = ExactRational::from_f64(e.value)?;
         let list = groups.entry(agg.clone()).or_default();
         if let Some(existing) = list.iter_mut().find(|(k, _)| k == &key) {
-            existing.1 += e.value;
+            existing.1 = existing.1.add_checked(&val_exact, cancel, budget)?;
         } else {
-            list.push((key, e.value));
+            list.push((key, val_exact));
         }
     }
 
-    let winners: HashMap<String, (String, f64)> = groups
-        .into_iter()
-        .map(|(agg, list)| {
-            let mut best = list[0].clone();
-            for (k, v) in list.into_iter().skip(1) {
-                if v > best.1 + EPS {
-                    best = (k, v);
-                }
+    let mut winners: BTreeMap<String, (String, ExactRational)> = BTreeMap::new();
+    for (agg, list) in groups {
+        let mut iter = list.into_iter();
+        let mut best = iter.next().expect("non-empty aggregation group");
+        for (k, v) in iter {
+            if v.cmp_checked(&best.1, cancel, budget)? == Ordering::Greater {
+                best = (k, v);
             }
-            (agg, best)
-        })
-        .collect();
+        }
+        winners.insert(agg, best);
+    }
 
-    let mut sum = 0.0;
+    let mut sum = ExactRational::ZERO;
     for e in entries.iter_mut().filter(|e| e.side == side && e.applied) {
         let Some(agg) = &e.aggregation else {
-            sum += e.value;
+            let val_exact = ExactRational::from_f64(e.value)?;
+            sum = sum.add_checked(&val_exact, cancel, budget)?;
             continue;
         };
         let key = entry_agg_key(e, agg);
@@ -3148,13 +3237,20 @@ fn aggregate_side(entries: &mut [RawEntry], side: MoodRateSide) -> f64 {
     }
 
     for (agg, (_, val)) in winners {
-        if agg.starts_with("owner:") {
-            sum += val.max(0.0);
-        } else {
-            sum += val;
+        let val_f64 = val.to_f64_checked(cancel, budget)?;
+        if !val_f64.is_finite() {
+            return Err(Error::msg(format!(
+                "Non-finite aggregated mood rate group {agg}: {val_f64}"
+            )));
         }
+        let contribution = if agg.starts_with("owner:") && val.signum() < 0 {
+            ExactRational::ZERO
+        } else {
+            val
+        };
+        sum = sum.add_checked(&contribution, cancel, budget)?;
     }
-    sum
+    Ok(sum)
 }
 
 fn entry_agg_key(e: &RawEntry, agg: &str) -> String {
@@ -3164,13 +3260,5 @@ fn entry_agg_key(e: &RawEntry, agg: &str) -> String {
     } else {
         let skill_base = e.skill.as_deref().map(base_id).unwrap_or("");
         format!("{owner}:{skill_base}")
-    }
-}
-
-fn clean_zero(v: f64) -> f64 {
-    if v.abs() < 1e-14 {
-        0.0
-    } else {
-        v
     }
 }

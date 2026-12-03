@@ -15,9 +15,10 @@ mod engine;
 pub(crate) mod expansion;
 
 use catalog::{
-    compute_ledger_with_mode, compute_variables, contract_room_product_to_recipe, EvalBoundaryMode,
-    ResolvedCatalog, SimOp, SimRoom, SimWorld, MONSTER_CUISINE,
+    compute_ledger_with_mode_exact, compute_variables, contract_room_product_to_recipe,
+    EvalBoundaryMode, ResolvedCatalog, SimOp, SimRoom, SimWorld, MONSTER_CUISINE,
 };
+use expansion::SimBudget;
 
 /// Simulate full multi-cycle mood trajectory with deterministic event ordering and rate ledgers.
 pub fn simulate_mood_trajectory(
@@ -40,14 +41,17 @@ pub fn evaluate_mood_rates_snapshot(
 
     let valid_room_ids: HashSet<&str> =
         request.layout.rooms.iter().map(|r| r.id.as_str()).collect();
-    for room_id in request.rooms.keys() {
+    for (idx, room_id) in request.rooms.keys().enumerate() {
+        if (idx & 63) == 0 {
+            cancel.check()?;
+        }
         if !valid_room_ids.contains(room_id.as_str()) {
             return Err(Error::msg(format!("Unknown room: {room_id}")));
         }
     }
 
     let (catalog, fallback_warning) = ResolvedCatalog::from_core(core)?;
-    let owned_map = engine::build_owned_roster_map(&request.operbox)?;
+    let owned_map = engine::build_owned_roster_map(&request.operbox, cancel)?;
 
     let mut ops: Vec<SimOp> = Vec::new();
     let mut assigned: HashSet<String> = HashSet::new();
@@ -57,7 +61,10 @@ pub fn evaluate_mood_rates_snapshot(
         warnings.push(warn);
     }
 
-    for r in &request.layout.rooms {
+    for (r_idx, r) in request.layout.rooms.iter().enumerate() {
+        if (r_idx & 63) == 0 {
+            cancel.check()?;
+        }
         let slots: Vec<Option<String>> = request
             .rooms
             .get(&r.id)
@@ -82,7 +89,10 @@ pub fn evaluate_mood_rates_snapshot(
         }
 
         let mut occupied_ids: Vec<(usize, usize)> = Vec::with_capacity(occupied_count);
-        for (idx, name) in occupied_entries {
+        for (occ_idx, (idx, name)) in occupied_entries.into_iter().enumerate() {
+            if (occ_idx & 63) == 0 {
+                cancel.check()?;
+            }
             if !assigned.insert(name.clone()) {
                 return Err(Error::msg(format!("Duplicate assignment: {name}")));
             }
@@ -139,14 +149,23 @@ pub fn evaluate_mood_rates_snapshot(
 
     let world = SimWorld { rooms, initial };
     let vars = compute_variables(&catalog, &world, &ops);
+    let mut budget = SimBudget::default();
     let mut dorm_tracker = engine::DormSingleTracker::default();
-    dorm_tracker.sync_world(&catalog, &world, &ops, &vars, EvalBoundaryMode::ExactPoint);
+    dorm_tracker.sync_world(
+        &catalog,
+        &world,
+        &ops,
+        &vars,
+        EvalBoundaryMode::ExactPoint,
+        cancel,
+        &mut budget,
+    )?;
     let dorm_locks = dorm_tracker.as_room_locks();
 
     let mut rates = BTreeMap::new();
     for op in &ops {
         cancel.check()?;
-        let ledger = compute_ledger_with_mode(
+        let exact = compute_ledger_with_mode_exact(
             &catalog,
             &world,
             &ops,
@@ -154,10 +173,13 @@ pub fn evaluate_mood_rates_snapshot(
             &vars,
             EvalBoundaryMode::ExactPoint,
             Some(&dorm_locks),
-        );
-        engine::validate_ledger_finite(&op.name, &ledger)?;
-        rates.insert(op.name.clone(), ledger);
+            cancel,
+            &mut budget,
+        )?;
+        engine::validate_ledger_finite(&op.name, &exact.ledger)?;
+        rates.insert(op.name.clone(), exact.ledger);
     }
 
+    cancel.check()?;
     Ok(MoodRatesSnapshotResponse { rates, warnings })
 }

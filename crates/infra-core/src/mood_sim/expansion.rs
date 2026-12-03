@@ -3,7 +3,56 @@
 
 use std::cmp::Ordering;
 
+use crate::cancel::CancelToken;
 use crate::error::{Error, Result};
+
+pub(crate) const MAX_RATIONAL_BITS: usize = 4_096;
+pub(crate) const MAX_TOTAL_SIMULATION_STEPS: usize = 100_000;
+pub(crate) const MAX_ARITH_BUDGET_OPS: u64 = 50_000_000;
+
+/// Simulation-wide arithmetic budget and rational bit-width cap to prevent
+/// unbounded denominator/step blowup while keeping generous margin for valid multi-day runs.
+#[derive(Debug, Clone)]
+pub(crate) struct SimBudget {
+    pub(crate) max_rational_bits: usize,
+    pub(crate) remaining_arith_ops: u64,
+}
+
+impl Default for SimBudget {
+    fn default() -> Self {
+        Self {
+            max_rational_bits: MAX_RATIONAL_BITS,
+            remaining_arith_ops: MAX_ARITH_BUDGET_OPS,
+        }
+    }
+}
+
+impl SimBudget {
+    #[inline]
+    pub(crate) fn consume(&mut self, units: u64) -> Result<()> {
+        if self.remaining_arith_ops < units {
+            return Err(Error::msg(
+                "Mood simulation exact arithmetic budget exceeded",
+            ));
+        }
+        self.remaining_arith_ops -= units;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn check_rational(&self, r: &ExactRational) -> Result<()> {
+        if r.signum() != 0
+            && (r.num_bit_len() > self.max_rational_bits
+                || r.den_bit_len() > self.max_rational_bits)
+        {
+            return Err(Error::msg(format!(
+                "Mood simulation exact rational bit-width exceeded limit ({} bits)",
+                self.max_rational_bits
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// Arbitrary-precision unsigned integer in little-endian base `2^64` limbs.
 /// Canonical invariant: no trailing zero limbs (`0` has `limbs.is_empty()`).
@@ -237,16 +286,40 @@ impl BigUint {
 
     /// Returns `(quotient, remainder)` for `self / divisor`. Panics if `divisor` is zero.
     pub(crate) fn div_rem(&self, divisor: &Self) -> (Self, Self) {
+        self.div_rem_with_guard(divisor, None)
+            .expect("unchecked BigUint::div_rem cannot fail")
+    }
+
+    pub(crate) fn div_rem_checked(
+        &self,
+        divisor: &Self,
+        cancel: &CancelToken,
+        budget: &mut SimBudget,
+    ) -> Result<(Self, Self)> {
+        self.div_rem_with_guard(divisor, Some((cancel, budget)))
+    }
+
+    fn div_rem_with_guard(
+        &self,
+        divisor: &Self,
+        mut guard: Option<(&CancelToken, &mut SimBudget)>,
+    ) -> Result<(Self, Self)> {
         assert!(!divisor.is_zero(), "division by zero in BigUint::div_rem");
         match self.cmp(divisor) {
-            Ordering::Less => return (Self::ZERO, self.clone()),
-            Ordering::Equal => return (Self::one(), Self::ZERO),
+            Ordering::Less => return Ok((Self::ZERO, self.clone())),
+            Ordering::Equal => return Ok((Self::one(), Self::ZERO)),
             Ordering::Greater => {}
         }
         if divisor.limbs.len() == 1 {
             let d = u128::from(divisor.limbs[0]);
             if d == 1 {
-                return (self.clone(), Self::ZERO);
+                return Ok((self.clone(), Self::ZERO));
+            }
+            if let Some((cancel, budget)) = guard.as_mut() {
+                if self.limbs.len() >= 256 {
+                    cancel.check()?;
+                }
+                budget.consume(self.limbs.len() as u64)?;
             }
             let mut q = vec![0u64; self.limbs.len()];
             let mut rem = 0u128;
@@ -264,13 +337,22 @@ impl BigUint {
                     limbs: vec![rem as u64],
                 }
             };
-            return (quot, rem_big);
+            return Ok((quot, rem_big));
         }
 
         let shift = self.bit_len() - divisor.bit_len();
         let mut rem = self.shr(shift + 1);
         let mut q = vec![0u64; (shift / 64) + 1];
+        let mut step = 0usize;
+        let div_limb_cost = 256 * (divisor.limbs.len() as u64).max(1);
         for bit in (0..=shift).rev() {
+            if let Some((cancel, budget)) = guard.as_mut() {
+                if (step & 255) == 0 {
+                    cancel.check()?;
+                    budget.consume(div_limb_cost)?;
+                }
+                step += 1;
+            }
             rem.shl1_assign();
             if self.bit(bit) {
                 if rem.limbs.is_empty() {
@@ -284,25 +366,56 @@ impl BigUint {
                 q[bit / 64] |= 1u64 << (bit % 64);
             }
         }
+        if let Some((cancel, _)) = guard.as_mut() {
+            if step >= 256 {
+                cancel.check()?;
+            }
+        }
         let mut quot = Self { limbs: q };
         quot.trim();
-        (quot, rem)
+        Ok((quot, rem))
     }
 
     /// Stein's binary GCD.
-    pub(crate) fn gcd(mut a: Self, mut b: Self) -> Self {
+    pub(crate) fn gcd(a: Self, b: Self) -> Self {
+        Self::gcd_with_guard(a, b, None).expect("unchecked BigUint::gcd cannot fail")
+    }
+
+    pub(crate) fn gcd_checked(
+        a: Self,
+        b: Self,
+        cancel: &CancelToken,
+        budget: &mut SimBudget,
+    ) -> Result<Self> {
+        Self::gcd_with_guard(a, b, Some((cancel, budget)))
+    }
+
+    fn gcd_with_guard(
+        mut a: Self,
+        mut b: Self,
+        mut guard: Option<(&CancelToken, &mut SimBudget)>,
+    ) -> Result<Self> {
         if a.is_zero() {
-            return b;
+            return Ok(b);
         }
         if b.is_zero() {
-            return a;
+            return Ok(a);
         }
         let tz_a = a.trailing_zeros();
         let tz_b = b.trailing_zeros();
         let common_shift = tz_a.min(tz_b);
         a.shr_assign(tz_a);
         b.shr_assign(tz_b);
+        let mut step = 0usize;
         loop {
+            if let Some((cancel, budget)) = guard.as_mut() {
+                if (step & 255) == 0 {
+                    cancel.check()?;
+                    let limb_cost = 256 * (a.limbs.len().max(b.limbs.len()) as u64).max(1);
+                    budget.consume(limb_cost)?;
+                }
+                step += 1;
+            }
             match a.cmp(&b) {
                 Ordering::Equal => break,
                 Ordering::Less => std::mem::swap(&mut a, &mut b),
@@ -312,7 +425,12 @@ impl BigUint {
             let tz = a.trailing_zeros();
             a.shr_assign(tz);
         }
-        a.shl(common_shift)
+        if let Some((cancel, _)) = guard.as_mut() {
+            if step >= 256 {
+                cancel.check()?;
+            }
+        }
+        Ok(a.shl(common_shift))
     }
 }
 
@@ -382,6 +500,20 @@ impl ExactRational {
         Self::from_parts(1, BigUint::from_u64(num), BigUint::from_u64(den))
     }
 
+    #[inline]
+    pub(crate) fn num_bit_len(&self) -> usize {
+        self.num.bit_len()
+    }
+
+    #[inline]
+    pub(crate) fn den_bit_len(&self) -> usize {
+        if self.sign == 0 {
+            1
+        } else {
+            self.den.bit_len()
+        }
+    }
+
     fn from_parts(sign: i8, mut num: BigUint, mut den: BigUint) -> Self {
         debug_assert!(!den.is_zero());
         if sign == 0 || num.is_zero() {
@@ -399,6 +531,33 @@ impl ExactRational {
             num,
             den,
         }
+    }
+
+    fn from_parts_checked(
+        sign: i8,
+        mut num: BigUint,
+        mut den: BigUint,
+        cancel: &CancelToken,
+        budget: &mut SimBudget,
+    ) -> Result<Self> {
+        debug_assert!(!den.is_zero());
+        if sign == 0 || num.is_zero() {
+            return Ok(Self::ZERO);
+        }
+        if !den.is_one() {
+            let g = BigUint::gcd_checked(num.clone(), den.clone(), cancel, budget)?;
+            if !g.is_one() {
+                num = num.div_rem_checked(&g, cancel, budget)?.0;
+                den = den.div_rem_checked(&g, cancel, budget)?.0;
+            }
+        }
+        let res = Self {
+            sign: if sign > 0 { 1 } else { -1 },
+            num,
+            den,
+        };
+        budget.check_rational(&res)?;
+        Ok(res)
     }
 
     /// Exact conversion from any finite IEEE-754 `f64` (including subnormals `2^-1074` and `2^1023`).
@@ -440,8 +599,21 @@ impl ExactRational {
 
     /// Exact IEEE-754 round-to-nearest, ties-to-even projection to `f64`.
     pub(crate) fn to_f64(&self) -> f64 {
+        self.to_f64_with_guard(None)
+            .expect("unchecked ExactRational::to_f64 cannot fail")
+    }
+
+    pub(crate) fn to_f64_checked(
+        &self,
+        cancel: &CancelToken,
+        budget: &mut SimBudget,
+    ) -> Result<f64> {
+        self.to_f64_with_guard(Some((cancel, budget)))
+    }
+
+    fn to_f64_with_guard(&self, mut guard: Option<(&CancelToken, &mut SimBudget)>) -> Result<f64> {
         if self.sign == 0 {
-            return 0.0;
+            return Ok(0.0);
         }
         let negative = self.sign < 0;
         let bn = self.num.bit_len() as i64;
@@ -455,14 +627,14 @@ impl ExactRational {
         let k = if ge { s } else { s - 1 };
 
         if k < -1075 {
-            return if negative { -0.0 } else { 0.0 };
+            return Ok(if negative { -0.0 } else { 0.0 });
         }
         if k >= 1024 {
-            return if negative {
+            return Ok(if negative {
                 f64::NEG_INFINITY
             } else {
                 f64::INFINITY
-            };
+            });
         }
 
         let (mut biased_exp, shift_exp): (u64, i64) = if k >= -1022 {
@@ -477,7 +649,10 @@ impl ExactRational {
             (self.num.clone(), self.den.shl((-shift_exp) as usize))
         };
 
-        let (q_big, mut r_big) = scaled_num.div_rem(&scaled_den);
+        let (q_big, mut r_big) = match guard.as_mut() {
+            Some((cancel, budget)) => scaled_num.div_rem_checked(&scaled_den, cancel, budget)?,
+            None => scaled_num.div_rem(&scaled_den),
+        };
         let mut q: u64 = q_big.limbs.first().copied().unwrap_or(0);
         r_big.shl1_assign();
         let round_up = match r_big.cmp(&scaled_den) {
@@ -500,17 +675,17 @@ impl ExactRational {
                 biased_exp += 1;
             }
             if biased_exp >= 2047 {
-                return if negative {
+                return Ok(if negative {
                     f64::NEG_INFINITY
                 } else {
                     f64::INFINITY
-                };
+                });
             }
         }
 
         let frac = q & ((1u64 << 52) - 1);
         let sign_bit = if negative { 1u64 << 63 } else { 0 };
-        f64::from_bits(sign_bit | (biased_exp << 52) | frac)
+        Ok(f64::from_bits(sign_bit | (biased_exp << 52) | frac))
     }
 
     #[inline]
@@ -536,113 +711,228 @@ impl ExactRational {
         }
     }
 
-    pub(crate) fn add(&self, other: &Self) -> Self {
+    pub(crate) fn add_checked(
+        &self,
+        other: &Self,
+        cancel: &CancelToken,
+        budget: &mut SimBudget,
+    ) -> Result<Self> {
+        self.add_with_guard(other, Some((cancel, budget)))
+    }
+
+    fn add_with_guard(
+        &self,
+        other: &Self,
+        mut guard: Option<(&CancelToken, &mut SimBudget)>,
+    ) -> Result<Self> {
         if self.sign == 0 {
-            return other.clone();
+            if let Some((_, budget)) = guard.as_mut() {
+                budget.check_rational(other)?;
+            }
+            return Ok(other.clone());
         }
         if other.sign == 0 {
-            return self.clone();
+            if let Some((_, budget)) = guard.as_mut() {
+                budget.check_rational(self)?;
+            }
+            return Ok(self.clone());
         }
         if self.den == other.den {
             let (sign, num) = if self.sign == other.sign {
                 (self.sign, self.num.add(&other.num))
             } else {
                 match self.num.cmp(&other.num) {
-                    Ordering::Equal => return Self::ZERO,
+                    Ordering::Equal => return Ok(Self::ZERO),
                     Ordering::Greater => (self.sign, self.num.sub(&other.num)),
                     Ordering::Less => (other.sign, other.num.sub(&self.num)),
                 }
             };
-            return Self::from_parts(sign, num, self.den.clone());
+            return match guard {
+                Some((cancel, budget)) => {
+                    budget.consume(1 + self.den.limbs.len() as u64)?;
+                    Self::from_parts_checked(sign, num, self.den.clone(), cancel, budget)
+                }
+                None => Ok(Self::from_parts(sign, num, self.den.clone())),
+            };
         }
 
-        let g = BigUint::gcd(self.den.clone(), other.den.clone());
+        let g = match guard.as_mut() {
+            Some((cancel, budget)) => {
+                BigUint::gcd_checked(self.den.clone(), other.den.clone(), cancel, budget)?
+            }
+            None => BigUint::gcd(self.den.clone(), other.den.clone()),
+        };
         let (b1, d1) = if g.is_one() {
             (self.den.clone(), other.den.clone())
         } else {
-            (self.den.div_rem(&g).0, other.den.div_rem(&g).0)
+            match guard.as_mut() {
+                Some((cancel, budget)) => (
+                    self.den.div_rem_checked(&g, cancel, budget)?.0,
+                    other.den.div_rem_checked(&g, cancel, budget)?.0,
+                ),
+                None => (self.den.div_rem(&g).0, other.den.div_rem(&g).0),
+            }
         };
+        if let Some((_, budget)) = guard.as_mut() {
+            let cost = 1
+                + (self.num.limbs.len() * d1.limbs.len()) as u64
+                + (other.num.limbs.len() * b1.limbs.len()) as u64
+                + (b1.limbs.len() * other.den.limbs.len()) as u64;
+            budget.consume(cost)?;
+        }
         let lhs = self.num.mul(&d1);
         let rhs = other.num.mul(&b1);
         let (sign, mut num) = if self.sign == other.sign {
             (self.sign, lhs.add(&rhs))
         } else {
             match lhs.cmp(&rhs) {
-                Ordering::Equal => return Self::ZERO,
+                Ordering::Equal => return Ok(Self::ZERO),
                 Ordering::Greater => (self.sign, lhs.sub(&rhs)),
                 Ordering::Less => (other.sign, rhs.sub(&lhs)),
             }
         };
         let mut den = b1.mul(&other.den);
         if !g.is_one() {
-            let g2 = BigUint::gcd(num.clone(), g);
+            let g2 = match guard.as_mut() {
+                Some((cancel, budget)) => BigUint::gcd_checked(num.clone(), g, cancel, budget)?,
+                None => BigUint::gcd(num.clone(), g),
+            };
             if !g2.is_one() {
-                num = num.div_rem(&g2).0;
-                den = den.div_rem(&g2).0;
+                match guard.as_mut() {
+                    Some((cancel, budget)) => {
+                        num = num.div_rem_checked(&g2, cancel, budget)?.0;
+                        den = den.div_rem_checked(&g2, cancel, budget)?.0;
+                    }
+                    None => {
+                        num = num.div_rem(&g2).0;
+                        den = den.div_rem(&g2).0;
+                    }
+                }
             }
         }
-        Self { sign, num, den }
+        let res = Self { sign, num, den };
+        if let Some((_, budget)) = guard {
+            budget.check_rational(&res)?;
+        }
+        Ok(res)
     }
 
     #[inline]
-    pub(crate) fn sub(&self, other: &Self) -> Self {
+    pub(crate) fn sub_checked(
+        &self,
+        other: &Self,
+        cancel: &CancelToken,
+        budget: &mut SimBudget,
+    ) -> Result<Self> {
         if other.sign == 0 {
-            return self.clone();
+            budget.check_rational(self)?;
+            return Ok(self.clone());
         }
         if self.sign == 0 {
-            return other.neg();
+            let neg = other.neg();
+            budget.check_rational(&neg)?;
+            return Ok(neg);
         }
         let neg_other = Self {
             sign: -other.sign,
             num: other.num.clone(),
             den: other.den.clone(),
         };
-        self.add(&neg_other)
+        self.add_checked(&neg_other, cancel, budget)
     }
 
-    pub(crate) fn mul(&self, other: &Self) -> Self {
+    pub(crate) fn mul_checked(
+        &self,
+        other: &Self,
+        cancel: &CancelToken,
+        budget: &mut SimBudget,
+    ) -> Result<Self> {
+        self.mul_with_guard(other, Some((cancel, budget)))
+    }
+
+    fn mul_with_guard(
+        &self,
+        other: &Self,
+        mut guard: Option<(&CancelToken, &mut SimBudget)>,
+    ) -> Result<Self> {
         if self.sign == 0 || other.sign == 0 {
-            return Self::ZERO;
+            return Ok(Self::ZERO);
         }
         let sign = self.sign * other.sign;
         let g1 = if other.den.is_one() {
             BigUint::one()
         } else {
-            BigUint::gcd(self.num.clone(), other.den.clone())
+            match guard.as_mut() {
+                Some((cancel, budget)) => {
+                    BigUint::gcd_checked(self.num.clone(), other.den.clone(), cancel, budget)?
+                }
+                None => BigUint::gcd(self.num.clone(), other.den.clone()),
+            }
         };
         let g2 = if self.den.is_one() {
             BigUint::one()
         } else {
-            BigUint::gcd(other.num.clone(), self.den.clone())
+            match guard.as_mut() {
+                Some((cancel, budget)) => {
+                    BigUint::gcd_checked(other.num.clone(), self.den.clone(), cancel, budget)?
+                }
+                None => BigUint::gcd(other.num.clone(), self.den.clone()),
+            }
         };
         let a = if g1.is_one() {
             self.num.clone()
         } else {
-            self.num.div_rem(&g1).0
+            match guard.as_mut() {
+                Some((cancel, budget)) => self.num.div_rem_checked(&g1, cancel, budget)?.0,
+                None => self.num.div_rem(&g1).0,
+            }
         };
         let d = if g1.is_one() {
             other.den.clone()
         } else {
-            other.den.div_rem(&g1).0
+            match guard.as_mut() {
+                Some((cancel, budget)) => other.den.div_rem_checked(&g1, cancel, budget)?.0,
+                None => other.den.div_rem(&g1).0,
+            }
         };
         let c = if g2.is_one() {
             other.num.clone()
         } else {
-            other.num.div_rem(&g2).0
+            match guard.as_mut() {
+                Some((cancel, budget)) => other.num.div_rem_checked(&g2, cancel, budget)?.0,
+                None => other.num.div_rem(&g2).0,
+            }
         };
         let b = if g2.is_one() {
             self.den.clone()
         } else {
-            self.den.div_rem(&g2).0
+            match guard.as_mut() {
+                Some((cancel, budget)) => self.den.div_rem_checked(&g2, cancel, budget)?.0,
+                None => self.den.div_rem(&g2).0,
+            }
         };
-        Self {
+        if let Some((_, budget)) = guard.as_mut() {
+            let cost =
+                1 + (a.limbs.len() * c.limbs.len()) as u64 + (b.limbs.len() * d.limbs.len()) as u64;
+            budget.consume(cost)?;
+        }
+        let res = Self {
             sign,
             num: a.mul(&c),
             den: b.mul(&d),
+        };
+        if let Some((_, budget)) = guard {
+            budget.check_rational(&res)?;
         }
+        Ok(res)
     }
 
-    pub(crate) fn div(&self, other: &Self) -> Result<Self> {
+    pub(crate) fn div_checked(
+        &self,
+        other: &Self,
+        cancel: &CancelToken,
+        budget: &mut SimBudget,
+    ) -> Result<Self> {
         if other.sign == 0 {
             return Err(Error::msg("Division by zero in ExactRational::div"));
         }
@@ -654,7 +944,44 @@ impl ExactRational {
             num: other.den.clone(),
             den: other.num.clone(),
         };
-        Ok(self.mul(&inv))
+        self.mul_checked(&inv, cancel, budget)
+    }
+
+    pub(crate) fn cmp_checked(
+        &self,
+        other: &Self,
+        cancel: &CancelToken,
+        budget: &mut SimBudget,
+    ) -> Result<Ordering> {
+        let sign_ord = self.sign.cmp(&other.sign);
+        if sign_ord != Ordering::Equal || self.sign == 0 {
+            return Ok(sign_ord);
+        }
+        let mag_ord = if self.den == other.den {
+            self.num.cmp(&other.num)
+        } else {
+            let b1 = self.num.bit_len() + other.den.bit_len();
+            let b2 = other.num.bit_len() + self.den.bit_len();
+            if b1 + 1 < b2 {
+                Ordering::Less
+            } else if b2 + 1 < b1 {
+                Ordering::Greater
+            } else {
+                if self.num.limbs.len().max(other.den.limbs.len()) >= 64 {
+                    cancel.check()?;
+                }
+                let cost = 1
+                    + (self.num.limbs.len() * other.den.limbs.len()) as u64
+                    + (other.num.limbs.len() * self.den.limbs.len()) as u64;
+                budget.consume(cost)?;
+                self.num.mul(&other.den).cmp(&other.num.mul(&self.den))
+            }
+        };
+        Ok(if self.sign > 0 {
+            mag_ord
+        } else {
+            mag_ord.reverse()
+        })
     }
 
     #[inline]

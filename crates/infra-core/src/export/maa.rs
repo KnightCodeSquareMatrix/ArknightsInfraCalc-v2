@@ -1351,6 +1351,8 @@ fn build_manual_maa_rooms(
     for room in &blueprint.rooms {
         let assignment = shift.rooms.get(&room.id.0);
         if room.kind == FacilityKind::Recycle {
+            let recycle_idx = *group_indices.get("recycle").unwrap_or(&0);
+            group_indices.insert("recycle", recycle_idx + 1);
             let has_ops = assignment.is_some_and(|a| {
                 a.operators
                     .iter()
@@ -1366,11 +1368,11 @@ fn build_manual_maa_rooms(
             });
             let imported_slot = imported_plan
                 .and_then(|p| p.rooms.recycle.as_ref())
-                .and_then(|v| v.first());
+                .and_then(|v| v.get(recycle_idx));
             if has_ops || has_meta {
                 let baseline_slot = baseline_plan
                     .and_then(|p| p.rooms.recycle.as_ref())
-                    .and_then(|v| v.first());
+                    .and_then(|v| v.get(recycle_idx));
                 let slot = build_recycle_slot(
                     &room.id.0,
                     shift_index,
@@ -1504,6 +1506,45 @@ fn build_manual_maa_rooms(
             _ => continue,
         };
         target_vec.push(slot);
+    }
+
+    if let Some(imp_plan) = imported_plan {
+        for (group_key, slots_opt) in [
+            ("control", imp_plan.rooms.control.as_deref()),
+            ("trading", imp_plan.rooms.trading.as_deref()),
+            ("manufacture", imp_plan.rooms.manufacture.as_deref()),
+            ("power", imp_plan.rooms.power.as_deref()),
+            ("dormitory", imp_plan.rooms.dormitory.as_deref()),
+            ("hire", imp_plan.rooms.hire.as_deref()),
+            ("meeting", imp_plan.rooms.meeting.as_deref()),
+            ("processing", imp_plan.rooms.processing.as_deref()),
+        ] {
+            let consumed = *group_indices.get(group_key).unwrap_or(&0);
+            if let Some(slots) = slots_opt {
+                for (imp_room_idx, imp_slot) in slots.iter().enumerate().skip(consumed) {
+                    collect_lost_detailed_slot_notes(
+                        &imp_slot.operators,
+                        &HashSet::new(),
+                        &format!("{group_key}[{imp_room_idx}]"),
+                        shift_index,
+                        lossy_notes,
+                    );
+                }
+            }
+        }
+        let consumed_recycle = *group_indices.get("recycle").unwrap_or(&0);
+        if let Some(recycle_slots) = imp_plan.rooms.recycle.as_deref() {
+            for (imp_room_idx, imp_slot) in recycle_slots.iter().enumerate().skip(consumed_recycle)
+            {
+                collect_lost_detailed_slot_notes(
+                    &imp_slot.operators,
+                    &HashSet::new(),
+                    &format!("recycle[{imp_room_idx}]"),
+                    shift_index,
+                    lossy_notes,
+                );
+            }
+        }
     }
 
     if rooms.recycle.is_none() && shift.empty_recycle == Some(true) {
