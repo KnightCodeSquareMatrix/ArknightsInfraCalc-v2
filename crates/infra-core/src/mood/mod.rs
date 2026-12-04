@@ -18,14 +18,19 @@ pub use eta::{
 };
 pub use recovery::{dorm_recovery_rates, DormOccupant};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::error::{Error, Result};
 use crate::layout::FacilityKind;
+
+pub(crate) fn is_control_smiley_spread_eligible(provider_name: &str) -> bool {
+    // `夕`「不以物喜」仅作用于控制中枢内部，不随玛恩纳「公事公办」向生产/功能设施扩散。
+    provider_name != "夕"
+}
 
 /// 把引擎的 `FacilityKind` 映射到 mood_model.json 的设施键；无心情建模的设施返回 `None`。
 pub fn facility_key(kind: FacilityKind) -> Option<&'static str> {
@@ -165,6 +170,8 @@ pub struct DormRecoverySkill {
     pub no_external: bool,
     #[serde(default)]
     pub skill: String,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 impl DormRecoverySkill {
@@ -182,7 +189,17 @@ impl DormRecoverySkill {
     }
     /// 该干员是否为「宿管」（提供群回/单回，倾向最后回满）。
     pub fn is_manager(&self) -> bool {
-        self.is_single() || self.is_group() || self.is_pool()
+        self.is_single()
+            || self.is_group()
+            || self.is_pool()
+            || self.also_group.is_some_and(|v| v > 0.0)
+    }
+    /// 该宿舍技能是否按机制排除提供者自身（如赫拉格「挣脱」）。
+    pub fn excludes_self(&self) -> bool {
+        self.note
+            .as_deref()
+            .is_some_and(|n| n.contains("除自身以外"))
+            || self.skill == "挣脱"
     }
 }
 
@@ -211,6 +228,172 @@ pub struct MoodModel {
     pub control_faction_recovery: Vec<ControlFactionRecovery>,
     #[serde(default)]
     pub dorm_recovery_skills: Vec<DormRecoverySkill>,
+    #[serde(default)]
+    pub simulation_catalog: Option<MoodSimulationCatalog>,
+}
+
+fn default_unlock_level_one() -> u32 {
+    1
+}
+
+fn deserialize_f64_or_str<'de, D>(deserializer: D) -> std::result::Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumOrStr {
+        Num(f64),
+        Str(String),
+    }
+    let val = match NumOrStr::deserialize(deserializer)? {
+        NumOrStr::Num(v) => v,
+        NumOrStr::Str(s) => s.trim().parse::<f64>().map_err(serde::de::Error::custom)?,
+    };
+    if !val.is_finite() {
+        return Err(serde::de::Error::custom("mood_model number must be finite"));
+    }
+    Ok(val)
+}
+
+fn deserialize_opt_f64_or_str<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OptNumOrStr {
+        Num(f64),
+        Str(String),
+    }
+    let opt = match Option::<OptNumOrStr>::deserialize(deserializer)? {
+        None => None,
+        Some(OptNumOrStr::Num(v)) => Some(v),
+        Some(OptNumOrStr::Str(s)) => {
+            Some(s.trim().parse::<f64>().map_err(serde::de::Error::custom)?)
+        }
+    };
+    if let Some(v) = opt {
+        if !v.is_finite() {
+            return Err(serde::de::Error::custom("mood_model number must be finite"));
+        }
+    }
+    Ok(opt)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum MoodSimCondArg {
+    Text(String),
+    List(Vec<String>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoodSimCondition {
+    pub name: String,
+    #[serde(default)]
+    pub args: Vec<MoodSimCondArg>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoodSimSkill {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(deserialize_with = "deserialize_f64_or_str")]
+    pub value: f64,
+    #[serde(default)]
+    pub facility_types: Vec<String>,
+    #[serde(default)]
+    pub target_faction: Option<String>,
+    #[serde(default)]
+    pub condition: Option<MoodSimCondition>,
+    #[serde(default)]
+    pub exclusive: bool,
+    #[serde(default)]
+    pub pool: bool,
+    #[serde(default)]
+    pub untranslated: bool,
+    #[serde(default)]
+    pub count_faction: Option<String>,
+    #[serde(default)]
+    pub template_id: String,
+    #[serde(default)]
+    pub max_group: Option<String>,
+    #[serde(default)]
+    pub spread_whitelist: bool,
+    #[serde(default)]
+    pub var_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64_or_str")]
+    pub var_per: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64_or_str")]
+    pub var_min: Option<f64>,
+    #[serde(default)]
+    pub basis: Option<String>,
+    #[serde(default)]
+    pub self_only: bool,
+    #[serde(default)]
+    pub boost_provider: Option<String>,
+    #[serde(default)]
+    pub boost_group: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoodSimEquip {
+    #[serde(default)]
+    pub unlock_elite: u8,
+    #[serde(default = "default_unlock_level_one")]
+    pub unlock_level: u32,
+    #[serde(default)]
+    pub replaces: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoodSimProducerHolder {
+    pub name: String,
+    #[serde(default)]
+    pub elite: u8,
+    #[serde(default = "default_unlock_level_one")]
+    pub level: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoodSimProducer {
+    pub id: String,
+    pub var_name: String,
+    #[serde(deserialize_with = "deserialize_f64_or_str")]
+    pub value: f64,
+    #[serde(default)]
+    pub count: String,
+    #[serde(default)]
+    pub condition: String,
+    #[serde(default)]
+    pub skill: String,
+    #[serde(default)]
+    pub facility_types: Vec<String>,
+    #[serde(default)]
+    pub holders: Vec<MoodSimProducerHolder>,
+}
+
+/// Complete structured mood-simulation catalog loaded additively from `mood_model.json`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MoodSimulationCatalog {
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub known_operators: Vec<String>,
+    #[serde(default)]
+    pub factions: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub spread: Vec<String>,
+    #[serde(default)]
+    pub producers: Vec<MoodSimProducer>,
+    #[serde(default)]
+    pub skills: BTreeMap<String, MoodSimSkill>,
+    #[serde(default)]
+    pub operators: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub equips: BTreeMap<String, BTreeMap<String, MoodSimEquip>>,
 }
 
 impl MoodModel {
@@ -318,16 +501,82 @@ impl MoodModel {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.mood_cap <= 0.0 {
-            return Err(Error::msg("mood_model.mood_cap must be > 0"));
+        if !self.mood_cap.is_finite() || self.mood_cap <= 0.0 {
+            return Err(Error::msg("mood_model.mood_cap must be finite and > 0"));
         }
-        if self.base_drain_per_hour <= 0.0 {
-            return Err(Error::msg("mood_model.base_drain_per_hour must be > 0"));
-        }
-        if !(0.0..self.mood_cap).contains(&self.rest_threshold) {
+        if !self.base_drain_per_hour.is_finite() || self.base_drain_per_hour <= 0.0 {
             return Err(Error::msg(
-                "mood_model.rest_threshold must be >= 0 and < mood_cap",
+                "mood_model.base_drain_per_hour must be finite and > 0",
             ));
+        }
+        if !self.full_control_reduction.is_finite() {
+            return Err(Error::msg(
+                "mood_model.full_control_reduction must be finite",
+            ));
+        }
+        if !self.rest_threshold.is_finite() || !(0.0..self.mood_cap).contains(&self.rest_threshold)
+        {
+            return Err(Error::msg(
+                "mood_model.rest_threshold must be finite, >= 0 and < mood_cap",
+            ));
+        }
+        for by_occ in self.facility_occupancy_reduction.values() {
+            for val in by_occ.values() {
+                if !val.is_finite() {
+                    return Err(Error::msg(
+                        "mood_model.facility_occupancy_reduction values must be finite",
+                    ));
+                }
+            }
+        }
+        for val in self.dorm_recovery_by_level.values() {
+            if !val.is_finite() {
+                return Err(Error::msg(
+                    "mood_model.dorm_recovery_by_level values must be finite",
+                ));
+            }
+        }
+        for skill in &self.operator_mood_skills {
+            if !skill.drain_delta.is_finite() {
+                return Err(Error::msg(format!(
+                    "mood_model.operator_mood_skills {}: drain_delta must be finite",
+                    skill.name
+                )));
+            }
+        }
+        for entry in &self.control_global_recovery {
+            if !entry.value.is_finite() || !entry.bonus_value.is_finite() {
+                return Err(Error::msg(format!(
+                    "mood_model.control_global_recovery {}: values must be finite",
+                    entry.name
+                )));
+            }
+        }
+        if let Some(smiley) = &self.control_smiley_recovery {
+            if !smiley.per_provider.is_finite() {
+                return Err(Error::msg(
+                    "mood_model.control_smiley_recovery.per_provider must be finite",
+                ));
+            }
+        }
+        for entry in &self.control_faction_recovery {
+            if !entry.per_member.is_finite() {
+                return Err(Error::msg(format!(
+                    "mood_model.control_faction_recovery {}: per_member must be finite",
+                    entry.id
+                )));
+            }
+        }
+        for skill in &self.dorm_recovery_skills {
+            if !skill.value.is_finite()
+                || skill.also_group.is_some_and(|v| !v.is_finite())
+                || skill.self_delta.is_some_and(|v| !v.is_finite())
+            {
+                return Err(Error::msg(format!(
+                    "mood_model.dorm_recovery_skills {}: values must be finite",
+                    skill.name
+                )));
+            }
         }
         let mut pair_tiers = HashSet::new();
         for entry in &self.control_pair_recovery {
@@ -347,6 +596,110 @@ impl MoodModel {
                 return Err(Error::msg(
                     "mood_model.control_pair_recovery: duplicate source/partner/elite",
                 ));
+            }
+        }
+        if let Some(sim) = &self.simulation_catalog {
+            if sim.known_operators.is_empty() || sim.skills.is_empty() {
+                return Err(Error::msg(
+                    "mood_model.simulation_catalog must not be empty when provided",
+                ));
+            }
+            for (sid, skill) in &sim.skills {
+                if !skill.value.is_finite()
+                    || skill.var_per.is_some_and(|v| !v.is_finite())
+                    || skill.var_min.is_some_and(|v| !v.is_finite())
+                {
+                    return Err(Error::msg(format!(
+                        "mood_model.simulation_catalog.skills.{sid} contains non-finite numeric value"
+                    )));
+                }
+            }
+            for producer in &sim.producers {
+                if !producer.value.is_finite() {
+                    return Err(Error::msg(format!(
+                        "mood_model.simulation_catalog.producers.{} contains non-finite value",
+                        producer.id
+                    )));
+                }
+            }
+            for (op_name, skill_ids) in &sim.operators {
+                for sid in skill_ids {
+                    if !sim.skills.contains_key(sid) {
+                        return Err(Error::msg(format!(
+                            "mood_model.simulation_catalog.operators.{op_name} references missing skill '{sid}'"
+                        )));
+                    }
+                }
+            }
+            for (op_name, eq_map) in &sim.equips {
+                let op_sids: HashSet<&str> = sim
+                    .operators
+                    .get(op_name)
+                    .map(|list| list.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                let op_bases: HashSet<&str> = op_sids
+                    .iter()
+                    .map(|id| id.split('#').next().unwrap_or(*id))
+                    .collect();
+                let mut replace_edges: HashMap<&str, Vec<&str>> = HashMap::new();
+                for (sid, eq) in eq_map {
+                    if !sim.skills.contains_key(sid) {
+                        return Err(Error::msg(format!(
+                            "mood_model.simulation_catalog.equips.{op_name} references missing skill '{sid}'"
+                        )));
+                    }
+                    if !op_sids.contains(sid.as_str()) {
+                        return Err(Error::msg(format!(
+                            "mood_model.simulation_catalog.equips.{op_name} references unassigned skill '{sid}'"
+                        )));
+                    }
+                    if let Some(rep) = &eq.replaces {
+                        let sid_base = sid.split('#').next().unwrap_or(sid.as_str());
+                        let rep_base = rep.split('#').next().unwrap_or(rep.as_str());
+                        if !op_sids.contains(rep.as_str()) && !op_bases.contains(rep_base) {
+                            return Err(Error::msg(format!(
+                                "mood_model.simulation_catalog.equips.{op_name}.{sid} replaces missing operator skill '{rep}'"
+                            )));
+                        }
+                        if rep == sid || rep_base == sid_base {
+                            return Err(Error::msg(format!(
+                                "mood_model.simulation_catalog.equips.{op_name}.{sid} has self-referential replaces '{rep}'"
+                            )));
+                        }
+                        replace_edges.entry(sid_base).or_default().push(rep_base);
+                    }
+                }
+                let mut visit_state: HashMap<&str, u8> = HashMap::new();
+                for &start in replace_edges.keys() {
+                    if visit_state.contains_key(start) {
+                        continue;
+                    }
+                    let mut stack: Vec<(&str, usize)> = vec![(start, 0)];
+                    visit_state.insert(start, 1);
+                    while let Some((node, idx)) = stack.last_mut() {
+                        let next_opt = replace_edges
+                            .get(*node)
+                            .and_then(|neighbors| neighbors.get(*idx).copied());
+                        if let Some(next_node) = next_opt {
+                            *idx += 1;
+                            match visit_state.get(next_node).copied() {
+                                Some(1) => {
+                                    return Err(Error::msg(format!(
+                                        "mood_model.simulation_catalog.equips.{op_name} contains cyclic replaces chain involving '{next_node}'"
+                                    )));
+                                }
+                                Some(_) => {}
+                                None => {
+                                    visit_state.insert(next_node, 1);
+                                    stack.push((next_node, 0));
+                                }
+                            }
+                        } else {
+                            visit_state.insert(*node, 2);
+                            stack.pop();
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -474,21 +827,18 @@ impl MoodModel {
         let Some(smiley) = &self.control_smiley_recovery else {
             return 0.0;
         };
-        let provider_count = smiley
-            .providers
-            .iter()
-            .filter(|provider| {
-                control_operators
-                    .iter()
-                    .any(|&(name, elite)| name == provider.name && elite >= provider.elite)
-            })
-            .count();
-        if provider_count == 0 {
-            return 0.0;
-        }
-        let total = smiley.per_provider * provider_count as f64;
+        let active_providers = smiley.providers.iter().filter(|provider| {
+            control_operators
+                .iter()
+                .any(|&(name, elite)| name == provider.name && elite >= provider.elite)
+        });
         if facility == FacilityKind::ControlCenter {
-            return total;
+            let provider_count = active_providers.count();
+            return if provider_count == 0 {
+                0.0
+            } else {
+                smiley.per_provider * provider_count as f64
+            };
         }
         if !matches!(
             facility,
@@ -506,11 +856,13 @@ impl MoodModel {
                     .iter()
                     .any(|&(name, elite)| name == entry.name && elite >= entry.elite)
         });
-        if spread {
-            total
-        } else {
-            0.0
+        if !spread {
+            return 0.0;
         }
+        let spread_count = active_providers
+            .filter(|provider| is_control_smiley_spread_eligible(&provider.name))
+            .count();
+        smiley.per_provider * spread_count as f64
     }
 
     /// 当前进驻人数减免（仅 trade/factory；1/2/3 人对应 0/0.05/0.1）。
@@ -592,8 +944,10 @@ impl MoodModel {
 
     /// 干员在宿舍同时生效的回复技能。
     ///
-    /// 每种 `kind` 独立选取 `elite ≤ op_elite` 的最高阶段；同阶段重复项取数值较高者。
-    /// 这样能同时保留波登可的群回与单回，同时让杜林的「嗜睡」覆盖「慵懒」。
+    /// 按「单回 (`single`)」与「非单回 (`non_single`，含自回/群回/pool)」两条替换链分别选取
+    /// `elite ≤ op_elite` 的最高阶段；同阶段重复项取数值较高者。
+    /// 这样能同时保留波登可/小满的群回与单回，同时让杜林的「嗜睡」覆盖「慵懒」、
+    /// 赫拉格的「挣脱」覆盖「超脱」并被「解脱」覆盖。
     pub fn dorm_skills(&self, name: &str, op_elite: u8) -> Vec<&DormRecoverySkill> {
         let mut best: HashMap<&str, &DormRecoverySkill> = HashMap::new();
         for skill in self
@@ -601,11 +955,16 @@ impl MoodModel {
             .iter()
             .filter(|s| s.name == name && s.elite <= op_elite)
         {
+            let chain_key = if skill.is_single() {
+                "single"
+            } else {
+                "non_single"
+            };
             let replace = best
-                .get(skill.kind.as_str())
+                .get(chain_key)
                 .is_none_or(|current| (skill.elite, skill.value) > (current.elite, current.value));
             if replace {
-                best.insert(skill.kind.as_str(), skill);
+                best.insert(chain_key, skill);
             }
         }
         let mut skills: Vec<_> = best.into_values().collect();
