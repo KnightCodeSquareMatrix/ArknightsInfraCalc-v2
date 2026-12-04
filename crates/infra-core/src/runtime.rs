@@ -96,6 +96,7 @@ pub(crate) fn record_published_roster_fingerprint_locked(fp: String) {
 
 #[derive(Clone)]
 struct AuxiliaryRuntimeSnapshot {
+    baseline_snapshot: Arc<BaselineSnapshot>,
     producer_rules: crate::response_dependency::ProducerRuleCatalog,
     support_registry: Arc<crate::support_facility::SupportRegistry>,
     trade_shortcuts: crate::trade::shortcut::TradeShortcutCache,
@@ -103,6 +104,7 @@ struct AuxiliaryRuntimeSnapshot {
     rule_catalogs: crate::layout::PreparedRuleCatalogs,
     standalone_roster: crate::pool::StandaloneRoster,
     roster_label: String,
+    data_fingerprint: String,
     canonical_core_fingerprint: String,
     mood_fingerprint: String,
     producer_fingerprint: String,
@@ -116,6 +118,7 @@ impl std::fmt::Debug for AuxiliaryRuntimeSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuxiliaryRuntimeSnapshot")
             .field("roster_label", &self.roster_label)
+            .field("data_fingerprint", &self.data_fingerprint)
             .field(
                 "canonical_core_fingerprint",
                 &self.canonical_core_fingerprint,
@@ -168,6 +171,45 @@ impl SolverCoreData {
         if self.data_fingerprint.is_empty() {
             return Err(Error::msg("runtime data_fingerprint is empty"));
         }
+        let snapshot = self
+            .auxiliary_snapshot
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .ok_or_else(|| Error::msg("SolverCoreData missing auxiliary runtime snapshot"))?;
+        if self.data_fingerprint != snapshot.data_fingerprint {
+            return Err(Error::msg(format!(
+                "SolverCoreData data_fingerprint mutated after construction (expected {}, actual {})",
+                snapshot.data_fingerprint, self.data_fingerprint
+            )));
+        }
+        if !self
+            .baseline_snapshot
+            .as_ref()
+            .is_some_and(|baseline| Arc::ptr_eq(baseline, &snapshot.baseline_snapshot))
+        {
+            return Err(Error::msg(
+                "SolverCoreData baseline_snapshot mutated after construction",
+            ));
+        }
+        let current_mood_fp = canonical_mood_fingerprint(&self.mood_model);
+        if current_mood_fp != snapshot.mood_fingerprint {
+            return Err(Error::msg(format!(
+                "SolverCoreData mood_model mutated after construction (expected {}, actual {current_mood_fp})",
+                snapshot.mood_fingerprint
+            )));
+        }
+        let current_core_fp = hash_canonical_core_parts(
+            &self.instances,
+            &self.table,
+            &self.mood_model,
+            &self.training_advice_knowledge,
+        );
+        if current_core_fp != snapshot.canonical_core_fingerprint {
+            return Err(Error::msg(format!(
+                "SolverCoreData core datasets mutated after construction (expected {}, actual {current_core_fp})",
+                snapshot.canonical_core_fingerprint
+            )));
+        }
         Ok(())
     }
 
@@ -176,6 +218,7 @@ impl SolverCoreData {
         // publishing any global OnceLock state.
         let (data_fingerprint, baseline_snapshot) =
             build_fingerprint_and_baseline(&catalog.files, catalog.schedule_display_path.clone())?;
+        let baseline_snapshot = Arc::new(baseline_snapshot);
         let instances =
             OperatorInstances::from_json_bytes(catalog.bytes("operator_instances.json")?)?;
         let table = SkillTable::from_json_bytes(catalog.bytes("skill_table.json")?)?;
@@ -241,6 +284,7 @@ impl SolverCoreData {
         let roster_fp = sha256_bytes_hex(roster_bytes);
 
         let snapshot = AuxiliaryRuntimeSnapshot {
+            baseline_snapshot: Arc::clone(&baseline_snapshot),
             producer_rules,
             support_registry,
             trade_shortcuts,
@@ -248,6 +292,7 @@ impl SolverCoreData {
             rule_catalogs,
             standalone_roster,
             roster_label: roster_label.clone(),
+            data_fingerprint: data_fingerprint.clone(),
             canonical_core_fingerprint: canonical_core_fp.clone(),
             mood_fingerprint: mood_fp.clone(),
             producer_fingerprint: producer_fp.clone(),
@@ -402,7 +447,7 @@ impl SolverCoreData {
             table,
             mood_model,
             training_advice_knowledge,
-            baseline_snapshot: Some(Arc::new(baseline_snapshot)),
+            baseline_snapshot: Some(baseline_snapshot),
             data_fingerprint,
             auxiliary_snapshot: Some(Ok(Arc::new(snapshot))),
         };
@@ -424,7 +469,7 @@ impl SolverCoreData {
             table,
             mood_model,
             training_advice_knowledge,
-            baseline_snapshot: Some(Arc::new(baseline_snapshot)),
+            baseline_snapshot: Some(baseline_snapshot),
             data_fingerprint,
             auxiliary_snapshot: Some(Ok(Arc::new(snapshot))),
         })
@@ -444,7 +489,7 @@ impl SolverCoreData {
                 table,
                 mood_model,
                 training_advice_knowledge,
-                baseline_snapshot: Some(Arc::new(baseline_snapshot)),
+                baseline_snapshot: Some(baseline_snapshot),
                 data_fingerprint,
                 auxiliary_snapshot: Some(Ok(Arc::new(snapshot))),
             },
@@ -660,7 +705,7 @@ fn try_build_from_parts(
     table: &SkillTable,
     mood_model: &MoodModel,
     training_advice_knowledge: &TrainingAdviceKnowledge,
-) -> Result<(String, BaselineSnapshot, AuxiliaryRuntimeSnapshot)> {
+) -> Result<(String, Arc<BaselineSnapshot>, AuxiliaryRuntimeSnapshot)> {
     let unresolved_refs = table.validate_operator_refs(instances);
     if !unresolved_refs.is_empty() {
         return Err(Error::msg(format!(
@@ -679,8 +724,10 @@ fn try_build_from_parts(
     let baseline_schedule_bytes =
         crate::skill_table::embedded_fixture_bytes(BASELINE_SCHEDULE_FILE)
             .ok_or_else(|| Error::msg("missing embedded baseline schedule fixture"))?;
-    let baseline_snapshot =
-        build_embedded_baseline_snapshot(baseline_operbox_bytes, baseline_schedule_bytes);
+    let baseline_snapshot = Arc::new(build_embedded_baseline_snapshot(
+        baseline_operbox_bytes,
+        baseline_schedule_bytes,
+    ));
 
     let (producer_bytes, producer_label) = read_active_auxiliary_file("producer_rules.json")?;
     let producer_rules =
@@ -744,6 +791,7 @@ fn try_build_from_parts(
     let roster_fingerprint = sha256_bytes_hex(&roster_bytes);
 
     let snapshot = AuxiliaryRuntimeSnapshot {
+        baseline_snapshot: Arc::clone(&baseline_snapshot),
         producer_rules,
         support_registry,
         trade_shortcuts,
@@ -751,6 +799,7 @@ fn try_build_from_parts(
         rule_catalogs,
         standalone_roster,
         roster_label,
+        data_fingerprint: data_fingerprint.clone(),
         canonical_core_fingerprint,
         mood_fingerprint,
         producer_fingerprint,

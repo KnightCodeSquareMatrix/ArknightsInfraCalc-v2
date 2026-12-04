@@ -112,6 +112,7 @@ pub(super) fn main_backup_24_24_probe_report(
     backup: &OwnedRotationAssignment,
     actions: &[Option<FiammettaShiftAction>; 2],
     mood_model: Option<Arc<MoodModel>>,
+    initial_mood: f64,
 ) -> Result<RotationDraft> {
     let make_shift = |index: usize, owner: &OwnedRotationAssignment| TeamShiftResult {
         index,
@@ -158,7 +159,11 @@ pub(super) fn main_backup_24_24_probe_report(
                 .collect(),
         })
         .collect();
-    let initial_mood = resolve_mood_model(mood_model.as_deref())?.mood_cap;
+    if !initial_mood.is_finite() {
+        return Err(Error::msg(format!(
+            "AssignBaseOptions.mood must be finite, got {initial_mood}"
+        )));
+    }
     Ok(RotationDraft {
         prepared: false,
         mood_model,
@@ -181,6 +186,7 @@ pub(super) fn main_backup_24_24_probe_report(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
@@ -190,6 +196,7 @@ pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
     backup: &OwnedRotationAssignment,
     actions: &[Option<FiammettaShiftAction>; 2],
     mood_model: Option<&MoodModel>,
+    initial_mood: f64,
     cancel: &crate::cancel::CancelToken,
 ) -> Result<(
     OwnedRotationAssignment,
@@ -211,8 +218,13 @@ pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
             "fiammetta_24_24_candidate requires distinct action targets",
         ));
     }
-    let mut report =
-        main_backup_24_24_probe_report(main, backup, actions, mood_model.cloned().map(Arc::new))?;
+    let mut report = main_backup_24_24_probe_report(
+        main,
+        backup,
+        actions,
+        mood_model.cloned().map(Arc::new),
+        initial_mood,
+    )?;
     prepare_rotation_state(
         blueprint,
         operbox,
@@ -313,6 +325,8 @@ pub(super) fn resolve_24_24_fiammetta_backup(
     let mut fiammetta_action_search_path = None;
     let mut backup_candidate = None;
 
+    let mood_model = resolve_mood_model(options.mood_model.as_deref())?;
+    let initial_mood = options.resolved_mood(mood_model)?;
     let selected_main_targets = main_backup_24_24_fiammetta_targets(blueprint, &main);
 
     'reentered_targets: for first_target in &selected_main_targets {
@@ -400,6 +414,7 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                     &candidate_backup,
                     &actions,
                     options.mood_model.as_deref(),
+                    initial_mood,
                     &options.cancel,
                 ) {
                     Ok(prepared) => prepared,
@@ -440,6 +455,7 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                 &candidate_backup,
                 &actions,
                 options.mood_model.as_deref(),
+                initial_mood,
                 &options.cancel,
             ) {
                 Ok((prepared_main, prepared_backup, teams)) => {
@@ -508,6 +524,7 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                             &disjoint_backup,
                             &actions,
                             options.mood_model.as_deref(),
+                            initial_mood,
                             &options.cancel,
                         ) {
                             Ok(prepared) => prepared,
@@ -558,6 +575,7 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                             &disjoint_backup,
                             &actions,
                             options.mood_model.as_deref(),
+                            initial_mood,
                             &options.cancel,
                         ) {
                             Ok((prepared_main, prepared_backup, teams)) => {

@@ -518,30 +518,33 @@ struct JobSpoolDir {
 
 impl JobSpoolDir {
     fn new(configured: Option<PathBuf>, boot_id: &str) -> Self {
-        let (path, remove_root_on_drop) = match configured {
+        let (parent_dir, instance_dir) = match configured {
             Some(dir) => {
-                let pre_existed = dir.exists();
-                (dir, !pre_existed)
+                let child = dir.join(format!("{}-{boot_id}", std::process::id()));
+                (dir, child)
             }
-            None => (
-                env::temp_dir().join(format!(
+            None => {
+                let base = env::temp_dir();
+                let child = base.join(format!(
                     "arkinfra-http-jobs-{}-{boot_id}",
                     std::process::id()
-                )),
-                true,
-            ),
+                ));
+                (base, child)
+            }
         };
-        match fs::create_dir_all(&path) {
+        let create_result =
+            fs::create_dir_all(&parent_dir).and_then(|()| fs::create_dir(&instance_dir));
+        match create_result {
             Ok(()) => Self {
-                root: Some(path),
-                remove_root_on_drop,
+                root: Some(instance_dir),
+                remove_root_on_drop: true,
                 created_files: Mutex::new(Vec::new()),
                 writable: AtomicBool::new(true),
             },
             Err(err) => {
                 eprintln!(
                     "warning: failed to create job spool dir {}: {err}; falling back to bounded RAM retention",
-                    path.display()
+                    instance_dir.display()
                 );
                 Self {
                     root: None,

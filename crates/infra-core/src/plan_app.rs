@@ -286,6 +286,7 @@ pub fn execute_solve_request(
     cancel: &CancelToken,
 ) -> Result<SolveResponse> {
     cancel.check()?;
+    core.ensure_valid()?;
     let validated = validate_solve_request(request)?;
     execute_validated_solve(core, &validated, cancel)
 }
@@ -297,7 +298,7 @@ pub fn execute_validated_solve(
     cancel: &CancelToken,
 ) -> Result<SolveResponse> {
     cancel.check()?;
-    core.ensure_valid()?;
+    core.warmup_once_locks()?;
     let resources = PlanAppResources::from(core);
     let outcome = execute_plan_with_resources(
         resources,

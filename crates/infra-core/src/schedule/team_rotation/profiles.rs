@@ -773,6 +773,7 @@ pub(super) fn schedule_main_backup_profile(
         options.mood_model.clone(),
         started,
     )?;
+    report.report.auxiliary_initial_mood = options.effective_mood()?;
     report.prepared = selected_fiammetta_actions.is_some();
     if let Some(warning) = originium_pair.warning() {
         report.warnings.push(warning);
