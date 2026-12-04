@@ -5018,11 +5018,14 @@
       "dorm_rec_all&oneself_011#1": {
         "id": "dorm_rec_all&oneself_011#1",
         "name": "挣脱",
-        "kind": "dorm_self",
+        "kind": "dorm_group",
         "value": 0.1,
         "facility_types": [],
         "target_faction": null,
-        "condition": null,
+        "condition": {
+          "name": "_cond_exclude_self",
+          "args": []
+        },
         "exclusive": false,
         "pool": false,
         "untranslated": false,
@@ -7628,7 +7631,12 @@
           "manufacturing"
         ],
         "target_faction": null,
-        "condition": null,
+        "condition": {
+          "name": "_cond_active_recipe",
+          "args": [
+            "battle_record"
+          ]
+        },
         "exclusive": false,
         "pool": false,
         "untranslated": false,

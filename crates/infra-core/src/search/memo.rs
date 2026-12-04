@@ -203,6 +203,7 @@ impl<'a> DeterministicMoodModelKey<'a> {
             control_smiley_recovery,
             control_faction_recovery,
             dorm_recovery_skills,
+            simulation_catalog: _,
         } = model;
         Self {
             mood_cap: *mood_cap,

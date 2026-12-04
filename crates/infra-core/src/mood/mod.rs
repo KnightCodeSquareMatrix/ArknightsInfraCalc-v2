@@ -363,21 +363,21 @@ where
     Ok(opt)
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum MoodSimCondArg {
     Text(String),
     List(Vec<String>),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MoodSimCondition {
     pub name: String,
     #[serde(default)]
     pub args: Vec<MoodSimCondArg>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MoodSimSkill {
     pub id: String,
     pub name: String,
@@ -420,7 +420,7 @@ pub struct MoodSimSkill {
     pub boost_group: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MoodSimEquip {
     #[serde(default)]
     pub unlock_elite: u8,
@@ -430,7 +430,7 @@ pub struct MoodSimEquip {
     pub replaces: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MoodSimProducerHolder {
     pub name: String,
     #[serde(default)]
@@ -439,7 +439,7 @@ pub struct MoodSimProducerHolder {
     pub level: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MoodSimProducer {
     pub id: String,
     pub var_name: String,
@@ -458,7 +458,7 @@ pub struct MoodSimProducer {
 }
 
 /// Complete structured mood-simulation catalog loaded additively from `mood_model.json`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct MoodSimulationCatalog {
     #[serde(default)]
     pub revision: String,

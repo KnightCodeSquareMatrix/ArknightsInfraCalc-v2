@@ -9,10 +9,10 @@
 
 | 路径 | 职责 | 说明 |
 |---|---|---|
-| `crates/infra-core/` | 机制解释、搜索、编排、排班、导出、练卡建议 | 37 个 `pub mod`；M2 已移除 `candidate.rs`、`bake*`、`layout/system.rs`，新增契约/取消/运行态/手排/心情桩模块 |
+| `crates/infra-core/` | 机制解释、搜索、编排、排班、导出、练卡建议 | 37 个 `pub mod`；M2 已移除 `candidate.rs`、`bake*`、`layout/system.rs`，新增契约（`contracts`）、取消（`cancel`）、运行态（`runtime`）、手排评估（`manual_eval`）、心情模拟（`mood_sim`）模块 |
 | `crates/infra-cli/` | CLI 分发、Worker `serve`/`http-serve`、契约导出、格式化输出、验证回归 | 13 个顶层命令，`crates/infra-cli/src/` 下 28 个 `.rs` 源码文件（含 `crates/infra-cli/build.rs` 共 29 个 `.rs`） |
-| `data/` | 技能、干员实例、声明式编排规则、shortcut、夹具 | 不裁决业务语义；`orchestration_rules.json`（14 条）是唯一体系编排真源 |
-| `contracts/` | `plan.compute` v1–v8 JSON Schema 与说明、`training_advice.narrative` v1 | 协议字段以机器 schema 为准 |
+| `data/` | 技能、干员实例、声明式编排规则、shortcut、心情模拟模型、夹具 | 不裁决业务语义；`orchestration_rules.json`（14 条）是唯一体系编排真源 |
+| `contracts/` | `plan.compute` v1–v8 JSON Schema、`http-v1` JSON Schema / OpenAPI 3.0.3 / TS 契约、`training_advice.narrative` v1 | 协议字段以机器 schema 为准；`plan-compute-v1..v8.schema.json` 保持历史兼容冻结 |
 | `scripts/` | 批量不变量验证、发布部署、反馈同步、`scripts/codex/` 门禁 | 禁止源码测试文件 |
 | `docs/` | 10 篇精简核心文档 + `agent-index/` + `生成索引/` + `ARCHIVE/` | 历史全量快照冻结在 `docs/ARCHIVE/legacy-v2-docs/` |
 
@@ -34,11 +34,11 @@
 | `global_resource` | `crates/infra-core/src/global_resource/mod.rs` | 全局资源注册表 `REGISTRY`、转化边与注入族常量 |
 | `instances` | `crates/infra-core/src/instances.rs` | `OperatorInstances` 加载、干员技能绑定与回收站真实精英检查 |
 | `layout` | `crates/infra-core/src/layout/mod.rs` | 布局上下文、`resolve_layout_snapshot`/`resolve_base`、`orchestrate/`（含 `rules.rs` + 7 子模块）、`assign/pipeline.rs`（+ 6 子模块） |
-| `manual_eval` | `crates/infra-core/src/manual_eval/mod.rs` | 手动排班评估器入口（按排班/按效率双模式与 MAA 导出） |
+| `manual_eval` | `crates/infra-core/src/manual_eval/mod.rs` | 手动排班评估器入口（按排班/按效率双模式、宿舍锁多周期展开与 MAA 导出） |
 | `manufacture` | `crates/infra-core/src/manufacture/mod.rs` | 制造站 L1/L2 结算、基础仓容/暖机与轻量无分配求解 |
 | `meeting` | `crates/infra-core/src/meeting/mod.rs` | 会客室线索速度静态求值与选位 |
 | `mood` | `crates/infra-core/src/mood/mod.rs` | 心情模型、宿舍恢复率、ETA 试算与净耗计算 |
-| `mood_sim` | `crates/infra-core/src/mood_sim/mod.rs` | 完整心情轨迹模拟器与静态速率快照探针入口 |
+| `mood_sim` | `crates/infra-core/src/mood_sim/mod.rs` | 完整心情轨迹模拟器（`catalog` / `engine` / `expansion`）与静态速率快照探针入口 |
 | `notes` | `crates/infra-core/src/notes.rs` | 解释说明与提示文本载体 |
 | `office` | `crates/infra-core/src/office/mod.rs` | 办公室（人力）静态求值与候选排序 |
 | `operbox` | `crates/infra-core/src/operbox/mod.rs` | `OperBox` JSON/CSV/一图流 xlsx 解析与练度合法性校验 |
@@ -89,7 +89,7 @@
 | `bench` | `crates/infra-cli/src/main.rs` | 单站贸易/制造搜索性能基准测试 |
 | `debug` (`debug rerun`) | `crates/infra-cli/src/commands/debug.rs` | 安全重放线上/反馈 `debug-bundle.json`（只读 `bundle`/`fingerprint`/`projection`） |
 | `serve` | `crates/infra-cli/src/commands/serve.rs` | stdin/stdout NDJSON 常驻 Worker（`ping`, `plan`, `plan.compute` v1–v8） |
-| `http-serve` | `crates/infra-cli/src/main.rs` | Tokio HTTP 常驻服务后端入口（由 `commands/http_serve.rs` 承接，当前为契约桩） |
+| `http-serve` | `crates/infra-cli/src/main.rs` | Tokio HTTP 常驻服务后端入口（由 `commands/http_serve.rs` 承接，快慢车道隔离、`/v1/solve`、`/v1/jobs`、`/v1/manual/evaluate` 与 `/v1/mood/simulate`） |
 | `export-contracts` | `crates/infra-cli/src/main.rs` | 确定性导出 `http-v1.schema.json`、`http-v1.openapi.json` 与 `solver-http.ts`（由 `commands/export_contracts.rs` 实现） |
 | `layout test` | `crates/infra-cli/src/commands/layout.rs` | 单班布局分配、候选 Top-K 与 `--explain-systems` |
 | `layout analyze` | `crates/infra-cli/src/commands/layout.rs` | 单布局账号画像对比 |
@@ -115,6 +115,7 @@
 | `data/orchestration_rules.json` | 14 条声明式跨设施/单站体系编排规则（唯一编排真源） |
 | `data/producer_rules.json` | 5 条动态 producer 依赖规则 |
 | `data/trade_shortcuts.json` / `data/trade_segments.json` | L3 贸易 shortcut 与订单分段锚点 |
+| `data/mood_model.json` | 心情消耗/回复模型及 `simulation_catalog` 模拟规则库 |
 | `data/training_advice_knowledge.json` / `data/training_recommendations.json` | 玩家级练卡知识库与 v2 规则库 |
 | `data/REGRESSION_CASES.csv` / `data/UNIT_OUTPUT_ANCHORS.csv` | 机制回归与单位产出锚点 |
 | `scripts/assert_rotation_invariants.py` | 批量 Box 终态不变量验证与 `--compare-to` 严格等价差分 |

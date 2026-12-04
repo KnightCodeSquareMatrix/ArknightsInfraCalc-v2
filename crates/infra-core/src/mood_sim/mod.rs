@@ -26,6 +26,8 @@ pub fn simulate_mood_trajectory(
     request: &MoodSimulateRequest,
     cancel: &CancelToken,
 ) -> Result<MoodSimulateResponse> {
+    cancel.check()?;
+    core.warmup_once_locks()?;
     engine::simulate_mood_trajectory_impl(core, request, cancel)
 }
 
@@ -36,6 +38,7 @@ pub fn evaluate_mood_rates_snapshot(
     cancel: &CancelToken,
 ) -> Result<MoodRatesSnapshotResponse> {
     cancel.check()?;
+    core.warmup_once_locks()?;
 
     engine::validate_sim_blueprint(&request.layout)?;
 

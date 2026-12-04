@@ -57,6 +57,7 @@ pub fn evaluate_manual_schedule(
 ) -> Result<ManualEvaluateResponse> {
     let started = Instant::now();
     cancel.check()?;
+    core.warmup_once_locks()?;
 
     if request.shifts.is_empty() {
         return Err(Error::msg("manual schedule requires at least one shift"));

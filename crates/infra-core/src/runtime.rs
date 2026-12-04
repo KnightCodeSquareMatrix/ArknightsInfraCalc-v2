@@ -1120,6 +1120,7 @@ fn canonical_mood_bytes(mood_model: &MoodModel) -> Vec<u8> {
         control_smiley_recovery: Option<CanonicalControlSmileyRecovery<'a>>,
         control_faction_recovery: Vec<CanonicalControlFactionRecovery<'a>>,
         dorm_recovery_skills: Vec<CanonicalDormRecoverySkill<'a>>,
+        simulation_catalog: Option<&'a crate::mood::MoodSimulationCatalog>,
     }
 
     let canonical_mood = CanonicalMoodModel {
@@ -1231,6 +1232,7 @@ fn canonical_mood_bytes(mood_model: &MoodModel) -> Vec<u8> {
                 skill: &entry.skill,
             })
             .collect(),
+        simulation_catalog: mood_model.simulation_catalog.as_ref(),
     };
     serde_json::to_vec(&canonical_mood).expect("canonical mood serializes")
 }
