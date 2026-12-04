@@ -252,6 +252,27 @@ pub fn load_training_advice_knowledge(path: &Path) -> Result<TrainingAdviceKnowl
     Ok(knowledge)
 }
 
+pub(crate) fn load_training_advice_knowledge_from_bytes(
+    bytes: &[u8],
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    label: &str,
+) -> Result<TrainingAdviceKnowledge> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|error| Error::msg(format!("training advice knowledge utf8 {label}: {error}")))?;
+    let mut knowledge: TrainingAdviceKnowledge = serde_json::from_str(raw)
+        .map_err(|error| Error::msg(format!("training advice knowledge parse {label}: {error}")))?;
+    if knowledge
+        .combinations
+        .iter()
+        .any(|entry| !entry.dynamic_skill_members.is_empty())
+    {
+        expand_dynamic_skill_members(&mut knowledge, instances, table)?;
+    }
+    validate_training_advice_knowledge(&knowledge)?;
+    Ok(knowledge)
+}
+
 fn expand_dynamic_skill_members(
     knowledge: &mut TrainingAdviceKnowledge,
     instances: &OperatorInstances,

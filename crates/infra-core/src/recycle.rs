@@ -35,7 +35,7 @@ pub fn recycle_skill_efficiency(
     table: &SkillTable,
     operator: &AssignedOperator,
 ) -> Result<Efficiency> {
-    let mut total = Efficiency::ZERO;
+    let mut total_millis: i128 = 0;
     let progress =
         crate::roster::OperatorProgress::new(operator.elite, operator.level, operator.rarity);
     for buff_id in instances.resolve_recycle_buff_ids(&operator.name, progress) {
@@ -47,11 +47,12 @@ pub fn recycle_skill_efficiency(
         })?;
         for atom in &skill.atoms {
             if let Action::AddFlatEff { value, .. } = &atom.action {
-                total += Efficiency::from_percent_points(*value);
+                let eff = Efficiency::try_from_percent_points(*value)?;
+                total_millis += i128::from(eff.millis());
             }
         }
     }
-    Ok(total)
+    Efficiency::try_from_millis(total_millis)
 }
 
 /// 回收站效率。`operators` 超过等级容量时返回错误：容量是 hard constraint。
@@ -68,17 +69,20 @@ pub fn evaluate_recycle(
             operators.len()
         )));
     }
-    let mut operator_efficiency = Efficiency::ZERO;
+    let mut operator_millis: i128 = 0;
     for operator in operators {
-        operator_efficiency += recycle_skill_efficiency(instances, table, operator)?;
+        let eff = recycle_skill_efficiency(instances, table, operator)?;
+        operator_millis += i128::from(eff.millis());
     }
-    let base_efficiency = Efficiency::from_millis(
-        recycle_base_efficiency_millis(level) + PER_OPERATOR_MILLIS * operators.len() as i32,
-    );
+    let operator_efficiency = Efficiency::try_from_millis(operator_millis)?;
+    let base_millis = i128::from(recycle_base_efficiency_millis(level))
+        + i128::from(PER_OPERATOR_MILLIS) * (operators.len() as i128);
+    let base_efficiency = Efficiency::try_from_millis(base_millis)?;
+    let total_efficiency = base_efficiency.try_add(operator_efficiency)?;
     Ok(RecycleEfficiency {
         operator_count: operators.len(),
         base_efficiency,
         operator_efficiency,
-        total_efficiency: base_efficiency + operator_efficiency,
+        total_efficiency,
     })
 }

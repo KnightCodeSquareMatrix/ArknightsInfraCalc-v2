@@ -6,7 +6,10 @@ mod occupancy;
 pub(crate) use occupancy::*;
 mod orchestrate;
 pub(crate) use orchestrate::{
-    assert_auto_rotation_plan_policy, assert_support_combination_policy, warmup_rule_catalogs,
+    assert_auto_rotation_plan_policy, assert_support_combination_policy,
+    is_orchestration_rule_catalogs_initialized, parse_orchestration_rule_catalogs_from_bytes,
+    publish_orchestration_rule_catalogs_locked, validate_orchestration_rule_catalogs,
+    validate_published_orchestration_rule_catalog, PreparedRuleCatalogs,
 };
 mod resolve;
 mod shift;
@@ -59,7 +62,7 @@ pub use shift::AssignShiftMode;
 pub use tier::OperatorTier;
 pub(crate) use vacancy_fill::plan_admits_workplace_candidate;
 pub(crate) use vacancy_fill::{
-    fill_workplace_vacancies, ordinary_room_compatible, ordinary_workplace,
+    fill_workplace_vacancies_with_model, ordinary_room_compatible_with_model, ordinary_workplace,
 };
 pub use workforce::{
     is_elite_operator, is_platform_operator, WorkforceIndex, TAG_DURIN, TAG_ELITE_OPERATOR,

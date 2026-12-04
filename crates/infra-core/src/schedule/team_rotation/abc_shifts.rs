@@ -7,7 +7,7 @@ use crate::instances::OperatorInstances;
 use crate::layout::{AssignBaseOptions, AssignedOperator, BaseAssignment, BaseBlueprint, RoomId};
 use crate::skill_table::SkillTable;
 
-use super::super::base_rotation::evaluate_base_assignment_efficiencies;
+use super::super::base_rotation::evaluate_base_assignment_efficiencies_with_model_and_cancel;
 use super::super::rotation_types::{
     ShiftEfficiencies, ShiftTransition, TeamLabel, TeamShiftResult,
 };
@@ -65,12 +65,13 @@ fn assign_shift_control_and_aux(
         &dirs.office_ranked_pool,
     );
     *used = a.operator_names();
+    let initial_mood = options.resolved_mood(&scaffold.mood_model)?;
     let current_layout = crate::layout::resolve_control_input_layout(
         blueprint,
         a,
         instances,
         table,
-        control_options.mood,
+        control_options.resolved_mood(&scaffold.mood_model)?,
         Some(scaffold.durin_plan),
     )?;
     let selection_exclusions =
@@ -100,9 +101,14 @@ fn assign_shift_control_and_aux(
             .collect();
         let accepts = |trial: &BaseAssignment,
                        room: &crate::layout::RoomBlueprint,
-                       op: &AssignedOperator| {
-            crate::layout::plan_admits_workplace_candidate(blueprint, peak_plan, trial, room, op)
-                && auxiliary_budget.fits_office_room_trial(trial, &room.id, op)
+                       op: &AssignedOperator|
+         -> Result<bool> {
+            if !crate::layout::plan_admits_workplace_candidate(
+                blueprint, peak_plan, trial, room, op,
+            ) {
+                return Ok(false);
+            }
+            auxiliary_budget.try_fits_office_room_trial(trial, &room.id, op)
         };
         let choice = if let Some(final_pool) = final_pool {
             crate::layout::assign::office_control::choose(
@@ -134,7 +140,7 @@ fn assign_shift_control_and_aux(
                 .push("control: no legal fill combo".into());
             crate::office::fill_vacancies(a, blueprint, &office_pool, |_, trial, room, op| {
                 accepts(trial, room, op)
-            });
+            })?;
         }
     }
     *used = a.operator_names();
@@ -146,7 +152,7 @@ fn assign_shift_control_and_aux(
         a,
         instances,
         table,
-        options.mood,
+        initial_mood,
         Some(scaffold.durin_plan),
     )?;
     assign_meetings_for_shift(
@@ -227,13 +233,15 @@ fn assemble_abc_s2_abyssal_shift(
         &mut base_warmup_rooms,
         &scaffold.originium_pair,
     );
-    let score_base = evaluate_base_assignment_efficiencies(
+    let score_base = evaluate_base_assignment_efficiencies_with_model_and_cancel(
         blueprint,
         &base,
         instances,
         table,
         hours,
         Some(scaffold.durin_plan),
+        options.mood_model.as_deref(),
+        &options.cancel,
     )?;
 
     // 路径 B: 有深海（S2 短班候选）
@@ -256,10 +264,11 @@ fn assemble_abc_s2_abyssal_shift(
         mutable_manu_rooms: &halves.h1.manu,
         required_manu_by_room: &halves.required_manu_by_room,
         admitted_control_producer: dirs.branch_producer.as_deref(),
-    });
+    })?;
     let mut best_abyssal: Option<(AbyssalCandidate, ShiftEfficiencies, HashMap<String, RoomId>)> =
         None;
     for mut candidate in abyssal_candidates {
+        options.cancel.check()?;
         assign_rotating_anchors(
             &mut candidate.assignment,
             &scaffold.peak,
@@ -301,13 +310,15 @@ fn assemble_abc_s2_abyssal_shift(
         {
             continue;
         }
-        let score_aby = evaluate_base_assignment_efficiencies(
+        let score_aby = evaluate_base_assignment_efficiencies_with_model_and_cancel(
             blueprint,
             &candidate.assignment,
             instances,
             table,
             hours,
             Some(scaffold.durin_plan),
+            options.mood_model.as_deref(),
+            &options.cancel,
         )?;
         let replace = best_abyssal.as_ref().is_none_or(|(_, best, _)| {
             score_aby.manufacture_efficiency > best.manufacture_efficiency
@@ -345,9 +356,9 @@ fn assemble_abc_s2_abyssal_shift(
     print_trade_rotation_debug("S2 final candidate", &assignment);
     *warmup_sticky_rooms = best_warmup_rooms;
 
-    let weighted_trade = scores.weighted_trade_for_cycle(hours, cycle_hours);
-    let weighted_manufacture = scores.weighted_manufacture_for_cycle(hours, cycle_hours);
-    let weighted_power = scores.weighted_power_for_cycle(hours, cycle_hours);
+    let weighted_trade = scores.try_weighted_trade_for_cycle(hours, cycle_hours)?;
+    let weighted_manufacture = scores.try_weighted_manufacture_for_cycle(hours, cycle_hours)?;
+    let weighted_power = scores.try_weighted_power_for_cycle(hours, cycle_hours)?;
     Ok(TeamShiftResult {
         index,
         plan_index: 0,
@@ -483,8 +494,16 @@ pub(super) fn assemble_abc_shifts(
     let mut control_options = options.clone();
     control_options.skip_standalone_control = true;
     let mut warmup_sticky_rooms: HashMap<String, RoomId> = HashMap::new();
-    let mut rotation_mood =
-        preview_auxiliary_mood_at(blueprint, operbox, instances, &[], 0, options.mood)?;
+    let initial_mood = options.resolved_mood(&scaffold.mood_model)?;
+    let mut rotation_mood = preview_auxiliary_mood_at_with_model(
+        blueprint,
+        operbox,
+        instances,
+        &[],
+        0,
+        initial_mood,
+        Some(&scaffold.mood_model),
+    )?;
     let auxiliary_bound: HashSet<_> = peak_plan
         .anchors
         .iter()
@@ -512,7 +531,7 @@ pub(super) fn assemble_abc_shifts(
         let auxiliary_budget = AuxiliaryShiftBudget {
             blueprint,
             instances,
-            model: scaffold.mood_model,
+            model: &scaffold.mood_model,
             mood: &rotation_mood,
             hours,
             previous: &shifts,
@@ -520,7 +539,7 @@ pub(super) fn assemble_abc_shifts(
             bound: &auxiliary_bound,
         };
         // Control candidates were admitted and frozen before entering the shift loop.
-        control_options.mood = options.mood;
+        control_options.mood = Some(initial_mood);
         control_options.shift_hours = hours;
         let shift = if index == 1 && abyssal_policy == AbyssalShortShiftPolicy::Opportunistic {
             assemble_abc_s2_abyssal_shift(
@@ -561,13 +580,14 @@ pub(super) fn assemble_abc_shifts(
             )?
         };
         shifts.push(shift);
-        rotation_mood = preview_auxiliary_mood_at(
+        rotation_mood = preview_auxiliary_mood_at_with_model(
             blueprint,
             operbox,
             instances,
             &shifts,
             shifts.len(),
-            options.mood,
+            initial_mood,
+            Some(&scaffold.mood_model),
         )?;
         let shift_after = crate::profile::solver_perf_snapshot();
         crate::profile::emit_solver_stage(

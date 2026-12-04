@@ -24,16 +24,45 @@ pub struct SkillTable {
     skills: Vec<SkillDef>,
     // Only for the process-frozen default producer catalog and this immutable table.
     pub(crate) default_producer_validation: OnceLock<std::result::Result<(), String>>,
+    pub(crate) default_trade_segment_validation: OnceLock<std::result::Result<(), String>>,
     compiled_atoms: Vec<Arc<[CompiledAtom]>>,
     operator_atoms: Arc<Mutex<HashMap<Vec<String>, Arc<[CompiledAtom]>>>>,
     manufacture_atoms: Arc<Mutex<HashMap<Vec<String>, Arc<[CompiledAtom]>>>>,
 }
 
+const LEGACY_UNMODELED_CONTROL_BINDINGS: &[(&str, &str)] = &[
+    ("老鲤@tier_0", "control_allCost_condChar[000]"),
+    ("焰影苇草@tier_up", "control_dorm_rec[000]"),
+    ("红隼@tier_0", "control_dorm_rec[001]"),
+    ("红隼@tier_up", "control_dorm_rec[001]"),
+    ("妮芙@tier_up", "control_dorm_rec[002]"),
+    ("电弧@tier_up", "control_dorm_rec_tag[001]"),
+    ("吽@tier_up", "control_mp_cost&faction2[000]"),
+    ("陈@tier_0", "control_mp_cost&faction[000]"),
+    ("陈@tier_up", "control_mp_cost&faction[000]"),
+    ("早露@tier_0", "control_mp_cost&faction[020]"),
+    ("早露@tier_up", "control_mp_cost&faction[020]"),
+];
+
+pub(crate) fn is_legacy_unmodeled_control_binding(instance_key: &str, buff_id: &str) -> bool {
+    LEGACY_UNMODELED_CONTROL_BINDINGS.contains(&(instance_key, buff_id))
+}
+
 impl SkillTable {
     pub fn load(path: &Path) -> Result<Self> {
-        static NEXT_IDENTITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let raw = std::fs::read_to_string(path)?;
-        let file: SkillTableFile = serde_json::from_str(&raw)?;
+        Self::from_json_str(&raw)
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|err| Error::msg(format!("skill_table utf8: {err}")))?;
+        Self::from_json_str(raw)
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        static NEXT_IDENTITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let file: SkillTableFile = serde_json::from_str(raw)?;
         let mut by_id = HashMap::new();
         let mut compiled_atoms = Vec::with_capacity(file.skills.len());
         for (index, skill) in file.skills.iter().enumerate() {
@@ -118,6 +147,7 @@ impl SkillTable {
             by_id,
             skills: file.skills,
             default_producer_validation: OnceLock::new(),
+            default_trade_segment_validation: OnceLock::new(),
             compiled_atoms,
             operator_atoms: Arc::new(Mutex::new(HashMap::new())),
             manufacture_atoms: Arc::new(Mutex::new(HashMap::new())),
@@ -235,17 +265,35 @@ impl SkillTable {
 
     pub fn validate_operator_refs(&self, instances: &OperatorInstances) -> Vec<String> {
         let mut warnings = Vec::new();
-        for (_key, inst) in instances.iter() {
-            for bid in inst
-                .trade_buff_ids()
-                .into_iter()
-                .chain(inst.recycle_buff_ids())
-            {
-                if !self.by_id.contains_key(bid) {
-                    warnings.push(format!(
-                        "{} references unknown skill_table id {}",
-                        inst.name, bid
-                    ));
+        for (key, inst) in instances.iter() {
+            let mut facility_keys: Vec<_> = inst.facilities.keys().map(String::as_str).collect();
+            facility_keys.sort_unstable();
+            for facility in facility_keys {
+                if !crate::instances::is_valid_instance_facility_key(facility) {
+                    warnings.push(format!("{key} has unknown facility key {facility}"));
+                }
+            }
+            for (facility, buff_ids) in [
+                ("trade", inst.trade_buff_ids()),
+                ("recycle", inst.recycle_buff_ids()),
+                ("manufacture", inst.manufacture_buff_ids()),
+                ("power", inst.power_buff_ids()),
+                ("control", inst.control_buff_ids()),
+            ] {
+                for bid in buff_ids {
+                    match self.get(bid) {
+                        Some(skill) if skill.facility == facility => {}
+                        Some(skill) => warnings.push(format!(
+                            "{key} ({facility}) references skill_table id {bid} for wrong facility {}",
+                            skill.facility
+                        )),
+                        None if facility == "control"
+                            && is_legacy_unmodeled_control_binding(key.as_str(), bid) => {}
+                        None => warnings.push(format!(
+                            "{} references unknown skill_table id {}",
+                            inst.name, bid
+                        )),
+                    }
                 }
             }
         }
@@ -403,6 +451,10 @@ fn materialize_embedded_data(
         }
     }
     Ok(path)
+}
+
+pub(crate) fn embedded_fixture_bytes(name: &str) -> Option<&'static [u8]> {
+    exact_embedded_data(name).map(|(_, bytes)| bytes)
 }
 
 fn embedded_data(name: &str) -> Option<(&'static str, &'static [u8])> {

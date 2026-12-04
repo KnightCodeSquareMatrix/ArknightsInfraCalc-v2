@@ -11,7 +11,7 @@ use crate::layout::context::LayoutContext;
 use crate::layout::{BlockedNameLookup, OccupancyState};
 use crate::pool::TradePool;
 use crate::search::{
-    pick_trade_role_hit_requiring, query_trade_meta_then_plain, TradeMetaPickOptions,
+    pick_trade_role_hit_requiring, query_trade_meta_then_plain_with_cancel, TradeMetaPickOptions,
     TradeSearchHit, TradeSearchOptions,
 };
 use crate::skill_table::SkillTable;
@@ -94,12 +94,13 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
     while let Some(room) =
         take_next_trade_room_with_occupancy(&mut rooms, pool, assignment, occupancy)
     {
+        let effective_mood = options.effective_mood()?;
         let current_layout = crate::layout::resolve_layout_snapshot(
             blueprint,
             assignment,
             Some(instances),
             Some(table),
-            options.mood,
+            effective_mood,
             durin_dorm_planning,
         )?;
         let order = trade_order_from_room(room)?;
@@ -128,7 +129,8 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
         );
         let hit = match hit {
             Ok(hit) => hit,
-            Err(error) => {
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(Error::NoCandidate(message)) => {
                 if let Some(anchor) = plan_anchors.iter().find(|anchor| {
                     anchor.optional_trade_role.is_some()
                         && anchor.room_id.as_ref() == Some(&room.id)
@@ -138,7 +140,7 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
                         system_id: anchor.system_id.clone(),
                         role_id: anchor.optional_trade_role.clone().unwrap_or_default(),
                         operator: anchor.operator.clone(),
-                        message: format!("trade {}: {error}", room.id.0),
+                        message: format!("trade {}: {message}", room.id.0),
                     });
                 }
                 if plan_anchors.iter().any(|anchor| {
@@ -151,19 +153,17 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
                 }) {
                     return Err(Error::GoldFlowCoreInfeasible {
                         message: format!(
-                            "four-gold core cannot complete required trade room {}: {error}",
+                            "four-gold core cannot complete required trade room {}: {message}",
                             room.id.0
                         ),
                     });
                 }
-                if let Error::NoCandidate(message) = error {
-                    assignment
-                        .construction_warnings
-                        .push(format!("trade {}: {message}", room.id.0));
-                    continue;
-                }
-                return Err(Error::msg(format!("trade {}: {error}", room.id.0)));
+                assignment
+                    .construction_warnings
+                    .push(format!("trade {}: {message}", room.id.0));
+                continue;
             }
+            Err(error) => return Err(error),
         };
         let hit = if options.auto_rotation {
             let required_names: HashSet<String> = anchors.iter().cloned().collect();
@@ -219,13 +219,14 @@ pub(super) fn prune_auto_zero_marginal_trade_hit(
                 compiled_atoms: Arc::from([]),
             })
     };
+    let effective_mood = options.effective_mood()?;
     let eval_ops = |ops: Vec<crate::trade::input::TradeOperator>| -> Result<(f64, f64, i32)> {
         let solved = crate::trade::solve_trade_with_shift(
             &crate::trade::TradeRoomInput {
                 level: room_level,
                 operators: ops,
                 order_count: None,
-                mood: options.mood,
+                mood: effective_mood,
                 gold_production_lines: Some(gold_lines),
                 durin_virtual_lines: None,
                 human_fireworks: None,
@@ -287,8 +288,9 @@ pub(super) fn prune_auto_zero_marginal_trade_hit(
     let Some(combo) = combo else {
         return Ok(None);
     };
-    let room_options = trade_room_options(layout, gold_lines, options, order, room_level);
-    let Some((rebuilt, _)) = room_options.solve_trade_combo(pool, table, order, &combo, None, None)
+    let room_options = trade_room_options(layout, gold_lines, options, order, room_level)?;
+    let Some((rebuilt, _)) =
+        room_options.solve_trade_combo(pool, table, order, &combo, None, None)?
     else {
         return Ok(None);
     };
@@ -322,12 +324,13 @@ pub(crate) fn refill_trade_room_with_core(
     assignment.set_room(room_id.clone(), Vec::new());
     let mut used = assignment.operator_names();
     used.extend(forbidden_names.iter().cloned());
+    let effective_mood = options.effective_mood()?;
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_dorm_planning,
     )?;
     let role_id = match core {
@@ -349,7 +352,7 @@ pub(crate) fn refill_trade_room_with_core(
             options,
             TradeOrderKind::Gold,
             room.level,
-        ),
+        )?,
         &layout,
         &used,
         options.top_k,
@@ -420,12 +423,13 @@ pub(crate) fn refill_witch_room_with_tailor(
     });
     assignment.set_room(room_id.clone(), Vec::new());
     let used = assignment.operator_names();
+    let effective_mood = options.effective_mood()?;
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_dorm_planning,
     )?;
     let required = vec![
@@ -443,7 +447,7 @@ pub(crate) fn refill_witch_room_with_tailor(
             options,
             TradeOrderKind::Gold,
             room.level,
-        ),
+        )?,
         &layout,
         &used,
         options.top_k,
@@ -526,12 +530,13 @@ pub(super) fn refresh_trade_efficiency_snapshots(
     options: &AssignBaseOptions,
     durin_dorm_planning: Option<u8>,
 ) -> Result<()> {
+    let effective_mood = options.effective_mood()?;
     let resolved = crate::layout::resolve_base(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_dorm_planning,
     )?;
     let gold_lines = resolved.gold_manu_line_count();
@@ -553,7 +558,9 @@ pub(super) fn refresh_resolved_trade_efficiencies(
     options: &AssignBaseOptions,
     durin_plan: Option<u8>,
 ) -> Result<()> {
+    let effective_mood = options.effective_mood()?;
     for room in rooms {
+        options.cancel.check()?;
         if room.operators.is_empty() || assignment.operators_in(&room.id).is_empty() {
             assignment.clear_room_efficiency(&room.id);
             continue;
@@ -567,7 +574,7 @@ pub(super) fn refresh_resolved_trade_efficiencies(
             level: room.level,
             operators: room.operators,
             order_count: None,
-            mood: options.mood,
+            mood: effective_mood,
             gold_production_lines: Some(gold_lines),
             durin_virtual_lines: None,
             human_fireworks: None,
@@ -589,7 +596,7 @@ pub(super) fn refresh_resolved_trade_efficiencies(
             },
             layout: input.layout,
             effective_hours: hours,
-            mood: options.mood,
+            mood: effective_mood,
             auto_rotation: options.auto_rotation,
             durin_plan,
         };
@@ -664,7 +671,7 @@ pub(super) fn pick_trade_meta_then_plain_readonly<U: BlockedNameLookup + ?Sized>
     required_names: &[String],
     full_pool: bool,
 ) -> Result<TradeSearchHit> {
-    query_trade_meta_then_plain(
+    query_trade_meta_then_plain_with_cancel(
         pool,
         table,
         layout,
@@ -672,7 +679,7 @@ pub(super) fn pick_trade_meta_then_plain_readonly<U: BlockedNameLookup + ?Sized>
         TradeMetaPickOptions {
             trade_level: room_level,
             operator_capacity: station_operator_capacity(room_level),
-            mood: options.mood,
+            mood: options.effective_mood()?,
             shift_hours: options.shift_hours,
             top_k: options.top_k,
             gold_production_lines: gold_lines,
@@ -681,6 +688,7 @@ pub(super) fn pick_trade_meta_then_plain_readonly<U: BlockedNameLookup + ?Sized>
         },
         used,
         required_names,
+        &options.cancel,
     )
 }
 
@@ -690,16 +698,17 @@ pub(super) fn trade_room_options(
     options: &AssignBaseOptions,
     order: TradeOrderKind,
     room_level: u8,
-) -> TradeSearchOptions {
-    TradeSearchOptions {
+) -> Result<TradeSearchOptions> {
+    Ok(TradeSearchOptions {
         trade_level: room_level,
         operator_capacity: station_operator_capacity(room_level),
         top_k: options.top_k,
-        mood: options.mood,
+        mood: options.effective_mood()?,
         shift_hours: options.shift_hours,
         layout: Arc::new(layout.clone()),
         gold_production_lines: gold_lines,
         order_mode: TradeSearchOrderMode::Single(order),
+        cancel: options.cancel.clone(),
         ..TradeSearchOptions::default()
-    }
+    })
 }

@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::global_resource::GlobalResourceKey;
 use crate::instances::OperatorInstances;
 use crate::layout::{resolve_layout_snapshot, BaseBlueprint, FacilityKind, RoomId, RoomProduct};
-use crate::mood::default_mood_model;
+use crate::mood::MoodModel;
 use crate::notes::annotate_assignment;
 use crate::operbox::OperBox;
 use crate::pool::build_control_pool_with_fillers;
@@ -27,23 +27,37 @@ pub(super) fn collect_mechanism_issues(
     table: &SkillTable,
     report: &TeamRotationReport,
     facts: &FinalInvariantFacts<'_>,
+    mood: &MoodModel,
+    cancel: &crate::cancel::CancelToken,
     issues: &mut Vec<RotationIssue>,
 ) -> Result<()> {
+    cancel.check()?;
+    crate::trade::segment::ensure_trade_segments_loaded_for_table(table)?;
+    crate::support_facility::ensure_default_registry_loaded()?;
     macro_rules! check {
         ($name:literal, $body:block) => {
-            if let Err(error) = (|| -> Result<()> {
+            match (|| -> Result<()> {
                 $body;
                 Ok(())
             })() {
-                issues.push(RotationIssue {
-                    rule: $name,
-                    message: error.to_string(),
-                });
+                Ok(()) => {}
+                Err(
+                    error @ (Error::Cancelled
+                    | Error::Io(_)
+                    | Error::Json(_)
+                    | Error::Csv(_)
+                    | Error::Unsupported(_)),
+                ) => return Err(error),
+                Err(error) => {
+                    issues.push(RotationIssue {
+                        rule: $name,
+                        message: error.to_string(),
+                    });
+                }
             }
         };
     }
-    let pool = build_control_pool_with_fillers(operbox, instances, table);
-    let mood = default_mood_model();
+    let pool = build_control_pool_with_fillers(operbox, instances, table)?;
     let peak_gold_flow_selected = report
         .peak_plan
         .selected_rules
@@ -57,6 +71,7 @@ pub(super) fn collect_mechanism_issues(
     });
     let mut split_witness = false;
     for (shift_facts, shift) in facts.shifts.iter().zip(&report.shifts) {
+        cancel.check()?;
         let plan = report.assignment_plans.get(shift.plan_index);
         let gold_flow_selected = plan.and_then(|plan| {
             plan.selected_rules
@@ -161,8 +176,18 @@ pub(super) fn collect_mechanism_issues(
                 )));
             }
         });
+        let prepared_gold_flow =
+            prepare_gold_flow_final_state(blueprint, shift, instances, table, mood.mood_cap)?;
         check!("gold_flow", {
-            assert_gold_flow_final_state(blueprint, shift, instances, table, facts)?;
+            assert_gold_flow_final_state(
+                blueprint,
+                shift,
+                instances,
+                table,
+                facts,
+                &prepared_gold_flow,
+                mood.mood_cap,
+            )?;
         });
         check!("gold_flow_geometry", {
             let durin_count = gold_flow_durin_count(blueprint, &shift.assignment, instances);
@@ -253,18 +278,18 @@ pub(super) fn collect_mechanism_issues(
                 )));
             }
         });
+        let power_increments = shift
+            .efficiencies
+            .room_lines
+            .iter()
+            .filter(|line| {
+                blueprint
+                    .room(&RoomId::new(line.room_id.clone()))
+                    .is_some_and(|room| room.kind == FacilityKind::PowerPlant)
+            })
+            .map(|line| line.power_efficiency);
+        let expected_power = crate::power::try_aggregate_power_efficiency(power_increments)?;
         check!("power_aggregate", {
-            let power_increments = shift
-                .efficiencies
-                .room_lines
-                .iter()
-                .filter(|line| {
-                    blueprint
-                        .room(&RoomId::new(line.room_id.clone()))
-                        .is_some_and(|room| room.kind == FacilityKind::PowerPlant)
-                })
-                .map(|line| line.power_efficiency);
-            let expected_power = crate::power::aggregate_power_efficiency(power_increments);
             if shift.efficiencies.power_efficiency != expected_power {
                 return Err(Error::msg(format!(
             "assert-invariants power_shared_base_once failed in shift {}: expected {}, got {}",
@@ -388,50 +413,40 @@ pub(super) fn collect_mechanism_issues(
                 )));
             }
         });
-        let control_result = (|| -> Result<_> {
-            let pool = pool
-                .as_ref()
-                .map_err(|error| Error::msg(format!("cannot evaluate control pool: {error}")))?;
-            let operators = control
-                .iter()
-                .map(|op| {
-                    pool.entry(&op.name)
-                        .map(|entry| entry.to_control_operator())
-                        .ok_or_else(|| {
-                            Error::msg(format!(
-                                "assert-invariants missing control operator {}",
-                                op.name
-                            ))
-                        })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let layout = crate::layout::resolve_control_input_layout(
-                blueprint,
-                &shift.assignment,
-                instances,
-                table,
-                24.0,
-                Some(operbox.durin_dorm_planning_count(instances)),
-            )?;
-            Ok(solve_control(
-                &ControlRoomInput {
-                    operators,
-                    mood: 24.0,
-                    layout: layout.clone(),
-                },
-                table,
-            ))
-        })();
-        check!("control_evaluation", {
-            control_result
-                .as_ref()
-                .map_err(|error| Error::msg(error.to_string()))?;
-        });
+        let operators = control
+            .iter()
+            .map(|op| {
+                pool.entry(&op.name)
+                    .map(|entry| entry.to_control_operator())
+                    .ok_or_else(|| {
+                        Error::msg(format!(
+                            "assert-invariants missing control operator {}",
+                            op.name
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let layout = crate::layout::resolve_control_input_layout(
+            blueprint,
+            &shift.assignment,
+            instances,
+            table,
+            mood.mood_cap,
+            Some(operbox.durin_dorm_planning_count(instances)),
+        )?;
+        let control_result = solve_control(
+            &ControlRoomInput {
+                operators,
+                mood: mood.mood_cap,
+                layout: layout.clone(),
+            },
+            table,
+        );
         check!("control_effect_sources", {
-            let result = control_result
-                .as_ref()
-                .map_err(|error| Error::msg(format!("cannot evaluate control sources: {error}")))?;
-            if result.effect_ledger.has_conflicting_effect_sources() {
+            if control_result
+                .effect_ledger
+                .has_conflicting_effect_sources()
+            {
                 return Err(Error::msg(format!(
                     "assert-invariants control_effect_source_unique failed in shift {}",
                     shift.index + 1
@@ -443,15 +458,10 @@ pub(super) fn collect_mechanism_issues(
             &shift.assignment,
             Some(instances),
             Some(table),
-            24.0,
+            mood.mood_cap,
             Some(operbox.durin_dorm_planning_count(instances)),
-        );
+        )?;
         check!("cuisine", {
-            let final_layout = final_layout.as_ref().map_err(|error| {
-                Error::msg(format!(
-                    "cannot evaluate cuisine without resolved layout: {error}"
-                ))
-            })?;
             let cuisine_sources = crate::cross_facility::collect_global_atoms(
                 blueprint,
                 &shift.assignment,
@@ -576,40 +586,39 @@ pub(super) fn collect_mechanism_issues(
             )));
                 }
             });
-            check!("trade_witch_admission", {
-                let has_witch = room
+            let has_witch = room
+                .operators
+                .iter()
+                .any(|operator| operator.name == "巫恋");
+            let has_tequila = room
+                .operators
+                .iter()
+                .any(|operator| operator.name == "龙舌兰");
+            if has_witch && has_tequila {
+                let level = blueprint
+                    .room(&room.room_id)
+                    .map(|spec| spec.level)
+                    .unwrap_or_default();
+                let valid_room = blueprint.room(&room.room_id).is_some_and(|spec| {
+                    spec.level == 3
+                        && spec.product
+                            == Some(RoomProduct::Trade {
+                                order: TradeOrderKind::Gold,
+                            })
+                });
+                let operators = room
                     .operators
                     .iter()
-                    .any(|operator| operator.name == "巫恋");
-                let has_tequila = room
-                    .operators
-                    .iter()
-                    .any(|operator| operator.name == "龙舌兰");
-                if has_witch && has_tequila {
-                    let level = blueprint
-                        .room(&room.room_id)
-                        .map(|spec| spec.level)
-                        .unwrap_or_default();
-                    let valid_room = blueprint.room(&room.room_id).is_some_and(|spec| {
-                        spec.level == 3
-                            && spec.product
-                                == Some(RoomProduct::Trade {
-                                    order: TradeOrderKind::Gold,
-                                })
-                    });
-                    let operators = room
-                        .operators
-                        .iter()
-                        .map(|operator| TradeOperator {
-                            name: operator.name.clone(),
-                            elite: operator.elite,
-                            buff_ids: instances
-                                .resolve_trade_buff_ids(&operator.name, operator.tier()),
-                            tags: instances.tags_for(&operator.name, operator.tier()),
-                            compiled_atoms: Arc::from([]),
-                        })
-                        .collect::<Vec<_>>();
-                    let valid_rule = match_witch_group_shortcut(&operators, table, level).is_some();
+                    .map(|operator| TradeOperator {
+                        name: operator.name.clone(),
+                        elite: operator.elite,
+                        buff_ids: instances.resolve_trade_buff_ids(&operator.name, operator.tier()),
+                        tags: instances.tags_for(&operator.name, operator.tier()),
+                        compiled_atoms: Arc::from([]),
+                    })
+                    .collect::<Vec<_>>();
+                let valid_rule = match_witch_group_shortcut(&operators, table, level)?.is_some();
+                check!("trade_witch_admission", {
                     if !valid_room || !valid_rule {
                         return Err(Error::msg(format!(
                             "assert-invariants witch_tequila_admission failed in shift {} room {}",
@@ -617,15 +626,10 @@ pub(super) fn collect_mechanism_issues(
                             room.room_id.0,
                         )));
                     }
-                }
-            });
+                });
+            }
         }
         check!("karlan_source", {
-            let final_layout = final_layout.as_ref().map_err(|error| {
-                Error::msg(format!(
-                    "cannot evaluate Karlan source without resolved layout: {error}"
-                ))
-            })?;
             for room in shift.assignment.iter_rooms().filter(|room| {
                 blueprint
                     .room(&room.room_id)
@@ -656,18 +660,10 @@ pub(super) fn collect_mechanism_issues(
             }
         });
         check!("control_projection", {
-            let result = control_result.as_ref().map_err(|error| {
-                Error::msg(format!("cannot evaluate control projection: {error}"))
-            })?;
-            let final_layout = final_layout.as_ref().map_err(|error| {
-                Error::msg(format!(
-                    "cannot evaluate control projection without resolved layout: {error}"
-                ))
-            })?;
             let control_values = [
-                result.inject.trade_eff_pct(),
-                result.office_hire_spd_pct,
-                result.meeting_speed_pct,
+                control_result.inject.trade_eff_pct(),
+                control_result.office_hire_spd_pct,
+                control_result.meeting_speed_pct,
                 final_layout.global_inject.trade_eff_pct(),
                 final_layout.control_office_hire_spd_pct,
                 final_layout.control_meeting_speed_pct,
@@ -675,23 +671,22 @@ pub(super) fn collect_mechanism_issues(
             if control_values
                 .iter()
                 .any(|value| !value.is_finite() || *value < 0.0)
-                || (final_layout.control_office_hire_spd_pct - result.office_hire_spd_pct).abs()
+                || (final_layout.control_office_hire_spd_pct - control_result.office_hire_spd_pct)
+                    .abs()
                     > 1e-9
-                || (final_layout.control_meeting_speed_pct - result.meeting_speed_pct).abs() > 1e-9
+                || (final_layout.control_meeting_speed_pct - control_result.meeting_speed_pct).abs()
+                    > 1e-9
             {
                 return Err(Error::msg(format!(
             "assert-invariants control_effect_projection_finite failed in shift {}: pre=[trade {}, office {}, meeting {}] final=[trade {}, office {}, meeting {}]",
             shift.index + 1,
-            result.inject.trade_eff_pct(), result.office_hire_spd_pct, result.meeting_speed_pct,
+            control_result.inject.trade_eff_pct(), control_result.office_hire_spd_pct, control_result.meeting_speed_pct,
             final_layout.global_inject.trade_eff_pct(), final_layout.control_office_hire_spd_pct,
             final_layout.control_meeting_speed_pct,
         )));
             }
         });
         check!("control_recovery", {
-            let mood = mood
-                .as_ref()
-                .map_err(|error| Error::msg(format!("cannot evaluate mood model: {error}")))?;
             let control_ops = control
                 .iter()
                 .map(|op| (op.name.clone(), op.elite))
@@ -713,9 +708,6 @@ pub(super) fn collect_mechanism_issues(
             }
         });
         check!("control_recovery_values", {
-            let mood = mood
-                .as_ref()
-                .map_err(|error| Error::msg(format!("cannot evaluate mood model: {error}")))?;
             let control_ops = control
                 .iter()
                 .map(|op| (op.name.clone(), op.elite))

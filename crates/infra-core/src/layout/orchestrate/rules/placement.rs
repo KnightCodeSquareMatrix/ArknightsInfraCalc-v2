@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::error::Result;
 use crate::layout::assignment::{AssignedOperator, BaseAssignment};
 use crate::layout::blueprint::{FacilityKind, RoomBlueprint, RoomId, RoomProduct};
 
@@ -50,7 +51,8 @@ pub(super) fn admit_roles(
     assignment: BaseAssignment,
     used: HashSet<String>,
     control_reservations: usize,
-) -> Option<RolePlacementState> {
+) -> Result<Option<RolePlacementState>> {
+    ctx.cancel.check()?;
     place_role_recursive(
         rule_id,
         roles,
@@ -132,13 +134,18 @@ fn place_role_recursive(
     existing_constraints: &[SystemConstraint],
     new_constraints: &[SystemConstraint],
     state: RolePlacementState,
-) -> Option<RolePlacementState> {
+) -> Result<Option<RolePlacementState>> {
+    ctx.cancel.check()?;
     if role_index == roles.len() {
         return select_in_environment(rule_id, roles, ctx, state);
     }
     let role = &roles[role_index];
     if role.fill == RoleFillMode::Search {
-        let (resolved, added_control_reservations, room_id) = admit_search_role(role, ctx, &state)?;
+        let Some((resolved, added_control_reservations, room_id)) =
+            admit_search_role(role, ctx, &state)
+        else {
+            return Ok(None);
+        };
         let mut next = state.clone();
         next.search_reserved_names.extend(resolved.iter().cloned());
         next.control_reservations += added_control_reservations;
@@ -159,8 +166,9 @@ fn place_role_recursive(
         );
     }
     for placement in
-        enumerate_role_placements(role, ctx, &state, existing_constraints, new_constraints)
+        enumerate_role_placements(role, ctx, &state, existing_constraints, new_constraints)?
     {
+        ctx.cancel.check()?;
         let mut next = state.clone();
         let work_mood = role.work_mood.filter(|_| {
             role.work_mood_if_operator_present
@@ -217,11 +225,11 @@ fn place_role_recursive(
             existing_constraints,
             new_constraints,
             next,
-        ) {
-            return Some(resolved);
+        )? {
+            return Ok(Some(resolved));
         }
     }
-    None
+    Ok(None)
 }
 
 fn enumerate_role_placements<'a>(
@@ -230,7 +238,8 @@ fn enumerate_role_placements<'a>(
     state: &RolePlacementState,
     existing_constraints: &[SystemConstraint],
     new_constraints: &[SystemConstraint],
-) -> Vec<RolePlacement<'a>> {
+) -> Result<Vec<RolePlacement<'a>>> {
+    ctx.cancel.check()?;
     let mut available: Vec<_> = role
         .candidates
         .iter()
@@ -254,19 +263,18 @@ fn enumerate_role_placements<'a>(
             existing_constraints,
             new_constraints,
             available,
-        );
+        )?;
     }
     if matches!(role.selection, RoleSelection::RecycleObjective) {
-        let mut scored: Vec<_> = available
-            .into_iter()
-            .filter_map(|(candidate, progress)| {
-                let operator = AssignedOperator::from_progress(&candidate.name, progress);
-                crate::recycle::recycle_skill_efficiency(ctx.instances, ctx.table, &operator)
-                    .ok()
-                    .filter(|skill| !skill.is_zero())
-                    .map(|skill| (skill, candidate, progress))
-            })
-            .collect();
+        let mut scored = Vec::new();
+        for (candidate, progress) in available {
+            let operator = AssignedOperator::from_progress(&candidate.name, progress);
+            let skill =
+                crate::recycle::recycle_skill_efficiency(ctx.instances, ctx.table, &operator)?;
+            if !skill.is_zero() {
+                scored.push((skill, candidate, progress));
+            }
+        }
         scored.sort_by(|left, right| {
             right
                 .0
@@ -289,12 +297,12 @@ fn enumerate_role_placements<'a>(
         RoleSelection::ManufactureObjective => available.truncate(role.max_count as usize),
         RoleSelection::RecycleObjective => available.truncate(role.max_count as usize),
         RoleSelection::AllAvailable if available.len() > role.max_count as usize => {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         RoleSelection::AllAvailable => {}
     }
     if available.len() < role.min_count as usize {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let exact_count =
         matches!(role.selection, RoleSelection::AllAvailable).then_some(available.len());
@@ -337,10 +345,10 @@ fn enumerate_role_placements<'a>(
             })
             .collect();
         if placements.is_empty() && role.min_count == 0 {
-            return vec![Vec::new()];
+            return Ok(vec![Vec::new()]);
         }
         append_optional_trade_omission(role, &mut placements);
-        return placements;
+        return Ok(placements);
     }
 
     if role.fill_to_capacity || role.support_receiver {
@@ -348,6 +356,7 @@ fn enumerate_role_placements<'a>(
         let min_count = exact_count.unwrap_or(role.min_count as usize);
         let mut placements = Vec::new();
         for count in (min_count..=max_count).rev() {
+            ctx.cancel.check()?;
             let mut current = Vec::new();
             enumerate_distributed_placements(
                 role,
@@ -362,18 +371,19 @@ fn enumerate_role_placements<'a>(
                 new_constraints,
                 &mut current,
                 &mut placements,
-            );
+            )?;
             if !placements.is_empty() {
                 break;
             }
         }
         append_optional_trade_omission(role, &mut placements);
-        return placements;
+        return Ok(placements);
     }
 
     let mut placement = Vec::new();
     let mut trial = state.assignment.clone();
     for (candidate, progress) in available {
+        ctx.cancel.check()?;
         let Some(room) = rooms.iter().copied().find(|room| {
             let reserved = if room.kind == FacilityKind::ControlCenter {
                 state.control_reservations
@@ -424,7 +434,7 @@ fn enumerate_role_placements<'a>(
         vec![placement]
     };
     append_optional_trade_omission(role, &mut placements);
-    placements
+    Ok(placements)
 }
 
 fn append_optional_trade_omission<'a>(role: &RoleSpec, placements: &mut Vec<RolePlacement<'a>>) {
@@ -443,12 +453,13 @@ fn manufacture_objective_candidates<'a>(
     existing_constraints: &[SystemConstraint],
     new_constraints: &[SystemConstraint],
     available: Vec<(&'a CandidateSpec, crate::roster::OperatorProgress)>,
-) -> Vec<(&'a CandidateSpec, crate::roster::OperatorProgress)> {
+) -> Result<Vec<(&'a CandidateSpec, crate::roster::OperatorProgress)>> {
+    ctx.cancel.check()?;
     let Some(room) = matching_rooms(role, ctx, state).into_iter().next() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Some(RoomProduct::Factory { recipe }) = room.product.as_ref() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let required: Vec<_> = state
         .assignment
@@ -457,18 +468,16 @@ fn manufacture_objective_candidates<'a>(
         .map(|operator| operator.name.clone())
         .collect();
     if required.len() >= room.operator_capacity() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(layout) = crate::layout::resolve_layout_snapshot(
+    let layout = crate::layout::resolve_layout_snapshot(
         ctx.blueprint,
         &state.assignment,
         Some(ctx.instances),
         Some(ctx.table),
         ctx.mood,
         None,
-    ) else {
-        return Vec::new();
-    };
+    )?;
     let layout = Arc::new(layout);
     let eligible: Vec<_> = available
         .into_iter()
@@ -486,38 +495,48 @@ fn manufacture_objective_candidates<'a>(
             )
         })
         .collect();
-    let mut ranked: Vec<_> = eligible
-        .into_iter()
-        .filter_map(|candidate| {
-            let operators: Option<Vec<_>> = required
-                .iter()
-                .chain(std::iter::once(&candidate.0.name))
-                .map(|name| {
-                    let progress = ctx.operbox.progress_of(name)?;
-                    let tier = crate::tier::PromotionTier::from_progress(progress);
-                    let buff_ids = ctx.instances.resolve_manufacture_buff_ids(name, tier);
-                    (!buff_ids.is_empty()).then(|| crate::manufacture::ManuOperator {
-                        compiled_atoms: Some(ctx.table.compile_manufacture_atoms(&buff_ids)),
-                        name: name.clone(),
-                        elite: progress.elite,
-                        buff_ids,
-                        tags: ctx.instances.tags_for(name, tier),
-                    })
+    let mut ranked = Vec::new();
+    for candidate in eligible {
+        ctx.cancel.check()?;
+        let Some(operators) = required
+            .iter()
+            .chain(std::iter::once(&candidate.0.name))
+            .map(|name| {
+                let progress = ctx.operbox.progress_of(name)?;
+                let tier = crate::tier::PromotionTier::from_progress(progress);
+                let buff_ids = ctx.instances.resolve_manufacture_buff_ids(name, tier);
+                (!buff_ids.is_empty()).then(|| crate::manufacture::ManuOperator {
+                    compiled_atoms: Some(ctx.table.compile_manufacture_atoms(&buff_ids)),
+                    name: name.clone(),
+                    elite: progress.elite,
+                    buff_ids,
+                    tags: ctx.instances.tags_for(name, tier),
                 })
-                .collect();
-            let input = crate::manufacture::ManuRoomInput {
-                level: room.level,
-                operators: operators?,
-                active_recipe: *recipe,
-                mood: ctx.mood,
-                layout: Arc::clone(&layout),
-            };
-            crate::search::evaluate_manufacture_room(&input, ctx.table, *recipe, ctx.shift_hours)
-                .map(|hit| (candidate, hit))
-        })
-        .collect();
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let input = crate::manufacture::ManuRoomInput {
+            level: room.level,
+            operators,
+            active_recipe: *recipe,
+            mood: ctx.mood,
+            layout: Arc::clone(&layout),
+        };
+        if let Some(hit) = crate::search::evaluate_manufacture_room_with_model(
+            &input,
+            ctx.table,
+            *recipe,
+            ctx.shift_hours,
+            ctx.mood_model,
+            ctx.cancel,
+        )? {
+            ranked.push((candidate, hit));
+        }
+    }
     ranked.sort_by(|left, right| crate::search::compare_manufacture_hits(&left.1, &right.1));
-    ranked.into_iter().map(|(candidate, _)| candidate).collect()
+    Ok(ranked.into_iter().map(|(candidate, _)| candidate).collect())
 }
 
 fn matching_rooms<'a>(
@@ -573,13 +592,15 @@ fn enumerate_distributed_placements<'a>(
     new_constraints: &[SystemConstraint],
     current: &mut RolePlacement<'a>,
     out: &mut Vec<RolePlacement<'a>>,
-) {
+) -> Result<()> {
+    ctx.cancel.check()?;
     if candidate_index == candidates.len() {
         out.push(current.clone());
-        return;
+        return Ok(());
     }
     let (candidate, progress) = candidates[candidate_index];
     for room in rooms {
+        ctx.cancel.check()?;
         let pending = current
             .iter()
             .filter(|(room_id, _, _)| room_id == &room.id)
@@ -631,10 +652,11 @@ fn enumerate_distributed_placements<'a>(
                 new_constraints,
                 current,
                 out,
-            );
+            )?;
         }
         current.pop();
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

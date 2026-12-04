@@ -93,10 +93,36 @@ fn merge_stepwise(t0: &[String], up: &[String]) -> Vec<String> {
     out
 }
 
+pub(crate) fn is_valid_instance_facility_key(facility: &str) -> bool {
+    matches!(
+        facility,
+        "control"
+            | "dorm"
+            | "manufacture"
+            | "meeting"
+            | "office"
+            | "power"
+            | "recycle"
+            | "trade"
+            | "training"
+            | "workshop"
+    )
+}
+
 impl OperatorInstances {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
-        let file: OperatorInstancesFile = serde_json::from_str(&raw)?;
+        Self::from_json_str(&raw)
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|err| Error::msg(format!("operator_instances utf8: {err}")))?;
+        Self::from_json_str(raw)
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        let file: OperatorInstancesFile = serde_json::from_str(raw)?;
         // Index exact legacy keys rather than trusting the payload's name/tier fields.
         // This keeps get(name, tier) equivalent to its former name@tier lookup.
         let mut entries: Vec<_> = file.instances.into_iter().collect();
@@ -107,6 +133,16 @@ impl OperatorInstances {
         let mut names = Vec::new();
         let mut by_operator: Vec<[Option<usize>; 2]> = Vec::new();
         for (key, instance) in entries {
+            let mut facility_keys: Vec<_> =
+                instance.facilities.keys().map(String::as_str).collect();
+            facility_keys.sort_unstable();
+            for facility in facility_keys {
+                if !is_valid_instance_facility_key(facility) {
+                    return Err(Error::msg(format!(
+                        "operator_instances {key} has unknown facility key {facility}"
+                    )));
+                }
+            }
             if let Some((name, tier)) = key.rsplit_once('@') {
                 let tier_index = match tier {
                     "tier_0" => Some(0),
@@ -277,6 +313,27 @@ impl OperatorInstance {
     pub fn trade_buff_ids(&self) -> Vec<&str> {
         self.facilities
             .get("trade")
+            .map(|f| f.buff_ids.iter().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn manufacture_buff_ids(&self) -> Vec<&str> {
+        self.facilities
+            .get("manufacture")
+            .map(|f| f.buff_ids.iter().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn power_buff_ids(&self) -> Vec<&str> {
+        self.facilities
+            .get("power")
+            .map(|f| f.buff_ids.iter().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn control_buff_ids(&self) -> Vec<&str> {
+        self.facilities
+            .get("control")
             .map(|f| f.buff_ids.iter().map(String::as_str).collect())
             .unwrap_or_default()
     }

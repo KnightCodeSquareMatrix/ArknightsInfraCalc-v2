@@ -32,7 +32,21 @@ pub fn dorm_recovery_rates(
     dorm_level: u8,
     occupants: &[DormOccupant],
 ) -> HashMap<String, f64> {
+    try_dorm_recovery_rates(model, dorm_level, occupants)
+        .expect("dorm recovery rate must be finite")
+}
+
+pub fn try_dorm_recovery_rates(
+    model: &MoodModel,
+    dorm_level: u8,
+    occupants: &[DormOccupant],
+) -> crate::error::Result<HashMap<String, f64>> {
     let base = model.dorm_base_recovery(dorm_level);
+    if !base.is_finite() || base < 0.0 {
+        return Err(crate::error::Error::msg(format!(
+            "invalid dorm base recovery for level {dorm_level}: {base}"
+        )));
+    }
     let n = occupants.len();
     let mut out: HashMap<String, f64> = HashMap::new();
 
@@ -45,48 +59,107 @@ pub fn dorm_recovery_rates(
     // 群回：同宿全员，同类取最高（含 also_group 附带的群回）。
     let mut group_max = 0.0_f64;
     for s in skills.iter().flat_map(|entries| entries.iter().copied()) {
-        if s.is_group() {
-            group_max = group_max.max(s.value);
+        if let Some(v) = s.provided_group_recovery() {
+            if !v.is_finite() || v < 0.0 {
+                return Err(crate::error::Error::msg(format!(
+                    "non-finite or negative dorm group recovery for {}",
+                    s.name
+                )));
+            }
+            group_max = group_max.max(v);
         }
-        if let Some(g) = s.also_group {
+        if let Some(g) = s.provided_also_group_recovery() {
+            if !g.is_finite() || g < 0.0 {
+                return Err(crate::error::Error::msg(format!(
+                    "non-finite or negative dorm also_group recovery for {}",
+                    s.name
+                )));
+            }
             group_max = group_max.max(g);
         }
     }
+    if !group_max.is_finite() {
+        return Err(crate::error::Error::msg("non-finite dorm group recovery"));
+    }
 
     // 单回：按进驻顺序锁定受益者，同类多个取最高值的那一个宿管，受益者唯一。
-    let single_beneficiary = resolve_single_recovery(occupants, &skills);
+    let single_beneficiary = try_resolve_single_recovery(occupants, &skills)?;
 
     // 冰酿 pool：总额 value 平摊给「非宿管且未满心情」——稳态里按非提供者人数平摊近似。
-    let pool_total: f64 = skills
-        .iter()
-        .flat_map(|entries| entries.iter().copied())
-        .filter(|s| s.is_pool())
-        .map(|s| s.value)
-        .fold(0.0, f64::max);
+    let mut pool_total = 0.0_f64;
+    for s in skills.iter().flat_map(|entries| entries.iter().copied()) {
+        if let Some(v) = s.provided_pool_recovery() {
+            if !v.is_finite() || v < 0.0 {
+                return Err(crate::error::Error::msg(format!(
+                    "non-finite or negative dorm pool recovery for {}",
+                    s.name
+                )));
+            }
+            pool_total = pool_total.max(v);
+        }
+    }
+    if !pool_total.is_finite() {
+        return Err(crate::error::Error::msg("non-finite dorm pool recovery"));
+    }
 
     for (i, occ) in occupants.iter().enumerate() {
         // 菲亚梅塔自律：不吃任何外部来源，恒为自身 value。
-        if let Some(s) = skills[i].iter().copied().find(|s| s.no_external) {
+        if let Some(s) = skills[i]
+            .iter()
+            .copied()
+            .find(|s| !s.receives_external_recovery())
+        {
+            if !s.value.is_finite() || s.value < 0.0 {
+                return Err(crate::error::Error::msg(format!(
+                    "non-finite dorm recovery for {}",
+                    occ.name
+                )));
+            }
             out.insert(occ.name.clone(), s.value);
             continue;
         }
 
-        let mut rate = base + group_max;
+        let mut pos_terms: smallvec::SmallVec<[f64; 16]> = smallvec::SmallVec::new();
+        let mut neg_terms: smallvec::SmallVec<[f64; 16]> = smallvec::SmallVec::new();
+        pos_terms.push(base);
+        pos_terms.push(group_max);
 
         // 自回以及各技能附带的自身回复修正；不同类型可以叠加。
         for s in &skills[i] {
             if s.is_self() {
-                rate += s.value;
+                if !s.value.is_finite() || s.value < 0.0 {
+                    return Err(crate::error::Error::msg(format!(
+                        "non-finite dorm self recovery for {}",
+                        occ.name
+                    )));
+                }
+                pos_terms.push(s.value);
             }
             if let Some(sd) = s.self_delta {
-                rate += sd;
+                if !sd.is_finite() {
+                    return Err(crate::error::Error::msg(format!(
+                        "non-finite dorm self_delta for {}",
+                        occ.name
+                    )));
+                }
+                if sd >= 0.0 {
+                    pos_terms.push(sd);
+                } else {
+                    neg_terms.push(-sd);
+                }
             }
         }
 
         // 单回：仅锁定的受益者吃。
         if let Some((idx, val)) = single_beneficiary {
             if idx == i {
-                rate += val;
+                if !val.is_finite() || val < 0.0 {
+                    return Err(crate::error::Error::msg(format!(
+                        "dorm single recovery overflow for {}",
+                        occ.name
+                    )));
+                }
+                pos_terms.push(val);
             }
         }
 
@@ -100,14 +173,31 @@ pub fn dorm_recovery_rates(
             let receivers = n.saturating_sub(providers).max(1);
             let is_provider = skills[i].iter().any(|s| s.is_pool());
             if !is_provider {
-                rate += pool_total / receivers as f64;
+                let share = pool_total / receivers as f64;
+                if !share.is_finite() || share < 0.0 {
+                    return Err(crate::error::Error::msg(format!(
+                        "dorm pool recovery overflow for {}",
+                        occ.name
+                    )));
+                }
+                pos_terms.push(share);
             }
+        }
+
+        let pos = super::conservative_nonneg_sum(pos_terms.into_iter());
+        let neg = super::conservative_nonneg_sum(neg_terms.into_iter());
+        let rate = pos - neg;
+        if !pos.is_finite() || !neg.is_finite() || !rate.is_finite() {
+            return Err(crate::error::Error::msg(format!(
+                "dorm recovery overflow for {}",
+                occ.name
+            )));
         }
 
         out.insert(occ.name.clone(), rate);
     }
 
-    out
+    Ok(out)
 }
 
 /// 按进驻顺序锁定单回受益者，返回 `(occupant_index, recovery_value)`。
@@ -115,35 +205,48 @@ pub fn dorm_recovery_rates(
 /// 规则：取值最高的单回宿管为提供者；
 /// - 若该宿管**之后**有非宿管室友 → 锁其后第一名非宿管；
 /// - 否则从**其之前**已进驻者里挑「最需要」（drain_hint 最大）的非宿管。
-fn resolve_single_recovery(
+fn try_resolve_single_recovery(
     occupants: &[DormOccupant],
     skills: &[Vec<&super::DormRecoverySkill>],
-) -> Option<(usize, f64)> {
+) -> crate::error::Result<Option<(usize, f64)>> {
+    for occ in occupants {
+        if !occ.drain_hint.is_finite() {
+            return Err(crate::error::Error::msg(format!(
+                "non-finite dorm occupant drain_hint for {}",
+                occ.name
+            )));
+        }
+    }
     // 选出提供单回的宿管：值最高者（同类取最高）；并列取先进驻者。
-    let provider = skills
-        .iter()
-        .enumerate()
-        .flat_map(|(i, entries)| {
-            entries
-                .iter()
-                .copied()
-                .filter(|s| s.is_single())
-                .map(move |s| (i, s.value))
-        })
-        .fold(None::<(usize, f64)>, |acc, (i, v)| match acc {
-            Some((_, bv)) if bv >= v => acc,
-            _ => Some((i, v)),
-        })?;
-    let (provider_idx, value) = provider;
+    let mut provider: Option<(usize, f64)> = None;
+    for (i, entries) in skills.iter().enumerate() {
+        for s in entries {
+            let Some(v) = s.provided_single_recovery() else {
+                continue;
+            };
+            if !v.is_finite() || v < 0.0 {
+                return Err(crate::error::Error::msg(format!(
+                    "non-finite or negative dorm single recovery for {}",
+                    s.name
+                )));
+            }
+            if !matches!(provider, Some((_, bv)) if bv >= v) {
+                provider = Some((i, v));
+            }
+        }
+    }
+    let Some((provider_idx, value)) = provider else {
+        return Ok(None);
+    };
 
     let is_manager = |i: usize| skills[i].iter().any(|s| s.is_manager());
 
     // 宿管之后第一名非宿管。
     if let Some(after) = (provider_idx + 1..occupants.len()).find(|&i| !is_manager(i)) {
-        return Some((after, value));
+        return Ok(Some((after, value)));
     }
     // 否则之前已进驻的非宿管里挑 drain_hint 最大者。
-    (0..provider_idx)
+    Ok((0..provider_idx)
         .filter(|&i| !is_manager(i))
         .max_by(|&a, &b| {
             occupants[a]
@@ -151,5 +254,5 @@ fn resolve_single_recovery(
                 .partial_cmp(&occupants[b].drain_hint)
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
-        .map(|i| (i, value))
+        .map(|i| (i, value)))
 }

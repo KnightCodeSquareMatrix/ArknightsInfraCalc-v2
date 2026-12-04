@@ -25,7 +25,7 @@ use crate::trade::solver::{
 };
 use crate::types::{Action, AtomScope, EffectAtom, Selector};
 
-use super::enumerate::{evaluate_flat_combinations, flat_combinations};
+use super::enumerate::{evaluate_flat_combinations_result, flat_combinations};
 
 /// 贸易站评分的完整分解。
 ///
@@ -190,6 +190,7 @@ pub fn search_trade_triples_filtered(
     options: &TradeSearchOptions,
     filter: SearchTripleFilter,
 ) -> Result<TradeSearchReport> {
+    options.cancel.check()?;
     let _memo_scope = super::ensure_search_memo_scope();
     match options.order_mode {
         TradeSearchOrderMode::Stations(scenario) => {
@@ -224,10 +225,11 @@ fn search_trade_split_stations(
     let ori_report =
         search_trade_single_order(pool, table, &ori_opts, TradeOrderKind::Originium, filter)?;
 
-    let composite_efficiency = trade_efficiency_sort_key(&gold_report.best)
-        .scale_ratio(i64::from(scenario.gold_order_stations), 1)
-        + trade_efficiency_sort_key(&ori_report.best)
-            .scale_ratio(i64::from(scenario.originium_order_stations), 1);
+    let gold_millis = i128::from(trade_efficiency_sort_key(&gold_report.best).millis())
+        * i128::from(scenario.gold_order_stations);
+    let ori_millis = i128::from(trade_efficiency_sort_key(&ori_report.best).millis())
+        * i128::from(scenario.originium_order_stations);
+    let composite_efficiency = Efficiency::try_from_millis(gold_millis + ori_millis)?;
 
     let best = TradeSearchHit {
         names: vec![],
@@ -269,6 +271,8 @@ fn search_trade_single_order(
     order_kind: TradeOrderKind,
     mut filter: SearchTripleFilter,
 ) -> Result<TradeSearchReport> {
+    options.cancel.check()?;
+    crate::trade::segment::ensure_trade_segments_loaded_for_table(table)?;
     let leaf_started = Instant::now();
     let mut perf = crate::profile::start_search_perf(crate::profile::SearchOperation::Trade);
     let memo_key_started = Instant::now();
@@ -284,6 +288,7 @@ fn search_trade_single_order(
     if let Some(mut report) = cached_report {
         report.elapsed = leaf_started.elapsed();
         perf.finish(0, 0, 0, report.top.len() as u64, Default::default());
+        options.cancel.check()?;
         return Ok(report);
     }
     let setup_started = Instant::now();
@@ -302,14 +307,14 @@ fn search_trade_single_order(
     let n = sub.entries.len();
     let operator_capacity = options.operator_capacity.clamp(1, 3);
     if n < operator_capacity {
-        return Err(crate::error::Error::msg(format!(
+        return Err(crate::error::Error::no_candidate(format!(
             "trade pool has fewer than {operator_capacity} ready operators"
         )));
     }
 
     let must_names = filter.must_include_names();
     if must_names.len() > operator_capacity {
-        return Err(crate::error::Error::msg(format!(
+        return Err(crate::error::Error::no_candidate(format!(
             "trade search requires {} operators but station capacity is {}",
             must_names.len(),
             operator_capacity
@@ -333,7 +338,7 @@ fn search_trade_single_order(
                 }
             })
         else {
-            return Err(crate::error::Error::msg(format!(
+            return Err(crate::error::Error::no_candidate(format!(
                 "trade pool missing must-include operator {name:?}"
             )));
         };
@@ -368,7 +373,7 @@ fn search_trade_single_order(
     let hit_filter = filter.hit_filter;
     let forbidden_pairs = &filter.forbidden_pairs;
 
-    let flat = flat_combinations(n, operator_capacity, &must_indices);
+    let flat = flat_combinations(n, operator_capacity, &must_indices, &options.cancel)?;
     let prepare_elapsed = setup_elapsed + prepare_started.elapsed();
     perf.set_progress(
         combo_count,
@@ -383,9 +388,10 @@ fn search_trade_single_order(
     perf.mark_live_started();
     let entry_masks = compute_trade_pool_static_predicates(&sub, table);
     let batch_counters = perf.hot_path_batch_counters();
-    let mut hits: Vec<TradeSearchHit> = evaluate_flat_combinations(
+    let hits: Vec<TradeSearchHit> = evaluate_flat_combinations_result(
         &flat,
         operator_capacity,
+        &options.cancel,
         &batch_counters,
         |_, combo| {
             eval_combo_hit_with_masks(
@@ -406,7 +412,7 @@ fn search_trade_single_order(
                         && hit.names.iter().any(|name| name == b))
                 })
         },
-    );
+    )?;
     let evaluate_elapsed = evaluate_started.elapsed();
 
     let candidate_attempts = (flat.len() / operator_capacity) as u64;
@@ -422,8 +428,18 @@ fn search_trade_single_order(
         },
     );
     let sort_started = Instant::now();
-    hits.sort_by(|a, b| trade_efficiency_sort_key(b).cmp(&trade_efficiency_sort_key(a)));
-    let best = hits.first().cloned().ok_or_else(|| {
+    let mut order: Vec<(Efficiency, usize)> = Vec::with_capacity(hits.len());
+    for (idx, hit) in hits.iter().enumerate() {
+        if (idx & 255) == 0 {
+            options.cancel.check()?;
+        }
+        order.push((trade_efficiency_sort_key(hit), idx));
+    }
+    super::cancellable_merge_sort_by(&mut order, &options.cancel, &|a, b| {
+        b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+    })?;
+    options.cancel.check()?;
+    let best_idx = order.first().map(|&(_, idx)| idx).ok_or_else(|| {
         crate::error::Error::no_candidate(
             if filter.hit_filter.is_some()
                 || filter.has_must_include()
@@ -436,7 +452,29 @@ fn search_trade_single_order(
             .to_string(),
         )
     })?;
-    let top = hits.into_iter().take(options.top_k).collect();
+    let mut hit_slots: Vec<Option<TradeSearchHit>> = Vec::with_capacity(hits.len());
+    for (pos, hit) in hits.into_iter().enumerate() {
+        if (pos & 255) == 0 {
+            options.cancel.check()?;
+        }
+        hit_slots.push(Some(hit));
+    }
+    let mut top = Vec::with_capacity(options.top_k.min(order.len()));
+    for (pos, &(_, idx)) in order.iter().take(options.top_k).enumerate() {
+        if (pos & 255) == 0 {
+            options.cancel.check()?;
+        }
+        if let Some(hit) = hit_slots[idx].take() {
+            top.push(hit);
+        }
+    }
+    let best = if let Some(first) = top.first() {
+        first.clone()
+    } else {
+        hit_slots[best_idx]
+            .take()
+            .expect("best trade hit must be present")
+    };
     let sort_topk_elapsed = sort_started.elapsed();
 
     let report = TradeSearchReport {
@@ -449,8 +487,10 @@ fn search_trade_single_order(
         gold_order_line: None,
         originium_order_line: None,
     };
+    options.cancel.check()?;
     if let Some(key) = memo_key {
         super::memo::trade_insert(key, &report);
+        options.cancel.check()?;
     }
     perf.finish(
         combo_count,
@@ -463,6 +503,7 @@ fn search_trade_single_order(
             sort_topk: sort_topk_elapsed,
         },
     );
+    options.cancel.check()?;
     Ok(report)
 }
 
@@ -527,7 +568,7 @@ impl TradeSearchOptions {
         combo: &[usize],
         must_name: Option<&str>,
         override_op: Option<&TradeOperator>,
-    ) -> Option<(TradeSearchHit, TradeResult)> {
+    ) -> Result<Option<(TradeSearchHit, TradeResult)>> {
         self.solve_trade_combo_with_masks(
             pool,
             None,
@@ -549,7 +590,7 @@ impl TradeSearchOptions {
         combo: &[usize],
         must_name: Option<&str>,
         override_op: Option<&TradeOperator>,
-    ) -> Option<(TradeSearchHit, TradeResult)> {
+    ) -> Result<Option<(TradeSearchHit, TradeResult)>> {
         self.finish_trade_combo_with_masks(
             pool,
             static_predicate_masks,
@@ -576,7 +617,7 @@ impl TradeSearchOptions {
         table: &SkillTable,
         order_kind: TradeOrderKind,
         combo: &[usize],
-    ) -> Option<Efficiency> {
+    ) -> Result<Option<Efficiency>> {
         self.finish_trade_combo_with_masks(
             pool,
             static_predicate_masks,
@@ -627,7 +668,7 @@ impl TradeSearchOptions {
         must_name: Option<&str>,
         override_op: Option<&TradeOperator>,
         finish: impl FnOnce(&TradeRoomView<'_, '_>, &SkillTable, f64) -> Result<T>,
-    ) -> Option<T> {
+    ) -> Result<Option<T>> {
         let ops = build_trade_combo_operator_refs_with_masks(
             pool,
             static_predicate_masks,
@@ -636,9 +677,9 @@ impl TradeSearchOptions {
             override_op,
         );
         if trade_station_exclusive_violation_refs(&ops, table) {
-            return None;
+            return Ok(None);
         }
-        let shift_hours = self.layout.evaluation_hours(self.shift_hours).ok()?;
+        let shift_hours = self.layout.evaluation_hours(self.shift_hours)?;
         let gold_lines = if self.layout.gold_manu_line_count > 0 {
             self.layout.gold_manu_line_count
         } else {
@@ -656,7 +697,7 @@ impl TradeSearchOptions {
             layout: projected_layout.as_view(),
             active_order_kind: order_kind,
         };
-        finish(&input, table, shift_hours).ok()
+        finish(&input, table, shift_hours).map(Some)
     }
 }
 
@@ -726,8 +767,8 @@ fn eval_combo_hit_with_masks(
     combo: &[usize],
     must_name: Option<&str>,
     override_op: Option<&TradeOperator>,
-) -> Option<TradeSearchHit> {
-    options
+) -> Result<Option<TradeSearchHit>> {
+    Ok(options
         .solve_trade_combo_with_masks(
             pool,
             static_predicate_masks,
@@ -736,8 +777,8 @@ fn eval_combo_hit_with_masks(
             combo,
             must_name,
             override_op,
-        )
-        .map(|(hit, _result)| hit)
+        )?
+        .map(|(hit, _result)| hit))
 }
 
 fn trade_combo_layout<'a>(

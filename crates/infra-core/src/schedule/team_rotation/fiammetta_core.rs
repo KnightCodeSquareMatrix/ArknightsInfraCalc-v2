@@ -7,7 +7,7 @@ use crate::layout::{
     refill_witch_room_with_tailor, AssignBaseOptions, BaseAssignment, BaseBlueprint, FacilityKind,
     RoomId,
 };
-use crate::mood::default_mood_model;
+use crate::mood::resolve_mood_model;
 use crate::operbox::OperBox;
 use crate::pool::{build_manufacture_pool, build_trade_pool};
 use crate::skill_table::SkillTable;
@@ -253,9 +253,26 @@ pub(super) fn apply_profile_fiammetta_rotation(
             else {
                 continue;
             };
-            let Some(room_kind) = blueprint.room(&room_id).map(|room| room.kind) else {
+            let Some(blueprint_room) = blueprint.room(&room_id) else {
                 continue;
             };
+            let room_kind = blueprint_room.kind;
+            let is_supported_core_room = match (room_kind, target) {
+                (FacilityKind::TradePost, "但书" | "可露希尔") => matches!(
+                    blueprint_room.product,
+                    Some(crate::layout::RoomProduct::Trade {
+                        order: crate::trade::input::TradeOrderKind::Gold
+                    })
+                ),
+                (FacilityKind::Factory, "清流") => matches!(
+                    blueprint_room.product,
+                    Some(crate::layout::RoomProduct::Factory { .. })
+                ),
+                _ => false,
+            };
+            if !is_supported_core_room {
+                continue;
+            }
             if room_kind == FacilityKind::Factory
                 && (originium_pair.matches_room(&room_id)
                     || candidate_shifts.iter().any(|shift| {
@@ -328,9 +345,13 @@ pub(super) fn apply_profile_fiammetta_rotation(
                     ),
                     _ => Err(Error::msg("unsupported Fiammetta continuous core facility")),
                 };
-                if refill.is_err() {
-                    failed = true;
-                    break;
+                match refill {
+                    Ok(_) => {}
+                    Err(Error::NoCandidate(_)) => {
+                        failed = true;
+                        break;
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             if failed
@@ -347,7 +368,8 @@ pub(super) fn apply_profile_fiammetta_rotation(
             let Some(action_room_id) = action_room_id else {
                 continue;
             };
-            let mood_model = default_mood_model()?;
+            let mood_model = resolve_mood_model(options.mood_model.as_deref())?;
+            let initial_mood = options.resolved_mood(&mood_model)?;
             if !fiammetta_events::try_accept_action(
                 &mut trial,
                 slot,
@@ -356,7 +378,8 @@ pub(super) fn apply_profile_fiammetta_rotation(
                 &mood_model,
                 blueprint,
                 instances,
-            ) {
+                initial_mood,
+            )? {
                 continue;
             }
             if validate_fiammetta_continuous_targets(blueprint, profile, &trial).is_err() {
@@ -405,7 +428,7 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
                 .room(&room.room_id)
                 .is_some_and(|blueprint_room| {
                     blueprint_room.kind == FacilityKind::TradePost
-                        && blueprint_room.level == 3
+                        && crate::trade::legality::witch_core_station_ok(blueprint_room)
                         && room
                             .operators
                             .iter()
@@ -426,13 +449,14 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
         return Ok(false);
     }
     let durin_plan = operbox.durin_dorm_planning_count(instances);
-    let mood_model = default_mood_model()?;
+    let mood_model = resolve_mood_model(options.mood_model.as_deref())?;
     let mut ranked_tailors = Vec::new();
     for tailor in tailors {
+        options.cancel.check()?;
         let mut assignment = shifts[0].assignment.clone();
         let mut shift_options = options.clone();
         shift_options.shift_hours = shifts[0].duration_hours;
-        if let Ok(score) = refill_witch_room_with_tailor(
+        match refill_witch_room_with_tailor(
             blueprint,
             &room_id,
             &tailor,
@@ -443,7 +467,9 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
             Some(durin_plan),
             &mut assignment,
         ) {
-            ranked_tailors.push((tailor, score));
+            Ok(score) => ranked_tailors.push((tailor, score)),
+            Err(Error::NoCandidate(_)) => {}
+            Err(error) => return Err(error),
         }
     }
     ranked_tailors.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
@@ -478,6 +504,7 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
     if required_actions.len() > candidate_shifts.len() {
         return Ok(false);
     }
+    let initial_mood = options.resolved_mood(&mood_model)?;
     for (index, target) in required_actions.into_iter().enumerate() {
         if !fiammetta_events::try_accept_action(
             &mut candidate_shifts,
@@ -487,7 +514,8 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
             &mood_model,
             blueprint,
             instances,
-        ) {
+            initial_mood,
+        )? {
             return Ok(false);
         }
     }

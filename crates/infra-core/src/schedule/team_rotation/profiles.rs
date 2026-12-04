@@ -57,6 +57,23 @@ impl RotationStateSpec {
             transition: ShiftTransition::ReplaceRooms,
         }
     }
+
+    pub(super) fn fiammetta_only(
+        owner_index: usize,
+        duration_hours: f64,
+        active_teams: Vec<TeamLabel>,
+        resting_team: TeamLabel,
+    ) -> Self {
+        Self {
+            owner_index,
+            duration_hours,
+            active_teams,
+            resting_team,
+            fiammetta: None,
+            dorm_rest: None,
+            transition: ShiftTransition::FiammettaOnly,
+        }
+    }
 }
 
 pub(super) fn sorted_assignment_names(assignment: &BaseAssignment) -> Vec<String> {
@@ -369,10 +386,11 @@ pub(crate) fn solve_policy_backup_with_continuous_targets(
         options,
         shift_hours,
     )
-    .map_err(|error| {
-        Error::msg(format!(
-            "no solution under current-main complete-state-disjoint backup policy: {error}"
-        ))
+    .map_err(|error| match error {
+        Error::Cancelled => Error::Cancelled,
+        other => Error::msg(format!(
+            "no solution under current-main complete-state-disjoint backup policy: {other}"
+        )),
     })
 }
 
@@ -401,14 +419,20 @@ pub(super) fn fill_owner_office_seats(
     if !has_office {
         return Ok(());
     }
-    let admitted = operbox.with_roster_eta(blueprint, instances, shift_hours)?;
+    let admitted = operbox.with_roster_eta_with_model(
+        blueprint,
+        instances,
+        shift_hours,
+        options.mood_model.as_deref(),
+    )?;
     let operbox = &admitted;
+    let effective_mood = options.effective_mood()?;
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         &owner.assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         Some(operbox.durin_dorm_planning_count(instances)),
     )?;
     let owner_used: HashSet<String> = owner.assignment.operator_names();
@@ -430,7 +454,7 @@ pub(super) fn fill_owner_office_seats(
         instances,
         table,
         &layout,
-        options.mood,
+        effective_mood,
         shift_hours,
         &excluded,
     );
@@ -739,9 +763,17 @@ pub(super) fn schedule_main_backup_profile(
     };
     let states = build_alternating_states(state_hours, &first_fiammetta, &second_fiammetta, &None);
     let owners = vec![main, backup];
-    let mut report = build_rotation_report_shell(
-        profile, blueprint, instances, owners, teams, states, started,
+    let mut report = build_rotation_report_shell_with_model(
+        profile,
+        blueprint,
+        instances,
+        owners,
+        teams,
+        states,
+        options.mood_model.clone(),
+        started,
     )?;
+    report.report.auxiliary_initial_mood = options.effective_mood()?;
     report.prepared = selected_fiammetta_actions.is_some();
     if let Some(warning) = originium_pair.warning() {
         report.warnings.push(warning);
@@ -843,7 +875,7 @@ pub(super) fn schedule_fiammetta_8_8_4_4(
             raw.shifts[0].active_teams.clone(),
             raw.shifts[0].resting_team,
         ),
-        RotationStateSpec::replace_rooms(
+        RotationStateSpec::fiammetta_only(
             0,
             8.0,
             raw.shifts[0].active_teams.clone(),
@@ -862,17 +894,27 @@ pub(super) fn schedule_fiammetta_8_8_4_4(
             raw.shifts[2].resting_team,
         ),
     ];
-    let mut report = build_rotation_report_shell(
+    let mut report = build_rotation_report_shell_with_model(
         TimedRotationProfile::Fiammetta8_8_4_4,
         blueprint,
         instances,
         owners,
         raw.teams.clone(),
         states,
+        options.mood_model.clone(),
         started,
     )?;
+    report.report.auxiliary_initial_mood = options.effective_mood()?;
     report.runtime_shift_binds = binds;
-    prepare_rotation_state(blueprint, operbox, instances, table, &mut report, false)?;
+    prepare_rotation_state(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        &mut report,
+        false,
+        &options.cancel,
+    )?;
     let ordinary = report.clone();
     report.prepared = false;
     if options.fiammetta_enable {
@@ -898,16 +940,16 @@ pub(super) fn schedule_fiammetta_8_8_4_4(
                 "{FINAL_INVARIANT_WARNING_PREFIX} fiammetta-8844 has no accepted Fiammetta action; ordinary 8/8/4/4 assignments retained"
             ));
         }
-        for shift in &mut report.report.shifts {
-            if shift.fiammetta.is_some() {
-                shift.transition = ShiftTransition::FiammettaOnly;
-                shift.drone = None;
-            }
-        }
     }
-    if let Err(error) =
-        prepare_rotation_state(blueprint, operbox, instances, table, &mut report, true)
-    {
+    if let Err(error) = prepare_rotation_state(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        &mut report,
+        true,
+        &options.cancel,
+    ) {
         match error {
             Error::FiammettaCandidateUnavailable(message) => {
                 report = ordinary;

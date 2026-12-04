@@ -7,7 +7,7 @@ use crate::layout::BranchDisableScope;
 use crate::pool::{
     add_owned_jie_market_to_trade_pool, karlan_precision_active, ControlPool, PowerPool, TradePool,
 };
-use crate::scoring::{evaluate_trade_manufacture_weighted_efficiency, ScoringPolicyId};
+use crate::scoring::ScoringPolicyId;
 use crate::search::control_inject_policy_sort_key_for_assignment;
 
 use super::super::manufacture_fill::assign_manufacture_lines_with_occupancy;
@@ -21,7 +21,7 @@ use super::super::trade_fill::assign_trade_remainder_with_occupancy;
 use super::cache::SharedShiftPools;
 use super::monster_deferred::finalize_deferred_monster_claim;
 use super::peak_control::PreparedPeakControlCandidate;
-use super::shadow_branch::trade_manufacture_efficiency_totals;
+use super::shadow_branch::trade_manufacture_efficiency_millis_totals;
 
 const SPHINX_NAME: &str = "深巡";
 const ULPIANUS_NAME: &str = "乌尔比安";
@@ -99,8 +99,10 @@ pub(super) fn select_peak_prefix_winner<'a>(
             .total_cmp(&upper(a))
             .then_with(|| a[0].stable_order.cmp(&b[0].stable_order))
     });
+    let cancel = run.options.cancel.clone();
     let mut best: Option<PeakPrefixCandidate<'_>> = None;
     for group in groups {
+        cancel.check()?;
         if should_prune_peak_candidate(
             enable_producer_pruning,
             best.as_ref().map(|c| c.policy_sort_key),
@@ -111,6 +113,7 @@ pub(super) fn select_peak_prefix_winner<'a>(
         let compare_actual = group.len() > 1;
         let mut group_best: Option<([i64; 4], PeakPrefixCandidate<'_>)> = None;
         for prepared in group {
+            cancel.check()?;
             let Some(candidate) = finish_peak_prefix_candidate(
                 prepared.run,
                 plan,
@@ -250,14 +253,13 @@ fn finish_peak_prefix_candidate<'a>(
         }
         ScoringPolicyId::TradeManufactureWeightedEfficiencyV1 => {
             run.ensure_production_snapshots_fresh()?;
-            let (trade_total, manufacture_total) =
-                trade_manufacture_efficiency_totals(&run.state.assignment);
-            evaluate_trade_manufacture_weighted_efficiency(
-                trade_total,
-                manufacture_total,
+            let (trade_millis, manufacture_millis) =
+                trade_manufacture_efficiency_millis_totals(&run.state.assignment);
+            crate::scoring::evaluate_trade_manufacture_weighted_efficiency_millis(
+                trade_millis,
+                manufacture_millis,
                 run.options.trade_manufacture_weights,
-            )
-            .sort_key_millis as f64
+            )? as f64
         }
     };
     Ok(Some(PeakPrefixCandidate {
@@ -285,6 +287,7 @@ pub(super) fn finish_peak_trade_prefix(
         &plan.producers,
         &mut run.state.assignment,
         &mut run.state.occupancy,
+        run.options.mood_model.as_deref(),
     )?;
     run.mark_production_dirty();
     if !run.options.auto_rotation {
@@ -420,12 +423,13 @@ pub(super) fn reconcile_peak_nomination(
             false
         }
     });
+    let effective_mood = run.options.effective_mood()?;
     let ctx = crate::layout::resolve_control_input_layout(
         run.blueprint,
         &trial_assignment,
         run.instances,
         run.table,
-        run.options.mood,
+        effective_mood,
         Some(run.durin_plan),
     )?;
     if let Some(choice) = super::super::office_control::choose_with_occupancy(
@@ -444,7 +448,15 @@ pub(super) fn reconcile_peak_nomination(
         &excluded.union(exclusions).cloned().collect(),
         &plan.control_candidate_requirements,
         true,
-        |a, r, o| crate::layout::plan_admits_workplace_candidate(run.blueprint, plan, a, r, o),
+        |a, r, o| {
+            Ok(crate::layout::plan_admits_workplace_candidate(
+                run.blueprint,
+                plan,
+                a,
+                r,
+                o,
+            ))
+        },
     )? {
         run.state.assignment = choice.assignment;
         run.state.occupancy = choice.occupancy;
@@ -531,6 +543,7 @@ fn karlan_precision_trade_gain_pct(
         Some(run.table),
         layout,
     );
+    let effective_mood = run.options.effective_mood()?;
     let mut gain = crate::Efficiency::ZERO;
     for room in trade_rooms {
         if room.operators.is_empty() {
@@ -540,7 +553,7 @@ fn karlan_precision_trade_gain_pct(
             level: room.level,
             operators: room.operators,
             order_count: None,
-            mood: run.options.mood,
+            mood: effective_mood,
             gold_production_lines: Some(gold_lines),
             durin_virtual_lines: None,
             human_fireworks: None,

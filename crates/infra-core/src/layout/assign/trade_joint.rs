@@ -67,12 +67,13 @@ pub(super) fn assign_trade_joint_with_occupancy(
     }
     let unavailable = query.to_excluded_set();
     let pool = filter_trade_pool(pool, &unavailable);
+    let effective_mood = options.effective_mood()?;
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         &fixed,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_plan,
     )?;
     if layout.global_inject.trade_tagged().iter().any(|rule| {
@@ -183,6 +184,7 @@ pub(super) fn assign_trade_joint_with_occupancy(
             })
     }).collect();
     let mut selections = Vec::new();
+    let mut subset_ticks = 0usize;
     source_subsets(
         &sources,
         0,
@@ -193,9 +195,12 @@ pub(super) fn assign_trade_joint_with_occupancy(
             .saturating_sub(required.len()),
         &mut Vec::new(),
         &mut selections,
-    );
+        &options.cancel,
+        &mut subset_ticks,
+    )?;
     let mut states = Vec::new();
     for selected in selections {
+        options.cancel.check()?;
         let mut context = fixed.clone();
         for (room, members) in rooms.iter().zip(&room_members) {
             context.set_room(room.id.clone(), members.clone());
@@ -218,7 +223,7 @@ pub(super) fn assign_trade_joint_with_occupancy(
             &context,
             Some(instances),
             Some(table),
-            options.mood,
+            effective_mood,
             durin_plan,
         )?;
         let mut allowed = vec![true; pool.entries.len()];
@@ -244,7 +249,7 @@ pub(super) fn assign_trade_joint_with_occupancy(
                     options,
                     trade_order_from_room(room)?,
                     room.level,
-                ),
+                )?,
                 order: trade_order_from_room(room)?,
                 allowed: (0..pool.entries.len())
                     .map(|index| {
@@ -274,9 +279,11 @@ pub(super) fn assign_trade_joint_with_occupancy(
         states,
         varying,
         forbidden_pairs,
+        cancel: options.cancel.clone(),
     };
     let winner = match search_trade_allocation(&pool, table, &request) {
         Ok(winner) => winner,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
         Err(Error::NoCandidate(_)) if options.auto_rotation => {
             stage.finish();
             return Ok(false);
@@ -320,7 +327,7 @@ pub(super) fn assign_trade_joint_with_occupancy(
                 members,
                 None,
                 None,
-            )
+            )?
             .ok_or_else(|| Error::msg("selected trade allocation could not be materialized"))?;
         let hit = if options.auto_rotation {
             let room_required: HashSet<String> = required_by_room[room_index]
@@ -357,15 +364,30 @@ fn source_subsets(
     remaining: usize,
     selected: &mut Vec<usize>,
     out: &mut Vec<Vec<usize>>,
-) {
+    cancel: &crate::cancel::CancelToken,
+    ticks: &mut usize,
+) -> Result<()> {
+    *ticks += 1;
+    if (*ticks & 255) == 0 {
+        cancel.check()?;
+    }
     if index == sources.len() {
         out.push(selected.clone());
-        return;
+        return Ok(());
     }
-    source_subsets(sources, index + 1, remaining, selected, out);
+    source_subsets(sources, index + 1, remaining, selected, out, cancel, ticks)?;
     if remaining > 0 {
         selected.push(sources[index]);
-        source_subsets(sources, index + 1, remaining - 1, selected, out);
+        source_subsets(
+            sources,
+            index + 1,
+            remaining - 1,
+            selected,
+            out,
+            cancel,
+            ticks,
+        )?;
         selected.pop();
     }
+    Ok(())
 }

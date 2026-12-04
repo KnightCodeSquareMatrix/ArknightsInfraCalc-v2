@@ -22,66 +22,80 @@ use super::super::shift_bind::team_of_operator;
 use super::invariants::FinalInvariantFacts;
 use super::*;
 
-/// Recompute the final Trade efficiency from each final assignment without using
-/// the report's snapshots or the normal aggregate evaluator. This keeps the
-/// final report check independent of the value it is proving.
-pub(super) fn assert_rotation_trade_final_efficiency(
+pub(super) enum TradeFinalFactOutcome {
+    Ready(HashMap<String, (usize, Efficiency, Efficiency)>),
+    Issue(String),
+}
+
+pub(super) fn prepare_rotation_trade_final_facts(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     instances: &OperatorInstances,
     table: &SkillTable,
     report: &TeamRotationReport,
-    facts: &FinalInvariantFacts<'_>,
-) -> Result<()> {
+    full_mood: f64,
+) -> Result<Vec<TradeFinalFactOutcome>> {
+    let mut outcomes = Vec::with_capacity(report.shifts.len());
     for shift in &report.shifts {
-        let expected = if shift.transition == ShiftTransition::FiammettaOnly {
-            let action = shift.fiammetta.as_ref().ok_or_else(|| {
-                Error::msg(format!(
-                    "assert-invariants rotation_trade_final_efficiency: FiammettaOnly shift {} has no action",
-                    shift.index + 1
-                ))
-            })?;
-            let first = direct_trade_final_facts(
-                blueprint,
-                operbox,
-                instances,
-                table,
-                &shift.assignment,
-                8.0,
-            )?;
-            let total = direct_trade_final_facts(
-                blueprint,
-                operbox,
-                instances,
-                table,
-                &shift.assignment,
-                16.0,
-            )?;
-            total
-                .into_iter()
-                .map(|(room_id, (count, total_final, total_paper))| {
-                    let (_, first_final, first_paper) = first
-                        .get(&room_id)
-                        .copied()
-                        .ok_or_else(|| {
-                            Error::msg(format!(
+        let outcome = if shift.transition == ShiftTransition::FiammettaOnly {
+            let target_room = shift
+                .fiammetta
+                .as_ref()
+                .map(|action| action.room_id.0.as_str());
+            match (
+                direct_trade_final_facts(
+                    blueprint,
+                    operbox,
+                    instances,
+                    table,
+                    &shift.assignment,
+                    8.0,
+                    full_mood,
+                )?,
+                direct_trade_final_facts(
+                    blueprint,
+                    operbox,
+                    instances,
+                    table,
+                    &shift.assignment,
+                    16.0,
+                    full_mood,
+                )?,
+            ) {
+                (TradeFinalFactOutcome::Issue(message), _)
+                | (_, TradeFinalFactOutcome::Issue(message)) => {
+                    TradeFinalFactOutcome::Issue(message)
+                }
+                (TradeFinalFactOutcome::Ready(first), TradeFinalFactOutcome::Ready(total)) => {
+                    let mut combined = HashMap::new();
+                    let mut missing_issue = None;
+                    for (room_id, (count, total_final, total_paper)) in total {
+                        let Some((_, first_final, first_paper)) = first.get(&room_id).copied()
+                        else {
+                            missing_issue = Some(format!(
                                 "assert-invariants rotation_trade_final_efficiency: room {} missing 8h fact in shift {}",
                                 room_id,
                                 shift.index + 1
-                            ))
-                        })?;
-                    let (final_efficiency, paper_efficiency) =
-                        if room_id == action.room_id.0 {
-                            (first_final, first_paper)
-                        } else {
-                            (
-                                continuation_efficiency(total_final, first_final),
-                                continuation_efficiency(total_paper, first_paper),
-                            )
+                            ));
+                            break;
                         };
-                    Ok((room_id, (count, final_efficiency, paper_efficiency)))
-                })
-                .collect::<Result<HashMap<_, _>>>()?
+                        let (final_efficiency, paper_efficiency) =
+                            if target_room == Some(room_id.as_str()) {
+                                (first_final, first_paper)
+                            } else {
+                                (
+                                    try_continuation_efficiency(total_final, first_final)?,
+                                    try_continuation_efficiency(total_paper, first_paper)?,
+                                )
+                            };
+                        combined.insert(room_id, (count, final_efficiency, paper_efficiency));
+                    }
+                    match missing_issue {
+                        Some(message) => TradeFinalFactOutcome::Issue(message),
+                        None => TradeFinalFactOutcome::Ready(combined),
+                    }
+                }
+            }
         } else {
             direct_trade_final_facts(
                 blueprint,
@@ -90,7 +104,27 @@ pub(super) fn assert_rotation_trade_final_efficiency(
                 table,
                 &shift.assignment,
                 shift.duration_hours,
+                full_mood,
             )?
+        };
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
+}
+
+/// Recompute the final Trade efficiency from each final assignment without using
+/// the report's snapshots or the normal aggregate evaluator. This keeps the
+/// final report check independent of the value it is proving.
+pub(super) fn assert_rotation_trade_final_efficiency_from_facts(
+    blueprint: &BaseBlueprint,
+    report: &TeamRotationReport,
+    facts: &FinalInvariantFacts<'_>,
+    prepared: &[TradeFinalFactOutcome],
+) -> Result<()> {
+    for (shift, outcome) in report.shifts.iter().zip(prepared) {
+        let expected = match outcome {
+            TradeFinalFactOutcome::Ready(map) => map,
+            TradeFinalFactOutcome::Issue(message) => return Err(Error::msg(message.clone())),
         };
 
         let mut actual = HashMap::new();
@@ -115,8 +149,8 @@ pub(super) fn assert_rotation_trade_final_efficiency(
             )));
         }
         let mut expected_sum = Efficiency::ZERO;
-        for (room_id, (count, final_efficiency, paper_efficiency)) in expected {
-            let line = actual.get(&room_id).ok_or_else(|| {
+        for (room_id, &(count, final_efficiency, paper_efficiency)) in expected {
+            let line = actual.get(room_id).ok_or_else(|| {
                 Error::msg(format!(
                     "assert-invariants rotation_trade_final_efficiency: missing room {} in shift {}",
                     room_id,
@@ -139,7 +173,7 @@ pub(super) fn assert_rotation_trade_final_efficiency(
                     paper_efficiency,
                 )));
             }
-            expected_sum += final_efficiency;
+            expected_sum = expected_sum.try_add(final_efficiency)?;
         }
         if shift.efficiencies.trade_efficiency != expected_sum {
             return Err(Error::msg(format!(
@@ -160,7 +194,8 @@ pub(super) fn direct_trade_final_facts(
     table: &SkillTable,
     assignment: &BaseAssignment,
     shift_hours: f64,
-) -> Result<HashMap<String, (usize, Efficiency, Efficiency)>> {
+    full_mood: f64,
+) -> Result<TradeFinalFactOutcome> {
     let mut clean = assignment.clone();
     clear_production_efficiencies(blueprint, &mut clean);
     let durin_plan = operbox.durin_dorm_planning_count(instances);
@@ -169,7 +204,7 @@ pub(super) fn direct_trade_final_facts(
         &clean,
         Some(instances),
         Some(table),
-        24.0,
+        full_mood,
         Some(durin_plan),
     )?;
     let mut facts = HashMap::new();
@@ -182,14 +217,20 @@ pub(super) fn direct_trade_final_facts(
                 level: room.level,
                 operators: room.operators.clone(),
                 order_count: None,
-                mood: 24.0,
+                mood: full_mood,
                 gold_production_lines: Some(gold_production_lines),
                 durin_virtual_lines: None,
                 human_fireworks: None,
                 layout: Arc::new(room.layout.clone()),
                 active_order_kind: room.order,
             };
-            let result = solve_trade_with_shift(&input, table, shift_hours)?;
+            let result = match solve_trade_with_shift(&input, table, shift_hours) {
+                Ok(result) => result,
+                Err(Error::NoCandidate(message)) => {
+                    return Ok(TradeFinalFactOutcome::Issue(message));
+                }
+                Err(error) => return Err(error),
+            };
             (
                 result.efficiency.final_efficiency,
                 result.efficiency.paper.paper_efficiency,
@@ -202,13 +243,13 @@ pub(super) fn direct_trade_final_facts(
             )
             .is_some()
         {
-            return Err(Error::msg(format!(
+            return Ok(TradeFinalFactOutcome::Issue(format!(
                 "assert-invariants rotation_trade_final_efficiency: duplicate resolved room {}",
                 room.id.0
             )));
         }
     }
-    Ok(facts)
+    Ok(TradeFinalFactOutcome::Ready(facts))
 }
 
 pub(super) fn validate_gold_flow_recommendation_anchors(
@@ -670,23 +711,88 @@ pub(super) fn gold_flow_durin_count(
     present_durin.len().min(4) as u8
 }
 
+pub(super) struct PreparedGoldFlowFinalState {
+    pub(super) resolved: crate::layout::ResolvedBase,
+    pub(super) solved_trade_rooms: HashMap<String, std::result::Result<Efficiency, String>>,
+}
+
+pub(super) fn prepare_gold_flow_final_state(
+    blueprint: &BaseBlueprint,
+    shift: &TeamShiftResult,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    full_mood: f64,
+) -> Result<PreparedGoldFlowFinalState> {
+    let resolved = resolve_base(
+        blueprint,
+        &shift.assignment,
+        Some(instances),
+        Some(table),
+        full_mood,
+        None,
+    )?;
+    let mut solved_trade_rooms = HashMap::new();
+    for room in resolved
+        .trade_rooms
+        .iter()
+        .filter(|room| room.order.is_gold())
+    {
+        if !room.operators.iter().any(|op| {
+            op.buff_ids.iter().any(|id| {
+                matches!(
+                    id.as_str(),
+                    "trade_ord_spd&gold[100]"
+                        | "trade_ord_spd&gold[010]"
+                        | "trade_ord_spd&gold[000]"
+                )
+            })
+        }) {
+            continue;
+        }
+        if shift
+            .efficiencies
+            .room_lines
+            .iter()
+            .any(|line| line.room_id == room.id.0 && line.operator_count > 0)
+        {
+            let input = TradeRoomInput {
+                level: room.level,
+                operators: room.operators.clone(),
+                order_count: None,
+                mood: full_mood,
+                gold_production_lines: Some(blueprint.gold_manu_line_count()),
+                durin_virtual_lines: None,
+                human_fireworks: None,
+                layout: Arc::new(room.layout.clone()),
+                active_order_kind: room.order,
+            };
+            let outcome =
+                match crate::trade::solve_trade_with_shift(&input, table, shift.duration_hours) {
+                    Ok(actual) => Ok(actual.efficiency.paper.skill_efficiency),
+                    Err(Error::NoCandidate(message)) => Err(message),
+                    Err(error) => return Err(error),
+                };
+            solved_trade_rooms.insert(room.id.0.clone(), outcome);
+        }
+    }
+    Ok(PreparedGoldFlowFinalState {
+        resolved,
+        solved_trade_rooms,
+    })
+}
+
 pub(super) fn assert_gold_flow_final_state(
     blueprint: &BaseBlueprint,
     shift: &TeamShiftResult,
     instances: &OperatorInstances,
     table: &SkillTable,
     facts: &FinalInvariantFacts<'_>,
+    prepared: &PreparedGoldFlowFinalState,
+    full_mood: f64,
 ) -> Result<u8> {
     let assignment = &shift.assignment;
     let shift_index = shift.index;
-    let resolved = resolve_base(
-        blueprint,
-        assignment,
-        Some(instances),
-        Some(table),
-        24.0,
-        None,
-    )?;
+    let resolved = &prepared.resolved;
     let layout = &resolved.layout;
     let expected_durin = gold_flow_durin_count(blueprint, assignment, instances);
     if layout.durin_in_base != expected_durin {
@@ -801,7 +907,7 @@ pub(super) fn assert_gold_flow_final_state(
             level: room.level,
             operators: room.operators.clone(),
             order_count: None,
-            mood: 24.0,
+            mood: full_mood,
             gold_production_lines: Some(blueprint.gold_manu_line_count()),
             durin_virtual_lines: None,
             human_fireworks: None,
@@ -818,13 +924,23 @@ pub(super) fn assert_gold_flow_final_state(
             .iter()
             .find(|line| line.room_id == room.id.0 && line.operator_count > 0)
         {
-            let actual = crate::trade::solve_trade_with_shift(&input, table, shift.duration_hours)?;
-            if line.trade_skill_efficiency != actual.efficiency.paper.skill_efficiency {
+            let expected_skill_efficiency = match prepared.solved_trade_rooms.get(&room.id.0) {
+                Some(Ok(efficiency)) => *efficiency,
+                Some(Err(message)) => return Err(Error::msg(message.clone())),
+                None => {
+                    return Err(Error::msg(format!(
+                        "assert-invariants gold_flow_report_efficiency missing prepared room {} in shift {}",
+                        room.id.0,
+                        shift_index + 1
+                    )));
+                }
+            };
+            if line.trade_skill_efficiency != expected_skill_efficiency {
                 return Err(Error::msg(format!(
                     "assert-invariants gold_flow_report_efficiency failed in shift {} room {}: expected {}, got {}",
                     shift_index + 1,
                     room.id.0,
-                    actual.efficiency.paper.skill_efficiency,
+                    expected_skill_efficiency,
                     line.trade_skill_efficiency
                 )));
             }

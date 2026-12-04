@@ -9,20 +9,25 @@ mod drain;
 mod eta;
 mod recovery;
 
-pub use drain::{operator_net_drain, workable_hours, DrainInputs};
-pub(crate) use drain::{operator_net_drain_refs, DrainInputsRef};
-pub(crate) use eta::{control_context_for_eta, room_operators_drain_per_hour_with_context};
+pub use drain::{
+    operator_net_drain, try_operator_net_drain, try_workable_hours, workable_hours, DrainInputs,
+};
+pub(crate) use drain::{try_operator_net_drain_refs, DrainInputsRef};
+pub(crate) use eta::{
+    control_context_for_eta, try_fits_work_budget, try_room_operators_drain_per_hour_with_context,
+};
 pub use eta::{
     fits_work_budget, room_operator_drains_with_instances, shift_eta, shift_eta_in_context,
-    shift_eta_with_instances, OperatorEta, ShiftEta,
+    shift_eta_with_instances, try_room_operator_drains_with_instances, try_shift_eta,
+    try_shift_eta_in_context, try_shift_eta_with_instances, OperatorEta, ShiftEta,
 };
-pub use recovery::{dorm_recovery_rates, DormOccupant};
+pub use recovery::{dorm_recovery_rates, try_dorm_recovery_rates, DormOccupant};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{Error, Result};
 use crate::layout::FacilityKind;
@@ -48,8 +53,70 @@ pub fn facility_key(kind: FacilityKind) -> Option<&'static str> {
     }
 }
 
+const MODELED_WORK_FACILITIES: [&str; 7] = [
+    "trade",
+    "factory",
+    "power",
+    "office",
+    "control",
+    "reception",
+    "recycle",
+];
+
+fn is_valid_mood_facility_key(key: &str) -> bool {
+    MODELED_WORK_FACILITIES.contains(&key)
+}
+
+fn parse_canonical_u8_key(key: &str) -> Option<u8> {
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if key.len() > 1 && key.starts_with('0') {
+        return None;
+    }
+    key.parse::<u8>().ok()
+}
+
+/// Deterministic, order-independent upper bound for summing non-negative finite floats:
+/// ascending magnitude accumulation avoids absorbing smaller terms before a potential overflow.
+pub(crate) fn conservative_nonneg_sum(values: impl Iterator<Item = f64>) -> f64 {
+    let mut sorted: Vec<f64> = values.collect();
+    sorted.sort_by(f64::total_cmp);
+    sorted.into_iter().fold(0.0_f64, |acc, v| acc + v)
+}
+
+fn descending_nonneg_sum(values: impl Iterator<Item = f64>) -> f64 {
+    let mut sorted: Vec<f64> = values.collect();
+    sorted.sort_by(|left, right| right.total_cmp(left));
+    sorted.into_iter().fold(0.0_f64, |acc, v| acc + v)
+}
+
+fn conservative_nonneg_upper_bound(values: &[f64]) -> Option<f64> {
+    if values.iter().any(|v| !v.is_finite() || *v < 0.0) {
+        return None;
+    }
+    let asc = conservative_nonneg_sum(values.iter().copied());
+    let desc = descending_nonneg_sum(values.iter().copied());
+    if asc.is_finite() && desc.is_finite() {
+        Some(asc.max(desc))
+    } else {
+        None
+    }
+}
+
+fn max_finite_or_nan(values: impl Iterator<Item = f64>) -> f64 {
+    let mut best = 0.0_f64;
+    for v in values {
+        if v.is_nan() {
+            return f64::NAN;
+        }
+        best = best.max(v);
+    }
+    best
+}
+
 /// 干员工作心情技能条目（消耗侧）。`drain_delta` 原样保留游戏符号（负=减免）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OperatorMoodSkill {
     /// 同 slot 的高档替换低档；不同 slot 的自身消耗同时生效。
     #[serde(default)]
@@ -73,7 +140,7 @@ pub struct OperatorMoodSkill {
 }
 
 /// 「消除自身心情消耗影响」类（槐琥/令）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MoodClearEntry {
     pub name: String,
     pub facility: String,
@@ -84,7 +151,7 @@ pub struct MoodClearEntry {
 }
 
 /// 中枢全局回复（玛恩纳/维什戴尔/重岳）：取最高不叠加，`covers` 列出受益设施键。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ControlGlobalRecovery {
     pub name: String,
     #[serde(default)]
@@ -103,7 +170,7 @@ pub struct ControlGlobalRecovery {
 }
 
 /// Recovery limited to a source and partner actually sharing a control room.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ControlPairRecovery {
     pub source: String,
     pub partner: String,
@@ -122,7 +189,7 @@ pub struct ControlGlobalRecoverySummary {
     pub faction_recovery_value: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ControlSmileyProvider {
     pub name: String,
     #[serde(default)]
@@ -130,14 +197,14 @@ pub struct ControlSmileyProvider {
 }
 
 /// 中枢笑脸类回复：每名在岗提供者贡献固定值，可叠加。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ControlSmileyRecovery {
     pub per_provider: f64,
     #[serde(default)]
     pub providers: Vec<ControlSmileyProvider>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ControlFactionRecovery {
     pub id: String,
     pub providers: Vec<String>,
@@ -151,7 +218,7 @@ fn default_faction_recovery_per_member() -> f64 {
 }
 
 /// 宿舍回复技能。`kind` ∈ {self, single, group, pool}。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DormRecoverySkill {
     pub name: String,
     #[serde(default)]
@@ -200,6 +267,21 @@ impl DormRecoverySkill {
             .as_deref()
             .is_some_and(|n| n.contains("除自身以外"))
             || self.skill == "挣脱"
+    }
+    pub(super) fn provided_group_recovery(&self) -> Option<f64> {
+        self.is_group().then_some(self.value)
+    }
+    pub(super) fn provided_also_group_recovery(&self) -> Option<f64> {
+        self.also_group
+    }
+    pub(super) fn provided_single_recovery(&self) -> Option<f64> {
+        self.is_single().then_some(self.value)
+    }
+    pub(super) fn provided_pool_recovery(&self) -> Option<f64> {
+        self.is_pool().then_some(self.value)
+    }
+    pub(super) fn receives_external_recovery(&self) -> bool {
+        !self.no_external
     }
 }
 
@@ -413,14 +495,14 @@ impl MoodModel {
         self.control_pair_recovery_for_operator_refs(facility, beneficiary, &refs)
     }
 
-    pub(crate) fn control_pair_recovery_for_operator_refs(
-        &self,
+    pub(crate) fn control_pair_recovery_terms_for_operator_refs<'a>(
+        &'a self,
         facility: FacilityKind,
         beneficiary: &str,
         room_ops: &[(&str, u8)],
-    ) -> f64 {
+    ) -> smallvec::SmallVec<[f64; 4]> {
         if facility != FacilityKind::ControlCenter {
-            return 0.0;
+            return smallvec::SmallVec::new();
         }
         let mut active: HashMap<(&str, &str), &ControlPairRecovery> = HashMap::new();
         for entry in &self.control_pair_recovery {
@@ -440,7 +522,18 @@ impl MoodModel {
                 active.insert(key, entry);
             }
         }
-        active.values().map(|entry| entry.value).sum()
+        active.values().map(|entry| entry.value).collect()
+    }
+
+    pub(crate) fn control_pair_recovery_for_operator_refs(
+        &self,
+        facility: FacilityKind,
+        beneficiary: &str,
+        room_ops: &[(&str, u8)],
+    ) -> f64 {
+        let terms =
+            self.control_pair_recovery_terms_for_operator_refs(facility, beneficiary, room_ops);
+        conservative_nonneg_sum(terms.into_iter())
     }
 
     /// Actual uniform recovery in one facility, without occupancy or individual
@@ -457,30 +550,59 @@ impl MoodModel {
         self.control_uniform_recovery_for_facility_refs(facility, &refs)
     }
 
+    pub(crate) fn try_control_uniform_recovery_terms_for_facility_refs(
+        &self,
+        facility: FacilityKind,
+        control_operators: &[(&str, u8)],
+    ) -> Result<[f64; 3]> {
+        let global = match facility_key(facility) {
+            None => 0.0,
+            Some(key) => {
+                let mut best = 0.0_f64;
+                for entry in self
+                    .control_global_recovery
+                    .iter()
+                    .filter(|entry| entry.covers.iter().any(|cover| cover == key))
+                    .filter(|entry| {
+                        control_operators
+                            .iter()
+                            .any(|&(name, elite)| name == entry.name && elite >= entry.elite)
+                    })
+                {
+                    let value = control_global_recovery_value_refs(entry, control_operators);
+                    if !value.is_finite() || value < 0.0 {
+                        return Err(Error::msg(format!(
+                            "non-finite control global recovery for {}",
+                            entry.name
+                        )));
+                    }
+                    best = best.max(value);
+                }
+                best
+            }
+        };
+        let smiley = self.control_smiley_recovery_for_facility_refs(facility, control_operators);
+        let faction = if facility == FacilityKind::ControlCenter {
+            self.control_faction_recovery_value_refs(control_operators)
+        } else {
+            0.0
+        };
+        if !smiley.is_finite() || !faction.is_finite() {
+            return Err(Error::msg("non-finite control uniform recovery component"));
+        }
+        Ok([global, smiley, faction])
+    }
+
     pub(crate) fn control_uniform_recovery_for_facility_refs(
         &self,
         facility: FacilityKind,
         control_operators: &[(&str, u8)],
     ) -> f64 {
-        let global = facility_key(facility).map_or(0.0, |key| {
-            self.control_global_recovery
-                .iter()
-                .filter(|entry| entry.covers.iter().any(|cover| cover == key))
-                .filter(|entry| {
-                    control_operators
-                        .iter()
-                        .any(|&(name, elite)| name == entry.name && elite >= entry.elite)
-                })
-                .map(|entry| control_global_recovery_value_refs(entry, control_operators))
-                .fold(0.0_f64, f64::max)
-        });
-        global
-            + self.control_smiley_recovery_for_facility_refs(facility, control_operators)
-            + if facility == FacilityKind::ControlCenter {
-                self.control_faction_recovery_value_refs(control_operators)
-            } else {
-                0.0
-            }
+        match self.try_control_uniform_recovery_terms_for_facility_refs(facility, control_operators)
+        {
+            Ok(terms) => conservative_nonneg_sum(terms.into_iter()),
+            Err(_) => f64::NAN,
+        }
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -496,11 +618,17 @@ impl MoodModel {
         Ok(model)
     }
 
+    pub(crate) fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let raw =
+            std::str::from_utf8(bytes).map_err(|e| Error::msg(format!("mood_model utf8: {e}")))?;
+        Self::from_json(raw)
+    }
+
     pub fn load_default() -> Result<Self> {
         Self::load(&crate::skill_table::data_path("mood_model.json")?)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if !self.mood_cap.is_finite() || self.mood_cap <= 0.0 {
             return Err(Error::msg("mood_model.mood_cap must be finite and > 0"));
         }
@@ -509,9 +637,9 @@ impl MoodModel {
                 "mood_model.base_drain_per_hour must be finite and > 0",
             ));
         }
-        if !self.full_control_reduction.is_finite() {
+        if !self.full_control_reduction.is_finite() || self.full_control_reduction < 0.0 {
             return Err(Error::msg(
-                "mood_model.full_control_reduction must be finite",
+                "mood_model.full_control_reduction must be finite and >= 0",
             ));
         }
         if !self.rest_threshold.is_finite() || !(0.0..self.mood_cap).contains(&self.rest_threshold)
@@ -520,65 +648,79 @@ impl MoodModel {
                 "mood_model.rest_threshold must be finite, >= 0 and < mood_cap",
             ));
         }
-        for by_occ in self.facility_occupancy_reduction.values() {
-            for val in by_occ.values() {
-                if !val.is_finite() {
-                    return Err(Error::msg(
-                        "mood_model.facility_occupancy_reduction values must be finite",
-                    ));
+        for (facility, by_occupancy) in &self.facility_occupancy_reduction {
+            if !is_valid_mood_facility_key(facility) {
+                return Err(Error::msg(format!(
+                    "mood_model.facility_occupancy_reduction: unknown facility {facility}"
+                )));
+            }
+            for (occupancy, &value) in by_occupancy {
+                if !parse_canonical_u8_key(occupancy).is_some_and(|n| (1..=3).contains(&n))
+                    || !value.is_finite()
+                    || value < 0.0
+                {
+                    return Err(Error::msg(format!(
+                        "mood_model.facility_occupancy_reduction: invalid reduction for {facility}.{occupancy}"
+                    )));
                 }
             }
         }
-        for val in self.dorm_recovery_by_level.values() {
-            if !val.is_finite() {
-                return Err(Error::msg(
-                    "mood_model.dorm_recovery_by_level values must be finite",
-                ));
-            }
-        }
-        for skill in &self.operator_mood_skills {
-            if !skill.drain_delta.is_finite() {
+        for (level, &value) in &self.dorm_recovery_by_level {
+            if parse_canonical_u8_key(level).is_none() || !value.is_finite() || value < 0.0 {
                 return Err(Error::msg(format!(
-                    "mood_model.operator_mood_skills {}: drain_delta must be finite",
-                    skill.name
+                    "mood_model.dorm_recovery_by_level: invalid recovery for level {level}"
                 )));
             }
         }
-        for entry in &self.control_global_recovery {
-            if !entry.value.is_finite() || !entry.bonus_value.is_finite() {
+        for entry in &self.mood_clear_self {
+            if entry.name.trim().is_empty()
+                || entry.elite > 2
+                || !is_valid_mood_facility_key(&entry.facility)
+                || !matches!(entry.scope.as_str(), "self" | "room" | "sui_only")
+            {
                 return Err(Error::msg(format!(
-                    "mood_model.control_global_recovery {}: values must be finite",
+                    "mood_model.mood_clear_self: invalid entry for {}",
                     entry.name
                 )));
             }
         }
-        if let Some(smiley) = &self.control_smiley_recovery {
-            if !smiley.per_provider.is_finite() {
-                return Err(Error::msg(
-                    "mood_model.control_smiley_recovery.per_provider must be finite",
-                ));
-            }
-        }
-        for entry in &self.control_faction_recovery {
-            if !entry.per_member.is_finite() {
+        for entry in &self.operator_mood_skills {
+            if entry.name.trim().is_empty()
+                || entry.elite > 2
+                || !is_valid_mood_facility_key(&entry.facility)
+                || !matches!(entry.scope.as_str(), "self" | "room" | "room_others")
+                || entry
+                    .recipe
+                    .as_deref()
+                    .is_some_and(|recipe| !matches!(recipe, "gold" | "battle_record" | "originium"))
+                || (entry.recipe.is_some() && entry.facility != "factory")
+                || (entry.scope != "self"
+                    && (entry.recipe.is_some() || entry.min_room_occupancy > 0 || entry.slot != 0))
+                || !entry.drain_delta.is_finite()
+            {
                 return Err(Error::msg(format!(
-                    "mood_model.control_faction_recovery {}: per_member must be finite",
-                    entry.id
+                    "mood_model.operator_mood_skills: invalid entry for {}",
+                    entry.name
                 )));
             }
         }
-        for skill in &self.dorm_recovery_skills {
-            if !skill.value.is_finite()
-                || skill.also_group.is_some_and(|v| !v.is_finite())
-                || skill.self_delta.is_some_and(|v| !v.is_finite())
+        for entry in &self.dorm_recovery_skills {
+            if entry.name.trim().is_empty()
+                || entry.elite > 2
+                || !matches!(entry.kind.as_str(), "self" | "single" | "group" | "pool")
+                || !entry.value.is_finite()
+                || entry.value < 0.0
+                || entry.also_group.is_some_and(|v| !v.is_finite() || v < 0.0)
+                || entry.self_delta.is_some_and(|v| !v.is_finite())
             {
                 return Err(Error::msg(format!(
-                    "mood_model.dorm_recovery_skills {}: values must be finite",
-                    skill.name
+                    "mood_model.dorm_recovery_skills: invalid recovery entry for {}",
+                    entry.name
                 )));
             }
         }
         let mut pair_tiers = HashSet::new();
+        let mut pair_terms = Vec::with_capacity(self.control_pair_recovery.len());
         for entry in &self.control_pair_recovery {
             if entry.source.trim().is_empty()
                 || entry.partner.trim().is_empty()
@@ -597,6 +739,455 @@ impl MoodModel {
                     "mood_model.control_pair_recovery: duplicate source/partner/elite",
                 ));
             }
+            pair_terms.push(entry.value);
+        }
+        let Some(pair_sum) = conservative_nonneg_upper_bound(&pair_terms) else {
+            return Err(Error::msg(
+                "mood_model.control_pair_recovery: non-finite total recovery",
+            ));
+        };
+        if self.control_pair_recovery.len() != 2 {
+            return Err(Error::msg(
+                "mood_model.control_pair_recovery: expected exactly two mappings",
+            ));
+        }
+        for (elite, value, source_buff_id) in [
+            (0u8, 0.05_f64, "control_mp_cost_double[000]"),
+            (2u8, 0.1_f64, "control_mp_cost_double[001]"),
+        ] {
+            let count = self
+                .control_pair_recovery
+                .iter()
+                .filter(|entry| {
+                    entry.source == "魔王"
+                        && entry.partner == "阿米娅"
+                        && entry.elite == elite
+                        && entry.source_buff_id == source_buff_id
+                        && (entry.value - value).abs() <= 1e-9
+                })
+                .count();
+            if count != 1 {
+                return Err(Error::msg(format!(
+                    "mood_model.control_pair_recovery: missing or mismatched mapping for {source_buff_id}"
+                )));
+            }
+        }
+        let mut max_global = 0.0_f64;
+        for entry in &self.control_global_recovery {
+            if entry.name.trim().is_empty()
+                || entry.elite > 2
+                || entry
+                    .covers
+                    .iter()
+                    .any(|cover| !is_valid_mood_facility_key(cover))
+                || entry
+                    .bonus_when_control_contains
+                    .as_deref()
+                    .is_some_and(|name| name.trim().is_empty())
+                || !entry.value.is_finite()
+                || entry.value < 0.0
+                || !entry.bonus_value.is_finite()
+                || entry.bonus_value < 0.0
+            {
+                return Err(Error::msg(format!(
+                    "mood_model.control_global_recovery: invalid entry for {}",
+                    entry.name
+                )));
+            }
+            let combined = entry.value + entry.bonus_value;
+            if !combined.is_finite() {
+                return Err(Error::msg(format!(
+                    "mood_model.control_global_recovery: combined recovery overflow for {}",
+                    entry.name
+                )));
+            }
+            max_global = max_global.max(combined);
+        }
+        let mut faction_ids = HashSet::new();
+        let mut faction_terms = Vec::with_capacity(self.control_faction_recovery.len());
+        for entry in &self.control_faction_recovery {
+            if entry.id.trim().is_empty() || !faction_ids.insert(entry.id.as_str()) {
+                return Err(Error::msg(format!(
+                    "mood_model.control_faction_recovery: invalid or duplicate group id {}",
+                    entry.id
+                )));
+            }
+            if !entry.per_member.is_finite() || entry.per_member < 0.0 {
+                return Err(Error::msg(format!(
+                    "mood_model.control_faction_recovery: invalid per_member for {}",
+                    entry.id
+                )));
+            }
+            let mut seen_providers = HashSet::new();
+            for provider in &entry.providers {
+                if provider.trim().is_empty() || !seen_providers.insert(provider.as_str()) {
+                    return Err(Error::msg(format!(
+                        "mood_model.control_faction_recovery: invalid or duplicate provider {provider} in {}",
+                        entry.id
+                    )));
+                }
+            }
+            let mut seen_members = HashSet::new();
+            for member in &entry.members {
+                if member.trim().is_empty() || !seen_members.insert(member.as_str()) {
+                    return Err(Error::msg(format!(
+                        "mood_model.control_faction_recovery: invalid or duplicate member {member} in {}",
+                        entry.id
+                    )));
+                }
+            }
+            let entry_max =
+                (entry.providers.len() as f64) * (entry.members.len() as f64) * entry.per_member;
+            if !entry_max.is_finite() {
+                return Err(Error::msg(format!(
+                    "mood_model.control_faction_recovery: recovery overflow for {}",
+                    entry.id
+                )));
+            }
+            faction_terms.push(entry_max);
+        }
+        let Some(max_faction) = conservative_nonneg_upper_bound(&faction_terms) else {
+            return Err(Error::msg(
+                "mood_model.control_faction_recovery: recovery overflow",
+            ));
+        };
+        let rainbow = self
+            .control_faction_recovery
+            .iter()
+            .find(|entry| entry.id == "rainbow_six")
+            .ok_or_else(|| {
+                Error::msg("mood_model.control_faction_recovery: missing rainbow_six")
+            })?;
+        let providers: HashSet<_> = rainbow.providers.iter().map(String::as_str).collect();
+        let members: HashSet<_> = rainbow.members.iter().map(String::as_str).collect();
+        if providers != HashSet::from(["灰烬", "战车", "闪击", "霜华"])
+            || members
+                != HashSet::from([
+                    "灰烬",
+                    "战车",
+                    "闪击",
+                    "霜华",
+                    "艾拉",
+                    "医生",
+                    "双月",
+                    "导火索",
+                ])
+            || providers.len() != rainbow.providers.len()
+            || members.len() != rainbow.members.len()
+            || (rainbow.per_member - 0.05).abs() > 1e-9
+        {
+            return Err(Error::msg(
+                "mood_model.control_faction_recovery: rainbow_six contract mismatch",
+            ));
+        }
+        let smiley = self
+            .control_smiley_recovery
+            .as_ref()
+            .ok_or_else(|| Error::msg("mood_model.control_smiley_recovery: missing mapping"))?;
+        if !smiley.per_provider.is_finite() || smiley.per_provider < 0.0 {
+            return Err(Error::msg(
+                "mood_model.control_smiley_recovery: invalid per_provider",
+            ));
+        }
+        let mut smiley_providers = HashSet::new();
+        for provider in &smiley.providers {
+            if provider.name.trim().is_empty() || provider.elite > 2 {
+                return Err(Error::msg(
+                    "mood_model.control_smiley_recovery: invalid provider",
+                ));
+            }
+            if provider.name == "三角初华" {
+                return Err(Error::msg(
+                    "mood_model.control_smiley_recovery: dorm recovery treated as control smiley",
+                ));
+            }
+            if !smiley_providers.insert(provider.name.as_str()) {
+                return Err(Error::msg(format!(
+                    "mood_model.control_smiley_recovery: duplicate provider {}",
+                    provider.name
+                )));
+            }
+        }
+        let max_smiley = smiley.per_provider * (smiley.providers.len() as f64);
+        let max_control_uniform =
+            conservative_nonneg_upper_bound(&[max_global, max_smiley, max_faction]).ok_or_else(
+                || Error::msg("mood_model: combined control recovery exceeds finite range"),
+            )?;
+        if !max_smiley.is_finite() {
+            return Err(Error::msg(
+                "mood_model: combined control recovery exceeds finite range",
+            ));
+        }
+        // 校验宿舍恢复组合上界有限性（基线 + 群回 + 单回 + pool + 同干员各 kind 自身/自回修正，以及与全局中枢之和）。
+        // 提供侧（group / also_group / single / pool）与运行期共用同一规则，不排除 no_external 干员对外提供的加成。
+        let max_dorm_base = max_finite_or_nan(self.dorm_recovery_by_level.values().copied());
+        let max_dorm_group = max_finite_or_nan(self.dorm_recovery_skills.iter().flat_map(|s| {
+            [
+                s.provided_group_recovery().unwrap_or(0.0),
+                s.provided_also_group_recovery().unwrap_or(0.0),
+            ]
+        }));
+        let max_dorm_single = max_finite_or_nan(
+            self.dorm_recovery_skills
+                .iter()
+                .filter_map(DormRecoverySkill::provided_single_recovery),
+        );
+        let max_dorm_pool = max_finite_or_nan(
+            self.dorm_recovery_skills
+                .iter()
+                .filter_map(DormRecoverySkill::provided_pool_recovery),
+        );
+        let mut dorm_self_by_op: BTreeMap<&str, BTreeMap<&str, (f64, f64, f64)>> = BTreeMap::new();
+        for s in self
+            .dorm_recovery_skills
+            .iter()
+            .filter(|s| s.receives_external_recovery())
+        {
+            let self_val = if s.is_self() { s.value } else { 0.0 };
+            let self_delta = s.self_delta.unwrap_or(0.0);
+            let self_delta_pos = self_delta.max(0.0);
+            let neg = (-self_delta).max(0.0);
+            let by_kind = dorm_self_by_op.entry(s.name.as_str()).or_default();
+            let entry = by_kind.entry(s.kind.as_str()).or_insert((0.0, 0.0, 0.0));
+            entry.0 = entry.0.max(self_val);
+            entry.1 = entry.1.max(self_delta_pos);
+            entry.2 = entry.2.max(neg);
+        }
+        let mut max_dorm_self_neg = 0.0_f64;
+        let mut max_dorm_recovery = conservative_nonneg_upper_bound(&[
+            max_dorm_base,
+            max_dorm_group,
+            max_dorm_single,
+            max_dorm_pool,
+        ])
+        .ok_or_else(|| Error::msg("mood_model: combined dorm recovery exceeds finite range"))?;
+        for by_kind in dorm_self_by_op.values() {
+            let mut op_pos_terms = Vec::with_capacity(by_kind.len() * 2);
+            let mut op_neg_terms = Vec::with_capacity(by_kind.len());
+            for &(self_val, self_delta_pos, neg) in by_kind.values() {
+                if self_val > 0.0 {
+                    op_pos_terms.push(self_val);
+                }
+                if self_delta_pos > 0.0 {
+                    op_pos_terms.push(self_delta_pos);
+                }
+                if neg > 0.0 {
+                    op_neg_terms.push(neg);
+                }
+            }
+            let _op_pos = conservative_nonneg_upper_bound(&op_pos_terms).ok_or_else(|| {
+                Error::msg("mood_model: per-operator dorm recovery exceeds finite range")
+            })?;
+            let op_neg = conservative_nonneg_upper_bound(&op_neg_terms).ok_or_else(|| {
+                Error::msg("mood_model: per-operator dorm recovery exceeds finite range")
+            })?;
+            let mut combined_op_terms = Vec::with_capacity(4 + op_pos_terms.len());
+            combined_op_terms.push(max_dorm_base);
+            combined_op_terms.push(max_dorm_group);
+            combined_op_terms.push(max_dorm_single);
+            combined_op_terms.push(max_dorm_pool);
+            combined_op_terms.extend_from_slice(&op_pos_terms);
+            let combined_op =
+                conservative_nonneg_upper_bound(&combined_op_terms).ok_or_else(|| {
+                    Error::msg("mood_model: combined dorm recovery exceeds finite range")
+                })?;
+            if !(combined_op - op_neg).is_finite() {
+                return Err(Error::msg(
+                    "mood_model: combined dorm recovery exceeds finite range",
+                ));
+            }
+            let mut combined_with_control_terms = combined_op_terms;
+            combined_with_control_terms.push(max_control_uniform);
+            if conservative_nonneg_upper_bound(&combined_with_control_terms).is_none() {
+                return Err(Error::msg(
+                    "mood_model: combined dorm recovery exceeds finite range",
+                ));
+            }
+            max_dorm_recovery = max_dorm_recovery.max(combined_op);
+            max_dorm_self_neg = max_dorm_self_neg.max(op_neg);
+        }
+        if !(max_dorm_base - max_dorm_self_neg).is_finite()
+            || !(max_dorm_recovery - max_dorm_self_neg).is_finite()
+            || conservative_nonneg_upper_bound(&[max_dorm_recovery, max_control_uniform]).is_none()
+        {
+            return Err(Error::msg(
+                "mood_model: combined dorm recovery exceeds finite range",
+            ));
+        }
+        // 按实际可消费设施校验工作消耗组合上界有限性。
+        for facility in MODELED_WORK_FACILITIES {
+            let max_occ_reduction = self
+                .facility_occupancy_reduction
+                .get(facility)
+                .map_or(0.0_f64, |by_occ| {
+                    max_finite_or_nan(by_occ.values().copied())
+                });
+            let max_global_fac = max_finite_or_nan(
+                self.control_global_recovery
+                    .iter()
+                    .filter(|entry| entry.covers.iter().any(|cover| cover == facility))
+                    .map(|entry| entry.value + entry.bonus_value),
+            );
+            let max_smiley_fac = if facility == "control"
+                || (facility != "recycle"
+                    && self
+                        .control_global_recovery
+                        .iter()
+                        .any(|entry| entry.spread_smiley))
+            {
+                max_smiley
+            } else {
+                0.0
+            };
+            let max_faction_fac = if facility == "control" {
+                max_faction
+            } else {
+                0.0
+            };
+            let uniform_fac =
+                conservative_nonneg_upper_bound(&[max_global_fac, max_smiley_fac, max_faction_fac])
+                    .ok_or_else(|| {
+                        Error::msg(format!(
+                            "mood_model: combined work drain exceeds finite range for {facility}"
+                        ))
+                    })?;
+            let pair_fac = if facility == "control" { pair_sum } else { 0.0 };
+
+            let mut self_by_op: BTreeMap<&str, BTreeMap<u8, (f64, f64)>> = BTreeMap::new();
+            let mut room_by_peer: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+            for skill in self
+                .operator_mood_skills
+                .iter()
+                .filter(|s| s.facility == facility)
+            {
+                let pos = skill.drain_delta.max(0.0);
+                let neg = (-skill.drain_delta).max(0.0);
+                if skill.scope == "self" {
+                    let by_slot = self_by_op.entry(skill.name.as_str()).or_default();
+                    let entry = by_slot.entry(skill.slot).or_insert((0.0, 0.0));
+                    entry.0 = entry.0.max(pos);
+                    entry.1 = entry.1.max(neg);
+                } else {
+                    let entry = room_by_peer
+                        .entry(skill.name.as_str())
+                        .or_insert((0.0, 0.0));
+                    entry.0 = entry.0.max(pos);
+                    entry.1 = entry.1.max(neg);
+                }
+            }
+            let room_pos_terms: Vec<f64> = room_by_peer.values().map(|(pos, _)| *pos).collect();
+            let room_neg_terms: Vec<f64> = room_by_peer.values().map(|(_, neg)| *neg).collect();
+            let max_room_pos =
+                conservative_nonneg_upper_bound(&room_pos_terms).ok_or_else(|| {
+                    Error::msg(format!(
+                        "mood_model: combined work drain exceeds finite range for {facility}"
+                    ))
+                })?;
+            let max_room_neg =
+                conservative_nonneg_upper_bound(&room_neg_terms).ok_or_else(|| {
+                    Error::msg(format!(
+                        "mood_model: combined work drain exceeds finite range for {facility}"
+                    ))
+                })?;
+            let mut max_self_pos = 0.0_f64;
+            let mut max_self_neg = 0.0_f64;
+            for by_slot in self_by_op.values() {
+                let op_pos_terms: Vec<f64> = by_slot.values().map(|(pos, _)| *pos).collect();
+                let op_neg_terms: Vec<f64> = by_slot.values().map(|(_, neg)| *neg).collect();
+                let op_pos = conservative_nonneg_upper_bound(&op_pos_terms).ok_or_else(|| {
+                    Error::msg(format!(
+                        "mood_model: self drain skills exceed finite range for {facility}"
+                    ))
+                })?;
+                let op_neg = conservative_nonneg_upper_bound(&op_neg_terms).ok_or_else(|| {
+                    Error::msg(format!(
+                        "mood_model: self drain skills exceed finite range for {facility}"
+                    ))
+                })?;
+                let mut flat_pos_terms =
+                    Vec::with_capacity(1 + op_pos_terms.len() + room_pos_terms.len());
+                flat_pos_terms.push(self.base_drain_per_hour);
+                flat_pos_terms.extend_from_slice(&op_pos_terms);
+                flat_pos_terms.extend_from_slice(&room_pos_terms);
+                let flat_pos =
+                    conservative_nonneg_upper_bound(&flat_pos_terms).ok_or_else(|| {
+                        Error::msg(format!(
+                            "mood_model: combined work drain exceeds finite range for {facility}"
+                        ))
+                    })?;
+                let mut flat_neg_terms = Vec::with_capacity(
+                    5 + pair_terms.len() + op_neg_terms.len() + room_neg_terms.len(),
+                );
+                flat_neg_terms.push(self.full_control_reduction);
+                flat_neg_terms.push(max_occ_reduction);
+                flat_neg_terms.push(max_global_fac);
+                flat_neg_terms.push(max_smiley_fac);
+                flat_neg_terms.push(max_faction_fac);
+                if facility == "control" {
+                    flat_neg_terms.extend_from_slice(&pair_terms);
+                }
+                flat_neg_terms.extend_from_slice(&op_neg_terms);
+                flat_neg_terms.extend_from_slice(&room_neg_terms);
+                let flat_neg =
+                    conservative_nonneg_upper_bound(&flat_neg_terms).ok_or_else(|| {
+                        Error::msg(format!(
+                            "mood_model: combined work drain exceeds finite range for {facility}"
+                        ))
+                    })?;
+                if !(flat_pos - flat_neg).is_finite() {
+                    return Err(Error::msg(format!(
+                        "mood_model: combined work drain exceeds finite range for {facility}"
+                    )));
+                }
+                max_self_pos = max_self_pos.max(op_pos);
+                max_self_neg = max_self_neg.max(op_neg);
+            }
+            let max_pos = conservative_nonneg_upper_bound(&[
+                self.base_drain_per_hour,
+                max_self_pos,
+                max_room_pos,
+            ])
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "mood_model: combined work drain exceeds finite range for {facility}"
+                ))
+            })?;
+            let max_neg = conservative_nonneg_upper_bound(&[
+                self.full_control_reduction,
+                max_occ_reduction,
+                uniform_fac,
+                pair_fac,
+                max_self_neg,
+                max_room_neg,
+            ])
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "mood_model: combined work drain exceeds finite range for {facility}"
+                ))
+            })?;
+            if !(max_pos - max_neg).is_finite() {
+                return Err(Error::msg(format!(
+                    "mood_model: combined work drain exceeds finite range for {facility}"
+                )));
+            }
+        }
+        let witness = ["灰烬", "战车", "闪击", "医生", "双月"].map(|name| (name.to_string(), 0));
+        if (self.control_faction_recovery_value(&witness) - 0.75).abs() > 1e-9
+            || self
+                .control_smiley_recovery_value(&[("三角初华".to_string(), 2)])
+                .abs()
+                > 1e-9
+            || self
+                .control_smiley_recovery_for_facility(
+                    FacilityKind::Dormitory,
+                    &[("玛恩纳".to_string(), 2), ("临光".to_string(), 0)],
+                )
+                .abs()
+                > 1e-9
+        {
+            return Err(Error::msg(
+                "mood_model: provider/member or target scope witness failed",
+            ));
         }
         if let Some(sim) = &self.simulation_catalog {
             if sim.known_operators.is_empty() || sim.skills.is_empty() {
@@ -723,10 +1314,11 @@ impl MoodModel {
                     .any(|(name, elite)| name == &entry.name && *elite >= entry.elite)
             })
             .collect();
-        let effective_value = active
-            .iter()
-            .map(|entry| control_global_recovery_value(entry, control_operators))
-            .fold(0.0_f64, f64::max);
+        let effective_value = max_finite_or_nan(
+            active
+                .iter()
+                .map(|entry| control_global_recovery_value(entry, control_operators)),
+        );
         let effective_owner_count = active
             .iter()
             .filter(|entry| {
@@ -886,7 +1478,7 @@ impl MoodModel {
         let mut entries: Vec<(u8, f64)> = self
             .dorm_recovery_by_level
             .iter()
-            .filter_map(|(k, v)| k.parse::<u8>().ok().map(|lv| (lv, *v)))
+            .filter_map(|(k, v)| parse_canonical_u8_key(k).map(|lv| (lv, *v)))
             .collect();
         entries.sort_by_key(|(lv, _)| *lv);
         match entries.first() {
@@ -1003,11 +1595,40 @@ pub(crate) fn control_global_recovery_value_refs(
     entry.value + if bonus_active { entry.bonus_value } else { 0.0 }
 }
 
+static DEFAULT_MOOD_MODEL: OnceLock<MoodModel> = OnceLock::new();
+
+pub(crate) fn is_default_mood_model_initialized() -> bool {
+    DEFAULT_MOOD_MODEL.get().is_some()
+}
+
+pub(crate) fn publish_default_mood_model_locked(model: MoodModel) -> Result<()> {
+    DEFAULT_MOOD_MODEL
+        .set(model)
+        .map_err(|_| Error::msg("default mood model already initialized"))
+}
+
 pub fn default_mood_model() -> Result<&'static MoodModel> {
-    static MODEL: OnceLock<std::result::Result<MoodModel, String>> = OnceLock::new();
-    match MODEL.get_or_init(|| MoodModel::load_default().map_err(|error| error.to_string())) {
-        Ok(model) => Ok(model),
-        Err(error) => Err(Error::msg(error.clone())),
+    if let Some(model) = DEFAULT_MOOD_MODEL.get() {
+        return Ok(model);
+    }
+    let _guard = crate::runtime::lock_registry_init();
+    if let Some(model) = DEFAULT_MOOD_MODEL.get() {
+        return Ok(model);
+    }
+    let model = MoodModel::load_default()?;
+    let fp = crate::runtime::canonical_mood_fingerprint(&model);
+    if DEFAULT_MOOD_MODEL.set(model).is_ok() {
+        crate::runtime::record_published_mood_fingerprint_locked(fp);
+    }
+    Ok(DEFAULT_MOOD_MODEL
+        .get()
+        .expect("default mood model initialized under registry lock"))
+}
+
+pub(crate) fn resolve_mood_model<'a>(explicit: Option<&'a MoodModel>) -> Result<&'a MoodModel> {
+    match explicit {
+        Some(model) => Ok(model),
+        None => default_mood_model(),
     }
 }
 
@@ -1019,25 +1640,21 @@ pub(crate) fn control_roster_fits(
     elite: u8,
     initial_mood: f64,
     hours: f64,
-) -> bool {
+) -> Result<bool> {
     let room_ops = vec![(name.to_string(), elite)];
-    fits_work_budget(
+    let drain = drain::try_operator_net_drain(
         model,
-        initial_mood.min(model.mood_cap),
-        operator_net_drain(
-            model,
-            &DrainInputs {
-                name,
-                elite,
-                facility: FacilityKind::ControlCenter,
-                room_ops: &room_ops,
-                full_control: true,
-                control_ops: &[],
-                recipe: None,
-            },
-        ),
-        hours,
-    )
+        &DrainInputs {
+            name,
+            elite,
+            facility: FacilityKind::ControlCenter,
+            room_ops: &room_ops,
+            full_control: true,
+            control_ops: &[],
+            recipe: None,
+        },
+    )?;
+    eta::try_fits_work_budget(model, initial_mood.min(model.mood_cap), drain, hours)
 }
 
 /// 自动排班的初始工作候选试算。空姓名只表达计划满房人数，不提供同房技能。
@@ -1049,7 +1666,7 @@ pub(crate) fn auto_roster_room_fits(
     name: &str,
     progress: crate::roster::OperatorProgress,
     hours: f64,
-) -> bool {
+) -> Result<bool> {
     let mut room_ops = vec![(name.to_string(), progress.elite)];
     room_ops.resize(room.operator_capacity(), (String::new(), 0));
     let recipe = match &room.product {
@@ -1065,7 +1682,7 @@ pub(crate) fn auto_roster_room_fits(
         .tags_for(name, crate::tier::PromotionTier::from_progress(progress))
         .iter()
         .any(|tag| tag == "cc.g.sui");
-    let drain = drain::operator_net_drain_with_sui(
+    let drain = drain::try_operator_net_drain_with_sui(
         model,
         &DrainInputs {
             name,
@@ -1079,6 +1696,6 @@ pub(crate) fn auto_roster_room_fits(
             recipe,
         },
         sui,
-    );
-    fits_work_budget(model, model.mood_cap, drain, hours)
+    )?;
+    eta::try_fits_work_budget(model, model.mood_cap, drain, hours)
 }

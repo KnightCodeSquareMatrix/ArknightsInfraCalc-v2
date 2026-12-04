@@ -28,11 +28,20 @@ pub struct PowerResult {
 
 /// 汇总物理发电站的岗位增量，并只注入一次全基建共享基础效率。
 pub fn aggregate_power_efficiency(increments: impl IntoIterator<Item = Efficiency>) -> Efficiency {
-    let total = increments.into_iter().sum::<Efficiency>();
-    if total.is_zero() {
-        Efficiency::ZERO
+    try_aggregate_power_efficiency(increments).expect("power efficiency aggregation overflow")
+}
+
+pub fn try_aggregate_power_efficiency(
+    increments: impl IntoIterator<Item = Efficiency>,
+) -> Result<Efficiency> {
+    let mut total_millis: i128 = 0;
+    for increment in increments {
+        total_millis += i128::from(increment.millis());
+    }
+    if total_millis == 0 {
+        Ok(Efficiency::ZERO)
     } else {
-        Efficiency::ONE + total
+        Efficiency::try_from_millis(i128::from(Efficiency::ONE.millis()) + total_millis)
     }
 }
 
@@ -114,18 +123,19 @@ pub(crate) fn solve_power_with_layout_and_flags(
     let skill_efficiency = if zero_mood_work {
         Efficiency::ZERO
     } else {
-        Efficiency::from_percent_points(base)
+        Efficiency::try_from_percent_points(base)?
     };
     let ramp_efficiency = if zero_mood_work {
         Efficiency::ZERO
     } else {
-        Efficiency::from_percent_points(ramp)
+        Efficiency::try_from_percent_points(ramp)?
     };
+    let final_efficiency = skill_efficiency.try_add(ramp_efficiency)?;
     Ok(PowerResult {
         base_efficiency: Efficiency::ZERO,
         skill_efficiency,
         ramp_efficiency,
-        final_efficiency: skill_efficiency + ramp_efficiency,
+        final_efficiency,
         mood_drain_delta: ctx.operator.mood_drain_delta,
         virtual_power_produced: (after_vp - before_vp).max(0.0),
     })

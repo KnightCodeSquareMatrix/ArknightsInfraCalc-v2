@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{BaseBlueprint, FacilityKind};
-use crate::mood::{default_mood_model, shift_eta_with_instances};
+use crate::mood::{try_shift_eta_with_instances, MoodModel};
 use crate::operbox::OperBox;
 
 use super::super::fiammetta_events;
@@ -46,20 +46,20 @@ pub(super) fn validate_rotation_shift_structure_from_facts(
     Ok(())
 }
 
-pub(super) fn assert_auxiliary_shift_budgets(
+pub(super) fn collect_auxiliary_shift_budget_issue(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     instances: &OperatorInstances,
     report: &TeamRotationReport,
     facts: &FinalInvariantFacts<'_>,
-) -> Result<()> {
+    model: &MoodModel,
+) -> Result<Option<super::invariants::RotationIssue>> {
     if !report.profile.is_ordinary_abc() && report.profile != TimedRotationProfile::Fiammetta8_8_4_4
     {
-        return Ok(());
+        return Ok(None);
     }
-    let model = default_mood_model()?;
     let bound = auxiliary_bound_names(report);
-    let mut mood = initial_rotation_mood(&model, operbox, report.auxiliary_initial_mood);
+    let mut mood = initial_rotation_mood(model, operbox, report.auxiliary_initial_mood)?;
     let mut always_working = facts
         .shifts
         .first()
@@ -71,7 +71,7 @@ pub(super) fn assert_auxiliary_shift_budgets(
     for (index, shift) in report.shifts.iter().enumerate() {
         // Validate the committed timeline independently of candidate admission.
         // In particular, never assign a missing dorm occupant during replay.
-        let eta = shift_eta_with_instances(&model, blueprint, &shift.assignment, instances);
+        let eta = try_shift_eta_with_instances(model, blueprint, &shift.assignment, instances)?;
         for room in blueprint
             .rooms
             .iter()
@@ -81,46 +81,50 @@ pub(super) fn assert_auxiliary_shift_budgets(
                 if bound.contains(&operator.name) {
                     continue;
                 }
-                let operator_eta = eta
-                    .operator_in_room(&operator.name, &room.id.0)
-                    .ok_or_else(|| {
-                        Error::msg(format!(
+                let Some(operator_eta) = eta.operator_in_room(&operator.name, &room.id.0) else {
+                    return Ok(Some(super::invariants::RotationIssue {
+                        rule: "auxiliary_shift_budget",
+                        message: format!(
                             "assert-invariants auxiliary_shift_budget missing drain in shift {} room {} for {}",
                             index + 1, room.id.0, operator.name,
-                        ))
-                    })?;
+                        ),
+                    }));
+                };
                 let available = mood.get(&operator.name).copied().unwrap_or(model.mood_cap);
-                if !crate::mood::fits_work_budget(
-                    &model,
+                if !crate::mood::try_fits_work_budget(
+                    model,
                     available,
                     operator_eta.drain_per_hour,
                     shift.duration_hours,
-                ) || (index + 1 == report.shifts.len()
+                )? || (index + 1 == report.shifts.len()
                     && always_working.contains(operator.name.as_str()))
                 {
-                    return Err(Error::msg(format!(
-                        "assert-invariants auxiliary_shift_budget failed in shift {} room {} for {}: mood {:.3}, drain {:.3}/h, hours {:.3}, worked_every_shift {}",
-                        index + 1,
-                        room.id.0,
-                        operator.name,
-                        available,
-                        operator_eta.drain_per_hour,
-                        shift.duration_hours,
-                        always_working.contains(operator.name.as_str()),
-                    )));
+                    return Ok(Some(super::invariants::RotationIssue {
+                        rule: "auxiliary_shift_budget",
+                        message: format!(
+                            "assert-invariants auxiliary_shift_budget failed in shift {} room {} for {}: mood {:.3}, drain {:.3}/h, hours {:.3}, worked_every_shift {}",
+                            index + 1,
+                            room.id.0,
+                            operator.name,
+                            available,
+                            operator_eta.drain_per_hour,
+                            shift.duration_hours,
+                            always_working.contains(operator.name.as_str()),
+                        ),
+                    }));
                 }
             }
         }
         advance_rotation_mood(
-            &model,
+            model,
             blueprint,
             instances,
             &shift.assignment,
             shift.duration_hours,
             &mut mood,
-        );
+        )?;
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn assert_main_backup_24_24_final_state(
@@ -128,6 +132,7 @@ pub(super) fn assert_main_backup_24_24_final_state(
     instances: &OperatorInstances,
     report: &TeamRotationReport,
     facts: &FinalInvariantFacts<'_>,
+    model: &MoodModel,
 ) -> Result<()> {
     if report.shifts.len() != 2
         || report.assignment_plans.len() != 2
@@ -145,11 +150,11 @@ pub(super) fn assert_main_backup_24_24_final_state(
             .count()
             != 1
     {
-        return Err(Error::msg(
-            "assert-invariants main_backup_24_24_topology failed: requires two owners, teams and states",
+        return Err(Error::ScheduleQuality(
+            "assert-invariants main_backup_24_24_topology failed: requires two owners, teams and states"
+                .into(),
         ));
     }
-    let model = default_mood_model()?;
 
     let action_count = report
         .shifts
@@ -158,8 +163,9 @@ pub(super) fn assert_main_backup_24_24_final_state(
         .count();
     let fiammetta_targets = &facts.main_backup_24_24_fiammetta_targets;
     if action_count > 2 || fiammetta_targets.len() != action_count {
-        return Err(Error::msg(
-            "assert-invariants main_backup_24_24_fiammetta_targets failed: action targets must be distinct and within the two-slot limit",
+        return Err(Error::ScheduleQuality(
+            "assert-invariants main_backup_24_24_fiammetta_targets failed: action targets must be distinct and within the two-slot limit"
+                .into(),
         ));
     }
     if action_count > 0 {
@@ -171,7 +177,7 @@ pub(super) fn assert_main_backup_24_24_final_state(
                 .room(&action.room_id)
                 .is_some_and(|room| room.kind == FacilityKind::TradePost)
             {
-                return Err(Error::msg(format!(
+                return Err(Error::ScheduleQuality(format!(
                     "assert-invariants main_backup_24_24_fiammetta_trade_room failed in shift {} for {}",
                     index + 1,
                     action.target
@@ -180,7 +186,7 @@ pub(super) fn assert_main_backup_24_24_final_state(
             if trade_post_room_for_operator(blueprint, &shift.assignment, &action.target).as_ref()
                 != Some(&action.room_id)
             {
-                return Err(Error::msg(format!(
+                return Err(Error::ScheduleQuality(format!(
                     "assert-invariants main_backup_24_24_fiammetta_target_assignment failed in shift {} for {}",
                     index + 1,
                     action.target
@@ -190,13 +196,13 @@ pub(super) fn assert_main_backup_24_24_final_state(
                 .assignment_plans
                 .get(shift.plan_index)
                 .ok_or_else(|| {
-                    Error::msg(format!(
+                    Error::ScheduleQuality(format!(
                         "assert-invariants main_backup_24_24_plan_index failed in shift {}",
                         index + 1
                     ))
                 })?;
             if has_multi_member_shift_bind(&action.target, &shift_binds_from_plan(plan)) {
-                return Err(Error::msg(format!(
+                return Err(Error::ScheduleQuality(format!(
                     "assert-invariants main_backup_24_24_fiammetta_bind failed for {}: target is part of a multi-member bind",
                     action.target
                 )));
@@ -210,12 +216,19 @@ pub(super) fn assert_main_backup_24_24_final_state(
                 repeated_shifts.push(repeated);
             }
         }
-        fiammetta_events::validate_actions(&repeated_shifts, &model, blueprint, instances)
-            .map_err(|error| {
-                Error::msg(format!(
-                    "assert-invariants main_backup_24_24_fiammetta_ready failed: {error}"
-                ))
-            })?;
+        fiammetta_events::validate_actions(
+            &repeated_shifts,
+            model,
+            blueprint,
+            instances,
+            report.auxiliary_initial_mood,
+        )
+        .map_err(|error| match error {
+            Error::ScheduleQuality(message) => Error::ScheduleQuality(format!(
+                "assert-invariants main_backup_24_24_fiammetta_ready failed: {message}"
+            )),
+            other => other,
+        })?;
     }
     let mut cycle_workers = HashSet::new();
     for ((index, shift), shift_facts) in report.shifts.iter().enumerate().zip(&facts.shifts) {
@@ -232,7 +245,7 @@ pub(super) fn assert_main_backup_24_24_final_state(
             || shift.resting_team != resting
             || shift.transition != ShiftTransition::ReplaceRooms
         {
-            return Err(Error::msg(format!(
+            return Err(Error::ScheduleQuality(format!(
                 "assert-invariants main_backup_24_24_topology failed in shift {}",
                 index + 1,
             )));
@@ -255,7 +268,7 @@ pub(super) fn assert_main_backup_24_24_final_state(
                         })
             });
             if !present {
-                return Err(Error::msg(format!(
+                return Err(Error::ScheduleQuality(format!(
                     "assert-invariants main_backup_24_24_plan_anchor failed in shift {} for {}",
                     index + 1,
                     anchor.operator,
@@ -272,7 +285,7 @@ pub(super) fn assert_main_backup_24_24_final_state(
             if (!active_members.contains(name) && !fiammetta_targets.contains(name))
                 || (!cycle_workers.insert(name) && !fiammetta_targets.contains(name))
             {
-                return Err(Error::msg(format!(
+                return Err(Error::ScheduleQuality(format!(
                     "assert-invariants main_backup_24_24_work_disjoint failed in shift {} for {}",
                     index + 1,
                     name,
@@ -285,7 +298,7 @@ pub(super) fn assert_main_backup_24_24_final_state(
                     && !fiammetta_targets.contains(name.as_str()))
                     || !shift_facts.operator_names.contains(name.as_str())
             }) {
-                return Err(Error::msg(format!(
+                return Err(Error::ScheduleQuality(format!(
                     "assert-invariants main_backup_24_24_bind failed in shift {} for {:?}",
                     index + 1,
                     bind.operators,
@@ -301,7 +314,7 @@ pub(super) fn assert_main_backup_24_24_final_state(
                     | FacilityKind::ControlCenter
             ) && shift.assignment.operators_in(&room.id).len() > room.operator_capacity()
             {
-                return Err(Error::msg(format!(
+                return Err(Error::ScheduleQuality(format!(
                     "assert-invariants main_backup_24_24_capacity failed in shift {} room {}: exceeds capacity",
                     index + 1,
                     room.id.0,

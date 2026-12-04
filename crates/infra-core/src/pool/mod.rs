@@ -5,8 +5,11 @@ mod power;
 mod standalone;
 mod trade;
 
-pub(crate) use control::admit_control_roster;
-pub(crate) use standalone::ensure_standalone_roster_loaded;
+pub(crate) use control::admit_control_roster_with_model;
+pub(crate) use standalone::{
+    is_standalone_roster_initialized, log_standalone_roster_loaded,
+    parse_standalone_roster_from_bytes, publish_standalone_roster_locked, StandaloneRoster,
+};
 
 pub use base::{filter_pool, HasName, HasProgress, PoolCore, TierTagged};
 pub use control::{

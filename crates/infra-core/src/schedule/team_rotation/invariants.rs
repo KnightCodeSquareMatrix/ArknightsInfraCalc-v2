@@ -6,15 +6,15 @@ use crate::layout::{
     ordinary_workplace, AssignedOperator, AssignmentPlan, BaseAssignment, BaseBlueprint,
     FacilityKind, RoomBlueprint,
 };
-use crate::mood::default_mood_model;
+use crate::mood::{resolve_mood_model, MoodModel};
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
 use super::super::control_rotation::assert_final_control_rotation;
-use super::super::cycle_mood::validate_cycle_mood;
+use super::super::cycle_mood::collect_cycle_mood_issue_with_model;
 use super::super::fiammetta_events;
 use super::super::rotation_types::{
-    validate_rotation_duration_hours, DailyTotals, TeamLabel, TeamRotationReport, TeamShiftResult,
+    validate_rotation_duration_hours, TeamLabel, TeamRotationReport, TeamShiftResult,
     TimedRotationProfile,
 };
 use super::super::shift_bind::validate_final_bind_cycle;
@@ -190,8 +190,16 @@ pub fn assert_final_rotation_invariants(
             "assert-invariants unsupported rotation profile fiammetta_witch_12_12: this product mode was removed",
         ));
     }
+    let initial_mood = report.auxiliary_initial_mood;
     assert_final_rotation_invariants_with_mood(
-        blueprint, operbox, instances, table, report, 24.0, None,
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        initial_mood,
+        None,
+        &crate::cancel::CancelToken::none(),
     )
 }
 
@@ -203,19 +211,69 @@ pub fn assert_final_rotation_invariants_for_request(
     report: &TeamRotationReport,
     fiammetta_enable: bool,
 ) -> Result<()> {
-    if report.profile == TimedRotationProfile::FiammettaWitch12_12 {
-        return Err(Error::msg(
-            "assert-invariants unsupported rotation profile fiammetta_witch_12_12: this product mode was removed",
-        ));
-    }
-    assert_final_rotation_invariants_with_mood(
+    assert_final_rotation_invariants_for_request_with_cancel(
         blueprint,
         operbox,
         instances,
         table,
         report,
-        24.0,
+        fiammetta_enable,
+        &crate::cancel::CancelToken::none(),
+    )
+}
+
+pub fn assert_final_rotation_invariants_for_request_with_cancel(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    report: &TeamRotationReport,
+    fiammetta_enable: bool,
+    cancel: &crate::cancel::CancelToken,
+) -> Result<()> {
+    assert_final_rotation_invariants_for_request_with_model_and_cancel(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        fiammetta_enable,
+        None,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assert_final_rotation_invariants_for_request_with_model_and_cancel(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    report: &TeamRotationReport,
+    fiammetta_enable: bool,
+    mood_model: Option<&MoodModel>,
+    cancel: &crate::cancel::CancelToken,
+) -> Result<()> {
+    cancel.check()?;
+    if report.profile == TimedRotationProfile::FiammettaWitch12_12 {
+        return Err(Error::msg(
+            "assert-invariants unsupported rotation profile fiammetta_witch_12_12: this product mode was removed",
+        ));
+    }
+    if let Some(model) = mood_model {
+        model.validate()?;
+    }
+    let initial_mood = report.auxiliary_initial_mood;
+    assert_final_rotation_invariants_with_mood_and_model(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        initial_mood,
         Some(fiammetta_enable),
+        mood_model,
+        cancel,
     )
 }
 
@@ -235,19 +293,67 @@ pub fn collect_final_rotation_issues(
     report: &TeamRotationReport,
     initial_mood: f64,
     fiammetta_enable: Option<bool>,
-) -> Vec<RotationIssue> {
+    cancel: &crate::cancel::CancelToken,
+) -> Result<Vec<RotationIssue>> {
+    collect_final_rotation_issues_with_model(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        initial_mood,
+        fiammetta_enable,
+        None,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_final_rotation_issues_with_model(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    report: &TeamRotationReport,
+    initial_mood: f64,
+    fiammetta_enable: Option<bool>,
+    mood_model: Option<&MoodModel>,
+    cancel: &crate::cancel::CancelToken,
+) -> Result<Vec<RotationIssue>> {
+    cancel.check()?;
+    crate::trade::segment::ensure_trade_segments_loaded_for_table(table)?;
+    crate::support_facility::ensure_default_registry_loaded()?;
+    if let Some(model) = mood_model {
+        model.validate()?;
+    }
+    let mood_model = resolve_mood_model(mood_model)?;
+    if !initial_mood.is_finite() {
+        return Err(Error::msg(format!(
+            "non-finite rotation auxiliary_initial_mood: {initial_mood}"
+        )));
+    }
     let mut issues = Vec::new();
     let facts = FinalInvariantFacts::new(blueprint, report);
     macro_rules! check {
         ($name:literal, $body:block) => {
-            if let Err(error) = (|| -> Result<()> {
+            match (|| -> Result<()> {
                 $body;
                 Ok(())
             })() {
-                issues.push(RotationIssue {
-                    rule: $name,
-                    message: error.to_string(),
-                });
+                Ok(()) => {}
+                Err(
+                    error @ (Error::Cancelled
+                    | Error::Io(_)
+                    | Error::Json(_)
+                    | Error::Csv(_)
+                    | Error::Unsupported(_)),
+                ) => return Err(error),
+                Err(error) => {
+                    issues.push(RotationIssue {
+                        rule: $name,
+                        message: error.to_string(),
+                    });
+                }
             }
         };
     }
@@ -276,6 +382,7 @@ pub fn collect_final_rotation_issues(
         validate_abyssal_profile_structure(blueprint, instances, report)?;
     });
     for (pos, shift) in report.shifts.iter().enumerate() {
+        cancel.check()?;
         let shift_facts = &facts.shifts[pos];
         check!("assignment_structure", {
             if !shift_facts.structural_violations.is_empty() {
@@ -384,9 +491,18 @@ pub fn collect_final_rotation_issues(
             }
         }
     });
-    check!("rotation_cycle_mood", {
-        validate_cycle_mood(blueprint, instances, report, initial_mood)?;
-    });
+    if let Some(message) = collect_cycle_mood_issue_with_model(
+        blueprint,
+        instances,
+        report,
+        initial_mood,
+        Some(mood_model),
+    )? {
+        issues.push(RotationIssue {
+            rule: "rotation_cycle_mood",
+            message,
+        });
+    }
     check!("originium", {
         assert_final_originium_pair(blueprint, operbox, report)?;
     });
@@ -413,27 +529,57 @@ pub fn collect_final_rotation_issues(
         validate_fiammetta_action_policy(report.profile, &report.shifts)
             .map_err(|error| Error::msg(format!("assert-invariants {error}")))?;
     });
-    check!("action_ready", {
-        let mood_model = default_mood_model()?;
-        fiammetta_events::validate_actions(&report.shifts, &mood_model, blueprint, instances)
-            .map_err(|error| Error::msg(format!("assert-invariants {error}")))?;
-    });
+    match fiammetta_events::validate_actions(
+        &report.shifts,
+        mood_model,
+        blueprint,
+        instances,
+        initial_mood,
+    ) {
+        Ok(()) => {}
+        Err(Error::ScheduleQuality(message)) => issues.push(RotationIssue {
+            rule: "action_ready",
+            message: format!("assert-invariants {message}"),
+        }),
+        Err(error) => return Err(error),
+    }
     check!("control", {
         assert_final_control_rotation(blueprint, operbox, instances, report)?;
     });
     issues.extend(
         super::super::control_rotation::collect_control_mood_mapping_issues(
-            blueprint, instances, table, report,
-        ),
+            blueprint,
+            instances,
+            table,
+            report,
+            Some(mood_model),
+        )?,
     );
-    check!("main_24", {
-        if report.profile == TimedRotationProfile::MainBackup24_24 {
-            assert_main_backup_24_24_final_state(blueprint, instances, report, &facts)?;
+    if report.profile == TimedRotationProfile::MainBackup24_24 {
+        match assert_main_backup_24_24_final_state(blueprint, instances, report, &facts, mood_model)
+        {
+            Ok(()) => {}
+            Err(Error::ScheduleQuality(message)) => issues.push(RotationIssue {
+                rule: "main_24",
+                message,
+            }),
+            Err(error) => return Err(error),
         }
-    });
+    }
+    let trade_final_facts = prepare_rotation_trade_final_facts(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        mood_model.mood_cap,
+    )?;
     check!("trade", {
-        assert_rotation_trade_final_efficiency(
-            blueprint, operbox, instances, table, report, &facts,
+        assert_rotation_trade_final_efficiency_from_facts(
+            blueprint,
+            report,
+            &facts,
+            &trade_final_facts,
         )?;
     });
     check!("support", {
@@ -441,10 +587,12 @@ pub fn collect_final_rotation_issues(
     });
     issues.extend(collect_recycle_rotation_issues(
         blueprint, operbox, instances, table, report,
-    ));
-    check!("auxiliary_shift_budget", {
-        assert_auxiliary_shift_budgets(blueprint, operbox, instances, report, &facts)?;
-    });
+    )?);
+    if let Some(issue) = collect_auxiliary_shift_budget_issue(
+        blueprint, operbox, instances, report, &facts, mood_model,
+    )? {
+        issues.push(issue);
+    }
     check!("ordinary_admission", {
         for shift in &report.shifts {
             let plan = report
@@ -453,10 +601,11 @@ pub fn collect_final_rotation_issues(
                 .ok_or_else(|| {
                     Error::msg("assert-invariants ordinary_fallback_admission failed: missing Plan")
                 })?;
-            let admitted = operbox.with_roster_eta(
+            let admitted = operbox.with_roster_eta_with_model(
                 blueprint,
                 instances,
                 shift.assignment.work_hours.unwrap_or(shift.duration_hours),
+                Some(mood_model),
             )?;
             for anchor in &plan.anchors {
                 if shift
@@ -508,14 +657,52 @@ pub fn collect_final_rotation_issues(
             }
         }
     });
-    check!("ordinary_complete", {
-        for index in 0..report.shifts.len() {
-            if let Some(commit) =
-                rotation_vacancy_commit(blueprint, operbox, instances, table, report, index)?
-            {
-                let room = &commit.placements[0].0;
-                return Err(Error::msg(format!("assert-invariants ordinary_fallback_complete failed in shift {} room {}: a legal vacancy remained after completion", index + 1, room.0)));
+    let mut ordinary_complete_issue: Option<String> = None;
+    for index in 0..report.shifts.len() {
+        cancel.check()?;
+        if report
+            .assignment_plans
+            .get(report.shifts[index].plan_index)
+            .is_none()
+        {
+            if ordinary_complete_issue.is_none() {
+                ordinary_complete_issue =
+                    Some("ordinary_fallback_admission: missing owning Plan".to_string());
             }
+            continue;
+        }
+        match rotation_vacancy_commit_with_model(
+            blueprint,
+            operbox,
+            instances,
+            table,
+            report,
+            index,
+            Some(mood_model),
+            cancel,
+        ) {
+            Ok(Some(commit)) => {
+                if ordinary_complete_issue.is_none() {
+                    let room = &commit.placements[0].0;
+                    ordinary_complete_issue = Some(format!(
+                        "assert-invariants ordinary_fallback_complete failed in shift {} room {}: a legal vacancy remained after completion",
+                        index + 1,
+                        room.0
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(Error::NoCandidate(message)) => {
+                if ordinary_complete_issue.is_none() {
+                    ordinary_complete_issue = Some(message);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    check!("ordinary_complete", {
+        if let Some(message) = ordinary_complete_issue {
+            return Err(Error::msg(message));
         }
     });
     check!("diagnostics", {
@@ -570,17 +757,23 @@ pub fn collect_final_rotation_issues(
         }
     });
     check!("weighting", {
-        let cycle_hours = *facts
+        let _cycle_hours = *facts
             .cycle_hours
             .as_ref()
             .map_err(|msg| Error::msg(msg.clone()))?;
-        let mut expected = DailyTotals::default();
+        let all_shift_hours: Vec<f64> = report
+            .shifts
+            .iter()
+            .map(|shift| shift.duration_hours)
+            .collect();
         for shift in &report.shifts {
             let scores = &shift.efficiencies;
-            let trade = scores.weighted_trade_for_cycle(shift.duration_hours, cycle_hours);
-            let manufacture =
-                scores.weighted_manufacture_for_cycle(shift.duration_hours, cycle_hours);
-            let power = scores.weighted_power_for_cycle(shift.duration_hours, cycle_hours);
+            let trade =
+                scores.try_weighted_trade_for_shifts(shift.duration_hours, &all_shift_hours)?;
+            let manufacture = scores
+                .try_weighted_manufacture_for_shifts(shift.duration_hours, &all_shift_hours)?;
+            let power =
+                scores.try_weighted_power_for_shifts(shift.duration_hours, &all_shift_hours)?;
             check!("shift_weighting", {
                 if (
                     shift.weighted_trade,
@@ -594,42 +787,45 @@ pub fn collect_final_rotation_issues(
                     )));
                 }
             });
-            expected.trade += trade;
-            expected.manufacture += manufacture;
-            expected.power += power;
         }
+        let (expected_trade, expected_manufacture, expected_power) =
+            crate::schedule::try_cycle_weighted_totals(
+                report
+                    .shifts
+                    .iter()
+                    .map(|shift| (shift.duration_hours, &shift.efficiencies)),
+                None,
+            )?;
         if (
             report.daily.trade,
             report.daily.manufacture,
             report.daily.power,
-        ) != (expected.trade, expected.manufacture, expected.power)
+        ) != (expected_trade, expected_manufacture, expected_power)
         {
             return Err(Error::msg(
                 "assert-invariants rotation_cycle_weighting failed in daily totals",
             ));
         }
     });
-    check!("runtime_refs", {
-        let unresolved_trade_refs = table.validate_operator_refs(instances);
-        if !unresolved_trade_refs.is_empty() {
-            return Err(Error::msg(format!(
-                "assert-invariants runtime_trade_skill_refs_resolve failed:\n{}",
-                unresolved_trade_refs.join("\n")
-            )));
-        }
-    });
-    check!("mechanisms", {
-        super::invariants_rules::collect_mechanism_issues(
-            blueprint,
-            operbox,
-            instances,
-            table,
-            report,
-            &facts,
-            &mut issues,
-        )?;
-    });
-    issues
+    let unresolved_trade_refs = table.validate_operator_refs(instances);
+    if !unresolved_trade_refs.is_empty() {
+        return Err(Error::msg(format!(
+            "assert-invariants runtime_trade_skill_refs_resolve failed:\n{}",
+            unresolved_trade_refs.join("\n")
+        )));
+    }
+    super::invariants_rules::collect_mechanism_issues(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        &facts,
+        mood_model,
+        cancel,
+        &mut issues,
+    )?;
+    Ok(issues)
 }
 
 pub(super) fn assert_final_rotation_invariants_with_mood(
@@ -640,8 +836,9 @@ pub(super) fn assert_final_rotation_invariants_with_mood(
     report: &TeamRotationReport,
     initial_mood: f64,
     fiammetta_enable: Option<bool>,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<()> {
-    let issues = collect_final_rotation_issues(
+    assert_final_rotation_invariants_with_mood_and_model(
         blueprint,
         operbox,
         instances,
@@ -649,7 +846,34 @@ pub(super) fn assert_final_rotation_invariants_with_mood(
         report,
         initial_mood,
         fiammetta_enable,
-    );
+        None,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assert_final_rotation_invariants_with_mood_and_model(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    report: &TeamRotationReport,
+    initial_mood: f64,
+    fiammetta_enable: Option<bool>,
+    mood_model: Option<&MoodModel>,
+    cancel: &crate::cancel::CancelToken,
+) -> Result<()> {
+    let issues = collect_final_rotation_issues_with_model(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        initial_mood,
+        fiammetta_enable,
+        mood_model,
+        cancel,
+    )?;
     let expected_mood_warnings: Vec<_> = issues
         .iter()
         .filter(|issue| issue.rule == "rotation_cycle_mood")

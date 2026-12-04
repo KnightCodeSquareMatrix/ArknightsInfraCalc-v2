@@ -1,22 +1,15 @@
 //! 自动轮换的 Worker 协议投影；不改变 core 的独立两态报告。
 
-use infra_core::box_profile::{
-    build_box_profile_from_metrics, manu_report_from_shift_efficiencies,
-    trade_report_from_shift_efficiencies, BoxProfileMetrics, BoxProfileOptions,
-};
-use infra_core::export::{build_from_auto_rotation, MaaExportOptions};
-use infra_core::layout::{
-    AssignBaseOptions, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
-};
+use infra_core::cancel::CancelToken;
+use infra_core::layout::{AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomId};
 use infra_core::operbox::OperBox;
-use infra_core::pool::{build_manufacture_pool, build_trade_pool};
-use infra_core::schedule::{
-    assert_auto_rotation_invariants, average_assignment_production,
-    evaluate_base_assignment_efficiencies, schedule_auto_rotation, AutoFiammettaConfig,
-    AutoRoomState, AutoRotationTiming, DailyTotals, RotationRequest, ShiftEfficiencies,
-    TimedRotationProfile, TimedRotationRequest,
+use infra_core::plan_app::{
+    execute_plan_with_resources, AppSolveOutcome, PlanAppInput, PlanAppResources,
 };
-use infra_core::tier::PromotionTier;
+use infra_core::schedule::{
+    AutoFiammettaConfig, AutoRoomState, AutoRotationTiming, DailyTotals, RotationRequest,
+    ShiftEfficiencies, TimedRotationProfile, TimedRotationRequest,
+};
 use infra_core::training_advice::TrainingAdviceKnowledge;
 use infra_core::{Efficiency, Error};
 use serde::{Deserialize, Serialize};
@@ -128,141 +121,68 @@ pub(super) fn compute_auto_result(
     timing: AutoRotationTiming,
     knowledge: &TrainingAdviceKnowledge,
 ) -> Result<serde_json::Value, Error> {
-    let _memo_scope = infra_core::search::ensure_search_memo_scope();
-    let _trace = infra_core::profile::ensure_solver_perf_trace(labels.0, labels.1);
-    let report = schedule_auto_rotation(
-        blueprint,
-        operbox,
-        resources.instances,
-        resources.table,
-        &AssignBaseOptions {
-            top_k: options.top,
-            system_preferences: options.system_preferences.clone(),
-            fiammetta_enable: options.fiammetta_enable,
-            support_combinations_enable: options.support_combinations_enable,
-            ..AssignBaseOptions::default()
-        },
-        timing,
-    )?;
-    if options.assert_invariants {
-        assert_auto_rotation_invariants(
-            blueprint,
-            operbox,
+    let outcome = execute_plan_with_resources(
+        PlanAppResources::manual_with_training_advice(
             resources.instances,
             resources.table,
-            &report,
-            options.fiammetta_enable,
-        )?;
-    }
-    let durin = operbox.durin_dorm_planning_count(resources.instances);
-    let assignments = [&report.main_assignment, &report.backup_assignment];
-    let scores = assignments
-        .iter()
-        .zip(timing.shift_hours)
-        .map(|(assignment, hours)| {
-            evaluate_base_assignment_efficiencies(
-                blueprint,
-                assignment,
-                resources.instances,
-                resources.table,
-                hours,
-                Some(durin),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let total_hours: f64 = timing.shift_hours.iter().sum();
+            knowledge,
+        ),
+        PlanAppInput {
+            schema_version: 8,
+            blueprint,
+            operbox,
+            layout_label: labels.0,
+            operbox_label: labels.1,
+            baseline_operbox: None,
+            top_k: options.top,
+            rotation_request: RotationRequest::Auto(timing),
+            system_preferences: &options.system_preferences,
+            maa_title: options.maa_title.as_deref(),
+            fiammetta_candidates_out: None,
+            fiammetta_enable: options.fiammetta_enable,
+            support_combinations_enable: options.support_combinations_enable,
+            assert_invariants: options.assert_invariants,
+            requested_profile: true,
+            requested_maa: true,
+            requested_training_advice: true,
+        },
+        &CancelToken::none(),
+    )?;
+
+    let AppSolveOutcome::AutoComplete(auto) = outcome else {
+        return Err(Error::msg("unexpected outcome for auto rotation"));
+    };
+
+    let assignments = [&auto.report.main_assignment, &auto.report.backup_assignment];
     let shifts: Vec<_> = assignments
         .iter()
-        .zip(&scores)
-        .zip(timing.shift_hours)
+        .zip(&auto.scores)
+        .zip(auto.shift_hours)
         .enumerate()
         .map(
-            |(index, ((assignment, efficiencies), hours))| AutoShiftSummary {
-                index,
-                duration_hours: hours,
-                assignment,
-                efficiencies,
-                weighted_trade: efficiencies.weighted_trade_for_cycle(hours, total_hours),
-                weighted_manufacture: efficiencies
-                    .weighted_manufacture_for_cycle(hours, total_hours),
-                weighted_power: efficiencies.weighted_power_for_cycle(hours, total_hours),
+            |(index, ((assignment, efficiencies), hours))| -> Result<AutoShiftSummary<'_>, Error> {
+                Ok(AutoShiftSummary {
+                    index,
+                    duration_hours: hours,
+                    assignment,
+                    efficiencies,
+                    weighted_trade: efficiencies
+                        .try_weighted_trade_for_shifts(hours, &auto.shift_hours)?,
+                    weighted_manufacture: efficiencies
+                        .try_weighted_manufacture_for_shifts(hours, &auto.shift_hours)?,
+                    weighted_power: efficiencies
+                        .try_weighted_power_for_shifts(hours, &auto.shift_hours)?,
+                })
             },
         )
-        .collect();
-    let daily = DailyTotals {
-        trade: shifts.iter().map(|shift| shift.weighted_trade).sum(),
-        manufacture: shifts.iter().map(|shift| shift.weighted_manufacture).sum(),
-        power: shifts.iter().map(|shift| shift.weighted_power).sum(),
-        production: average_assignment_production(
-            blueprint,
-            &timing
-                .shift_hours
-                .into_iter()
-                .zip(&scores)
-                .collect::<Vec<_>>(),
-        ),
-    };
-    let display_profile = if timing.shift_hours == [24.0, 24.0] {
-        TimedRotationProfile::MainBackup24_24
-    } else {
-        TimedRotationProfile::GenericMainBackup
-    };
-    let trade_report =
-        trade_report_from_shift_efficiencies(blueprint, &report.main_assignment, &scores[0])?;
-    let manu_report =
-        manu_report_from_shift_efficiencies(blueprint, &report.main_assignment, &scores[0])?;
-    let profile = build_box_profile_from_metrics(
-        &BoxProfileMetrics {
-            owned: operbox.owned_count(),
-            tier_up_owned: operbox
-                .owned
-                .values()
-                .filter(|tier| PromotionTier::is_tier_up(**tier))
-                .count(),
-            trade_pool_ready: build_trade_pool(
-                &operbox.trade_roster(resources.instances),
-                resources.instances,
-                resources.table,
-            )?
-            .stats(3)
-            .ready,
-            manufacture_pool_ready: build_manufacture_pool(
-                &operbox.manufacture_roster(resources.instances),
-                resources.instances,
-                resources.table,
-            )?
-            .stats(3)
-            .ready,
-            trade_report: &trade_report,
-            manu_report: &manu_report,
-            daily: &daily,
-            daily_is_estimate: true,
-            rotation_profile: display_profile,
-        },
-        blueprint,
-        operbox,
-        resources.instances,
-        resources.table,
-        labels.0,
-        labels.1,
-        &BoxProfileOptions::default(),
-    )?;
-    let mut maa_options = MaaExportOptions::for_blueprint(blueprint);
-    if let Some(title) = &options.maa_title {
-        maa_options.title = title.clone();
-    }
-    let maa = build_from_auto_rotation(blueprint, &report, &maa_options)?;
-    let training_advice = infra_core::training_advice::build_player_training_advice_from_room_lines(
-        operbox,
-        blueprint,
-        knowledge,
-        scores.iter().flat_map(|score| score.room_lines.iter()),
-    );
+        .collect::<Result<Vec<_>, Error>>()?;
+
     let metadata = AutoMetadata {
-        mode: report.mode,
+        mode: auto.report.mode,
         timing,
-        complete: report.complete,
-        rooms: report
+        complete: auto.report.complete,
+        rooms: auto
+            .report
             .rooms
             .iter()
             .map(|room| AutoRoomSummary {
@@ -276,7 +196,8 @@ pub(super) fn compute_auto_result(
                 backup: &room.backup,
             })
             .collect(),
-        constant_dorm_support: report
+        constant_dorm_support: auto
+            .report
             .constant_dorm_support
             .iter()
             .map(|(id, operators)| {
@@ -289,22 +210,23 @@ pub(super) fn compute_auto_result(
                 )
             })
             .collect(),
-        assignment_plans: &report.assignment_plans,
-        fiammetta: &report.fiammetta,
+        assignment_plans: &auto.report.assignment_plans,
+        fiammetta: &auto.report.fiammetta,
         maa_execution_complete: false,
     };
+
     serde_json::to_value(PlanComputeResult {
         schema_version: 8,
-        profile: Some(profile),
-        maa: Some(maa),
-        training_advice: Some(training_advice),
+        profile: Some(auto.profile),
+        maa: Some(auto.maa),
+        training_advice: Some(auto.training_advice),
         error: None,
         rotation: Some(AutoRotationSummary {
-            profile: display_profile,
-            daily: &daily,
+            profile: auto.display_profile,
+            daily: &auto.daily,
             daily_is_estimate: true,
             shifts,
-            warnings: &report.warnings,
+            warnings: &auto.report.warnings,
             auto_rotation: metadata,
         }),
     })

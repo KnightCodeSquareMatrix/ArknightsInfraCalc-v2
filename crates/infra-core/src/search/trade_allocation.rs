@@ -36,21 +36,23 @@ pub(crate) struct TradeAllocationRequest {
     pub states: Vec<TradeAllocationState>,
     pub varying: Vec<bool>,
     pub forbidden_pairs: Vec<(usize, usize)>,
+    pub cancel: crate::cancel::CancelToken,
 }
 
 /// Domain objective: gold first, originium only breaks equal gold scores.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TradeAllocationScore {
-    pub gold: Efficiency,
-    pub originium: Efficiency,
+    pub gold: i128,
+    pub originium: i128,
 }
 
 impl TradeAllocationScore {
     pub fn add_room(mut self, order: TradeOrderKind, efficiency: Efficiency) -> Self {
+        let millis = i128::from(efficiency.millis());
         if order.is_gold() {
-            self.gold += efficiency;
+            self.gold += millis;
         } else {
-            self.originium += efficiency;
+            self.originium += millis;
         }
         self
     }
@@ -90,7 +92,8 @@ struct ScoreGroup {
 fn room_combinations(
     room: &TradeAllocationRoom,
     forbidden: &[(usize, usize)],
-) -> Vec<SmallVec<[usize; 3]>> {
+    cancel: &crate::cancel::CancelToken,
+) -> Result<Vec<SmallVec<[usize; 3]>>> {
     fn visit(
         available: &[usize],
         next: usize,
@@ -98,16 +101,22 @@ fn room_combinations(
         forbidden: &[(usize, usize)],
         selected: &mut SmallVec<[usize; 3]>,
         required: &[usize],
+        cancel: &crate::cancel::CancelToken,
+        ticks: &mut usize,
         out: &mut Vec<SmallVec<[usize; 3]>>,
-    ) {
+    ) -> Result<()> {
+        *ticks += 1;
+        if (*ticks & 255) == 0 {
+            cancel.check()?;
+        }
         if required.len() > room.options.operator_capacity - selected.len() {
-            return;
+            return Ok(());
         }
         if required.is_empty() {
             out.push(selected.clone());
         }
         if selected.len() == room.options.operator_capacity {
-            return;
+            return Ok(());
         }
         for offset in next..available.len() {
             let index = available[offset];
@@ -132,11 +141,15 @@ fn room_combinations(
                 forbidden,
                 selected,
                 remaining_required,
+                cancel,
+                ticks,
                 out,
-            );
+            )?;
             selected.pop();
         }
+        Ok(())
     }
+    cancel.check()?;
     let available: Vec<_> = room
         .allowed
         .iter()
@@ -147,9 +160,10 @@ fn room_combinations(
     required.sort_unstable();
     required.dedup();
     if required.iter().any(|index| !available.contains(index)) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut out = Vec::new();
+    let mut ticks = 0usize;
     visit(
         &available,
         0,
@@ -157,9 +171,11 @@ fn room_combinations(
         forbidden,
         &mut SmallVec::new(),
         &required,
+        cancel,
+        &mut ticks,
         &mut out,
-    );
-    out
+    )?;
+    Ok(out)
 }
 
 struct JointSearch<'a> {
@@ -171,16 +187,21 @@ struct JointSearch<'a> {
     selected: Vec<&'a [usize]>,
     best: &'a mut Option<TradeAllocationResult>,
     state: usize,
+    nodes: usize,
 }
 
 impl JointSearch<'_> {
-    fn visit(&mut self, room_index: usize, score: TradeAllocationScore) {
+    fn visit(&mut self, room_index: usize, score: TradeAllocationScore) -> Result<()> {
+        self.nodes += 1;
+        if (self.nodes & 255) == 0 {
+            self.request.cancel.check()?;
+        }
         if self
             .best
             .as_ref()
             .is_some_and(|best| score.plus(self.suffix[room_index]) <= best.score)
         {
-            return;
+            return Ok(());
         }
         if room_index == self.lists.len() {
             if self.required.iter().all(|&index| self.used[index]) {
@@ -194,9 +215,13 @@ impl JointSearch<'_> {
                     score,
                 });
             }
-            return;
+            return Ok(());
         }
         for candidate in &self.lists[room_index] {
+            self.nodes += 1;
+            if (self.nodes & 255) == 0 {
+                self.request.cancel.check()?;
+            }
             let next = score.add_room(self.request.rooms[room_index].order, candidate.score);
             if self
                 .best
@@ -212,12 +237,13 @@ impl JointSearch<'_> {
                 self.used[index] = true;
             }
             self.selected.push(candidate.members);
-            self.visit(room_index + 1, next);
+            self.visit(room_index + 1, next)?;
             self.selected.pop();
             for &index in candidate.members {
                 self.used[index] = false;
             }
         }
+        Ok(())
     }
 }
 
@@ -226,6 +252,8 @@ pub(crate) fn search_trade_allocation(
     table: &SkillTable,
     request: &TradeAllocationRequest,
 ) -> Result<TradeAllocationResult> {
+    request.cancel.check()?;
+    crate::trade::segment::ensure_trade_segments_loaded_for_table(table)?;
     let mut stage = crate::profile::start_solver_stage("search", "trade_allocation");
     let mut perf = crate::profile::start_search_perf(crate::profile::SearchOperation::Trade);
     let memo_key_started = Instant::now();
@@ -242,7 +270,7 @@ pub(crate) fn search_trade_allocation(
     );
     if let Some(cached) = cached_result {
         perf.finish(0, 0, 0, 1, Default::default());
-        let result = Ok(cached);
+        let result = request.cancel.check().map(|()| cached);
         stage.record_result(&result);
         return result;
     }
@@ -258,6 +286,7 @@ pub(crate) fn search_trade_allocation(
     let mut room_groups = Vec::with_capacity(request.rooms.len());
     let mut generated = 0u64;
     for (room_index, room) in request.rooms.iter().enumerate() {
+        request.cancel.check()?;
         let context = room.options.allocation_score_context(room.order);
         let group_index = *group_by_context.entry(context).or_insert_with(|| {
             let index = groups.len();
@@ -272,34 +301,40 @@ pub(crate) fn search_trade_allocation(
             index
         });
         let group = &mut groups[group_index];
-        let combinations = room_combinations(room, &request.forbidden_pairs);
+        let combinations = room_combinations(room, &request.forbidden_pairs, &request.cancel)?;
         generated += combinations.len() as u64;
-        let slots = combinations
-            .iter()
-            .map(|combo| {
-                *group_slots[group_index]
-                    .entry(combo.clone())
-                    .or_insert_with(|| {
-                        let slot = group.combinations.len();
-                        group.combinations.push(combo.clone());
-                        slot
-                    })
-            })
-            .collect();
+        let mut slots = Vec::with_capacity(combinations.len());
+        for (idx, combo) in combinations.iter().enumerate() {
+            if idx % 256 == 0 {
+                request.cancel.check()?;
+            }
+            let slot = *group_slots[group_index]
+                .entry(combo.clone())
+                .or_insert_with(|| {
+                    let slot = group.combinations.len();
+                    group.combinations.push(combo.clone());
+                    slot
+                });
+            slots.push(slot);
+        }
         group.room_slots[room_index] = slots;
         room_groups.push(group_index);
     }
     drop(group_by_context);
     drop(group_slots);
     for group in &mut groups {
+        request.cancel.check()?;
         group.lex_order = (0..group.combinations.len()).collect();
-        group
-            .lex_order
-            .sort_unstable_by(|&a, &b| group.combinations[a].cmp(&group.combinations[b]));
+        super::cancellable_merge_sort_by(&mut group.lex_order, &request.cancel, &|&a, &b| {
+            group.combinations[a].cmp(&group.combinations[b])
+        })?;
         group.other_capacity = vec![0; group.combinations.len()];
         for (room_index, slots) in group.room_slots.iter().enumerate() {
             let capacity = total_capacity - request.rooms[room_index].options.operator_capacity;
-            for &slot in slots {
+            for (idx, &slot) in slots.iter().enumerate() {
+                if idx % 256 == 0 {
+                    request.cancel.check()?;
+                }
                 group.other_capacity[slot] = group.other_capacity[slot].max(capacity);
             }
         }
@@ -321,6 +356,7 @@ pub(crate) fn search_trade_allocation(
     let mut evaluate = Default::default();
     let mut sort_topk = Default::default();
     for (state_index, state) in request.states.iter().enumerate() {
+        request.cancel.check()?;
         let mut required = vec![false; pool.entries.len()];
         for &member in &state.required {
             required[member] = true;
@@ -332,60 +368,79 @@ pub(crate) fn search_trade_allocation(
         let scores_by_group: Vec<Vec<(Option<Efficiency>, bool)>> = groups
             .iter()
             .enumerate()
-            .map(|(group_index, group)| {
-                let representative = &request.rooms[group.representative_room];
-                let mut options = representative.options.clone();
-                options.layout = Arc::clone(&state.layout);
-                let order = representative.order;
-                let started = Instant::now();
-                let scores: Vec<_> = group
-                    .combinations
-                    .par_iter()
-                    .enumerate()
-                    .map_init(
-                        || crate::profile::start_hot_path_batch(Arc::clone(&counters)),
-                        |_, (slot, combo)| {
-                            if combo.iter().any(|&member| !state.allowed[member]) {
-                                return (None, false);
-                            }
-                            // Any completion must seat every remaining required
-                            // member outside this room. In a full-required state
-                            // this also removes every non-required roster member.
-                            let minimum_required =
-                                required_count.saturating_sub(group.other_capacity[slot]);
-                            if minimum_required > 0
-                                && combo.iter().filter(|&&member| required[member]).count()
-                                    < minimum_required
-                            {
-                                return (None, false);
-                            }
-                            let varies = combo.iter().any(|&member| request.varying[member]);
-                            if !varies {
-                                if let Some(score) = stable[group_index][slot] {
-                                    return (score, false);
+            .map(
+                |(group_index, group)| -> Result<Vec<(Option<Efficiency>, bool)>> {
+                    request.cancel.check()?;
+                    let representative = &request.rooms[group.representative_room];
+                    let mut options = representative.options.clone();
+                    options.layout = Arc::clone(&state.layout);
+                    let order = representative.order;
+                    let started = Instant::now();
+                    let scores: Vec<_> = group
+                        .combinations
+                        .par_iter()
+                        .enumerate()
+                        .map_init(
+                            || crate::profile::start_hot_path_batch(Arc::clone(&counters)),
+                            |_, (slot, combo)| -> Result<(Option<Efficiency>, bool)> {
+                                request.cancel.check()?;
+                                if combo.iter().any(|&member| !state.allowed[member]) {
+                                    return Ok((None, false));
                                 }
-                            }
-                            let score = if combo.is_empty() {
-                                Some(Efficiency::ZERO)
-                            } else {
-                                options.solve_trade_combo_efficiency_with_masks(
-                                    pool,
-                                    Some(&entry_masks),
-                                    table,
-                                    order,
-                                    combo,
-                                )
-                            };
-                            (score, !combo.is_empty())
-                        },
-                    )
-                    .collect();
-                evaluate += started.elapsed();
-                scores
-            })
-            .collect();
+                                // Any completion must seat every remaining required
+                                // member outside this room. In a full-required state
+                                // this also removes every non-required roster member.
+                                let minimum_required =
+                                    required_count.saturating_sub(group.other_capacity[slot]);
+                                if minimum_required > 0
+                                    && combo.iter().filter(|&&member| required[member]).count()
+                                        < minimum_required
+                                {
+                                    return Ok((None, false));
+                                }
+                                let varies = combo.iter().any(|&member| request.varying[member]);
+                                if !varies {
+                                    if let Some(score) = stable[group_index][slot] {
+                                        return Ok((score, false));
+                                    }
+                                }
+                                let score = if combo.is_empty() {
+                                    Some(Efficiency::ZERO)
+                                } else {
+                                    options.solve_trade_combo_efficiency_with_masks(
+                                        pool,
+                                        Some(&entry_masks),
+                                        table,
+                                        order,
+                                        combo,
+                                    )?
+                                };
+                                Ok((score, !combo.is_empty()))
+                            },
+                        )
+                        .try_fold(
+                            Vec::new,
+                            |mut acc, item: Result<(Option<Efficiency>, bool)>| -> Result<_> {
+                                acc.push(item?);
+                                Ok(acc)
+                            },
+                        )
+                        .try_reduce(Vec::new, |mut left, mut right| {
+                            request.cancel.check()?;
+                            left.append(&mut right);
+                            Ok(left)
+                        })?;
+                    evaluate += started.elapsed();
+                    Ok(scores)
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
         for (group_index, group) in groups.iter().enumerate() {
+            request.cancel.check()?;
             for (slot, (score, solved)) in scores_by_group[group_index].iter().enumerate() {
+                if (slot & 255) == 0 {
+                    request.cancel.check()?;
+                }
                 attempts += u64::from(*solved);
                 evaluated += u64::from(*solved && score.is_some());
                 if *solved
@@ -403,36 +458,36 @@ pub(crate) fn search_trade_allocation(
         let sorted_by_group: Vec<Vec<(Reverse<Efficiency>, usize)>> = groups
             .iter()
             .enumerate()
-            .map(|(group_index, group)| {
-                let mut sorted: Vec<_> = group
-                    .lex_order
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(rank, &slot)| {
-                        scores_by_group[group_index][slot]
-                            .0
-                            .map(|score| (Reverse(score), rank))
-                    })
-                    .collect();
-                // The rank makes every key unique, including equal scores.
-                // Parallel sorting therefore preserves the exact traversal order.
-                if rayon::current_num_threads() > 1 {
-                    sorted.par_sort_unstable();
-                } else {
-                    sorted.sort_unstable();
+            .map(|(group_index, group)| -> Result<_> {
+                request.cancel.check()?;
+                let mut sorted = Vec::new();
+                for (rank, &slot) in group.lex_order.iter().enumerate() {
+                    if (rank & 255) == 0 {
+                        request.cancel.check()?;
+                    }
+                    if let Some(score) = scores_by_group[group_index][slot].0 {
+                        sorted.push((Reverse(score), rank));
+                    }
                 }
-                sorted
+                // The rank makes every key unique, including equal scores.
+                // Preserving the exact traversal order while remaining cancellable.
+                super::cancellable_merge_sort_by(&mut sorted, &request.cancel, &|a, b| a.cmp(b))?;
+                Ok(sorted)
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let mut lists = Vec::with_capacity(request.rooms.len());
         for room_index in 0..request.rooms.len() {
+            request.cancel.check()?;
             let group_index = room_groups[room_index];
             let group = &groups[group_index];
             let mut allowed_slots = vec![false; group.combinations.len()];
             let minimum_required = required_count.saturating_sub(
                 total_capacity - request.rooms[room_index].options.operator_capacity,
             );
-            for slot in group.room_slots[room_index].iter().copied() {
+            for (idx, slot) in group.room_slots[room_index].iter().copied().enumerate() {
+                if (idx & 255) == 0 {
+                    request.cancel.check()?;
+                }
                 allowed_slots[slot] = minimum_required == 0
                     || group.combinations[slot]
                         .iter()
@@ -440,14 +495,19 @@ pub(crate) fn search_trade_allocation(
                         .count()
                         >= minimum_required;
             }
-            let list = sorted_by_group[group_index]
-                .iter()
-                .filter(|(_, rank)| allowed_slots[group.lex_order[*rank]])
-                .map(|&(Reverse(score), rank)| Candidate {
-                    members: &group.combinations[group.lex_order[rank]],
-                    score,
-                })
-                .collect();
+            let mut list = Vec::new();
+            for (idx, &(Reverse(score), rank)) in sorted_by_group[group_index].iter().enumerate() {
+                if (idx & 255) == 0 {
+                    request.cancel.check()?;
+                }
+                let slot = group.lex_order[rank];
+                if allowed_slots[slot] {
+                    list.push(Candidate {
+                        members: &group.combinations[slot],
+                        score,
+                    });
+                }
+            }
             lists.push(list);
         }
         sort_topk += started.elapsed();
@@ -468,8 +528,9 @@ pub(crate) fn search_trade_allocation(
             selected: Vec::new(),
             best: &mut best,
             state: state_index,
+            nodes: 0,
         }
-        .visit(0, TradeAllocationScore::default());
+        .visit(0, TradeAllocationScore::default())?;
     }
     perf.finish(
         generated,
@@ -483,11 +544,19 @@ pub(crate) fn search_trade_allocation(
             ..Default::default()
         },
     );
-    let result =
-        best.ok_or_else(|| Error::no_candidate("no joint trade allocation under Plan bindings"));
+    let result = match request.cancel.check() {
+        Ok(()) => {
+            best.ok_or_else(|| Error::no_candidate("no joint trade allocation under Plan bindings"))
+        }
+        Err(err) => Err(err),
+    };
     if let (Some(key), Ok(ref ok_result)) = (memo_key, &result) {
         super::memo::trade_allocation_insert(key, ok_result);
     }
+    let result = match request.cancel.check() {
+        Ok(()) => result,
+        Err(err) => Err(err),
+    };
     stage.record_result(&result);
     result
 }

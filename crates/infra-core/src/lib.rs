@@ -96,6 +96,8 @@ pub use manufacture::{
 pub use meeting::evaluate_meeting;
 pub use mood::{
     dorm_recovery_rates, facility_key as mood_facility_key, operator_net_drain, shift_eta,
+    try_dorm_recovery_rates, try_operator_net_drain, try_room_operator_drains_with_instances,
+    try_shift_eta, try_shift_eta_in_context, try_shift_eta_with_instances, try_workable_hours,
     workable_hours, DormOccupant, DrainInputs, MoodModel, OperatorEta, ShiftEta,
 };
 pub use notes::Note;
@@ -112,7 +114,7 @@ pub use pool::{
 };
 pub use power::{
     aggregate_power_efficiency, apply_power_to_layout, charge_ramp_from_buffs, solve_power,
-    PowerOperator, PowerResult, PowerRoomInput,
+    try_aggregate_power_efficiency, PowerOperator, PowerResult, PowerRoomInput,
 };
 pub use response_dependency::{
     default_producer_rules_path, deferred_producer_rules_for_buffs, load_producer_rule_catalog,

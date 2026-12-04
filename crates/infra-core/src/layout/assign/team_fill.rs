@@ -326,12 +326,13 @@ fn assign_team_trade_meta_rooms(
         for assigned_room in assignment.iter_rooms() {
             current_assignment.set_room_assignment(assigned_room.clone());
         }
+        let effective_mood = options.effective_mood()?;
         let current_layout = crate::layout::resolve_layout_snapshot(
             blueprint,
             &current_assignment,
             Some(instances),
             Some(table),
-            options.mood,
+            effective_mood,
             durin_dorm_planning,
         )?;
         let order = trade_order_from_room(room)?;
@@ -415,15 +416,16 @@ fn assign_team_manu_rooms(
         for assigned_room in assignment.iter_rooms() {
             current_assignment.set_room_assignment(assigned_room.clone());
         }
+        let effective_mood = options.effective_mood()?;
         let current_layout = crate::layout::resolve_layout_snapshot(
             blueprint,
             &current_assignment,
             Some(instances),
             Some(table),
-            options.mood,
+            effective_mood,
             durin_dorm_planning,
         )?;
-        let opts = manu_options(&current_layout, options, recipe, room.level);
+        let opts = manu_options(&current_layout, options, recipe, room.level)?;
         if let Some(required) = required_manu_by_room.get(room_id) {
             let anchors: Vec<_> = required
                 .iter()
@@ -461,25 +463,31 @@ fn assign_team_manu_rooms(
             )?;
         } else {
             let room_query = occupancy.query_for_room(Some(FacilityKind::Factory));
-            let hit = pick_manu_hit(
+            let hit = match pick_manu_hit(
                 &candidate_pool,
                 table,
                 opts.clone(),
                 &room_query,
                 options.top_k,
-            )
-            .or_else(|_| pick_manu_hit(manu_pool, table, opts, &room_query, options.top_k))
-            .or_else(|_| {
-                pick_capacity_manu_hit(
-                    manu_pool,
-                    table,
-                    &current_layout,
-                    options,
-                    recipe,
-                    &room_query,
-                    room.level,
-                )
-            });
+            ) {
+                Ok(hit) => Ok(hit),
+                Err(Error::NoCandidate(_)) => {
+                    match pick_manu_hit(manu_pool, table, opts, &room_query, options.top_k) {
+                        Ok(hit) => Ok(hit),
+                        Err(Error::NoCandidate(_)) => pick_capacity_manu_hit(
+                            manu_pool,
+                            table,
+                            &current_layout,
+                            options,
+                            recipe,
+                            &room_query,
+                            room.level,
+                        ),
+                        Err(err) => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
+            };
             let hit = match hit {
                 Ok(hit) => hit,
                 Err(Error::NoCandidate(message)) => {

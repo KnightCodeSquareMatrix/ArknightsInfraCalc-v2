@@ -3,11 +3,12 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{
-    fill_workplace_vacancies, ordinary_workplace, AssignedOperator, BaseAssignment, BaseBlueprint,
-    FacilityKind, RoomId,
+    fill_workplace_vacancies_with_model, ordinary_room_compatible_with_model, ordinary_workplace,
+    AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
 };
 use crate::mood::{
-    default_mood_model, dorm_recovery_rates, shift_eta_with_instances, DormOccupant, MoodModel,
+    resolve_mood_model, try_dorm_recovery_rates, try_shift_eta_with_instances, DormOccupant,
+    MoodModel,
 };
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
@@ -28,11 +29,30 @@ pub(super) fn advance_rotation_mood(
     assignment: &BaseAssignment,
     hours: f64,
     mood: &mut HashMap<String, f64>,
-) {
-    let eta = shift_eta_with_instances(model, blueprint, assignment, instances);
+) -> Result<()> {
+    if !hours.is_finite() || hours < 0.0 {
+        return Err(Error::msg(format!(
+            "rotation mood advance requires finite non-negative hours, got {hours}"
+        )));
+    }
+    let eta = try_shift_eta_with_instances(model, blueprint, assignment, instances)?;
     for op in eta.per_op {
-        let value = mood.entry(op.name).or_insert(model.mood_cap);
-        *value = (*value - op.drain_per_hour * hours).clamp(0.0, model.mood_cap);
+        if !op.drain_per_hour.is_finite() {
+            return Err(Error::msg(format!(
+                "non-finite mood drain rate for {}",
+                op.name
+            )));
+        }
+        let value = mood.entry(op.name.clone()).or_insert(model.mood_cap);
+        let delta = op.drain_per_hour * hours;
+        let next = *value - delta;
+        if !delta.is_finite() || !next.is_finite() {
+            return Err(Error::msg(format!(
+                "mood drain time-integration overflow for {}",
+                op.name
+            )));
+        }
+        *value = next.clamp(0.0, model.mood_cap);
     }
     for room in blueprint.rooms_of(FacilityKind::Dormitory) {
         let occupants: Vec<_> = assignment
@@ -45,35 +65,55 @@ pub(super) fn advance_rotation_mood(
                     - mood.get(&operator.name).copied().unwrap_or(model.mood_cap),
             })
             .collect();
-        for (name, rate) in dorm_recovery_rates(model, room.dorm_skill_level(), &occupants) {
-            let value = mood.entry(name).or_insert(model.mood_cap);
-            *value = (*value + rate * hours).min(model.mood_cap);
+        for (name, rate) in try_dorm_recovery_rates(model, room.dorm_skill_level(), &occupants)? {
+            if !rate.is_finite() {
+                return Err(Error::msg(format!(
+                    "non-finite dorm recovery rate for {name}"
+                )));
+            }
+            let value = mood.entry(name.clone()).or_insert(model.mood_cap);
+            let delta = rate * hours;
+            let next = *value + delta;
+            if !delta.is_finite() || !next.is_finite() {
+                return Err(Error::msg(format!(
+                    "mood recovery time-integration overflow for {name}"
+                )));
+            }
+            *value = next.clamp(0.0, model.mood_cap);
         }
     }
+    Ok(())
 }
 
 pub(super) fn initial_rotation_mood(
     model: &MoodModel,
     operbox: &OperBox,
     initial_mood: f64,
-) -> HashMap<String, f64> {
-    operbox
+) -> Result<HashMap<String, f64>> {
+    if !initial_mood.is_finite() || !model.mood_cap.is_finite() {
+        return Err(Error::msg(format!(
+            "non-finite initial mood {initial_mood} or cap {}",
+            model.mood_cap
+        )));
+    }
+    Ok(operbox
         .owned
         .keys()
         .map(|name| (name.clone(), initial_mood.clamp(0.0, model.mood_cap)))
-        .collect()
+        .collect())
 }
 
-pub(super) fn preview_auxiliary_mood_at(
+pub(super) fn preview_auxiliary_mood_at_with_model(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     instances: &OperatorInstances,
     shifts: &[TeamShiftResult],
     index: usize,
     initial_mood: f64,
+    mood_model: Option<&MoodModel>,
 ) -> Result<HashMap<String, f64>> {
-    let model = default_mood_model()?;
-    let mut mood = initial_rotation_mood(&model, operbox, initial_mood);
+    let model = resolve_mood_model(mood_model)?;
+    let mut mood = initial_rotation_mood(&model, operbox, initial_mood)?;
     let mut preview = shifts.to_vec();
     // Use the ordinary dorm owner to preview explicit beds without committing state.
     dorm_finalizer::finalize_dorms(blueprint, operbox, &mut preview)?;
@@ -85,7 +125,7 @@ pub(super) fn preview_auxiliary_mood_at(
             &shift.assignment,
             shift.duration_hours,
             &mut mood,
-        );
+        )?;
     }
     Ok(mood)
 }
@@ -115,15 +155,15 @@ impl AuxiliaryShiftBudget<'_> {
             })
     }
 
-    pub(super) fn fits_room_members_with_control_and_rested(
+    pub(super) fn try_fits_room_members_with_control_and_rested(
         &self,
         room: &RoomId,
         operators: &[AssignedOperator],
         full_control: bool,
         control_ops: &[(String, u8)],
         mut rested_for: impl FnMut(&str) -> bool,
-    ) -> bool {
-        let Some(drains) = crate::mood::room_operators_drain_per_hour_with_context(
+    ) -> Result<bool> {
+        let Some(drains) = crate::mood::try_room_operators_drain_per_hour_with_context(
             self.model,
             self.blueprint,
             self.instances,
@@ -131,61 +171,67 @@ impl AuxiliaryShiftBudget<'_> {
             operators,
             full_control,
             control_ops,
-        ) else {
-            return operators.iter().all(|op| self.bound.contains(&op.name));
+        )?
+        else {
+            return Ok(operators.iter().all(|op| self.bound.contains(&op.name)));
         };
-        operators
-            .iter()
-            .zip(drains)
-            .all(|(operator, drain_per_hour)| {
-                if self.bound.contains(&operator.name) {
-                    return true;
-                }
-                rested_for(&operator.name)
-                    && crate::mood::fits_work_budget(
-                        self.model,
-                        self.mood
-                            .get(&operator.name)
-                            .copied()
-                            .unwrap_or(self.model.mood_cap),
-                        drain_per_hour,
-                        self.hours,
-                    )
-            })
+        for (operator, drain_per_hour) in operators.iter().zip(drains) {
+            if self.bound.contains(&operator.name) {
+                continue;
+            }
+            if !rested_for(&operator.name)
+                || !crate::mood::try_fits_work_budget(
+                    self.model,
+                    self.mood
+                        .get(&operator.name)
+                        .copied()
+                        .unwrap_or(self.model.mood_cap),
+                    drain_per_hour,
+                    self.hours,
+                )?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
-    pub(super) fn fits_room(&self, trial: &BaseAssignment, room: &RoomId) -> bool {
+    pub(super) fn try_fits_room(&self, trial: &BaseAssignment, room: &RoomId) -> Result<bool> {
         if room.0 == "control"
             || self
                 .blueprint
                 .room(room)
                 .is_some_and(|bp| bp.kind == FacilityKind::ControlCenter)
         {
-            let eta = shift_eta_with_instances(self.model, self.blueprint, trial, self.instances);
-            return trial.operators_in(room).iter().all(|operator| {
+            let eta =
+                try_shift_eta_with_instances(self.model, self.blueprint, trial, self.instances)?;
+            for operator in trial.operators_in(room) {
                 if self.bound.contains(&operator.name) {
-                    return true;
+                    continue;
                 }
-                let rested = self.is_rested(&operator.name);
-                rested
-                    && eta
-                        .operator_in_room(&operator.name, &room.0)
-                        .is_some_and(|operator_eta| {
-                            crate::mood::fits_work_budget(
-                                self.model,
-                                self.mood
-                                    .get(&operator.name)
-                                    .copied()
-                                    .unwrap_or(self.model.mood_cap),
-                                operator_eta.drain_per_hour,
-                                self.hours,
-                            )
-                        })
-            });
+                if !self.is_rested(&operator.name) {
+                    return Ok(false);
+                }
+                let Some(operator_eta) = eta.operator_in_room(&operator.name, &room.0) else {
+                    return Ok(false);
+                };
+                if !crate::mood::try_fits_work_budget(
+                    self.model,
+                    self.mood
+                        .get(&operator.name)
+                        .copied()
+                        .unwrap_or(self.model.mood_cap),
+                    operator_eta.drain_per_hour,
+                    self.hours,
+                )? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
         }
         let (full_control, control_ops) =
             crate::mood::control_context_for_eta(self.blueprint, trial);
-        self.fits_room_members_with_control_and_rested(
+        self.try_fits_room_members_with_control_and_rested(
             room,
             trial.operators_in(room),
             full_control,
@@ -195,17 +241,17 @@ impl AuxiliaryShiftBudget<'_> {
     }
 
     /// 供 Wave 2 `abc_shifts.rs` 对实时写入候选后的 `trial` 做局部办公室心情预算校验。
-    pub(super) fn fits_office_room_trial(
+    pub(super) fn try_fits_office_room_trial(
         &self,
         trial: &BaseAssignment,
         room_id: &RoomId,
         candidate: &AssignedOperator,
-    ) -> bool {
+    ) -> Result<bool> {
         debug_assert!(trial
             .operators_in(room_id)
             .iter()
             .any(|op| op.name == candidate.name));
-        self.fits_room(trial, room_id)
+        self.try_fits_room(trial, room_id)
     }
 }
 
@@ -398,6 +444,7 @@ pub(super) struct RotationVacancyCommit {
 }
 
 /// Read-only trial of the existing ordinary fill policy for one shift.
+#[allow(dead_code)]
 pub(super) fn rotation_vacancy_commit(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
@@ -405,7 +452,25 @@ pub(super) fn rotation_vacancy_commit(
     table: &SkillTable,
     report: &TeamRotationReport,
     index: usize,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<Option<RotationVacancyCommit>> {
+    rotation_vacancy_commit_with_model(
+        blueprint, operbox, instances, table, report, index, None, cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rotation_vacancy_commit_with_model(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    report: &TeamRotationReport,
+    index: usize,
+    mood_model: Option<&MoodModel>,
+    cancel: &crate::cancel::CancelToken,
+) -> Result<Option<RotationVacancyCommit>> {
+    cancel.check()?;
     let originally_occupied: HashSet<String> = report
         .shifts
         .iter()
@@ -496,15 +561,16 @@ pub(super) fn rotation_vacancy_commit(
         .collect();
     let independent_auxiliary = report.profile.is_ordinary_abc()
         || report.profile == TimedRotationProfile::Fiammetta8_8_4_4;
-    let model = default_mood_model()?;
+    let model = resolve_mood_model(mood_model)?;
     let mood = if independent_auxiliary {
-        Some(preview_auxiliary_mood_at(
+        Some(preview_auxiliary_mood_at_with_model(
             blueprint,
             operbox,
             instances,
             &report.shifts,
             index,
             report.auxiliary_initial_mood,
+            Some(model),
         )?)
     } else {
         None
@@ -513,7 +579,7 @@ pub(super) fn rotation_vacancy_commit(
     let budget = mood.as_ref().map(|mood| AuxiliaryShiftBudget {
         blueprint,
         instances,
-        model: &model,
+        model,
         mood,
         hours: report.shifts[index].duration_hours,
         previous: &report.shifts[..index],
@@ -521,33 +587,35 @@ pub(super) fn rotation_vacancy_commit(
         bound: &bound,
     });
     let mut assignment = report.shifts[index].assignment.clone();
-    let placements = fill_workplace_vacancies(
+    let placements = fill_workplace_vacancies_with_model(
         blueprint,
         &mut assignment,
         &candidates,
         instances,
         table,
         Some(plan),
+        Some(model),
+        cancel,
         |trial, room, candidate| {
             if !crate::layout::plan_admits_workplace_candidate(
                 blueprint, plan, trial, room, candidate,
             ) {
-                return false;
+                return Ok(false);
             }
             if let Some(budget) = budget
                 .as_ref()
                 .filter(|_| matches!(room.kind, FacilityKind::Office | FacilityKind::MeetingRoom))
             {
-                if !budget.fits_room(trial, &room.id)
+                if !budget.try_fits_room(trial, &room.id)?
                     || report.teams.iter().any(|team| {
                         team.operators.contains(&candidate.name)
                             && !report.shifts[index].active_teams.contains(&team.label)
                     })
                 {
-                    return false;
+                    return Ok(false);
                 }
             } else if team_for(&candidate.name).is_none() {
-                return false;
+                return Ok(false);
             }
             let mut trial_report = report.clone();
             trial_report.shifts[index].assignment = trial.clone();
@@ -561,7 +629,7 @@ pub(super) fn rotation_vacancy_commit(
                     {
                         let next_assignment = &mut trial_report.shifts[*next].assignment;
                         let Some(spec) = blueprint.room(&added_room.room_id) else {
-                            return false;
+                            return Ok(false);
                         };
                         if next_assignment
                             .occupied_operator_names()
@@ -569,24 +637,64 @@ pub(super) fn rotation_vacancy_commit(
                             || next_assignment.operators_in(&spec.id).len()
                                 >= spec.operator_capacity()
                         {
-                            return false;
+                            return Ok(false);
                         }
                         let mut operators = next_assignment.operators_in(&spec.id).to_vec();
                         operators.push(added.clone());
                         next_assignment.set_room(spec.id.clone(), operators);
-                        if !crate::layout::ordinary_room_compatible(
+                        if !ordinary_room_compatible_with_model(
                             blueprint,
                             next_assignment,
                             spec,
                             instances,
                             table,
+                            Some(model),
                         ) {
-                            return false;
+                            return Ok(false);
                         }
                     }
                 }
             }
-            true
+            if !continuation_indices.is_empty()
+                && matches!(room.kind, FacilityKind::Office | FacilityKind::MeetingRoom)
+            {
+                if let Some(mut cont_mood) = mood.clone() {
+                    advance_rotation_mood(
+                        model,
+                        blueprint,
+                        instances,
+                        &trial_report.shifts[index].assignment,
+                        trial_report.shifts[index].duration_hours,
+                        &mut cont_mood,
+                    )?;
+                    for &next in &continuation_indices {
+                        let cont_budget = AuxiliaryShiftBudget {
+                            blueprint,
+                            instances,
+                            model,
+                            mood: &cont_mood,
+                            hours: trial_report.shifts[next].duration_hours,
+                            previous: &trial_report.shifts[..next],
+                            last_shift: next + 1 == trial_report.shifts.len(),
+                            bound: &bound,
+                        };
+                        if !cont_budget
+                            .try_fits_room(&trial_report.shifts[next].assignment, &room.id)?
+                        {
+                            return Ok(false);
+                        }
+                        advance_rotation_mood(
+                            model,
+                            blueprint,
+                            instances,
+                            &trial_report.shifts[next].assignment,
+                            trial_report.shifts[next].duration_hours,
+                            &mut cont_mood,
+                        )?;
+                    }
+                }
+            }
+            Ok(true)
         },
     )?;
     let memberships: Vec<_> = placements
@@ -614,20 +722,25 @@ pub(super) fn rotation_vacancy_commit(
     }))
 }
 
-pub(super) fn fill_rotation_vacancies(
+pub(super) fn fill_rotation_vacancies_with_model(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     instances: &OperatorInstances,
     table: &SkillTable,
     report: &mut TeamRotationReport,
+    mood_model: Option<&MoodModel>,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<()> {
     for index in 0..report.shifts.len() {
+        cancel.check()?;
         let Some(RotationVacancyCommit {
             assignment,
             placements,
             continuation_indices,
             memberships,
-        }) = rotation_vacancy_commit(blueprint, operbox, instances, table, report, index)?
+        }) = rotation_vacancy_commit_with_model(
+            blueprint, operbox, instances, table, report, index, mood_model, cancel,
+        )?
         else {
             continue;
         };

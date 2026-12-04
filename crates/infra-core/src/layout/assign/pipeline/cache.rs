@@ -81,11 +81,13 @@ pub(super) fn build_shared_shift_pools(
     control_operators: &[crate::layout::AssignedOperator],
 ) -> Result<SharedShiftPools> {
     let mut control_pool = build_control_pool_with_fillers(operbox, instances, table)?;
-    crate::pool::admit_control_roster(
+    let effective_mood = options.effective_mood()?;
+    crate::pool::admit_control_roster_with_model(
         &mut control_pool,
         options.control_work_hours,
-        options.mood,
+        effective_mood,
         &control_operators.iter().map(|op| op.name.clone()).collect(),
+        options.mood_model.as_deref(),
     )?;
     let mut trade_pool = build_trade_pool(&operbox.trade_roster(instances), instances, table)?;
     let mut manu_pool =

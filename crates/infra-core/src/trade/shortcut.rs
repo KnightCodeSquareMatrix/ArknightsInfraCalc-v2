@@ -10,8 +10,8 @@ use crate::trade::order_mechanic::{OrderMechanicResult, SpecialOrderKind};
 
 pub use cache::{default_shortcuts_path, load_trade_shortcuts};
 pub(crate) use cache::{
-    ensure_trade_shortcuts_loaded, required_community_unit_trade_per_day_by_id,
-    trade_shortcut_cache,
+    parse_trade_shortcuts_cache_from_bytes, required_community_unit_trade_per_day_by_id,
+    TradeShortcutCache,
 };
 
 pub(crate) use exclusivity::trade_station_exclusive_violation_refs;
@@ -46,19 +46,18 @@ pub enum ShortcutTailorTier {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShortcutMatchRule {
     pub kind: String,
     #[serde(default)]
     pub station_bonus_efficiency_anchor: Option<Efficiency>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TradeShortcutEntry {
     pub id: String,
     pub label: String,
-    #[serde(default)]
     pub mechanic_equivalent_efficiency: Efficiency,
-    #[serde(default = "default_tailor_tier")]
     pub tailor_tier: ShortcutTailorTier,
     #[serde(default)]
     pub r#match: Option<ShortcutMatchRule>,
@@ -77,6 +76,16 @@ pub struct TradeShortcutEntry {
     pub unit_output_precision: Option<CommunityValuePrecision>,
 }
 
+impl<'de> Deserialize<'de> for TradeShortcutEntry {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = cache::RawTradeShortcutEntry::deserialize(deserializer)?;
+        cache::validate_and_convert_trade_shortcut_entry(raw).map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CommunityValuePrecision {
@@ -85,7 +94,7 @@ pub enum CommunityValuePrecision {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CommunityUnitOutputRule {
     UnitOutputMultiplier { value: f64 },
     EnhancedUnitOutputPerDay { value: f64 },
@@ -105,25 +114,38 @@ impl CommunityUnitOutputRule {
         }
     }
 
-    pub(super) fn validate(&self) -> std::result::Result<(), String> {
-        let values: Vec<f64> = match self {
-            Self::UnitOutputMultiplier { value } | Self::EnhancedUnitOutputPerDay { value } => {
-                vec![*value]
+    pub(super) fn validate(&self, entry_id: &str) -> std::result::Result<(), String> {
+        let min_ref = cache::min_trade_unit_reference_per_day();
+        match self {
+            Self::UnitOutputMultiplier { value } => {
+                if !value.is_finite() || *value <= 0.0 {
+                    return Err(format!(
+                        "{entry_id}: unit_output values must be finite and positive"
+                    ));
+                }
+                cache::validate_multiplier_domain(*value, "unit_output", entry_id)?;
             }
-            Self::EnhancedUnitOutputByLevel { lv1, lv2, lv3 } => vec![*lv1, *lv2, *lv3],
-        };
-        if values
-            .iter()
-            .any(|value| !value.is_finite() || *value <= 0.0)
-        {
-            return Err("unit_output values must be finite and positive".to_string());
+            Self::EnhancedUnitOutputPerDay { value } => {
+                if !value.is_finite() || *value <= 0.0 {
+                    return Err(format!(
+                        "{entry_id}: unit_output values must be finite and positive"
+                    ));
+                }
+                cache::validate_multiplier_domain(*value / min_ref, "unit_output", entry_id)?;
+            }
+            Self::EnhancedUnitOutputByLevel { lv1, lv2, lv3 } => {
+                for value in [*lv1, *lv2, *lv3] {
+                    if !value.is_finite() || value <= 0.0 {
+                        return Err(format!(
+                            "{entry_id}: unit_output values must be finite and positive"
+                        ));
+                    }
+                    cache::validate_multiplier_domain(value / min_ref, "unit_output", entry_id)?;
+                }
+            }
         }
         Ok(())
     }
-}
-
-fn default_tailor_tier() -> ShortcutTailorTier {
-    ShortcutTailorTier::Regular
 }
 
 #[derive(Debug, Clone)]

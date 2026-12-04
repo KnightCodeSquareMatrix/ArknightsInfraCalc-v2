@@ -129,13 +129,13 @@ fn build_efficiency(
     unit: &TradeUnitOutput,
     mechanic: &OrderMechanicResult,
     rule_id: Option<String>,
-) -> TradeEfficiency {
+) -> Result<TradeEfficiency> {
     let reference = if mechanic.order_kind.is_gold() {
         GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY
     } else {
         order_mechanic::baseline_unit_trade_lv3_originium()
     };
-    TradeEfficiency::new(
+    TradeEfficiency::try_new(
         paper,
         reference,
         unit.unit_trade_per_day,
@@ -221,7 +221,7 @@ fn solve_trade_with_shift_inner<'a, 'layout, T>(
     ) -> T,
 ) -> Result<T> {
     crate::profile::record_trade_solve();
-    shortcut::ensure_trade_shortcuts_loaded()?;
+    crate::trade::segment::ensure_trade_segments_loaded_for_table(table)?;
     if input.active_order_kind == TradeOrderKind::Originium && input.level < 3 {
         return Err(crate::error::Error::msg(
             "originium trade orders require a level-3 trade post",
@@ -251,11 +251,11 @@ fn solve_trade_with_shift_inner<'a, 'layout, T>(
     let order_eff_skill = ctx.order_eff_skill() + siracusa_skill_eff;
     let order_eff_pre = ctx.order_eff_total();
     let order_eff_global = order_eff_pre - order_eff_base - order_eff_skill;
-    let paper_efficiency = PaperTradeEfficiency::from_percent_points(
+    let paper_efficiency = PaperTradeEfficiency::try_from_percent_points(
         order_eff_base,
         order_eff_skill,
         order_eff_global,
-    );
+    )?;
 
     if input.active_order_kind.is_gold() {
         let sc = if check_exclusivity {
@@ -265,7 +265,7 @@ fn solve_trade_with_shift_inner<'a, 'layout, T>(
                 order_eff_pre,
                 input.level,
                 input.layout.inject(),
-            )
+            )?
         } else {
             shortcut::resolve_trade_shortcut_prevalidated_refs(
                 &input.operators,
@@ -273,7 +273,7 @@ fn solve_trade_with_shift_inner<'a, 'layout, T>(
                 order_eff_pre,
                 input.level,
                 input.layout.inject(),
-            )
+            )?
         };
         if let Some(sc) = sc {
             let mechanic = sc.build_mechanic_result(input.level);
@@ -283,7 +283,7 @@ fn solve_trade_with_shift_inner<'a, 'layout, T>(
                 &unit,
                 &mechanic,
                 Some(sc.entry.id.clone()),
-            );
+            )?;
             return Ok(finalize(
                 &ctx,
                 ctx.final_order_limit,
@@ -298,7 +298,7 @@ fn solve_trade_with_shift_inner<'a, 'layout, T>(
 
     let mechanic = order_mechanic::resolve_order_mechanic(&ctx, order_eff_pre);
     let unit = resolve_unit_output(&ctx, &mechanic, None, input.level)?;
-    let efficiency = build_efficiency(paper_efficiency, &unit, &mechanic, None);
+    let efficiency = build_efficiency(paper_efficiency, &unit, &mechanic, None)?;
     Ok(finalize(
         &ctx,
         ctx.final_order_limit,

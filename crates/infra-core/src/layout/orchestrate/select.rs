@@ -14,7 +14,7 @@ const ABYSSAL_TAG: &str = "cc.g.abyssal";
 
 use super::plan::AssignmentPlan;
 use super::rules::{
-    compile_rule_specs, compile_rules, default_rule_catalog, validate_rule_preferences,
+    compile_rule_specs, compile_rules, default_rule_catalog_for_table, validate_rule_preferences,
     CompiledRules, RuleCatalog, RuleCompileContext,
 };
 
@@ -60,6 +60,7 @@ pub fn build_plan_with_runtime(
     let admitted =
         operbox.with_roster_eta(blueprint, instances, seed.work_hours.unwrap_or(24.0))?;
     let operbox = &admitted;
+    let cancel = crate::cancel::CancelToken::none();
     build_plan_with_runtime_and_disabled_packs(
         blueprint,
         operbox,
@@ -75,6 +76,7 @@ pub fn build_plan_with_runtime(
         seed,
         skip_system_ids,
         &mut disabled_conditional_packs,
+        &cancel,
     )
 }
 
@@ -96,12 +98,53 @@ pub(crate) fn build_plan_with_runtime_and_disabled_packs(
     seed: &BaseAssignment,
     skip_system_ids: &std::collections::HashSet<String>,
     disabled_conditional_packs: &mut std::collections::HashSet<String>,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<AssignmentPlan> {
+    build_plan_with_runtime_and_disabled_packs_and_model(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        mood,
+        preferences,
+        skipped_optional_trade_roles,
+        support_combinations_enable,
+        registry_sustain_hours,
+        control_work_hours,
+        mode,
+        seed,
+        skip_system_ids,
+        disabled_conditional_packs,
+        None,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_plan_with_runtime_and_disabled_packs_and_model(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    mood: f64,
+    preferences: &std::collections::HashMap<String, String>,
+    skipped_optional_trade_roles: &std::collections::HashSet<(String, String, String)>,
+    support_combinations_enable: bool,
+    registry_sustain_hours: Option<f64>,
+    control_work_hours: Option<f64>,
+    mode: AssignShiftMode,
+    seed: &BaseAssignment,
+    skip_system_ids: &std::collections::HashSet<String>,
+    disabled_conditional_packs: &mut std::collections::HashSet<String>,
+    mood_model: Option<&crate::mood::MoodModel>,
+    cancel: &crate::cancel::CancelToken,
+) -> Result<AssignmentPlan> {
+    cancel.check()?;
     if crate::layout::blackkey_witch_same_trade_room(seed, blueprint) {
         return Err(Error::msg("trade seed cannot colocate 黑键 and 巫恋"));
     }
 
-    let mut catalog = default_rule_catalog()?.clone();
+    let mut catalog = default_rule_catalog_for_table(table)?.clone();
     validate_rule_preferences(&catalog, preferences)?;
     if seed.auto_rotation {
         super::rules::restrict_auto_rotation_catalog(&mut catalog);
@@ -110,7 +153,7 @@ pub(crate) fn build_plan_with_runtime_and_disabled_packs(
     // Admit each possible fixed Rule member before a concrete alternative is
     // claimed. Removing an unqualified choice does not dismantle a live bind.
     if let Some(hours) = control_work_hours.or(registry_sustain_hours) {
-        let model = crate::mood::default_mood_model()?;
+        let model = crate::mood::resolve_mood_model(mood_model)?;
         for rule in &mut catalog.rules {
             for alternative in &mut rule.alternatives {
                 for role in alternative.roles.iter_mut().chain(
@@ -122,19 +165,23 @@ pub(crate) fn build_plan_with_runtime_and_disabled_packs(
                     if role.facility != crate::layout::FacilityKind::ControlCenter {
                         continue;
                     }
-                    role.candidates.retain(|candidate| {
-                        operbox
-                            .progress_of(&candidate.name)
-                            .is_some_and(|progress| {
-                                crate::mood::control_roster_fits(
-                                    &model,
-                                    &candidate.name,
-                                    progress.elite,
-                                    mood,
-                                    hours,
-                                )
-                            })
-                    });
+                    let mut kept = Vec::with_capacity(role.candidates.len());
+                    for candidate in role.candidates.drain(..) {
+                        let fits = match operbox.progress_of(&candidate.name) {
+                            Some(progress) => crate::mood::control_roster_fits(
+                                model,
+                                &candidate.name,
+                                progress.elite,
+                                mood,
+                                hours,
+                            )?,
+                            None => false,
+                        };
+                        if fits {
+                            kept.push(candidate);
+                        }
+                    }
+                    role.candidates = kept;
                 }
             }
         }
@@ -173,6 +220,8 @@ pub(crate) fn build_plan_with_runtime_and_disabled_packs(
             disabled_conditional_packs,
             registry_sustain_hours,
             control_work_hours,
+            mood_model,
+            cancel,
         )?;
         plan.support_combinations_enable = support_combinations_enable;
         plan.auto_rotation = seed.auto_rotation;
@@ -228,7 +277,10 @@ fn compile_plan_once(
     disabled_conditional_packs: &std::collections::HashSet<String>,
     registry_sustain_hours: Option<f64>,
     _control_work_hours: Option<f64>,
+    mood_model: Option<&crate::mood::MoodModel>,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<(AssignmentPlan, BaseAssignment)> {
+    cancel.check()?;
     let shift_hours = seed.work_hours.unwrap_or(24.0);
     // 阶段 A（>=18）：先行体系（含 4gold/trade_core/automation_group/pinus/rosemary/human_fireworks_perception）。
     let mut compiled = compile_rules(
@@ -243,6 +295,8 @@ fn compile_plan_once(
             shift_hours,
             sustain_hours: None,
             preferences,
+            mood_model,
+            cancel,
         },
         seed,
         &std::collections::HashSet::new(),
@@ -269,6 +323,8 @@ fn compile_plan_once(
             shift_hours,
             sustain_hours: registry_sustain_hours.filter(|_| mode == AssignShiftMode::Peak),
             preferences,
+            mood_model,
+            cancel,
         },
         &compiled.scratch,
         &inherited_excluded,
@@ -295,6 +351,8 @@ fn compile_plan_once(
             shift_hours,
             sustain_hours: None,
             preferences,
+            mood_model,
+            cancel,
         },
         &compiled.scratch,
         &inherited_excluded,
@@ -356,6 +414,8 @@ fn compile_plan_once(
             shift_hours,
             sustain_hours: None,
             preferences: &std::collections::HashMap::new(),
+            mood_model,
+            cancel,
         },
         &compiled.scratch,
         &inherited_excluded,
@@ -384,6 +444,8 @@ fn compile_plan_once(
                 shift_hours,
                 sustain_hours: None,
                 preferences: &mujica_preferences,
+                mood_model,
+                cancel,
             },
             &compiled.scratch,
             &inherited_excluded,

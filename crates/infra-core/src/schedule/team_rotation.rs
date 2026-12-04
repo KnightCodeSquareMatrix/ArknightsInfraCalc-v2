@@ -32,9 +32,11 @@ pub use abc_candidates::schedule_abc_rotation_candidates;
 pub(crate) use fiammetta_core::fiammetta_assignment_target_room;
 pub use fiammetta_core::{fiammetta_return_priority, FIAMMETTA_RETURN_PRIORITY};
 pub(crate) use invariants::assert_assignment_identity;
+pub(crate) use invariants::assert_final_rotation_invariants_for_request_with_model_and_cancel;
 pub use invariants::{
     assert_final_rotation_invariants, assert_final_rotation_invariants_for_request,
-    collect_final_rotation_issues, RotationIssue,
+    assert_final_rotation_invariants_for_request_with_cancel, collect_final_rotation_issues,
+    RotationIssue,
 };
 pub use profiles::operator_team_map;
 #[allow(unused_imports)]
@@ -137,6 +139,12 @@ pub(crate) fn execute_timed_rotation_request(
     request: super::rotation_types::TimedRotationRequest,
 ) -> Result<TeamRotationReport> {
     let _memo_scope = crate::search::ensure_search_memo_scope();
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
+    let mood_model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;
+    let normalized_options = options.with_resolved_mood(mood_model)?;
+    let options = &normalized_options;
     request.validate_duration_input()?;
     let request = request.preserve_named_timing();
     let started = Instant::now();
@@ -237,14 +245,16 @@ fn schedule_timed_rotation_inner(
             None,
         ),
     };
+    let initial_mood = options.effective_mood()?;
     let mut report = complete_timed_rotation(
         blueprint,
         operbox,
         instances,
         table,
-        options.mood,
+        initial_mood,
         options.fiammetta_enable,
         report,
+        &options.cancel,
     )?;
     if let Some(diagnostic) = fiammetta_24_diagnostic {
         append_main_backup_24_fiammetta_warning(&mut report, diagnostic);
@@ -351,14 +361,16 @@ fn schedule_generic_main_backup(
         options,
     )?;
     restore_input_shift_order(&mut report, alpha_offset)?;
+    let initial_mood = options.effective_mood()?;
     complete_timed_rotation(
         blueprint,
         operbox,
         instances,
         table,
-        options.mood,
+        initial_mood,
         options.fiammetta_enable,
         report,
+        &options.cancel,
     )
 }
 

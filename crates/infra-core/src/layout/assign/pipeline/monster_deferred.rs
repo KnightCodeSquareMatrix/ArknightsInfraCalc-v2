@@ -148,6 +148,7 @@ fn try_commit_deferred_control_claim(
                 control.push(operator);
             }
         }
+        let effective_mood = run.options.effective_mood()?;
         let result = crate::control::solve_control(
             &crate::control::ControlRoomInput {
                 operators: control
@@ -161,7 +162,7 @@ fn try_commit_deferred_control_claim(
                         tags: run.instances.tags_for(&operator.name, operator.tier()),
                     })
                     .collect(),
-                mood: run.options.mood,
+                mood: effective_mood,
                 layout: trial.resolve_snapshot(true)?,
             },
             run.table,
@@ -219,12 +220,13 @@ fn try_commit_deferred_control_claim(
             Err(error) => return Err(error),
         }
     }
+    let effective_mood = run.options.effective_mood()?;
     let producer_layout = crate::layout::resolve_control_input_layout(
         run.blueprint,
         &trial.state.assignment,
         run.instances,
         run.table,
-        run.options.mood,
+        effective_mood,
         Some(run.durin_plan),
     )?;
     let saileach_required = required.contains("琴柳")

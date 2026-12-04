@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -21,11 +21,28 @@ pub struct SupportRegistry {
     pub entries: Vec<SupportSkillEntry>,
 }
 
+const SUPPORT_SKILL_REGISTRY_RAW: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../data/support_skill_registry.json"
+));
+
 static DEFAULT_SUPPORT_REGISTRY: OnceLock<Arc<SupportRegistry>> = OnceLock::new();
-static DEFAULT_SUPPORT_REGISTRY_INIT: Mutex<()> = Mutex::new(());
+
+pub(crate) fn support_registry_source_bytes() -> &'static [u8] {
+    SUPPORT_SKILL_REGISTRY_RAW.as_bytes()
+}
+
+pub(crate) fn is_default_registry_initialized() -> bool {
+    DEFAULT_SUPPORT_REGISTRY.get().is_some()
+}
 
 pub(crate) fn ensure_default_registry_loaded() -> Result<()> {
     SupportRegistry::get_or_init_default()?;
+    Ok(())
+}
+
+pub(crate) fn publish_default_registry_locked(registry: Arc<SupportRegistry>) -> Result<()> {
+    let _ = DEFAULT_SUPPORT_REGISTRY.set(registry);
     Ok(())
 }
 
@@ -34,23 +51,9 @@ impl SupportRegistry {
         Self::load_default_shared().map(|registry| (*registry).clone())
     }
 
-    fn get_or_init_default() -> Result<&'static Arc<Self>> {
-        if let Some(registry) = DEFAULT_SUPPORT_REGISTRY.get() {
-            return Ok(registry);
-        }
-
-        let _init = DEFAULT_SUPPORT_REGISTRY_INIT
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(registry) = DEFAULT_SUPPORT_REGISTRY.get() {
-            return Ok(registry);
-        }
-
-        let started = Instant::now();
-        let raw = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../data/support_skill_registry.json"
-        ));
+    pub(crate) fn parse_and_validate_from_bytes(bytes: &[u8]) -> Result<Arc<Self>> {
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|err| Error::msg(format!("support registry utf8: {err}")))?;
         let registry: Self = serde_json::from_str(raw)?;
         if registry.version != 1 {
             return Err(Error::msg(format!(
@@ -59,10 +62,26 @@ impl SupportRegistry {
             )));
         }
         registry.validate()?;
-        let registry = Arc::new(registry);
-        DEFAULT_SUPPORT_REGISTRY
-            .set(Arc::clone(&registry))
-            .expect("registry initialization lock prevents duplicate support registry");
+        Ok(Arc::new(registry))
+    }
+
+    fn get_or_init_default() -> Result<&'static Arc<Self>> {
+        if let Some(registry) = DEFAULT_SUPPORT_REGISTRY.get() {
+            return Ok(registry);
+        }
+
+        let _init = crate::runtime::lock_registry_init();
+        if let Some(registry) = DEFAULT_SUPPORT_REGISTRY.get() {
+            return Ok(registry);
+        }
+
+        let started = Instant::now();
+        let bytes = SUPPORT_SKILL_REGISTRY_RAW.as_bytes();
+        let registry = Self::parse_and_validate_from_bytes(bytes)?;
+        let fp = crate::runtime::sha256_bytes_hex(bytes);
+        if DEFAULT_SUPPORT_REGISTRY.set(registry).is_ok() {
+            crate::runtime::record_published_support_fingerprint_locked(fp);
+        }
         crate::profile::record_support_registry_parse(started.elapsed());
         Ok(DEFAULT_SUPPORT_REGISTRY
             .get()

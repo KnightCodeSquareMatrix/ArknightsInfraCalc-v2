@@ -42,19 +42,21 @@ pub(in crate::layout::orchestrate) fn compile_rules(
     )
 }
 
-fn claim_control_pins_sustain(anchors: &[SystemAnchor], hours: f64) -> bool {
+fn claim_control_pins_sustain(
+    anchors: &[SystemAnchor],
+    hours: f64,
+    mood_model: Option<&crate::mood::MoodModel>,
+) -> Result<bool> {
     let pinned: Vec<(String, u8)> = anchors
         .iter()
         .filter(|anchor| anchor.facility == FacilityKind::ControlCenter)
         .map(|anchor| (anchor.operator.clone(), anchor.elite))
         .collect();
     if pinned.is_empty() {
-        return true;
+        return Ok(true);
     }
-    let Ok(model) = crate::mood::default_mood_model() else {
-        return true;
-    };
-    pinned.iter().all(|(name, elite)| {
+    let model = crate::mood::resolve_mood_model(mood_model)?;
+    for (name, elite) in &pinned {
         let inputs = crate::mood::DrainInputs {
             name,
             elite: *elite,
@@ -64,9 +66,12 @@ fn claim_control_pins_sustain(anchors: &[SystemAnchor], hours: f64) -> bool {
             control_ops: &pinned,
             recipe: None,
         };
-        let x = crate::mood::operator_net_drain(model, &inputs);
-        crate::mood::fits_work_budget(model, model.mood_cap, x, hours)
-    })
+        let x = crate::mood::try_operator_net_drain(model, &inputs)?;
+        if !crate::mood::try_fits_work_budget(model, model.mood_cap, x, hours)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(super) struct AdmittedCandidate {
@@ -100,6 +105,7 @@ pub(super) fn try_admit_rule<'a>(
     }
 
     for alternative in alternatives {
+        ctx.cancel.check()?;
         if alternative.explicit_only && ctx.preferences.get(&rule.id) != Some(&alternative.id) {
             continue;
         }
@@ -144,6 +150,7 @@ pub(super) fn try_admit_rule<'a>(
         ));
         let mut placed = None;
         for (candidate_roles, candidate_relations, conditional_pack) in variants {
+            ctx.cancel.check()?;
             let mut candidate_used = used.clone();
             candidate_used.extend(excluded.iter().cloned());
             let candidate_constraints = compile_relations(&candidate_relations);
@@ -156,7 +163,8 @@ pub(super) fn try_admit_rule<'a>(
                 seed.clone(),
                 candidate_used,
                 initial_control_reservations,
-            ) else {
+            )?
+            else {
                 continue;
             };
             let RolePlacementState {
@@ -182,12 +190,12 @@ pub(super) fn try_admit_rule<'a>(
             {
                 continue;
             }
-            if rule.peak_only
-                && ctx
-                    .sustain_hours
-                    .is_some_and(|hours| !claim_control_pins_sustain(&candidate_anchors, hours))
-            {
-                continue;
+            if rule.peak_only {
+                if let Some(hours) = ctx.sustain_hours {
+                    if !claim_control_pins_sustain(&candidate_anchors, hours, ctx.mood_model)? {
+                        continue;
+                    }
+                }
             }
             let mut candidate_reserves = Vec::new();
             if let Some((_, gates)) = conditional_pack {
@@ -334,6 +342,7 @@ pub(in crate::layout::orchestrate) fn compile_rule_specs(
     }
 
     for rule in rules {
+        ctx.cancel.check()?;
         if rule.peak_only && seed.auto_rotation {
             continue;
         }

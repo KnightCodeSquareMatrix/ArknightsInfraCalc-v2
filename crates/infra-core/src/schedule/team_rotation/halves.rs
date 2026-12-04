@@ -176,12 +176,13 @@ pub(super) fn assign_gamma_half(
     assignment: &mut BaseAssignment,
     occupancy: &mut OccupancyState,
 ) -> Result<()> {
+    let effective_mood = options.effective_mood()?;
     let layout = resolve_layout_snapshot(
         blueprint,
         coexist_assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_dorm_planning,
     )?;
     let trade_pool = pools.trade.clone();

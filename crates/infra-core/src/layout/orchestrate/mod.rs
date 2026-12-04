@@ -10,7 +10,10 @@ mod select;
 mod trade_placement;
 pub(crate) use rules::{
     assert_auto_rotation_plan_policy, assert_support_combination_policy,
-    explain_orchestration_rules, warmup_rule_catalogs,
+    explain_orchestration_rules, is_orchestration_rule_catalogs_initialized,
+    parse_orchestration_rule_catalogs_from_bytes, publish_orchestration_rule_catalogs_locked,
+    validate_orchestration_rule_catalogs, validate_published_orchestration_rule_catalog,
+    PreparedRuleCatalogs,
 };
 pub use rules::{
     SystemExplainEntry, SystemExplainReason, SystemExplainReport, SystemExplainStatus,
@@ -27,4 +30,6 @@ pub use plan::{
     SystemConstraint,
 };
 pub use select::{build_plan, build_plan_with_runtime};
-pub(crate) use select::{build_plan_with_runtime_and_disabled_packs, guarded_pack_violation};
+pub(crate) use select::{
+    build_plan_with_runtime_and_disabled_packs_and_model, guarded_pack_violation,
+};

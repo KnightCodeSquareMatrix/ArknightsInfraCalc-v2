@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{AssignBaseOptions, BaseBlueprint, FacilityKind, TradeRolePreference};
-use crate::mood::default_mood_model;
+use crate::mood::{resolve_mood_model, MoodModel};
 use crate::operbox::OperBox;
 use crate::pool::build_trade_pool;
 use crate::skill_table::SkillTable;
@@ -80,20 +80,26 @@ pub(super) fn fiammetta_b_eligible(
     if !room_exists {
         return Ok(false);
     }
-    let has_tailor = trade_pool.entries.iter().any(|entry| {
-        entry.name != "巫恋"
-            && entry.name != "龙舌兰"
-            && match_witch_group_shortcut(
-                &[
-                    witch_op.clone(),
-                    tequila_op.clone(),
-                    entry.to_trade_operator(),
-                ],
-                table,
-                3,
-            )
-            .is_some()
-    });
+    let mut has_tailor = false;
+    for entry in &trade_pool.entries {
+        if entry.name == "巫恋" || entry.name == "龙舌兰" {
+            continue;
+        }
+        if match_witch_group_shortcut(
+            &[
+                witch_op.clone(),
+                tequila_op.clone(),
+                entry.to_trade_operator(),
+            ],
+            table,
+            3,
+        )?
+        .is_some()
+        {
+            has_tailor = true;
+            break;
+        }
+    }
     Ok(has_tailor)
 }
 
@@ -193,7 +199,15 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
     profile: TimedRotationProfile,
     input_order_offset: Option<usize>,
 ) -> Result<TeamRotationReport> {
+    options.cancel.check()?;
     let _memo_scope = crate::search::ensure_search_memo_scope();
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
+    let mood_model = resolve_mood_model(options.mood_model.as_deref())?;
+    let normalized_options = options.with_resolved_mood(mood_model)?;
+    let options = &normalized_options;
+    let initial_mood = options.resolved_mood(mood_model)?;
     let a_eligible = fiammetta_a_eligible(blueprint, operbox);
     let b_eligible = fiammetta_b_eligible(blueprint, operbox, instances, table)?;
     let finish_candidate = |mut report: RotationDraft, fiammetta_enable: bool| {
@@ -205,9 +219,10 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
             operbox,
             instances,
             table,
-            options.mood,
+            initial_mood,
             fiammetta_enable,
             report,
+            &options.cancel,
         )
     };
     if !options.fiammetta_enable || !operbox.owns(FIAMMETTA_NAME) || (!a_eligible && !b_eligible) {
@@ -274,6 +289,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
     let mut winner_targets = Vec::<String>::new();
 
     if a_eligible {
+        options.cancel.check()?;
         let mut a_options = options.clone();
         if let Some((system, alternative)) = fiammetta_a_core_preference(blueprint, operbox) {
             a_options
@@ -306,6 +322,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
             input_order_offset,
         )
         .and_then(|mut candidate| {
+            let initial_mood = candidate.auxiliary_initial_mood;
             attach_fiammetta_target_actions(
                 blueprint,
                 operbox,
@@ -313,21 +330,32 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
                 profile,
                 &a_targets,
                 &mut candidate.shifts,
+                options.mood_model.as_deref(),
+                initial_mood,
             )
             .and_then(|_| {
                 if let Some(offset) = input_order_offset {
                     restore_input_shift_order(&mut candidate, offset)?;
                 }
-                prepare_rotation_state(blueprint, operbox, instances, table, &mut candidate, true)?;
+                prepare_rotation_state(
+                    blueprint,
+                    operbox,
+                    instances,
+                    table,
+                    &mut candidate,
+                    true,
+                    &options.cancel,
+                )?;
                 validate_relaxed_action_dependencies(blueprint, &candidate, &a_targets)?;
                 finalize_timed_rotation(
                     blueprint,
                     operbox,
                     instances,
                     table,
-                    options.mood,
+                    initial_mood,
                     true,
                     candidate,
+                    &options.cancel,
                 )
             })
         }) {
@@ -385,6 +413,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
             input_order_offset,
         )
         .and_then(|mut candidate| {
+            let initial_mood = candidate.auxiliary_initial_mood;
             attach_fiammetta_target_actions(
                 blueprint,
                 operbox,
@@ -392,21 +421,32 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
                 profile,
                 &relaxed,
                 &mut candidate.shifts,
+                options.mood_model.as_deref(),
+                initial_mood,
             )
             .and_then(|_| {
                 if let Some(offset) = input_order_offset {
                     restore_input_shift_order(&mut candidate, offset)?;
                 }
-                prepare_rotation_state(blueprint, operbox, instances, table, &mut candidate, true)?;
+                prepare_rotation_state(
+                    blueprint,
+                    operbox,
+                    instances,
+                    table,
+                    &mut candidate,
+                    true,
+                    &options.cancel,
+                )?;
                 validate_relaxed_action_dependencies(blueprint, &candidate, &relaxed)?;
                 finalize_timed_rotation(
                     blueprint,
                     operbox,
                     instances,
                     table,
-                    options.mood,
+                    initial_mood,
                     true,
                     candidate,
+                    &options.cancel,
                 )
             })
         }) {
@@ -509,6 +549,7 @@ pub(super) fn write_candidate_report(
 /// 按顺序尝试，每个目标至多写入一次，不改 assignment、不 refill。
 /// 通过 `fiammetta_events::try_accept_action`（按菲亚自律速率复演 `Timeline` 并校验目标当班在岗）
 /// 在可用动作槽位上逐个确认动作，最后由 `validate_fiammetta_continuous_targets` 兜底目标全班在岗。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn attach_fiammetta_target_actions(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
@@ -516,6 +557,8 @@ pub(super) fn attach_fiammetta_target_actions(
     profile: TimedRotationProfile,
     targets: &[&str],
     shifts: &mut [TeamShiftResult],
+    mood_model: Option<&MoodModel>,
+    initial_mood: f64,
 ) -> Result<()> {
     if !operbox.owns(FIAMMETTA_NAME) {
         return Err(Error::msg(
@@ -526,7 +569,7 @@ pub(super) fn attach_fiammetta_target_actions(
     if slots.is_empty() || targets.is_empty() {
         return Ok(());
     }
-    let mood_model = default_mood_model()?;
+    let mood_model = resolve_mood_model(mood_model)?;
     let action_budget = slots.len();
     let action_indices = if matches!(
         profile,
@@ -576,7 +619,8 @@ pub(super) fn attach_fiammetta_target_actions(
             &mood_model,
             blueprint,
             instances,
-        ) {
+            initial_mood,
+        )? {
             continue;
         }
         consumed_shifts.insert(slot);

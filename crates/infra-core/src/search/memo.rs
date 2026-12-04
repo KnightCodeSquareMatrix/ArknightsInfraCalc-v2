@@ -14,6 +14,10 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::layout::{LayoutContext, SharedLayout};
+use crate::mood::{
+    ControlFactionRecovery, ControlGlobalRecovery, ControlPairRecovery, ControlSmileyRecovery,
+    DormRecoverySkill, MoodClearEntry, MoodModel, OperatorMoodSkill,
+};
 use crate::pool::{ManuPool, TradePool};
 use crate::skill_table::SkillTable;
 use crate::trade::input::{TradeOrderKind, TradeSearchOrderMode};
@@ -35,8 +39,19 @@ thread_local! {
 /// guard 绑定创建线程，须保活到请求完成（包括所有内层搜索返回）。
 #[must_use = "保活 guard 到请求结束，才能复用请求内搜索 memo"]
 pub struct SearchMemoScopeGuard {
+    previous: Option<MemoState>,
     owns_scope: bool,
     _thread_bound: PhantomData<Rc<()>>,
+}
+
+/// 强制压入请求级全新 scope，并在退出（含 unwind）时恢复外层既有 scope。
+pub fn start_search_memo_scope() -> SearchMemoScopeGuard {
+    let previous = SEARCH_MEMO.with(|memo| memo.borrow_mut().replace(MemoState::default()));
+    SearchMemoScopeGuard {
+        previous,
+        owns_scope: true,
+        _thread_bound: PhantomData,
+    }
 }
 
 /// 为当前线程确保一个请求 scope；嵌套调用不会替换或清空既有 memo。
@@ -51,6 +66,7 @@ pub fn ensure_search_memo_scope() -> SearchMemoScopeGuard {
         }
     });
     SearchMemoScopeGuard {
+        previous: None,
         owns_scope,
         _thread_bound: PhantomData,
     }
@@ -59,8 +75,9 @@ pub fn ensure_search_memo_scope() -> SearchMemoScopeGuard {
 impl Drop for SearchMemoScopeGuard {
     fn drop(&mut self) {
         if self.owns_scope {
+            let previous = self.previous.take();
             SEARCH_MEMO.with(|memo| {
-                *memo.borrow_mut() = None;
+                *memo.borrow_mut() = previous;
             });
         }
     }
@@ -73,6 +90,7 @@ struct MemoState {
     manufacture: HashMap<Vec<u8>, ManuSearchReport>,
     layouts: ExactIntern<LayoutContext>,
     atoms: ExactIntern<[CompiledAtom]>,
+    mood_models: ExactIntern<MoodModel>,
 }
 
 /// 保活所有首次见到的 Arc，防止指针复用，也让 Arc::make_mut 分配新实例。
@@ -124,6 +142,10 @@ pub(crate) fn encode_deterministic_layout(layout: &LayoutContext) -> Result<Vec<
     encode(&DeterministicLayoutKey::from_layout(layout))
 }
 
+pub(crate) fn encode_deterministic_mood_model(model: &MoodModel) -> Result<Vec<u8>> {
+    encode(&DeterministicMoodModelKey::from_model(model))
+}
+
 impl MemoState {
     fn layout_id(&mut self, layout: &SharedLayout) -> Result<usize> {
         let pointer = Arc::as_ptr(layout) as usize;
@@ -139,6 +161,75 @@ impl MemoState {
             atoms.len(),
         );
         self.atoms.intern(atoms, pointer, encode)
+    }
+
+    fn mood_model_id(&mut self, model: &Arc<MoodModel>) -> Result<usize> {
+        let pointer = (Arc::as_ptr(model) as usize, 0);
+        self.mood_models
+            .intern(model, pointer, encode_deterministic_mood_model)
+    }
+}
+
+#[derive(Serialize)]
+struct DeterministicMoodModelKey<'a> {
+    mood_cap: f64,
+    base_drain_per_hour: f64,
+    full_control_reduction: f64,
+    rest_threshold: f64,
+    facility_occupancy_reduction: BTreeMap<&'a str, BTreeMap<&'a str, f64>>,
+    dorm_recovery_by_level: BTreeMap<&'a str, f64>,
+    mood_clear_self: &'a [MoodClearEntry],
+    operator_mood_skills: &'a [OperatorMoodSkill],
+    control_global_recovery: &'a [ControlGlobalRecovery],
+    control_pair_recovery: &'a [ControlPairRecovery],
+    control_smiley_recovery: Option<&'a ControlSmileyRecovery>,
+    control_faction_recovery: &'a [ControlFactionRecovery],
+    dorm_recovery_skills: &'a [DormRecoverySkill],
+}
+
+impl<'a> DeterministicMoodModelKey<'a> {
+    fn from_model(model: &'a MoodModel) -> Self {
+        let MoodModel {
+            mood_cap,
+            base_drain_per_hour,
+            full_control_reduction,
+            rest_threshold,
+            facility_occupancy_reduction,
+            dorm_recovery_by_level,
+            mood_clear_self,
+            operator_mood_skills,
+            control_global_recovery,
+            control_pair_recovery,
+            control_smiley_recovery,
+            control_faction_recovery,
+            dorm_recovery_skills,
+        } = model;
+        Self {
+            mood_cap: *mood_cap,
+            base_drain_per_hour: *base_drain_per_hour,
+            full_control_reduction: *full_control_reduction,
+            rest_threshold: *rest_threshold,
+            facility_occupancy_reduction: facility_occupancy_reduction
+                .iter()
+                .map(|(facility, by_occ)| {
+                    (
+                        facility.as_str(),
+                        by_occ.iter().map(|(occ, v)| (occ.as_str(), *v)).collect(),
+                    )
+                })
+                .collect(),
+            dorm_recovery_by_level: dorm_recovery_by_level
+                .iter()
+                .map(|(level, v)| (level.as_str(), *v))
+                .collect(),
+            mood_clear_self,
+            operator_mood_skills,
+            control_global_recovery,
+            control_pair_recovery,
+            control_smiley_recovery: control_smiley_recovery.as_ref(),
+            control_faction_recovery,
+            dorm_recovery_skills,
+        }
     }
 }
 
@@ -466,6 +557,7 @@ struct ManuOptionsKey<'a> {
     shift_hours: Option<f64>,
     must_include_name: Option<&'a str>,
     full_pool: bool,
+    mood_model_id: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -509,6 +601,12 @@ pub(crate) fn manu_key(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let layout = memo.layout_id(&options.layout)?;
+        let mood_model_id = options
+            .mood_model
+            .as_ref()
+            .map(|model| memo.mood_model_id(model))
+            .transpose()?;
         // 与贸易相同：skipped 不参与叶搜索或成功报告。
         encode(&ManuKey {
             table_identity: table.identity(),
@@ -519,10 +617,11 @@ pub(crate) fn manu_key(
                 recipe_mode: options.recipe_mode,
                 mood: options.mood,
                 top_k: options.top_k,
-                layout: memo.layout_id(&options.layout)?,
+                layout,
                 shift_hours: options.shift_hours,
                 must_include_name: options.must_include_name.as_deref(),
                 full_pool: options.full_pool,
+                mood_model_id,
             },
             recipe,
         })

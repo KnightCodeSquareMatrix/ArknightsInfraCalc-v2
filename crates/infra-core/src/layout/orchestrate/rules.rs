@@ -13,16 +13,48 @@ mod schema;
 
 use crate::error::{Error, Result};
 
-use catalog::auto_rotation_rule_catalog;
+pub(crate) use catalog::PreparedRuleCatalogs;
+use catalog::{
+    auto_rotation_rule_catalog, get_default_rule_catalog, is_rule_catalogs_initialized,
+    parse_rule_catalogs_from_bytes, publish_rule_catalogs_locked, validate_rule_catalog,
+    validate_rule_catalogs,
+};
 pub(super) use catalog::{
-    configure_support_admission, default_rule_catalog, restrict_auto_rotation_catalog,
+    configure_support_admission, default_rule_catalog_for_table, restrict_auto_rotation_catalog,
     validate_rule_preferences,
 };
 
-pub(crate) fn warmup_rule_catalogs() -> Result<()> {
-    let _ = default_rule_catalog()?;
-    let _ = auto_rotation_rule_catalog()?;
+pub(crate) fn validate_published_orchestration_rule_catalog(
+    trade_segments: &crate::trade::segment::TradeSegmentCache,
+) -> Result<()> {
+    if let Some(catalog) = get_default_rule_catalog() {
+        validate_rule_catalog(catalog, trade_segments)?;
+    }
     Ok(())
+}
+
+pub(crate) fn validate_orchestration_rule_catalogs(
+    prepared: &PreparedRuleCatalogs,
+    trade_segments: &crate::trade::segment::TradeSegmentCache,
+) -> Result<()> {
+    validate_rule_catalogs(prepared, trade_segments)
+}
+
+pub(crate) fn parse_orchestration_rule_catalogs_from_bytes(
+    bytes: &[u8],
+    label: &str,
+) -> Result<PreparedRuleCatalogs> {
+    parse_rule_catalogs_from_bytes(bytes, label)
+}
+
+pub(crate) fn is_orchestration_rule_catalogs_initialized() -> bool {
+    is_rule_catalogs_initialized()
+}
+
+pub(crate) fn publish_orchestration_rule_catalogs_locked(
+    prepared: PreparedRuleCatalogs,
+) -> Result<()> {
+    publish_rule_catalogs_locked(prepared)
 }
 pub(super) use compile::{compile_rule_specs, compile_rules, roles_with_conditional_pack};
 pub(crate) use explain::explain_orchestration_rules;

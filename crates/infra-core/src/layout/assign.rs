@@ -51,7 +51,8 @@ pub struct AssignBaseOptions {
     /// 自动排班能力边界，沿用同一 Plan / 搜索 / 完成步骤。
     pub auto_rotation: bool,
     pub top_k: usize,
-    pub mood: f64,
+    /// 显式覆写初始心情；`None` 时自动同步为所用 `MoodModel.mood_cap`。
+    pub mood: Option<f64>,
     pub shift_hours: f64,
     /// Initial single-operator control roster ETA window for an explicit profile.
     /// No later search, fill or final-assignment mood admission is performed.
@@ -77,6 +78,7 @@ pub struct AssignBaseOptions {
     /// Frozen timed-rotation preclaim room.  A shadow production rebuild must
     /// leave this room and its anchored members untouched.
     pub preclaimed_factory_room: Option<crate::layout::RoomId>,
+    pub mood_model: Option<std::sync::Arc<crate::mood::MoodModel>>,
     pub cancel: crate::cancel::CancelToken,
 }
 
@@ -85,7 +87,7 @@ impl Default for AssignBaseOptions {
         Self {
             auto_rotation: false,
             top_k: 20,
-            mood: 24.0,
+            mood: None,
             shift_hours: 24.0,
             control_work_hours: None,
             registry_sustain_hours: None,
@@ -98,8 +100,36 @@ impl Default for AssignBaseOptions {
             dynamic_producer_policy: ScoringPolicyId::ControlInjectRawSumV0,
             trade_manufacture_weights: TradeManufactureEfficiencyWeights::default(),
             preclaimed_factory_room: None,
+            mood_model: None,
             cancel: crate::cancel::CancelToken::none(),
         }
+    }
+}
+
+impl AssignBaseOptions {
+    pub(crate) fn resolved_mood(&self, model: &crate::mood::MoodModel) -> Result<f64> {
+        match self.mood {
+            Some(mood) => {
+                if !mood.is_finite() {
+                    return Err(Error::msg(format!(
+                        "AssignBaseOptions.mood must be finite, got {mood}"
+                    )));
+                }
+                Ok(mood)
+            }
+            None => Ok(model.mood_cap),
+        }
+    }
+
+    pub(crate) fn effective_mood(&self) -> Result<f64> {
+        let model = crate::mood::resolve_mood_model(self.mood_model.as_deref())?;
+        self.resolved_mood(model)
+    }
+
+    pub(crate) fn with_resolved_mood(&self, model: &crate::mood::MoodModel) -> Result<Self> {
+        let mut normalized = self.clone();
+        normalized.mood = Some(self.resolved_mood(model)?);
+        Ok(normalized)
     }
 }
 
@@ -153,31 +183,13 @@ pub fn explain_assignment_systems(
     operbox: &OperBox,
     mode: AssignShiftMode,
     seed: &BaseAssignment,
-) -> SystemExplainReport {
+) -> Result<SystemExplainReport> {
     let used_skip = HashSet::new();
-    let Ok(instances) =
-        crate::instances::default_instances_path().and_then(|path| OperatorInstances::load(&path))
-    else {
-        return SystemExplainReport {
-            mode,
-            systems: Vec::new(),
-        };
-    };
-    let Ok(table) =
-        crate::skill_table::default_skill_table_path().and_then(|path| SkillTable::load(&path))
-    else {
-        return SystemExplainReport {
-            mode,
-            systems: Vec::new(),
-        };
-    };
+    let instances = OperatorInstances::load(&crate::instances::default_instances_path()?)?;
+    let table = SkillTable::load(&crate::skill_table::default_skill_table_path()?)?;
     explain_orchestration_rules(
         blueprint, operbox, &instances, &table, mode, seed, &used_skip,
     )
-    .unwrap_or(SystemExplainReport {
-        mode,
-        systems: Vec::new(),
-    })
 }
 
 /// 从编排计划提取 claimed 干员名并按 tier 标注池条目。
@@ -324,7 +336,18 @@ pub fn assign_shift_with_plan(
     seed: &BaseAssignment,
 ) -> Result<AssignShiftResult> {
     let _memo_scope = crate::search::ensure_search_memo_scope();
-    let admitted = operbox.with_roster_eta(blueprint, instances, options.shift_hours)?;
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
+    let mood_model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;
+    let normalized_options = options.with_resolved_mood(mood_model)?;
+    let options = &normalized_options;
+    let admitted = operbox.with_roster_eta_with_model(
+        blueprint,
+        instances,
+        options.shift_hours,
+        options.mood_model.as_deref(),
+    )?;
     let operbox = &admitted;
     let enabled = assign_shift_with_preclaimed_plan(
         blueprint,
@@ -380,7 +403,12 @@ pub(crate) fn complete_standalone_assignment(
     options: &AssignBaseOptions,
     result: &mut AssignShiftResult,
 ) -> Result<()> {
-    let admitted = operbox.with_roster_eta(blueprint, instances, options.shift_hours)?;
+    let admitted = operbox.with_roster_eta_with_model(
+        blueprint,
+        instances,
+        options.shift_hours,
+        options.mood_model.as_deref(),
+    )?;
     let operbox = &admitted;
     let mut excluded: HashSet<_> = result.plan.excluded_operators.iter().cloned().collect();
     excluded.extend(
@@ -397,12 +425,13 @@ pub(crate) fn complete_standalone_assignment(
             .iter()
             .flat_map(|reserve| reserve.operators.iter().cloned()),
     );
+    let effective_mood = options.effective_mood()?;
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         &result.assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         Some(operbox.durin_dorm_planning_count(instances)),
     )?;
     excluded.extend(result.assignment.occupied_operator_names());
@@ -418,7 +447,7 @@ pub(crate) fn complete_standalone_assignment(
             blueprint,
             &office_operbox,
             &layout,
-            options.mood,
+            effective_mood,
             options.shift_hours,
             &excluded,
         )
@@ -427,7 +456,7 @@ pub(crate) fn complete_standalone_assignment(
             blueprint,
             &office_operbox,
             &layout,
-            options.mood,
+            effective_mood,
             options.shift_hours,
             &excluded,
         )
@@ -437,15 +466,15 @@ pub(crate) fn complete_standalone_assignment(
         blueprint,
         &office_candidates,
         |_, trial, room, candidate| {
-            crate::layout::plan_admits_workplace_candidate(
+            Ok(crate::layout::plan_admits_workplace_candidate(
                 blueprint,
                 &result.plan,
                 trial,
                 room,
                 candidate,
-            )
+            ))
         },
-    );
+    )?;
     let roster = operbox.roster_excluding(&excluded);
     let mut candidates: Vec<_> = roster
         .names()
@@ -456,24 +485,26 @@ pub(crate) fn complete_standalone_assignment(
         })
         .collect();
     candidates.sort_by(|left, right| left.name.cmp(&right.name));
-    crate::layout::fill_workplace_vacancies(
+    crate::layout::fill_workplace_vacancies_with_model(
         blueprint,
         &mut result.assignment,
         &candidates,
         instances,
         table,
         Some(&result.plan),
+        options.mood_model.as_deref(),
+        &options.cancel,
         |trial, room, candidate| {
             if !operbox.admits_facility(&candidate.name, room.kind) {
-                return false;
+                return Ok(false);
             }
-            crate::layout::plan_admits_workplace_candidate(
+            Ok(crate::layout::plan_admits_workplace_candidate(
                 blueprint,
                 &result.plan,
                 trial,
                 room,
                 candidate,
-            )
+            ))
         },
     )?;
     refresh_standalone_efficiency(
@@ -496,6 +527,7 @@ pub(crate) fn refresh_standalone_efficiency(
     options: &AssignBaseOptions,
     assignment: &mut BaseAssignment,
 ) -> Result<()> {
+    options.cancel.check()?;
     refresh_production_efficiency_snapshots(
         blueprint,
         assignment,
@@ -505,6 +537,8 @@ pub(crate) fn refresh_standalone_efficiency(
         Some(operbox.durin_dorm_planning_count(instances)),
     )?;
     if options.auto_rotation {
+        options.cancel.check()?;
+        let effective_mood = options.effective_mood()?;
         for room in blueprint.rooms_of(FacilityKind::PowerPlant) {
             assignment.clear_room_efficiency(&room.id);
         }
@@ -513,10 +547,11 @@ pub(crate) fn refresh_standalone_efficiency(
             assignment,
             Some(instances),
             Some(table),
-            options.mood,
+            effective_mood,
             None,
         )?;
         for room in resolved.power_rooms {
+            options.cancel.check()?;
             if assignment.operators_in(&room.id).is_empty() {
                 assignment.clear_room_efficiency(&room.id);
                 continue;
@@ -528,7 +563,7 @@ pub(crate) fn refresh_standalone_efficiency(
             let solved = crate::power::solve_power(
                 &crate::power::PowerRoomInput {
                     operator: room.operator,
-                    mood: options.mood,
+                    mood: effective_mood,
                     shift_hours: hours,
                     layout: room.layout,
                 },
@@ -544,7 +579,7 @@ pub(crate) fn refresh_standalone_efficiency(
                 },
                 layout: eval_layout,
                 effective_hours: hours,
-                mood: options.mood,
+                mood: effective_mood,
                 auto_rotation: options.auto_rotation,
                 durin_plan: None,
             };
@@ -571,6 +606,7 @@ fn refresh_production_efficiency_snapshots(
     options: &AssignBaseOptions,
     durin_dorm_planning: Option<u8>,
 ) -> Result<()> {
+    options.cancel.check()?;
     for room in &blueprint.rooms {
         if matches!(room.kind, FacilityKind::TradePost | FacilityKind::Factory)
             && assignment.operators_in(&room.id).is_empty()
@@ -578,12 +614,13 @@ fn refresh_production_efficiency_snapshots(
             assignment.clear_room_efficiency(&room.id);
         }
     }
+    let effective_mood = options.effective_mood()?;
     let resolved = crate::layout::resolve_base(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_dorm_planning,
     )?;
     let gold_lines = resolved.gold_manu_line_count();
@@ -838,7 +875,19 @@ where
 {
     let _memo_scope = crate::search::ensure_search_memo_scope();
     blueprint.validate()?;
-    let admitted = operbox.with_roster_eta(blueprint, instances, options.shift_hours)?;
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
+    let mood_model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;
+    let normalized_options = options.with_resolved_mood(mood_model)?;
+    let options = &normalized_options;
+    let effective_mood = options.resolved_mood(mood_model)?;
+    let admitted = operbox.with_roster_eta_with_model(
+        blueprint,
+        instances,
+        options.shift_hours,
+        options.mood_model.as_deref(),
+    )?;
     let operbox = &admitted;
 
     let mut planning_seed = planning_seed.clone();
@@ -856,22 +905,25 @@ where
     loop {
         let stage_started = Instant::now();
         let stage_before = crate::profile::solver_perf_snapshot();
-        let plan_result = crate::layout::orchestrate::build_plan_with_runtime_and_disabled_packs(
-            blueprint,
-            operbox,
-            instances,
-            table,
-            options.mood,
-            &options.system_preferences,
-            &skipped_optional_trade_roles,
-            options.support_combinations_enable,
-            options.registry_sustain_hours,
-            options.control_work_hours,
-            mode,
-            &planning_seed,
-            &skip_system_ids,
-            &mut disabled_conditional_packs,
-        );
+        let plan_result =
+            crate::layout::orchestrate::build_plan_with_runtime_and_disabled_packs_and_model(
+                blueprint,
+                operbox,
+                instances,
+                table,
+                effective_mood,
+                &options.system_preferences,
+                &skipped_optional_trade_roles,
+                options.support_combinations_enable,
+                options.registry_sustain_hours,
+                options.control_work_hours,
+                mode,
+                &planning_seed,
+                &skip_system_ids,
+                &mut disabled_conditional_packs,
+                options.mood_model.as_deref(),
+                &options.cancel,
+            );
         let stage_after = crate::profile::solver_perf_snapshot();
         crate::profile::emit_solver_stage(
             "shift",
@@ -887,7 +939,8 @@ where
         let stage_started = Instant::now();
         let stage_before = crate::profile::solver_perf_snapshot();
         let mut variant_stage = crate::profile::start_solver_stage("shift", "trade_plan_variants");
-        let variants = plan.trade_placement_variants(blueprint, &execution_seed);
+        let variants =
+            plan.trade_placement_variants(blueprint, &execution_seed, &options.cancel)?;
         let assignment_result = (|| {
             let mut winner = None;
             let mut first_retry_error = None;
@@ -896,6 +949,7 @@ where
             let mut seen_symmetric_sigs = HashSet::new();
             let symmetric_eligible = mode == AssignShiftMode::Peak && !options.auto_rotation;
             for variant in variants {
+                options.cancel.check()?;
                 let sym_sig = symmetric_eligible
                     .then(|| trade_variant_symmetry_key(blueprint, &execution_seed, &variant));
                 if winner.is_some()

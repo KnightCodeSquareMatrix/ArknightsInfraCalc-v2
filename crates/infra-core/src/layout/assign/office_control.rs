@@ -10,7 +10,6 @@ use crate::layout::{
     AssignedOperator, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, LayoutContext,
     OccupancyState, RoomBlueprint, SeatOrigin, SlotFill,
 };
-use crate::mood::default_mood_model;
 use crate::operbox::OperBox;
 use crate::pool::ControlPool;
 use crate::skill_table::SkillTable;
@@ -320,6 +319,7 @@ fn build_paper_precomputed<'a>(
     excluded: &HashSet<String>,
     fixed_trade: bool,
     registry: &SupportRegistry,
+    mood_model: Option<&crate::mood::MoodModel>,
 ) -> Result<Option<PaperPrecomputed<'a>>> {
     let office_room = bp.rooms_of(FacilityKind::Office).into_iter().next();
     let locked = office_room.and_then(|r| a.operators_in(&r.id).first());
@@ -356,7 +356,7 @@ fn build_paper_precomputed<'a>(
             })
             .collect()
     };
-    let model = default_mood_model()?;
+    let model = crate::mood::resolve_mood_model(mood_model)?;
     let variable: HashSet<_> = registry
         .entries
         .iter()
@@ -625,13 +625,14 @@ fn completions(
     registry: &SupportRegistry,
     completion_cache: &mut HashMap<CompletionCacheKey, CompletionCacheValue>,
 ) -> Result<Vec<Offer>> {
+    let effective_mood = options.effective_mood()?;
     let lists = match pre {
         Some(precomputed) => paper_with_precomputed(
             precomputed,
             locked,
             skip,
             table,
-            options.mood,
+            effective_mood,
             options.shift_hours,
             fixed_trade,
             registry,
@@ -758,7 +759,7 @@ pub(crate) fn choose(
     excluded: &HashSet<String>,
     groups: &[crate::layout::ControlCandidateRequirement],
     fixed_trade: bool,
-    accepts: impl Fn(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> bool,
+    accepts: impl Fn(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> Result<bool>,
 ) -> Result<Option<Choice>> {
     let occupancy = OccupancyState::from_legacy_used(bp, a, used);
     choose_with_occupancy(
@@ -801,7 +802,7 @@ pub(super) fn choose_with_occupancy(
     excluded: &HashSet<String>,
     groups: &[crate::layout::ControlCandidateRequirement],
     fixed_trade: bool,
-    accepts: impl Fn(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> bool,
+    accepts: impl Fn(&BaseAssignment, &RoomBlueprint, &AssignedOperator) -> Result<bool>,
 ) -> Result<Option<Choice>> {
     let mut stage = crate::profile::start_solver_stage("office_control", "paper_choice");
     let Some(room) = bp.rooms_of(FacilityKind::Office).into_iter().next() else {
@@ -812,6 +813,7 @@ pub(super) fn choose_with_occupancy(
     let registry = SupportRegistry::load_default_shared()?;
     let pinned_saileach =
         a.control_operators().iter().any(|o| o.name == "琴柳") || required_saileach(plan);
+    let effective_mood = options.effective_mood()?;
     let mut precomputed = build_paper_precomputed(
         bp,
         a,
@@ -820,7 +822,7 @@ pub(super) fn choose_with_occupancy(
         pool,
         table,
         layout,
-        options.mood,
+        effective_mood,
         options.shift_hours,
         offices,
         occupancy,
@@ -828,12 +830,14 @@ pub(super) fn choose_with_occupancy(
         excluded,
         fixed_trade,
         &registry,
+        options.mood_model.as_deref(),
     )?;
     let mut completion_cache = HashMap::new();
     let mut best: Option<([i64; 4], Choice)> = None;
     let mut tried = BTreeSet::new();
     let mut pending = vec![BTreeSet::<String>::new()];
     while let Some(skip) = pending.pop() {
+        options.cancel.check()?;
         if !tried.insert(skip.clone()) {
             continue;
         }
@@ -862,13 +866,14 @@ pub(super) fn choose_with_occupancy(
             &registry,
             &mut completion_cache,
         )? {
+            options.cancel.check()?;
             let ops: Vec<_> = offer
                 .assignment
                 .control_operators()
                 .iter()
                 .filter_map(|op| pool.entry(&op.name).map(|e| e.to_control_operator()))
                 .collect();
-            let projected = projection(layout, &ops, options.mood, table);
+            let projected = projection(layout, &ops, effective_mood, table);
             let footprint =
                 crate::search::project_control_inject(&projected, bp, &offer.assignment, instances);
             let trade = units(footprint.room_trade);
@@ -876,7 +881,7 @@ pub(super) fn choose_with_occupancy(
             let mut input = ControlRoomInput {
                 operators: ops,
                 layout: layout.clone(),
-                mood: options.mood,
+                mood: effective_mood,
             };
             input.layout.control_office_hire_spd_pct = 0.;
             let mut scores = HashMap::new();
@@ -893,7 +898,7 @@ pub(super) fn choose_with_occupancy(
                     op,
                     room,
                     &projected,
-                    options.mood,
+                    effective_mood,
                     options.shift_hours,
                     &registry,
                 )?;
@@ -916,7 +921,7 @@ pub(super) fn choose_with_occupancy(
                 if fixed.is_none() {
                     let mut trial = offer.assignment.clone();
                     trial.set_room(room.id.clone(), vec![op.clone()]);
-                    if !accepts(&trial, room, op) {
+                    if !accepts(&trial, room, op)? {
                         continue;
                     }
                 }

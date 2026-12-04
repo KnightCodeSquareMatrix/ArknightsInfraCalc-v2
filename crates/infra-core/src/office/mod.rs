@@ -227,8 +227,8 @@ pub(crate) fn fill_vacancies(
         &BaseAssignment,
         &crate::layout::RoomBlueprint,
         &AssignedOperator,
-    ) -> bool,
-) {
+    ) -> Result<bool>,
+) -> Result<()> {
     let mut used = assignment.occupied_operator_names();
     for room in blueprint
         .rooms
@@ -246,10 +246,11 @@ pub(crate) fn fill_vacancies(
             let mut operators = trial.operators_in(&room.id).to_vec();
             operators.push(candidate.clone());
             trial.set_room(room.id.clone(), operators);
-            if admits(assignment, &trial, room, candidate) {
+            if admits(assignment, &trial, room, candidate)? {
                 *assignment = trial;
                 used.insert(candidate.name.clone());
             }
         }
     }
+    Ok(())
 }

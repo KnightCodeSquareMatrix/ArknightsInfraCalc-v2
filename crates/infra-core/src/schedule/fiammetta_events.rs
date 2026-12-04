@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{BaseBlueprint, RoomId};
-use crate::mood::{shift_eta_with_instances, MoodModel, ShiftEta};
+use crate::mood::{try_shift_eta_with_instances, MoodModel, ShiftEta};
 
 use super::rotation_types::{FiammettaShiftAction, TeamShiftResult};
 
@@ -67,13 +67,13 @@ pub(super) fn continuous_exchanges(
     for cycle in 0..2 {
         for ((target, drain), offset) in drains.iter().zip(&offsets) {
             let at = cycle as f64 * period_hours + offset;
-            timeline.advance_drains(
+            timeline.try_advance_drains(
                 at - now,
                 None,
                 drains
                     .iter()
                     .map(|(target, drain)| (target.as_str(), *drain)),
-            );
+            )?;
             let (before, after) = timeline.exchange(target)?;
             if cycle == 0 {
                 exchanges.push(FiammettaExchange {
@@ -173,13 +173,13 @@ pub(super) fn validate_continuous_exchanges(
             }) {
                 return Err(invalid());
             }
-            timeline.advance_drains(
+            timeline.try_advance_drains(
                 elapsed,
                 None,
                 drains
                     .iter()
                     .map(|(target, drain)| (target.as_str(), *drain)),
-            );
+            )?;
             let (before, after) = timeline.exchange(&event.target).map_err(|_| invalid())?;
             if [
                 (before, event.target_mood_before),
@@ -228,34 +228,40 @@ impl Timeline {
         }
     }
 
-    fn new(model: &MoodModel, shifts: &[TeamShiftResult]) -> Self {
+    fn new(model: &MoodModel, shifts: &[TeamShiftResult], initial_mood: f64) -> Result<Self> {
+        if !initial_mood.is_finite() {
+            return Err(Error::msg(format!(
+                "non-finite initial mood for Fiammetta timeline: {initial_mood}"
+            )));
+        }
+        let start_mood = initial_mood.clamp(0.0, model.mood_cap);
         let mut target_moods = HashMap::new();
         for shift in shifts {
             if let Some(action) = &shift.fiammetta {
                 target_moods
                     .entry(action.target.clone())
-                    .or_insert(model.mood_cap);
+                    .or_insert(start_mood);
             }
         }
-        Self {
+        Ok(Self {
             cap: model.mood_cap,
             recovery_rate: recovery_rate(model).max(0.0),
-            fiammetta_mood: model.mood_cap,
+            fiammetta_mood: start_mood,
             target_moods,
-        }
+        })
     }
 
     fn swap(&mut self, target: &str, eta: &ShiftEta, shift_index: usize) -> Result<()> {
         let target_present = eta.per_op.iter().any(|operator| operator.name == target);
         if !target_present {
-            return Err(Error::msg(format!(
+            return Err(Error::ScheduleQuality(format!(
                 "fiammetta_ready failed in shift {}: target {} is not present in shift_eta",
                 shift_index + 1,
                 target
             )));
         }
         self.exchange(target).map(|_| ()).map_err(|error| {
-            Error::msg(format!(
+            Error::ScheduleQuality(format!(
                 "fiammetta_ready failed in shift {}: {error}",
                 shift_index + 1
             ))
@@ -265,7 +271,7 @@ impl Timeline {
     /// Shared exchange mechanism; callers own presence and event scheduling.
     pub(super) fn exchange(&mut self, target: &str) -> Result<(f64, f64)> {
         if self.fiammetta_mood + READY_EPSILON < self.cap {
-            return Err(Error::msg(format!(
+            return Err(Error::ScheduleQuality(format!(
                 "Fiammetta mood {:.3} is below cap {:.3}",
                 self.fiammetta_mood, self.cap
             )));
@@ -277,38 +283,70 @@ impl Timeline {
         Ok((target_mood, fiammetta_mood))
     }
 
-    fn advance(&mut self, shift: &TeamShiftResult, eta: &ShiftEta) {
+    fn try_advance(&mut self, shift: &TeamShiftResult, eta: &ShiftEta) -> Result<()> {
         let fiammetta_drain = eta
             .per_op
             .iter()
             .find(|operator| operator.name == FIAMMETTA_NAME)
             .map(|operator| operator.drain_per_hour);
-        self.advance_drains(
+        self.try_advance_drains(
             shift.duration_hours,
             fiammetta_drain,
             eta.per_op
                 .iter()
                 .map(|operator| (operator.name.as_str(), operator.drain_per_hour)),
-        );
+        )
     }
 
-    pub(super) fn advance_drains<'a>(
+    pub(super) fn try_advance_drains<'a>(
         &mut self,
         hours: f64,
         fiammetta_drain: Option<f64>,
         drains: impl IntoIterator<Item = (&'a str, f64)>,
-    ) {
+    ) -> Result<()> {
+        if !hours.is_finite() || hours < 0.0 {
+            return Err(Error::msg(format!(
+                "fiammetta timeline advance requires finite non-negative hours, got {hours}"
+            )));
+        }
         if let Some(drain) = fiammetta_drain {
-            self.fiammetta_mood =
-                (self.fiammetta_mood - drain.max(0.0) * hours).clamp(0.0, self.cap);
+            if !drain.is_finite() {
+                return Err(Error::msg(format!(
+                    "non-finite Fiammetta drain rate: {drain}"
+                )));
+            }
+            let delta = drain.max(0.0) * hours;
+            let next = self.fiammetta_mood - delta;
+            if !delta.is_finite() || !next.is_finite() {
+                return Err(Error::msg("Fiammetta mood drain arithmetic overflow"));
+            }
+            self.fiammetta_mood = next.clamp(0.0, self.cap);
         } else {
-            self.fiammetta_mood = (self.fiammetta_mood + self.recovery_rate * hours).min(self.cap);
+            let delta = self.recovery_rate * hours;
+            let next = self.fiammetta_mood + delta;
+            if !delta.is_finite() || !next.is_finite() {
+                return Err(Error::msg("Fiammetta mood recovery arithmetic overflow"));
+            }
+            self.fiammetta_mood = next.clamp(0.0, self.cap);
         }
         for (target, drain) in drains {
+            if !drain.is_finite() {
+                return Err(Error::msg(format!(
+                    "non-finite mood drain rate for Fiammetta target {target}: {drain}"
+                )));
+            }
             if let Some(mood) = self.target_moods.get_mut(target) {
-                *mood = (*mood - drain.max(0.0) * hours).clamp(0.0, self.cap);
+                let delta = drain.max(0.0) * hours;
+                let next = *mood - delta;
+                if !delta.is_finite() || !next.is_finite() {
+                    return Err(Error::msg(format!(
+                        "Fiammetta target mood drain arithmetic overflow for {target}"
+                    )));
+                }
+                *mood = next.clamp(0.0, self.cap);
             }
         }
+        Ok(())
     }
 }
 
@@ -317,17 +355,24 @@ pub(super) fn validate_actions(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    initial_mood: f64,
 ) -> Result<()> {
     if shifts.iter().all(|shift| shift.fiammetta.is_none()) {
         return Ok(());
     }
-    let mut timeline = Timeline::new(model, shifts);
+    let mut timeline = Timeline::new(model, shifts, initial_mood)?;
     for (index, shift) in shifts.iter().enumerate() {
-        let eta = shift_eta_with_instances(model, blueprint, &shift.assignment, instances);
+        if shifts[index..].iter().all(|s| s.fiammetta.is_none()) {
+            break;
+        }
+        let eta = try_shift_eta_with_instances(model, blueprint, &shift.assignment, instances)?;
         if let Some(action) = &shift.fiammetta {
             timeline.swap(&action.target, &eta, index)?;
         }
-        timeline.advance(shift, &eta);
+        if shifts[index + 1..].iter().all(|s| s.fiammetta.is_none()) {
+            break;
+        }
+        timeline.try_advance(shift, &eta)?;
     }
     Ok(())
 }
@@ -337,20 +382,35 @@ pub(super) fn retain_ready_actions(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
-) -> Vec<String> {
-    let mut timeline = Timeline::new(model, shifts);
+    initial_mood: f64,
+) -> Result<Vec<String>> {
+    if shifts.iter().all(|shift| shift.fiammetta.is_none()) {
+        return Ok(Vec::new());
+    }
+    let mut timeline = Timeline::new(model, shifts, initial_mood)?;
     let mut warnings = Vec::new();
-    for (index, shift) in shifts.iter_mut().enumerate() {
-        let eta = shift_eta_with_instances(model, blueprint, &shift.assignment, instances);
-        if let Some(action) = &shift.fiammetta {
-            if let Err(error) = timeline.swap(&action.target, &eta, index) {
-                warnings.push(format!("{error}; action omitted"));
-                shift.fiammetta = None;
+    for index in 0..shifts.len() {
+        if shifts[index..].iter().all(|s| s.fiammetta.is_none()) {
+            break;
+        }
+        let eta =
+            try_shift_eta_with_instances(model, blueprint, &shifts[index].assignment, instances)?;
+        if let Some(action) = &shifts[index].fiammetta {
+            match timeline.swap(&action.target, &eta, index) {
+                Ok(()) => {}
+                Err(Error::ScheduleQuality(error)) => {
+                    warnings.push(format!("{error}; action omitted"));
+                    shifts[index].fiammetta = None;
+                }
+                Err(error) => return Err(error),
             }
         }
-        timeline.advance(shift, &eta);
+        if shifts[index + 1..].iter().all(|s| s.fiammetta.is_none()) {
+            break;
+        }
+        timeline.try_advance(&shifts[index], &eta)?;
     }
-    warnings
+    Ok(warnings)
 }
 
 fn try_accept(
@@ -360,19 +420,23 @@ fn try_accept(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
-) -> bool {
+    initial_mood: f64,
+) -> Result<bool> {
     if index >= shifts.len() || shifts[index].fiammetta.is_some() {
-        return false;
+        return Ok(false);
     }
     let mut trial = shifts.to_vec();
     trial[index].fiammetta = Some(action.clone());
-    if validate_actions(&trial, model, blueprint, instances).is_err() {
-        return false;
+    match validate_actions(&trial, model, blueprint, instances, initial_mood) {
+        Ok(()) => {}
+        Err(Error::ScheduleQuality(_)) => return Ok(false),
+        Err(error) => return Err(error),
     }
     shifts[index].fiammetta = Some(action);
-    true
+    Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_accept_action(
     shifts: &mut [TeamShiftResult],
     index: usize,
@@ -381,7 +445,8 @@ pub(super) fn try_accept_action(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
-) -> bool {
+    initial_mood: f64,
+) -> Result<bool> {
     try_accept(
         shifts,
         index,
@@ -393,5 +458,6 @@ pub(super) fn try_accept_action(
         model,
         blueprint,
         instances,
+        initial_mood,
     )
 }

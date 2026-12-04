@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::efficiency::Efficiency;
@@ -7,12 +8,12 @@ use crate::instances::OperatorInstances;
 use crate::layout::{
     AssignedOperator, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
 };
-use crate::mood::{default_mood_model, shift_eta_with_instances};
+use crate::mood::{resolve_mood_model, try_shift_eta_with_instances, MoodModel};
 use crate::notes::annotate_assignment;
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
-use super::super::base_rotation::evaluate_base_assignment_efficiencies;
+use super::super::base_rotation::evaluate_base_assignment_efficiencies_with_model_and_cancel;
 use super::super::dorm_finalizer;
 use super::super::fiammetta_events;
 use super::super::rotation_scoring::clear_production_efficiencies;
@@ -178,6 +179,7 @@ pub(super) fn rotation_cycle_rest_warnings(
 pub(super) struct RotationDraft {
     pub(super) report: TeamRotationReport,
     pub(super) prepared: bool,
+    pub(super) mood_model: Option<Arc<MoodModel>>,
 }
 impl std::ops::Deref for RotationDraft {
     type Target = TeamRotationReport;
@@ -199,7 +201,9 @@ pub(super) fn complete_timed_rotation(
     initial_mood: f64,
     fiammetta_enable: bool,
     mut report: RotationDraft,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<TeamRotationReport> {
+    cancel.check()?;
     report.auxiliary_initial_mood = initial_mood;
     let preserve_actions = report.shifts.iter().any(|shift| shift.fiammetta.is_some())
         && (report.profile.is_ordinary_abc()
@@ -212,6 +216,7 @@ pub(super) fn complete_timed_rotation(
         table,
         &mut report,
         preserve_actions,
+        cancel,
     )?;
     finalize_timed_rotation(
         blueprint,
@@ -221,6 +226,7 @@ pub(super) fn complete_timed_rotation(
         initial_mood,
         fiammetta_enable,
         report,
+        cancel,
     )
 }
 
@@ -233,36 +239,44 @@ pub(super) fn prepare_rotation_state(
     table: &SkillTable,
     report: &mut RotationDraft,
     preserve_actions: bool,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<()> {
     if report.prepared {
         return Ok(());
     }
     let state = report;
+    let draft_mood_model = state.mood_model.clone();
+    let model = resolve_mood_model(draft_mood_model.as_deref())?;
     let report = &mut state.report;
-    let model = default_mood_model()?;
     // Ordinary proposals have no cross-team dependency; confirm them before
     // any new workplace uses their recovery. Specialized candidates validate
     // their promised actions before reaching this boundary.
     if preserve_actions {
-        fiammetta_events::validate_actions(&report.shifts, &model, blueprint, instances)
-            .map_err(|error| Error::FiammettaCandidateUnavailable(error.to_string()))?;
+        fiammetta_events::validate_actions(
+            &report.shifts,
+            model,
+            blueprint,
+            instances,
+            report.auxiliary_initial_mood,
+        )
+        .map_err(|error| match error {
+            Error::ScheduleQuality(message) => Error::FiammettaCandidateUnavailable(message),
+            other => other,
+        })?;
     } else {
         report.warnings.extend(
             fiammetta_events::retain_ready_actions(
                 &mut report.shifts,
-                &model,
+                model,
                 blueprint,
                 instances,
-            )
+                report.auxiliary_initial_mood,
+            )?
             .into_iter()
             .map(|message| format!("{FINAL_INVARIANT_WARNING_PREFIX} {message}")),
         );
     }
     for shift in &mut report.shifts {
-        if shift.transition == ShiftTransition::FiammettaOnly && shift.fiammetta.is_none() {
-            shift.transition = ShiftTransition::ReplaceRooms;
-            shift.drone = drone_action(blueprint, shift.transition);
-        }
         let mut trial = shift.clone();
         match finalize_shift_dorms(blueprint, operbox, &mut trial) {
             Ok(()) => *shift = trial,
@@ -271,7 +285,6 @@ pub(super) fn prepare_rotation_state(
             }
             Err(Error::FiammettaCandidateUnavailable(message)) => {
                 shift.fiammetta = None;
-                shift.transition = ShiftTransition::ReplaceRooms;
                 shift.drone = drone_action(blueprint, shift.transition);
                 report.warnings.push(format!(
                     "{FINAL_INVARIANT_WARNING_PREFIX} {message}; action omitted"
@@ -283,7 +296,15 @@ pub(super) fn prepare_rotation_state(
             Err(error) => return Err(error),
         }
     }
-    if let Err(error) = fill_rotation_vacancies(blueprint, operbox, instances, table, report) {
+    if let Err(error) = fill_rotation_vacancies_with_model(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        report,
+        Some(model),
+        cancel,
+    ) {
         return Err(error);
     }
     for shift in &mut report.shifts {
@@ -301,8 +322,17 @@ pub(super) fn prepare_rotation_state(
         .collect::<Vec<_>>();
     report.warnings.extend(dorm_warnings);
     if preserve_actions {
-        fiammetta_events::validate_actions(&report.shifts, &model, blueprint, instances)
-            .map_err(|error| Error::FiammettaCandidateUnavailable(error.to_string()))?;
+        fiammetta_events::validate_actions(
+            &report.shifts,
+            model,
+            blueprint,
+            instances,
+            report.auxiliary_initial_mood,
+        )
+        .map_err(|error| match error {
+            Error::ScheduleQuality(message) => Error::FiammettaCandidateUnavailable(message),
+            other => other,
+        })?;
     }
     state.prepared = true;
     Ok(())
@@ -344,40 +374,50 @@ pub(super) fn finalize_timed_rotation(
     initial_mood: f64,
     fiammetta_enable: bool,
     report: RotationDraft,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<TeamRotationReport> {
+    cancel.check()?;
+    let draft_mood_model = report.mood_model;
     let mut report = report.report;
     let total_started = Instant::now();
-    let cycle_hours =
+    let _cycle_hours =
         validate_rotation_duration_hours(report.shifts.iter().map(|shift| shift.duration_hours))?;
+    let all_shift_hours: Vec<f64> = report
+        .shifts
+        .iter()
+        .map(|shift| shift.duration_hours)
+        .collect();
     let total_before = crate::profile::solver_perf_snapshot();
     let stage_started = Instant::now();
     let stage_before = total_before;
     let mut stage_after;
     for shift in &mut report.shifts {
+        cancel.check()?;
         shift.efficiencies = if shift.transition == ShiftTransition::FiammettaOnly {
-            let action = shift
-                .fiammetta
-                .as_ref()
-                .expect("Fiammetta-only shift has action");
+            let target_room = shift.fiammetta.as_ref().map(|action| &action.room_id);
             match score_fiammetta_continuation(
                 blueprint,
                 &shift.assignment,
                 instances,
                 table,
                 operbox.durin_dorm_planning_count(instances),
-                &action.room_id,
+                target_room,
+                draft_mood_model.as_deref(),
+                cancel,
             ) {
                 Ok(scores) => scores,
                 Err(error) => return Err(error),
             }
         } else {
-            match evaluate_base_assignment_efficiencies(
+            match evaluate_base_assignment_efficiencies_with_model_and_cancel(
                 blueprint,
                 &shift.assignment,
                 instances,
                 table,
                 shift.duration_hours,
                 Some(operbox.durin_dorm_planning_count(instances)),
+                draft_mood_model.as_deref(),
+                cancel,
             ) {
                 Ok(scores) => scores,
                 Err(error) => return Err(error),
@@ -386,13 +426,13 @@ pub(super) fn finalize_timed_rotation(
         clear_production_efficiencies(blueprint, &mut shift.assignment);
         shift.weighted_trade = shift
             .efficiencies
-            .weighted_trade_for_cycle(shift.duration_hours, cycle_hours);
+            .try_weighted_trade_for_shifts(shift.duration_hours, &all_shift_hours)?;
         shift.weighted_manufacture = shift
             .efficiencies
-            .weighted_manufacture_for_cycle(shift.duration_hours, cycle_hours);
+            .try_weighted_manufacture_for_shifts(shift.duration_hours, &all_shift_hours)?;
         shift.weighted_power = shift
             .efficiencies
-            .weighted_power_for_cycle(shift.duration_hours, cycle_hours);
+            .try_weighted_power_for_shifts(shift.duration_hours, &all_shift_hours)?;
         annotate_assignment(blueprint, &mut shift.assignment);
         print_trade_rotation_debug(
             &format!("finalize shift {} output", shift.index + 1),
@@ -408,14 +448,17 @@ pub(super) fn finalize_timed_rotation(
         stage_before,
         stage_after,
     );
-    report.daily = DailyTotals {
-        trade: report.shifts.iter().map(|shift| shift.weighted_trade).sum(),
-        manufacture: report
+    let (daily_trade, daily_manufacture, daily_power) = crate::schedule::try_cycle_weighted_totals(
+        report
             .shifts
             .iter()
-            .map(|shift| shift.weighted_manufacture)
-            .sum(),
-        power: report.shifts.iter().map(|shift| shift.weighted_power).sum(),
+            .map(|shift| (shift.duration_hours, &shift.efficiencies)),
+        None,
+    )?;
+    report.daily = DailyTotals {
+        trade: daily_trade,
+        manufacture: daily_manufacture,
+        power: daily_power,
         production: super::super::average_assignment_production(
             blueprint,
             &report
@@ -448,7 +491,7 @@ pub(super) fn finalize_timed_rotation(
     report
         .warnings
         .extend(rotation_cycle_rest_warnings(blueprint, &report));
-    let issues = collect_final_rotation_issues(
+    let issues = invariants::collect_final_rotation_issues_with_model(
         blueprint,
         operbox,
         instances,
@@ -456,7 +499,9 @@ pub(super) fn finalize_timed_rotation(
         &report,
         initial_mood,
         Some(fiammetta_enable),
-    );
+        draft_mood_model.as_deref(),
+        cancel,
+    )?;
     report.warnings.extend(construction_warnings);
     report.warnings.extend(issues.into_iter().map(|issue| {
         format!(
@@ -480,40 +525,69 @@ pub(super) fn finalize_timed_rotation(
     Ok(report)
 }
 
-pub(super) fn continuation_efficiency(total: Efficiency, first: Efficiency) -> Efficiency {
-    (total.scale_ratio(16, 1) - first.scale_ratio(8, 1)).scale_ratio(1, 8)
+pub(super) fn try_continuation_efficiency(
+    total: Efficiency,
+    first: Efficiency,
+) -> Result<Efficiency> {
+    let millis = 2_i128 * i128::from(total.millis()) - i128::from(first.millis());
+    Efficiency::try_from_millis(millis)
 }
 
-pub(super) fn continuation_room_line(
+fn try_continuation_f64(total: f64, first: f64) -> Result<f64> {
+    let value = 2.0 * total - first;
+    if !total.is_finite() || !first.is_finite() || !value.is_finite() {
+        return Err(Error::msg(format!(
+            "continuation output arithmetic overflow (total={total}, first={first})"
+        )));
+    }
+    Ok(value)
+}
+
+pub(super) fn try_continuation_room_line(
     total: &RoomEfficiencyLine,
     first: &RoomEfficiencyLine,
-) -> RoomEfficiencyLine {
-    RoomEfficiencyLine {
+) -> Result<RoomEfficiencyLine> {
+    Ok(RoomEfficiencyLine {
         room_id: total.room_id.clone(),
         operator_count: total.operator_count,
-        operator_efficiency: continuation_efficiency(
+        operator_efficiency: try_continuation_efficiency(
             total.operator_efficiency,
             first.operator_efficiency,
-        ),
-        base_efficiency: continuation_efficiency(total.base_efficiency, first.base_efficiency),
-        station_efficiency: continuation_efficiency(
+        )?,
+        base_efficiency: try_continuation_efficiency(total.base_efficiency, first.base_efficiency)?,
+        station_efficiency: try_continuation_efficiency(
             total.station_efficiency,
             first.station_efficiency,
-        ),
-        global_efficiency: continuation_efficiency(
+        )?,
+        global_efficiency: try_continuation_efficiency(
             total.global_efficiency,
             first.global_efficiency,
-        ),
-        total_efficiency: continuation_efficiency(total.total_efficiency, first.total_efficiency),
-        final_efficiency: continuation_efficiency(total.final_efficiency, first.final_efficiency),
+        )?,
+        total_efficiency: try_continuation_efficiency(
+            total.total_efficiency,
+            first.total_efficiency,
+        )?,
+        final_efficiency: try_continuation_efficiency(
+            total.final_efficiency,
+            first.final_efficiency,
+        )?,
         order_multiplier: total.order_multiplier,
-        equivalent_efficiency: continuation_efficiency(
+        equivalent_efficiency: try_continuation_efficiency(
             total.equivalent_efficiency,
             first.equivalent_efficiency,
-        ),
-        trade_output_per_day: total.trade_output_per_day,
-        gold_consumption_per_day: total.gold_consumption_per_day,
-        originium_shards_per_day: total.originium_shards_per_day,
+        )?,
+        trade_output_per_day: try_continuation_f64(
+            total.trade_output_per_day,
+            first.trade_output_per_day,
+        )?,
+        gold_consumption_per_day: try_continuation_f64(
+            total.gold_consumption_per_day,
+            first.gold_consumption_per_day,
+        )?,
+        originium_shards_per_day: try_continuation_f64(
+            total.originium_shards_per_day,
+            first.originium_shards_per_day,
+        )?,
         unit_trade_per_day: total.unit_trade_per_day,
         unit_gold_per_day: total.unit_gold_per_day,
         unit_originium_per_day: total.unit_originium_per_day,
@@ -521,64 +595,81 @@ pub(super) fn continuation_room_line(
         trade_equivalent_skill_efficiency: total.trade_equivalent_skill_efficiency,
         manufacture_storage_limit: total.manufacture_storage_limit,
         manufacture_unit_output_per_day: total.manufacture_unit_output_per_day,
-        manufacture_output_per_day: total.manufacture_output_per_day,
-        trade_equivalent_efficiency: continuation_efficiency(
+        manufacture_output_per_day: try_continuation_f64(
+            total.manufacture_output_per_day,
+            first.manufacture_output_per_day,
+        )?,
+        trade_equivalent_efficiency: try_continuation_efficiency(
             total.trade_equivalent_efficiency,
             first.trade_equivalent_efficiency,
-        ),
-        gold_equivalent_efficiency: continuation_efficiency(
+        )?,
+        gold_equivalent_efficiency: try_continuation_efficiency(
             total.gold_equivalent_efficiency,
             first.gold_equivalent_efficiency,
-        ),
-        combined_output_value: continuation_efficiency(
+        )?,
+        combined_output_value: try_continuation_efficiency(
             total.combined_output_value,
             first.combined_output_value,
-        ),
-        trade_efficiency: continuation_efficiency(total.trade_efficiency, first.trade_efficiency),
-        trade_skill_efficiency: continuation_efficiency(
+        )?,
+        trade_efficiency: try_continuation_efficiency(
+            total.trade_efficiency,
+            first.trade_efficiency,
+        )?,
+        trade_skill_efficiency: try_continuation_efficiency(
             total.trade_skill_efficiency,
             first.trade_skill_efficiency,
-        ),
+        )?,
         mechanic_equivalent_efficiency: total.mechanic_equivalent_efficiency,
-        manufacture_efficiency: continuation_efficiency(
+        manufacture_efficiency: try_continuation_efficiency(
             total.manufacture_efficiency,
             first.manufacture_efficiency,
-        ),
-        manufacture_skill_efficiency: continuation_efficiency(
+        )?,
+        manufacture_skill_efficiency: try_continuation_efficiency(
             total.manufacture_skill_efficiency,
             first.manufacture_skill_efficiency,
-        ),
-        power_efficiency: continuation_efficiency(total.power_efficiency, first.power_efficiency),
-        power_skill_efficiency: continuation_efficiency(
+        )?,
+        power_efficiency: try_continuation_efficiency(
+            total.power_efficiency,
+            first.power_efficiency,
+        )?,
+        power_skill_efficiency: try_continuation_efficiency(
             total.power_skill_efficiency,
             first.power_skill_efficiency,
-        ),
-    }
+        )?,
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn score_fiammetta_continuation(
     blueprint: &BaseBlueprint,
     assignment: &BaseAssignment,
     instances: &OperatorInstances,
     table: &SkillTable,
     durin_plan: u8,
-    target_room: &RoomId,
+    target_room: Option<&RoomId>,
+    mood_model: Option<&MoodModel>,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<ShiftEfficiencies> {
-    let first = evaluate_base_assignment_efficiencies(
+    cancel.check()?;
+    let first = evaluate_base_assignment_efficiencies_with_model_and_cancel(
         blueprint,
         assignment,
         instances,
         table,
         8.0,
         Some(durin_plan),
+        mood_model,
+        cancel,
     )?;
-    let total = evaluate_base_assignment_efficiencies(
+    let total = evaluate_base_assignment_efficiencies_with_model_and_cancel(
         blueprint,
         assignment,
         instances,
         table,
         16.0,
         Some(durin_plan),
+        mood_model,
+        cancel,
     )?;
     let first_by_room: HashMap<_, _> = first
         .room_lines
@@ -589,30 +680,33 @@ pub(super) fn score_fiammetta_continuation(
         .room_lines
         .iter()
         .map(|line| {
-            let first_line = first_by_room
-                .get(line.room_id.as_str())
-                .expect("8h and 16h room sets match");
-            if line.room_id == target_room.0 {
-                (*first_line).clone()
+            let first_line = first_by_room.get(line.room_id.as_str()).ok_or_else(|| {
+                Error::msg(format!(
+                    "8h and 16h room sets mismatch for room {}",
+                    line.room_id
+                ))
+            })?;
+            if target_room.is_some_and(|room| line.room_id == room.0) {
+                Ok((*first_line).clone())
             } else {
-                continuation_room_line(line, first_line)
+                try_continuation_room_line(line, first_line)
             }
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     Ok(ShiftEfficiencies {
-        trade_efficiency: room_lines.iter().map(|line| line.trade_efficiency).sum(),
-        manufacture_efficiency: room_lines
-            .iter()
-            .map(|line| line.manufacture_efficiency)
-            .sum(),
-        power_efficiency: crate::power::aggregate_power_efficiency(
+        trade_efficiency: Efficiency::try_sum(room_lines.iter().map(|line| line.trade_efficiency))?,
+        manufacture_efficiency: Efficiency::try_sum(
+            room_lines.iter().map(|line| line.manufacture_efficiency),
+        )?,
+        power_efficiency: crate::power::try_aggregate_power_efficiency(
             room_lines.iter().map(|line| line.power_efficiency),
-        ),
+        )?,
         room_lines,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(super) fn build_rotation_report_shell(
     profile: TimedRotationProfile,
     blueprint: &BaseBlueprint,
@@ -620,6 +714,22 @@ pub(super) fn build_rotation_report_shell(
     owners: Vec<OwnedRotationAssignment>,
     teams: Vec<TeamAssignment>,
     states: Vec<RotationStateSpec>,
+    started: Instant,
+) -> Result<RotationDraft> {
+    build_rotation_report_shell_with_model(
+        profile, blueprint, instances, owners, teams, states, None, started,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_rotation_report_shell_with_model(
+    profile: TimedRotationProfile,
+    blueprint: &BaseBlueprint,
+    instances: &OperatorInstances,
+    owners: Vec<OwnedRotationAssignment>,
+    teams: Vec<TeamAssignment>,
+    states: Vec<RotationStateSpec>,
+    mood_model: Option<Arc<MoodModel>>,
     started: Instant,
 ) -> Result<RotationDraft> {
     if owners.is_empty() || states.is_empty() {
@@ -657,17 +767,20 @@ pub(super) fn build_rotation_report_shell(
         .flat_map(shift_binds_from_plan)
         .collect();
     let peak_plan = assignment_plans[0].clone();
-    let peak_mood_eta = Some(shift_eta_with_instances(
-        default_mood_model()?,
+    let resolved_model = resolve_mood_model(mood_model.as_deref())?;
+    let initial_mood = resolved_model.mood_cap;
+    let peak_mood_eta = Some(try_shift_eta_with_instances(
+        resolved_model,
         blueprint,
         &owners[0].assignment,
         instances,
-    ));
+    )?);
     let report = RotationDraft {
         prepared: false,
+        mood_model,
         report: TeamRotationReport {
             profile,
-            auxiliary_initial_mood: 24.0,
+            auxiliary_initial_mood: initial_mood,
             peak_plan,
             assignment_plans,
             runtime_shift_binds,

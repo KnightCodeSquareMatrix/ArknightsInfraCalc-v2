@@ -8,7 +8,7 @@ use crate::layout::shift::AssignShiftMode;
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
-use super::catalog::default_rule_catalog;
+use super::catalog::default_rule_catalog_for_table;
 use super::compile::try_admit_rule;
 use super::schema::{
     RuleCompileContext, SystemExplainEntry, SystemExplainReason, SystemExplainReport,
@@ -27,22 +27,26 @@ pub(crate) fn explain_orchestration_rules(
     seed: &BaseAssignment,
     skip_system_ids: &HashSet<String>,
 ) -> Result<SystemExplainReport> {
-    let catalog = default_rule_catalog()?;
+    let catalog = default_rule_catalog_for_table(table)?;
     let mut rules: Vec<_> = catalog.rules.iter().collect();
     rules.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
 
     let preferences = HashMap::new();
     let disabled_conditional_packs = HashSet::new();
+    let cancel = crate::cancel::CancelToken::none();
+    let default_mood = crate::mood::default_mood_model()?.mood_cap;
     let ctx = RuleCompileContext {
         blueprint,
         operbox,
         instances,
         table,
         mode,
-        mood: 24.0,
+        mood: default_mood,
         shift_hours: seed.work_hours.unwrap_or(24.0),
         sustain_hours: None,
         preferences: &preferences,
+        mood_model: None,
+        cancel: &cancel,
     };
 
     let mut scratch = seed.clone();

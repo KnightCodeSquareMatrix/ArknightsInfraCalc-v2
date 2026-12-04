@@ -8,15 +8,17 @@ use serde::Serialize;
 use smallvec::SmallVec;
 
 use crate::efficiency::Efficiency;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::layout::{LayoutContext, SharedLayout};
 use crate::manufacture::input::{
     ManuOperator, ManuOperatorRef, ManuRoomInput, ManuRoomView, ManuSearchRecipeMode,
 };
 use crate::manufacture::solver::{
-    solve_manufacture_light_fast, solve_manufacture_light_view, solve_manufacture_view,
-    solve_manufacture_with_shift_view, solve_manufacture_without_ramp_with_shift_light,
-    ManuProdBreakdown, ManuStorageBreakdown,
+    solve_manufacture_light_fast, solve_manufacture_light_view_with_model_and_cancel,
+    solve_manufacture_view_with_model_and_cancel,
+    solve_manufacture_with_shift_view_with_model_and_cancel,
+    solve_manufacture_without_ramp_with_shift_light_with_model_and_cancel, ManuProdBreakdown,
+    ManuStorageBreakdown,
 };
 use crate::pool::{
     filter_general_manufacture_search_pool, filter_standalone_exact_with, ManuPool,
@@ -26,7 +28,7 @@ use crate::skill_table::SkillTable;
 use crate::types::{Action, Condition, EffectAtom, Phase, RecipeKind, Selector, SkillDef};
 use crate::FacilityKind;
 
-use super::enumerate::{evaluate_flat_combinations, flat_combinations};
+use super::enumerate::{evaluate_flat_combinations_result, flat_combinations};
 
 /// 制造站直接效率分解，所有数值均为无量纲小数效率。
 ///
@@ -55,22 +57,47 @@ pub struct ManuEfficiencyBreakdown {
 impl ManuEfficiencyBreakdown {
     /// Aggregate per-station breakdowns into a multi-line direct-efficiency breakdown.
     pub fn aggregate_lines(lines: &[(&Self, u8)]) -> Self {
-        let mut out = Self {
-            recipe: "lines".to_string(),
-            ..Self::default()
-        };
+        Self::try_aggregate_lines(lines).expect("manufacture breakdown aggregation overflow")
+    }
+
+    pub(crate) fn try_aggregate_lines(lines: &[(&Self, u8)]) -> Result<Self> {
+        let mut base_millis: i128 = 0;
+        let mut occupancy_millis: i128 = 0;
+        let mut skill_millis: i128 = 0;
+        let mut global_millis: i128 = 0;
+        let mut output_per_day: f64 = 0.0;
+        let mut storage_limit: i128 = 0;
         for (breakdown, count) in lines {
-            let count_i64 = i64::from(*count);
-            out.base_efficiency += breakdown.base_efficiency.scale_ratio(count_i64, 1);
-            out.occupancy_efficiency += breakdown.occupancy_efficiency.scale_ratio(count_i64, 1);
-            out.skill_efficiency += breakdown.skill_efficiency.scale_ratio(count_i64, 1);
-            out.global_efficiency += breakdown.global_efficiency.scale_ratio(count_i64, 1);
-            out.output_per_day += breakdown.output_per_day * f64::from(*count);
-            out.storage_limit += breakdown.storage_limit * i32::from(*count);
+            let count_i128 = i128::from(*count);
+            base_millis += i128::from(breakdown.base_efficiency.millis()) * count_i128;
+            occupancy_millis += i128::from(breakdown.occupancy_efficiency.millis()) * count_i128;
+            skill_millis += i128::from(breakdown.skill_efficiency.millis()) * count_i128;
+            global_millis += i128::from(breakdown.global_efficiency.millis()) * count_i128;
+            output_per_day += breakdown.output_per_day * f64::from(*count);
+            storage_limit += i128::from(breakdown.storage_limit) * count_i128;
         }
-        out.final_efficiency = out.base_efficiency + out.skill_efficiency + out.global_efficiency;
-        out.unit_output_per_day = 0.0;
-        out
+        let base_efficiency = Efficiency::try_from_millis(base_millis)?;
+        let occupancy_efficiency = Efficiency::try_from_millis(occupancy_millis)?;
+        let skill_efficiency = Efficiency::try_from_millis(skill_millis)?;
+        let global_efficiency = Efficiency::try_from_millis(global_millis)?;
+        let final_efficiency =
+            Efficiency::try_from_millis(base_millis + skill_millis + global_millis)?;
+        if !output_per_day.is_finite() {
+            return Err(Error::msg("manufacture breakdown output_per_day overflow"));
+        }
+        let storage_limit = i32::try_from(storage_limit)
+            .map_err(|_| Error::msg("manufacture breakdown storage_limit overflow"))?;
+        Ok(Self {
+            base_efficiency,
+            occupancy_efficiency,
+            skill_efficiency,
+            global_efficiency,
+            final_efficiency,
+            unit_output_per_day: 0.0,
+            output_per_day,
+            storage_limit,
+            recipe: "lines".to_string(),
+        })
     }
 }
 
@@ -120,6 +147,7 @@ pub struct ManuSearchOptions {
     pub shift_hours: Option<f64>,
     pub must_include_name: Option<String>,
     pub full_pool: bool,
+    pub mood_model: Option<Arc<crate::mood::MoodModel>>,
     pub cancel: crate::cancel::CancelToken,
 }
 
@@ -135,6 +163,7 @@ impl Default for ManuSearchOptions {
             shift_hours: None,
             must_include_name: None,
             full_pool: false,
+            mood_model: None,
             cancel: crate::cancel::CancelToken::none(),
         }
     }
@@ -145,6 +174,10 @@ pub fn search_manufacture_triples(
     table: &SkillTable,
     options: &ManuSearchOptions,
 ) -> Result<ManuSearchReport> {
+    options.cancel.check()?;
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
     let _memo_scope = super::ensure_search_memo_scope();
     let mut general_pool = if options.layout.auto_rotation {
         // 自动轮换不硬编码姓名过滤：温蒂/冬时凭物理发电站数同房竞争，迷迭香失去跨站感知后效率为 0 自然落选。
@@ -185,21 +218,13 @@ fn search_manufacture_split_lines(
     let mut br_opts = options.clone();
     br_opts.recipe_mode = ManuSearchRecipeMode::Single(RecipeKind::BattleRecord);
     let br_report = search_manufacture_single_recipe(pool, table, &br_opts)?;
+    options.cancel.check()?;
 
-    let final_efficiency = gold_report
-        .best
-        .final_efficiency
-        .scale_ratio(i64::from(scenario.gold_lines), 1)
-        + br_report
-            .best
-            .final_efficiency
-            .scale_ratio(i64::from(scenario.battle_record_lines), 1);
-
-    let breakdown = ManuEfficiencyBreakdown::aggregate_lines(&[
+    let breakdown = ManuEfficiencyBreakdown::try_aggregate_lines(&[
         (&gold_report.best.breakdown, scenario.gold_lines),
         (&br_report.best.breakdown, scenario.battle_record_lines),
-    ]);
-    debug_assert_eq!(breakdown.final_efficiency, final_efficiency);
+    ])?;
+    let final_efficiency = breakdown.final_efficiency;
 
     let best = ManuSearchHit {
         names: vec![],
@@ -238,6 +263,7 @@ fn search_manufacture_single_recipe(
     table: &SkillTable,
     options: &ManuSearchOptions,
 ) -> Result<ManuSearchReport> {
+    options.cancel.check()?;
     let leaf_started = Instant::now();
     let mut perf = crate::profile::start_search_perf(crate::profile::SearchOperation::Manufacture);
     let ManuSearchRecipeMode::Single(recipe) = options.recipe_mode else {
@@ -258,6 +284,7 @@ fn search_manufacture_single_recipe(
     if let Some(mut report) = cached_report {
         report.elapsed = leaf_started.elapsed();
         perf.finish(0, 0, 0, report.top.len() as u64, Default::default());
+        options.cancel.check()?;
         return Ok(report);
     }
     let prepare_started = Instant::now();
@@ -287,13 +314,13 @@ fn search_manufacture_single_recipe(
         .as_ref()
         .and_then(|name| sub.entries.iter().position(|e| e.name == *name));
     if options.must_include_name.is_some() && must_idx.is_none() {
-        return Err(crate::error::Error::msg(format!(
+        return Err(crate::error::Error::no_candidate(format!(
             "manufacture pool missing must-include operator {:?}",
             options.must_include_name
         )));
     }
     let operator_capacity = options.operator_capacity.clamp(1, 3);
-    let flat = flat_combinations(n, operator_capacity, must_idx.as_slice());
+    let flat = flat_combinations(n, operator_capacity, must_idx.as_slice(), &options.cancel)?;
     let combinations = (flat.len() / operator_capacity) as u64;
     let prepare_elapsed = prepare_started.elapsed();
     perf.set_progress(
@@ -319,6 +346,7 @@ fn search_manufacture_single_recipe(
     let evaluate_started = Instant::now();
     perf.mark_live_started();
     let batch_counters = perf.hot_path_batch_counters();
+    #[derive(Clone, Copy)]
     struct Light {
         idx: usize,
         eff: Efficiency,
@@ -329,29 +357,31 @@ fn search_manufacture_single_recipe(
         .iter()
         .map(|entry| ManuEntryTraits::from_entry(entry, &options.layout, table))
         .collect();
-    let shift_hours_res = if options.layout.auto_rotation {
-        options
-            .layout
-            .evaluation_hours(options.shift_hours.unwrap_or(24.0))
-            .ok()
-            .map(Some)
+    let shift_hours = if options.layout.auto_rotation {
+        Some(
+            options
+                .layout
+                .evaluation_hours(options.shift_hours.unwrap_or(24.0))?,
+        )
     } else {
-        Some(options.shift_hours)
+        options.shift_hours
     };
+    if shift_hours.is_some_and(|hours| !hours.is_finite()) {
+        return Err(crate::error::Error::msg(
+            "manufacture search shift_hours must be finite",
+        ));
+    }
     let k = operator_capacity;
-    let mut hits: Vec<Light> = evaluate_flat_combinations(
+    let mut hits: Vec<Light> = evaluate_flat_combinations_result(
         &flat,
         k,
+        &options.cancel,
         &batch_counters,
         |ci, combo| {
             if !manufacture_peer_traits_compatible(
                 combo.iter().map(|index| entry_traits[*index].peer),
             ) {
-                return None;
-            }
-            let shift_hours = shift_hours_res?;
-            if shift_hours.is_some_and(|hours| !hours.is_finite()) {
-                return None;
+                return Ok(None);
             }
             let mut all_compiled = true;
             let mut has_ramp = false;
@@ -386,35 +416,47 @@ fn search_manufacture_single_recipe(
                 mood: options.mood,
                 layout: &layout,
             };
-            let (final_efficiency, storage_limit) = if all_compiled && !has_ramp {
+            let eval_result = if all_compiled && !has_ramp {
                 if let Some(hours) = shift_hours.filter(|&h| has_mood_gap && h > 0.0) {
                     let limit_depends_on_mood_gap = has_limit_from_mood_gap
                         || (has_state_write_from_mood_gap && has_limit_from_state);
-                    solve_manufacture_without_ramp_with_shift_light(
+                    solve_manufacture_without_ramp_with_shift_light_with_model_and_cancel(
                         &base,
                         table,
                         hours,
                         limit_depends_on_mood_gap,
+                        options.mood_model.as_deref(),
+                        &options.cancel,
                     )
-                    .ok()?
                 } else {
-                    solve_manufacture_light_fast(&base, table).ok()?
+                    solve_manufacture_light_fast(&base, table)
                 }
             } else {
-                solve_manufacture_light_view(&base, table, shift_hours).ok()?
+                solve_manufacture_light_view_with_model_and_cancel(
+                    &base,
+                    table,
+                    shift_hours,
+                    options.mood_model.as_deref(),
+                    &options.cancel,
+                )
+            };
+            let (final_efficiency, storage_limit) = match eval_result {
+                Ok(pair) => pair,
+                Err(crate::error::Error::NoCandidate(_)) => return Ok(None),
+                Err(err) => return Err(err),
             };
             let storage = match recipe {
                 RecipeKind::Gold | RecipeKind::BattleRecord => storage_limit.max(0),
                 _ => 0,
             };
-            Some(Light {
+            Ok(Some(Light {
                 idx: ci,
                 eff: final_efficiency,
                 storage,
-            })
+            }))
         },
         |_| true,
-    );
+    )?;
     let evaluate_elapsed = evaluate_started.elapsed();
 
     let accepted_hits = hits.len() as u64;
@@ -447,12 +489,14 @@ fn search_manufacture_single_recipe(
             .then_with(|| a.idx.cmp(&b.idx))
     };
     if materialize < hits.len() {
-        hits.select_nth_unstable_by(materialize, &compare);
+        super::cancellable_select_nth_by(&mut hits, materialize, &options.cancel, &compare)?;
         hits.truncate(materialize);
     }
-    hits.sort_unstable_by(compare);
+    super::cancellable_merge_sort_by(&mut hits, &options.cancel, &compare)?;
+    options.cancel.check()?;
     let mut full: Vec<ManuSearchHit> = Vec::with_capacity(materialize);
     for light in hits.iter().take(materialize) {
+        options.cancel.check()?;
         let combo = &flat[light.idx * k..light.idx * k + k];
         let ops: SmallVec<[_; 5]> = combo
             .iter()
@@ -466,18 +510,17 @@ fn search_manufacture_single_recipe(
             mood: options.mood,
             layout: &layout,
         };
-        let shift_hours = if options.layout.auto_rotation {
-            Some(
-                options
-                    .layout
-                    .evaluation_hours(options.shift_hours.unwrap_or(24.0))
-                    .expect("accepted candidate window"),
-            )
-        } else {
-            options.shift_hours
-        };
-        let hit = evaluate_manufacture_room_view_with_shift(&base, table, recipe, shift_hours)
-            .expect("lazy manufacture hit must re-evaluate");
+        let hit = evaluate_manufacture_room_view_with_shift(
+            &base,
+            table,
+            recipe,
+            shift_hours,
+            options.mood_model.as_deref(),
+            &options.cancel,
+        )?
+        .ok_or_else(|| {
+            crate::error::Error::msg("lazy manufacture hit could not be re-evaluated")
+        })?;
         assert_eq!(
             hit.final_efficiency, light.eff,
             "lazy re-evaluation drifted"
@@ -498,8 +541,10 @@ fn search_manufacture_single_recipe(
         gold_line: None,
         battle_record_line: None,
     };
+    options.cancel.check()?;
     if let Some(key) = memo_key {
         super::memo::manu_insert(key, &report);
+        options.cancel.check()?;
     }
     perf.finish(
         combinations,
@@ -512,6 +557,7 @@ fn search_manufacture_single_recipe(
             sort_topk: sort_topk_elapsed,
         },
     );
+    options.cancel.check()?;
     Ok(report)
 }
 
@@ -779,13 +825,22 @@ pub(crate) fn compare_manufacture_hits(a: &ManuSearchHit, b: &ManuSearchHit) -> 
         .then_with(|| a.names.cmp(&b.names))
 }
 
-pub(crate) fn evaluate_manufacture_room(
+pub(crate) fn evaluate_manufacture_room_with_model(
     input: &ManuRoomInput,
     table: &SkillTable,
     recipe: RecipeKind,
     shift_hours: f64,
-) -> Option<ManuSearchHit> {
-    evaluate_manufacture_room_view_with_shift(&input.as_view(), table, recipe, Some(shift_hours))
+    mood_model: Option<&crate::mood::MoodModel>,
+    cancel: &crate::cancel::CancelToken,
+) -> Result<Option<ManuSearchHit>> {
+    evaluate_manufacture_room_view_with_shift(
+        &input.as_view(),
+        table,
+        recipe,
+        Some(shift_hours),
+        mood_model,
+        cancel,
+    )
 }
 
 fn evaluate_manufacture_room_view_with_shift(
@@ -793,9 +848,12 @@ fn evaluate_manufacture_room_view_with_shift(
     table: &SkillTable,
     recipe: RecipeKind,
     shift_hours: Option<f64>,
-) -> Option<ManuSearchHit> {
+    mood_model: Option<&crate::mood::MoodModel>,
+    cancel: &crate::cancel::CancelToken,
+) -> Result<Option<ManuSearchHit>> {
+    cancel.check()?;
     if !manufacture_peer_refs_compatible(&base.operators, table) {
-        return None;
+        return Ok(None);
     }
     let names = base
         .operators
@@ -804,9 +862,16 @@ fn evaluate_manufacture_room_view_with_shift(
         .collect();
     let mut room = base.clone();
     room.active_recipe = recipe;
-    let result = match shift_hours {
-        Some(hours) => solve_manufacture_with_shift_view(&room, table, hours).ok()?,
-        None => solve_manufacture_view(&room, table).ok()?,
+    let eval_result = match shift_hours {
+        Some(hours) => solve_manufacture_with_shift_view_with_model_and_cancel(
+            &room, table, hours, mood_model, cancel,
+        ),
+        None => solve_manufacture_view_with_model_and_cancel(&room, table, mood_model, cancel),
+    };
+    let result = match eval_result {
+        Ok(res) => res,
+        Err(crate::error::Error::NoCandidate(_)) => return Ok(None),
+        Err(err) => return Err(err),
     };
     let mut per_station = ManuProdBreakdown::default();
     let mut storage = ManuStorageBreakdown::default();
@@ -841,7 +906,7 @@ fn evaluate_manufacture_room_view_with_shift(
         recipe: recipe_str.to_string(),
     };
 
-    Some(ManuSearchHit {
+    Ok(Some(ManuSearchHit {
         names,
         gold_names: vec![],
         battle_record_names: vec![],
@@ -849,7 +914,7 @@ fn evaluate_manufacture_room_view_with_shift(
         per_station,
         storage,
         breakdown,
-    })
+    }))
 }
 
 fn empty_hit() -> ManuSearchHit {

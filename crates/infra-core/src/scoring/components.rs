@@ -53,6 +53,24 @@ pub struct TradeManufactureWeightedEfficiencyEvaluation {
     pub sort_key_millis: i64,
 }
 
+pub(crate) fn evaluate_trade_manufacture_weighted_efficiency_millis(
+    trade_millis: i128,
+    manufacture_millis: i128,
+    weights: TradeManufactureEfficiencyWeights,
+) -> crate::error::Result<i128> {
+    let trade_term = trade_millis
+        .checked_mul(i128::from(weights.trade))
+        .ok_or_else(|| crate::error::Error::msg("weighted trade efficiency millis overflow"))?;
+    let manu_term = manufacture_millis
+        .checked_mul(i128::from(weights.manufacture))
+        .ok_or_else(|| {
+            crate::error::Error::msg("weighted manufacture efficiency millis overflow")
+        })?;
+    trade_term
+        .checked_add(manu_term)
+        .ok_or_else(|| crate::error::Error::msg("weighted efficiency millis total overflow"))
+}
+
 pub fn evaluate_trade_manufacture_weighted_efficiency(
     trade_total: Efficiency,
     manufacture_total: Efficiency,

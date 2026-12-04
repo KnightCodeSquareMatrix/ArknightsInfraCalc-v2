@@ -6,7 +6,7 @@ use crate::layout::assignment::{AssignedOperator, BaseAssignment};
 use crate::layout::blueprint::{FacilityKind, RoomId};
 use crate::layout::context::LayoutContext;
 use crate::layout::{BranchDisableScope, OccupancyQuery, OccupancyState, SeatOrigin};
-use crate::mood::default_mood_model;
+use crate::mood::resolve_mood_model;
 use crate::pool::{try_filter_standalone, ControlPool};
 use crate::search::{
     search_control_combos_with_eligibility, ControlFillPolicy, ControlSearchOptions,
@@ -213,7 +213,7 @@ pub(super) fn assign_control_room_with_occupancy(
                     })
             })
             .collect::<Result<Vec<_>>>()?;
-        let mood_model = default_mood_model()?;
+        let mood_model = resolve_mood_model(options.mood_model.as_deref())?;
         let control_operators = operators
             .iter()
             .map(|operator| (operator.name.clone(), operator.elite))
@@ -282,10 +282,11 @@ pub(super) fn assign_control_room_with_occupancy(
     if let Some(required_all) = required_all {
         must_include.extend(required_all.iter().cloned());
     }
+    let effective_mood = options.effective_mood()?;
     let control_opts = ControlSearchOptions {
         max_operators: 5,
         top_k: options.top_k,
-        mood: options.mood,
+        mood: effective_mood,
         layout: layout.clone(),
         matatabi_consumer_active: assignment_has_matatabi_consumer(assignment),
         must_include: must_include.clone(),
@@ -293,6 +294,8 @@ pub(super) fn assign_control_room_with_occupancy(
         fill_policy: ControlFillPolicy::LayeredFill,
         saileach_best_office_pct,
         saileach_required,
+        mood_model: options.mood_model.clone(),
+        cancel: options.cancel.clone(),
         ..ControlSearchOptions::default()
     };
 

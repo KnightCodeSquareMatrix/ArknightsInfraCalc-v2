@@ -164,7 +164,12 @@ pub(super) fn assign_originium_pair_peak(
     on_shifts: u8,
     off_shifts: u8,
 ) -> Result<crate::layout::AssignShiftResult> {
-    let admitted = operbox.with_roster_eta(blueprint, instances, options.shift_hours)?;
+    let admitted = operbox.with_roster_eta_with_model(
+        blueprint,
+        instances,
+        options.shift_hours,
+        options.mood_model.as_deref(),
+    )?;
     let operbox = &admitted;
     let mut stage_perf = crate::profile::start_solver_stage("rotation_abc", "originium_pair");
     let result = (|| {

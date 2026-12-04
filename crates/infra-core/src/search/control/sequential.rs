@@ -289,7 +289,8 @@ impl<'a> SequentialSearchCtx<'a> {
     }
 }
 
-fn evaluate_legal_prefix(ctx: &SequentialSearchCtx<'_>) -> Option<Vec<ControlOperator>> {
+fn evaluate_legal_prefix(ctx: &SequentialSearchCtx<'_>) -> Result<Option<Vec<ControlOperator>>> {
+    ctx.options.cancel.check()?;
     let selected: Vec<ControlOperator> = ctx
         .entries
         .iter()
@@ -304,7 +305,7 @@ fn evaluate_legal_prefix(ctx: &SequentialSearchCtx<'_>) -> Option<Vec<ControlOpe
             ctx.options.must_include.iter().collect::<std::collections::BTreeSet<_>>(),
             ctx.capacity
         );
-        return None;
+        return Ok(None);
     }
     if ctx.evaluate_legal(&selected).is_none() {
         observe_control_log!(
@@ -312,17 +313,18 @@ fn evaluate_legal_prefix(ctx: &SequentialSearchCtx<'_>) -> Option<Vec<ControlOpe
             "search_control initial_prefix={:?} rejected=illegal_required_prefix",
             selected.iter().map(|op| &op.name).collect::<Vec<_>>()
         );
-        return None;
+        return Ok(None);
     }
-    Some(selected)
+    Ok(Some(selected))
 }
 
 fn select_required_groups(
     ctx: &SequentialSearchCtx<'_>,
     selected: &mut Vec<ControlOperator>,
-) -> bool {
+) -> Result<bool> {
     for (candidates, min_count) in &ctx.options.candidate_requirements {
         while SequentialSearchCtx::group_count(selected, candidates) < usize::from(*min_count) {
+            ctx.options.cancel.check()?;
             let prefix = ctx.prefix_names(selected);
             if ctx.observe_control {
                 let mut group_names: Vec<_> = candidates.iter().map(String::as_str).collect();
@@ -334,6 +336,7 @@ fn select_required_groups(
             }
             let mut ranked = Vec::new();
             for entry in &ctx.entries {
+                ctx.options.cancel.check()?;
                 if !candidates.contains(&entry.name)
                     || selected.iter().any(|op| op.name == entry.name)
                 {
@@ -397,7 +400,7 @@ fn select_required_groups(
                     ctx.observe_control,
                     "control_step stage=required_group prefix={prefix:?} result=no_candidate"
                 );
-                return false;
+                return Ok(false);
             };
             observe_control_log!(
                 ctx.observe_control,
@@ -411,12 +414,16 @@ fn select_required_groups(
             selected.push(entry.to_control_operator());
         }
     }
-    true
+    Ok(true)
 }
 
-fn select_regional_optima(ctx: &SequentialSearchCtx<'_>, selected: &mut Vec<ControlOperator>) {
+fn select_regional_optima(
+    ctx: &SequentialSearchCtx<'_>,
+    selected: &mut Vec<ControlOperator>,
+) -> Result<()> {
     // Regional effective maxima. A later region never changes an earlier seat.
     for region in 0..5 {
+        ctx.options.cancel.check()?;
         if selected.len() >= ctx.capacity {
             break;
         }
@@ -439,6 +446,7 @@ fn select_regional_optima(ctx: &SequentialSearchCtx<'_>, selected: &mut Vec<Cont
         let mut best: Option<(&ControlPoolEntry, f64)> = None;
         let skip_inert = !ctx.observe_control && !before_score.is_nan();
         for (idx, &entry) in ctx.entries.iter().enumerate() {
+            ctx.options.cancel.check()?;
             if selected.iter().any(|op| op.name == entry.name) {
                 continue;
             }
@@ -509,13 +517,18 @@ fn select_regional_optima(ctx: &SequentialSearchCtx<'_>, selected: &mut Vec<Cont
             );
         }
     }
+    Ok(())
 }
 
-fn select_global_recovery(ctx: &SequentialSearchCtx<'_>, selected: &mut Vec<ControlOperator>) {
+fn select_global_recovery(
+    ctx: &SequentialSearchCtx<'_>,
+    selected: &mut Vec<ControlOperator>,
+) -> Result<()> {
+    ctx.options.cancel.check()?;
     // The recovery family has a single owner. Its common five-facility
     // projection includes spread smileys but never individual drain or ETA.
     if selected.len() >= ctx.capacity {
-        return;
+        return Ok(());
     }
     let prefix = ctx.prefix_names(selected);
     observe_control_log!(
@@ -526,6 +539,7 @@ fn select_global_recovery(ctx: &SequentialSearchCtx<'_>, selected: &mut Vec<Cont
     let mut trial = selected.clone();
     let mut best = None;
     for entry in &ctx.entries {
+        ctx.options.cancel.check()?;
         if selected.iter().any(|op| op.name == entry.name)
             || !ctx
                 .model
@@ -615,13 +629,15 @@ fn select_global_recovery(ctx: &SequentialSearchCtx<'_>, selected: &mut Vec<Cont
             "control_select stage=global_recovery prefix={prefix:?} candidate=none"
         );
     }
+    Ok(())
 }
 
 fn fill_mood_and_ordinary(
     ctx: &SequentialSearchCtx<'_>,
     selected: &mut Vec<ControlOperator>,
-) -> bool {
+) -> Result<bool> {
     while selected.len() < ctx.capacity && selected.len() < ctx.entries.len() {
+        ctx.options.cancel.check()?;
         let prefix = ctx.prefix_names(selected);
         observe_control_log!(
             ctx.observe_control,
@@ -645,6 +661,9 @@ fn fill_mood_and_ordinary(
         let mut trial = selected.clone();
         let mut ranked = Vec::new();
         for (idx, &entry) in ctx.entries.iter().enumerate() {
+            if (idx & 15) == 0 {
+                ctx.options.cancel.check()?;
+            }
             if selected.iter().any(|op| op.name == entry.name) {
                 continue;
             }
@@ -737,7 +756,7 @@ fn fill_mood_and_ordinary(
                 ctx.observe_control,
                 "control_step stage=mood_and_ordinary_fill prefix={prefix:?} result=no_candidate"
             );
-            return false;
+            return Ok(false);
         };
         observe_control_log!(
             ctx.observe_control,
@@ -752,7 +771,7 @@ fn fill_mood_and_ordinary(
         drop(control);
         selected.push(entry.to_control_operator());
     }
-    true
+    Ok(true)
 }
 
 /// Deterministic sequential policy: required groups, then trade, manufacture,
@@ -765,9 +784,13 @@ pub(super) fn search_control_in_order(
     options: &ControlSearchOptions,
     eligibility: Option<&(dyn Fn(&[String]) -> bool + Sync)>,
 ) -> Result<Vec<ControlSearchHit>> {
+    options.cancel.check()?;
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
     let observe_control =
         std::env::var_os("ARKNIGHTS_INFRA_OBSERVE_CONTROL").is_some_and(|value| value == "1");
-    let model = crate::mood::default_mood_model()?;
+    let model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;
     let mut excluded_rule_buffs: Option<HashSet<&str>> = None;
     let mut entries = Vec::with_capacity(pool.entries.len());
     for entry in &pool.entries {
@@ -822,15 +845,15 @@ pub(super) fn search_control_in_order(
         skipped_regions: Cell::new(0),
     };
 
-    let Some(mut selected) = evaluate_legal_prefix(&ctx) else {
+    let Some(mut selected) = evaluate_legal_prefix(&ctx)? else {
         return Ok(Vec::new());
     };
-    if !select_required_groups(&ctx, &mut selected) {
+    if !select_required_groups(&ctx, &mut selected)? {
         return Ok(Vec::new());
     }
-    select_regional_optima(&ctx, &mut selected);
-    select_global_recovery(&ctx, &mut selected);
-    if !ctx.options.layout.auto_rotation && !fill_mood_and_ordinary(&ctx, &mut selected) {
+    select_regional_optima(&ctx, &mut selected)?;
+    select_global_recovery(&ctx, &mut selected)?;
+    if !ctx.options.layout.auto_rotation && !fill_mood_and_ordinary(&ctx, &mut selected)? {
         return Ok(Vec::new());
     }
     if !options

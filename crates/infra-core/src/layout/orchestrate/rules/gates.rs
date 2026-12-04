@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::global_resource::GlobalResourceKey;
 use crate::layout::assignment::BaseAssignment;
 use crate::layout::blueprint::{RoomBlueprint, RoomProduct};
@@ -32,7 +32,9 @@ pub(super) fn control_prefix_is_legal(
         .iter()
         .map(|op| (op.name.clone(), op.elite))
         .collect();
-    if crate::mood::default_mood_model()?.control_global_recovery_has_conflict(&control) {
+    if crate::mood::resolve_mood_model(ctx.mood_model)?
+        .control_global_recovery_has_conflict(&control)
+    {
         return Ok(false);
     }
     let layout = crate::layout::resolve_control_input_layout(
@@ -116,6 +118,7 @@ pub(super) fn dynamic_gates_match(
     }) {
         return Ok(Some(Vec::new()));
     }
+    ctx.cancel.check()?;
     let layout = crate::layout::resolve_layout_snapshot(
         ctx.blueprint,
         assignment,
@@ -126,11 +129,15 @@ pub(super) fn dynamic_gates_match(
     )?;
     let mut reserves = Vec::new();
     for gate in gates {
+        ctx.cancel.check()?;
         match gate {
             GateSpec::ResourceAtLeast { resource, value } => {
-                if !GlobalResourceKey::parse(resource)
-                    .is_some_and(|key| layout.global.get(key) >= *value)
-                {
+                let key = GlobalResourceKey::parse(resource).ok_or_else(|| {
+                    Error::msg(format!(
+                        "unknown global resource key in orchestration gate: {resource:?}"
+                    ))
+                })?;
+                if layout.global.get(key) < *value {
                     return Ok(None);
                 }
             }
@@ -173,13 +180,14 @@ pub(super) fn dynamic_gates_match(
                     shift_hours: ctx.shift_hours,
                     order_mode: crate::trade::input::TradeSearchOrderMode::Single(*order),
                     full_pool: true,
+                    cancel: ctx.cancel.clone(),
                     ..crate::search::TradeSearchOptions::default()
                 };
                 let first_room = matching_rooms[0];
                 if first_room.operator_capacity() < 3 {
                     return Ok(None);
                 }
-                let Ok(first_hit) = crate::search::pick_trade_role_hit(
+                let first_hit = match crate::search::pick_trade_role_hit(
                     role,
                     &pool,
                     ctx.table,
@@ -187,35 +195,48 @@ pub(super) fn dynamic_gates_match(
                     &layout,
                     used,
                     20,
-                ) else {
-                    return Ok(None);
+                ) {
+                    Ok(hit) => hit,
+                    Err(Error::NoCandidate(_)) => return Ok(None),
+                    Err(err) => return Err(err),
                 };
                 let reserved_operators = first_hit.names;
                 let reserved_operator_set: HashSet<_> =
                     reserved_operators.iter().cloned().collect();
-                let room_feasible = |room: &&RoomBlueprint| {
-                    if room.operator_capacity() < 3 {
-                        return false;
+                let mut feasible = *all_matching_rooms;
+                for room in &matching_rooms {
+                    ctx.cancel.check()?;
+                    let room_ok = if room.operator_capacity() < 3 {
+                        false
+                    } else {
+                        match crate::search::pick_trade_role_hit_requiring(
+                            role,
+                            &pool,
+                            ctx.table,
+                            options_for(room),
+                            &layout,
+                            used,
+                            20,
+                            &reserved_operators,
+                        ) {
+                            Ok(hit) => {
+                                hit.names.iter().cloned().collect::<HashSet<_>>()
+                                    == reserved_operator_set
+                            }
+                            Err(Error::NoCandidate(_)) => false,
+                            Err(err) => return Err(err),
+                        }
+                    };
+                    if *all_matching_rooms {
+                        if !room_ok {
+                            feasible = false;
+                            break;
+                        }
+                    } else if room_ok {
+                        feasible = true;
+                        break;
                     }
-                    crate::search::pick_trade_role_hit_requiring(
-                        role,
-                        &pool,
-                        ctx.table,
-                        options_for(room),
-                        &layout,
-                        used,
-                        20,
-                        &reserved_operators,
-                    )
-                    .is_ok_and(|hit| {
-                        hit.names.iter().cloned().collect::<HashSet<_>>() == reserved_operator_set
-                    })
-                };
-                let feasible = if *all_matching_rooms {
-                    matching_rooms.iter().all(room_feasible)
-                } else {
-                    matching_rooms.iter().any(room_feasible)
-                };
+                }
                 if !feasible {
                     return Ok(None);
                 }

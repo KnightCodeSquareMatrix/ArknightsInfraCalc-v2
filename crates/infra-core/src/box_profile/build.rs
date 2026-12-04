@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
 
 use crate::efficiency::Efficiency;
 use crate::error::Result;
+use crate::export::maa::MaaScheduleImport;
 use crate::instances::OperatorInstances;
 use crate::layout::BaseBlueprint;
 use crate::operbox::{default_operbox_full_e2_path, OperBox};
@@ -12,8 +14,19 @@ use crate::search::{ManuSearchReport, TradeSearchReport};
 use crate::skill_table::SkillTable;
 use crate::tier::PromotionTier;
 
-use super::eval::{default_schedule_export_path, run_schedule_eval_probe};
+use super::eval::{
+    default_schedule_export_path, run_schedule_eval_probe_from_schedule_with_model_and_cancel,
+    run_schedule_eval_probe_with_model_and_cancel,
+};
 use super::probe::LayoutProbe;
+
+/// 与运行时 `data_fingerprint` 同批启动字节构建的只读基线快照。
+#[derive(Debug, Clone)]
+pub struct BaselineSnapshot {
+    pub operbox: OperBox,
+    pub schedule: MaaScheduleImport,
+    pub baseline_label: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct BoxProfileOptions {
@@ -28,6 +41,9 @@ pub struct BoxProfileOptions {
     pub baseline_operbox: Option<PathBuf>,
     /// 公孙参考排班 JSON（默认 `schedule_export.json`）。
     pub baseline_schedule: Option<PathBuf>,
+    /// 启动期已锁定与 `data_fingerprint` 绑定的基线快照；无自定义路径时优先使用。
+    pub baseline_snapshot: Option<Arc<BaselineSnapshot>>,
+    pub mood_model: Option<Arc<crate::mood::MoodModel>>,
     pub gap_warn: f64,
     pub gap_critical: f64,
     pub cancel: crate::cancel::CancelToken,
@@ -44,6 +60,8 @@ impl Default for BoxProfileOptions {
             support_combinations_enable: false,
             baseline_operbox: None,
             baseline_schedule: None,
+            baseline_snapshot: None,
+            mood_model: None,
             gap_warn: 0.08,
             gap_critical: 0.20,
             cancel: crate::cancel::CancelToken::none(),
@@ -170,11 +188,15 @@ pub fn build_box_profile(
     operbox_label: &str,
     options: &BoxProfileOptions,
 ) -> Result<BoxProfile> {
+    options.cancel.check()?;
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
     // current：用户练度 → solver 排班；baseline：公孙固定编制 + 顶配练度 eval。
     let rotation_request = options
         .rotation_request
         .unwrap_or(TimedRotationRequest::Named(options.rotation_profile));
-    let current = super::probe::run_user_rotation_probe_with_request_and_preferences(
+    let current = super::probe::run_user_rotation_probe_with_request_and_preferences_with_model(
         blueprint,
         operbox,
         instances,
@@ -185,6 +207,8 @@ pub fn build_box_profile(
         options.fiammetta_enable,
         options.support_combinations_enable,
         None,
+        options.mood_model.as_deref(),
+        &options.cancel,
     )?;
     build_box_profile_from_current_probe(
         &current,
@@ -230,23 +254,52 @@ pub fn build_box_profile_from_metrics(
     operbox_label: &str,
     options: &BoxProfileOptions,
 ) -> Result<BoxProfile> {
-    let schedule_path = options
-        .baseline_schedule
-        .clone()
-        .unwrap_or_else(|| default_schedule_export_path().expect("schedule_export path"));
-    let full_e2_path = options
-        .baseline_operbox
-        .clone()
-        .unwrap_or_else(|| default_operbox_full_e2_path().expect("baseline operbox path"));
+    options.cancel.check()?;
+    if let Some(model) = options.mood_model.as_deref() {
+        model.validate()?;
+    }
+    if options.baseline_schedule.is_none() && options.baseline_operbox.is_none() {
+        if let Some(snapshot) = options.baseline_snapshot.as_deref() {
+            let baseline = run_schedule_eval_probe_from_schedule_with_model_and_cancel(
+                blueprint,
+                &snapshot.operbox,
+                instances,
+                table,
+                &snapshot.schedule,
+                options.mood_model.as_deref(),
+                &options.cancel,
+            )?;
+            return Ok(assemble_box_profile(
+                current,
+                &BoxProfileMetrics::from(&baseline),
+                operbox,
+                layout_label,
+                operbox_label,
+                snapshot.baseline_label.clone(),
+                options,
+            ));
+        }
+    }
+
+    let schedule_path = match options.baseline_schedule.clone() {
+        Some(path) => path,
+        None => default_schedule_export_path()?,
+    };
+    let full_e2_path = match options.baseline_operbox.clone() {
+        Some(path) => path,
+        None => default_operbox_full_e2_path()?,
+    };
     let baseline_operbox = OperBox::load(&full_e2_path)?;
     let baseline_label = format!("{} (full_e2)", schedule_path.display());
 
-    let baseline = run_schedule_eval_probe(
+    let baseline = run_schedule_eval_probe_with_model_and_cancel(
         blueprint,
         &baseline_operbox,
         instances,
         table,
         &schedule_path,
+        options.mood_model.as_deref(),
+        &options.cancel,
     )?;
 
     Ok(assemble_box_profile(

@@ -12,8 +12,7 @@ use super::types::{
     ProducerAdmission, ProducerRule, ProducerRuleCatalog, ResolvedProducerDependency,
 };
 
-static PRODUCER_RULE_CATALOG: OnceLock<std::result::Result<ProducerRuleCatalog, String>> =
-    OnceLock::new();
+static PRODUCER_RULE_CATALOG: OnceLock<ProducerRuleCatalog> = OnceLock::new();
 
 pub fn default_producer_rules_path() -> Result<std::path::PathBuf> {
     crate::skill_table::data_path("producer_rules.json")
@@ -27,21 +26,82 @@ pub fn load_producer_rule_catalog(path: &Path, table: &SkillTable) -> Result<Pro
     Ok(catalog)
 }
 
-pub fn producer_rule_catalog(table: &SkillTable) -> Result<&'static ProducerRuleCatalog> {
-    let catalog = PRODUCER_RULE_CATALOG
-        .get_or_init(|| {
-            let path = default_producer_rules_path().map_err(|error| error.to_string())?;
-            let raw = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
-            serde_json::from_str(&raw)
-                .map_err(|error| format!("producer rules parse {}: {error}", path.display()))
-        })
-        .as_ref()
-        .map_err(|message| Error::msg(message.clone()))?;
+pub(crate) fn parse_and_validate_producer_rule_catalog_from_bytes(
+    bytes: &[u8],
+    table: &SkillTable,
+    label: &str,
+) -> Result<ProducerRuleCatalog> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|error| Error::msg(format!("producer rules utf8 {label}: {error}")))?;
+    let catalog: ProducerRuleCatalog = serde_json::from_str(raw)
+        .map_err(|error| Error::msg(format!("producer rules parse {label}: {error}")))?;
+    validate_producer_rule_catalog(&catalog, table).map_err(Error::msg)?;
+    Ok(catalog)
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_producer_rule_catalog_initialized() -> bool {
+    PRODUCER_RULE_CATALOG.get().is_some()
+}
+
+pub(crate) fn get_producer_rule_catalog() -> Option<&'static ProducerRuleCatalog> {
+    PRODUCER_RULE_CATALOG.get()
+}
+
+#[allow(dead_code)]
+pub(crate) fn load_and_validate_default_producer_rule_catalog(
+    table: &SkillTable,
+) -> Result<ProducerRuleCatalog> {
+    let path = default_producer_rules_path()?;
+    let raw = std::fs::read_to_string(&path)?;
+    let catalog: ProducerRuleCatalog = serde_json::from_str(&raw)
+        .map_err(|error| Error::msg(format!("producer rules parse {}: {error}", path.display())))?;
+    validate_producer_rule_catalog(&catalog, table).map_err(Error::msg)?;
+    Ok(catalog)
+}
+
+pub(crate) fn validate_producer_catalog_for_table(
+    catalog: &ProducerRuleCatalog,
+    table: &SkillTable,
+) -> Result<()> {
     table
         .default_producer_validation
         .get_or_init(|| validate_producer_rule_catalog(catalog, table))
         .as_ref()
-        .map_err(|message| Error::msg(message.clone()))?;
+        .map_err(|message| Error::msg(message.clone()))
+        .map(|_| ())
+}
+
+pub(crate) fn publish_producer_rule_catalog_locked(catalog: ProducerRuleCatalog) -> Result<()> {
+    PRODUCER_RULE_CATALOG
+        .set(catalog)
+        .map_err(|_| Error::msg("producer rule catalog already initialized"))
+}
+
+pub fn producer_rule_catalog(table: &SkillTable) -> Result<&'static ProducerRuleCatalog> {
+    let catalog = if let Some(catalog) = PRODUCER_RULE_CATALOG.get() {
+        catalog
+    } else {
+        let _guard = crate::runtime::lock_registry_init();
+        if let Some(catalog) = PRODUCER_RULE_CATALOG.get() {
+            catalog
+        } else {
+            let path = default_producer_rules_path()?;
+            let bytes = std::fs::read(&path)?;
+            let label = path.display().to_string();
+            let catalog =
+                parse_and_validate_producer_rule_catalog_from_bytes(&bytes, table, &label)?;
+            let fp = crate::runtime::sha256_bytes_hex(&bytes);
+            if PRODUCER_RULE_CATALOG.set(catalog).is_ok() {
+                crate::runtime::record_published_producer_fingerprint_locked(fp);
+                let _ = table.default_producer_validation.set(Ok(()));
+            }
+            PRODUCER_RULE_CATALOG
+                .get()
+                .expect("producer rule catalog initialized under registry lock")
+        }
+    };
+    validate_producer_catalog_for_table(catalog, table)?;
     Ok(catalog)
 }
 

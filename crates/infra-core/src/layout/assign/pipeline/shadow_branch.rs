@@ -6,7 +6,7 @@ use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId, RoomProduct}
 use crate::layout::orchestrate::AssignmentPlan;
 use crate::layout::{OccupancyState, SeatOrigin};
 use crate::pool::TradePool;
-use crate::scoring::evaluate_trade_manufacture_weighted_efficiency;
+use crate::scoring::evaluate_trade_manufacture_weighted_efficiency_millis;
 use crate::search::{ManuSearchHit, TradeSearchHit};
 
 use super::super::commit::{
@@ -101,10 +101,12 @@ pub(super) fn apply_shadow_trade_manufacture_pair(
                 manu
             }
         }
+        (Err(Error::Cancelled), _) | (_, Err(Error::Cancelled)) => return Err(Error::Cancelled),
         (Ok(trade), Err(Error::NoCandidate(_))) => trade,
         (Err(Error::NoCandidate(_)), Ok(manu)) => manu,
         (Ok(_), Err(error)) | (Err(error), Ok(_)) => return Err(error),
         (Err(Error::NoCandidate(_)), Err(Error::NoCandidate(_))) => return Ok(None),
+        (Err(Error::NoCandidate(_)), Err(error)) => return Err(error),
         (Err(error), Err(_)) => return Err(error),
     };
     Ok(Some(winner.state))
@@ -411,7 +413,7 @@ fn fill_manufacture_remainder(
 
 struct ShadowBranch {
     state: CandidateState,
-    score_millis: i64,
+    score_millis: i128,
 }
 
 fn first_shadow_rooms<'a>(
@@ -479,17 +481,18 @@ fn pick_shadow_manufacture(
     room_level: u8,
     used: &HashSet<String>,
 ) -> Result<ManuSearchHit> {
-    let options = manu_options(layout, run.options, recipe, room_level);
+    let options = manu_options(layout, run.options, recipe, room_level)?;
     let top_k = options.top_k;
     let candidate_pool = if run.options.auto_rotation {
         crate::pool::filter_manufacture_pool(pool, used)
     } else {
         manufacture_candidate_pool_for_demand(pool, used)
     };
-    pick_manu_hit(&candidate_pool, run.table, options.clone(), used, top_k)
-        .or_else(|_| pick_manu_hit(pool, run.table, options, used, top_k))
-        .or_else(|_| {
-            pick_capacity_manu_hit(
+    match pick_manu_hit(&candidate_pool, run.table, options.clone(), used, top_k) {
+        Ok(hit) => Ok(hit),
+        Err(Error::NoCandidate(_)) => match pick_manu_hit(pool, run.table, options, used, top_k) {
+            Ok(hit) => Ok(hit),
+            Err(Error::NoCandidate(_)) => pick_capacity_manu_hit(
                 pool,
                 run.table,
                 layout,
@@ -497,39 +500,41 @@ fn pick_shadow_manufacture(
                 recipe,
                 used,
                 room_level,
-            )
-        })
+            ),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    }
 }
 
 fn settle_shadow_branch(mut branch_run: AssignmentRun<'_>) -> Result<ShadowBranch> {
     branch_run.mark_production_dirty();
     branch_run.ensure_production_snapshots_fresh()?;
-    let (trade_total, manufacture_total) =
-        trade_manufacture_efficiency_totals(&branch_run.state.assignment);
-    let score = evaluate_trade_manufacture_weighted_efficiency(
-        trade_total,
-        manufacture_total,
+    let (trade_millis, manufacture_millis) =
+        trade_manufacture_efficiency_millis_totals(&branch_run.state.assignment);
+    let score_millis = evaluate_trade_manufacture_weighted_efficiency_millis(
+        trade_millis,
+        manufacture_millis,
         branch_run.options.trade_manufacture_weights,
-    );
+    )?;
     Ok(ShadowBranch {
         state: branch_run.state,
-        score_millis: score.sort_key_millis,
+        score_millis,
     })
 }
 
-pub(super) fn trade_manufacture_efficiency_totals(
+pub(super) fn trade_manufacture_efficiency_millis_totals(
     assignment: &BaseAssignment,
-) -> (crate::Efficiency, crate::Efficiency) {
-    assignment.iter_rooms().fold(
-        (crate::Efficiency::ZERO, crate::Efficiency::ZERO),
-        |(trade_total, manufacture_total), room| {
+) -> (i128, i128) {
+    assignment
+        .iter_rooms()
+        .fold((0i128, 0i128), |(trade_total, manufacture_total), room| {
             let Some(snapshot) = &room.efficiency else {
                 return (trade_total, manufacture_total);
             };
             (
-                trade_total + snapshot.trade_total_efficiency,
-                manufacture_total + snapshot.manufacture_final_efficiency,
+                trade_total + i128::from(snapshot.trade_total_efficiency.millis()),
+                manufacture_total + i128::from(snapshot.manufacture_final_efficiency.millis()),
             )
-        },
-    )
+        })
 }

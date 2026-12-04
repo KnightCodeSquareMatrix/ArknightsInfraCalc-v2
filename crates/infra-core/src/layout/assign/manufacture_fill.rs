@@ -97,15 +97,16 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
             Some(RoomProduct::Factory { recipe }) => *recipe,
             _ => continue,
         };
+        let effective_mood = options.effective_mood()?;
         let current_layout = crate::layout::resolve_layout_snapshot(
             blueprint,
             assignment,
             Some(instances),
             Some(table),
-            options.mood,
+            effective_mood,
             Some(operbox.durin_dorm_planning_count(instances)),
         )?;
-        let opts = manu_options(&current_layout, options, recipe, room.level);
+        let opts = manu_options(&current_layout, options, recipe, room.level)?;
         let existing = assignment.operators_in(&room.id);
         if existing.len() > 1 {
             let anchors: Vec<_> = existing
@@ -138,25 +139,31 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
         }
         let hit = if existing.is_empty() {
             let room_query = occupancy.query_for_room(Some(FacilityKind::Factory));
-            pick_manu_hit(
+            match pick_manu_hit(
                 &candidate_pool,
                 table,
                 opts.clone(),
                 &room_query,
                 options.top_k,
-            )
-            .or_else(|_| pick_manu_hit(pool, table, opts, &room_query, options.top_k))
-            .or_else(|_| {
-                pick_capacity_manu_hit(
-                    pool,
-                    table,
-                    &current_layout,
-                    options,
-                    recipe,
-                    &room_query,
-                    room.level,
-                )
-            })
+            ) {
+                Ok(hit) => Ok(hit),
+                Err(Error::NoCandidate(_)) => {
+                    match pick_manu_hit(pool, table, opts, &room_query, options.top_k) {
+                        Ok(hit) => Ok(hit),
+                        Err(Error::NoCandidate(_)) => pick_capacity_manu_hit(
+                            pool,
+                            table,
+                            &current_layout,
+                            options,
+                            recipe,
+                            &room_query,
+                            room.level,
+                        ),
+                        Err(err) => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
+            }
         } else {
             let anchor = existing[0].name.clone();
             // forbid-same-room：anchor 房禁止纳入指定干员（迷迭香 ≠ 清流/温蒂同房）。
@@ -237,17 +244,20 @@ pub(super) fn prune_auto_zero_marginal_manu_hit(
                 compiled_atoms: Some(Arc::from([])),
             })
     };
+    let effective_mood = options.effective_mood()?;
     let eval_ops = |ops: Vec<crate::manufacture::ManuOperator>| -> Result<(f64, i32)> {
-        let solved = crate::manufacture::solve_manufacture_with_shift(
+        let solved = crate::manufacture::solve_manufacture_with_shift_with_model_and_cancel(
             &ManuRoomInput {
                 level: room_level,
                 operators: ops,
                 active_recipe: recipe,
-                mood: options.mood,
+                mood: effective_mood,
                 layout: Arc::clone(&shared_layout),
             },
             table,
             hours,
+            options.mood_model.as_deref(),
+            &options.cancel,
         )?;
         Ok((solved.final_efficiency.as_f64(), solved.storage_limit))
     };
@@ -291,14 +301,7 @@ pub(super) fn prune_auto_zero_marginal_manu_hit(
     let Some(entries) = entries else {
         return Ok(None);
     };
-    Ok(score_manu_entries(
-        &entries,
-        table,
-        &shared_layout,
-        options,
-        recipe,
-        room_level,
-    ))
+    score_manu_entries(&entries, table, &shared_layout, options, recipe, room_level)
 }
 
 pub(super) fn refresh_manufacture_efficiency_snapshots(
@@ -309,12 +312,13 @@ pub(super) fn refresh_manufacture_efficiency_snapshots(
     options: &AssignBaseOptions,
     durin_dorm_planning: Option<u8>,
 ) -> Result<()> {
+    let effective_mood = options.effective_mood()?;
     let final_resolved = crate::layout::resolve_base(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_dorm_planning,
     )?;
     refresh_resolved_manufacture_efficiencies(
@@ -334,7 +338,12 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
     options: &AssignBaseOptions,
     durin_plan: Option<u8>,
 ) -> Result<()> {
+    let model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;
+    let mood_model_key: Arc<[u8]> =
+        Arc::from(crate::search::memo::encode_deterministic_mood_model(model)?);
+    let effective_mood = options.resolved_mood(model)?;
     for room in rooms {
+        options.cancel.check()?;
         if room.operators.is_empty() || assignment.operators_in(&room.id).is_empty() {
             assignment.clear_room_efficiency(&room.id);
             continue;
@@ -348,7 +357,7 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
             level: room.level,
             operators: room.operators,
             active_recipe: room.recipe,
-            mood: options.mood,
+            mood: effective_mood,
             layout: Arc::new(room.layout),
         };
         if !crate::search::manufacture_peers_compatible(&input.operators, table) {
@@ -358,7 +367,13 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
             )));
         }
         let hours = input.layout.evaluation_hours(options.shift_hours)?;
-        let solved = crate::manufacture::solve_manufacture_with_shift(&input, table, hours)?;
+        let solved = crate::manufacture::solve_manufacture_with_shift_with_model_and_cancel(
+            &input,
+            table,
+            hours,
+            Some(model),
+            &options.cancel,
+        )?;
         let operators = assignment.operators_in(&room.id).to_vec();
         let eval_context = crate::layout::assignment::SnapshotEvalContext {
             table_identity: table.identity(),
@@ -368,10 +383,11 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
                 level: room.level,
                 recipe: room.recipe,
                 operators: resolved_operators,
+                mood_model_key: Arc::clone(&mood_model_key),
             },
             layout: input.layout,
             effective_hours: hours,
-            mood: options.mood,
+            mood: effective_mood,
             auto_rotation: options.auto_rotation,
             durin_plan,
         };
@@ -507,12 +523,13 @@ pub(crate) fn refill_manu_room_with_core(
     let forbidden: HashSet<String> = forbidden_names.iter().cloned().collect();
     let mut query = occupancy.query_for_room(Some(FacilityKind::Factory));
     query.forbid_names(forbidden.iter().cloned());
+    let effective_mood = options.effective_mood()?;
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
         Some(instances),
         Some(table),
-        options.mood,
+        effective_mood,
         durin_dorm_planning,
     )?;
     let hit = pick_manu_hit_with_anchor(
@@ -522,12 +539,14 @@ pub(crate) fn refill_manu_room_with_core(
             level: room.level,
             operator_capacity: room.operator_capacity(),
             top_k: options.top_k,
-            mood: options.mood,
+            mood: effective_mood,
             shift_hours: Some(options.shift_hours),
             layout: std::sync::Arc::new(layout),
             recipe_mode: crate::manufacture::ManuSearchRecipeMode::Single(*recipe),
             must_include_name: Some(core.to_string()),
             full_pool: true,
+            mood_model: options.mood_model.clone(),
+            cancel: options.cancel.clone(),
             ..ManuSearchOptions::default()
         },
         &query,
@@ -665,31 +684,42 @@ pub(crate) fn assign_manu_room_with_anchors_with_occupancy(
     };
     let score_layout = Arc::new(layout.clone());
     for filler_count in filler_counts {
+        options.cancel.check()?;
         let mut entries: Vec<_> = anchors.iter().collect();
-        visit_manu_filler_combos(&fillers, filler_count, 0, &mut entries, &mut |entries| {
-            let Some(hit) =
-                score_manu_entries(entries, table, &score_layout, options, recipe, room_level)
-            else {
-                return;
-            };
-            let replace = best_hit.as_ref().is_none_or(|best: &ManuSearchHit| {
-                let ordering = hit
-                    .final_efficiency
-                    .cmp(&best.final_efficiency)
-                    .then_with(|| {
-                        hit.storage
-                            .gold
-                            .max(hit.storage.battle_record)
-                            .cmp(&best.storage.gold.max(best.storage.battle_record))
-                    })
-                    .then_with(|| best.names.cmp(&hit.names));
-                // Iterator::max_by retains the last equal maximum.
-                ordering != std::cmp::Ordering::Less
-            });
-            if replace {
-                best_hit = Some(hit);
-            }
-        });
+        let mut ticks = 0usize;
+        visit_manu_filler_combos(
+            &fillers,
+            filler_count,
+            0,
+            &options.cancel,
+            &mut ticks,
+            &mut entries,
+            &mut |entries| {
+                let Some(hit) =
+                    score_manu_entries(entries, table, &score_layout, options, recipe, room_level)?
+                else {
+                    return Ok(());
+                };
+                let replace = best_hit.as_ref().is_none_or(|best: &ManuSearchHit| {
+                    let ordering = hit
+                        .final_efficiency
+                        .cmp(&best.final_efficiency)
+                        .then_with(|| {
+                            hit.storage
+                                .gold
+                                .max(hit.storage.battle_record)
+                                .cmp(&best.storage.gold.max(best.storage.battle_record))
+                        })
+                        .then_with(|| best.names.cmp(&hit.names));
+                    // Iterator::max_by retains the last equal maximum.
+                    ordering != std::cmp::Ordering::Less
+                });
+                if replace {
+                    best_hit = Some(hit);
+                }
+                Ok(())
+            },
+        )?;
         if best_hit.is_some() {
             break;
         }
@@ -748,21 +778,28 @@ fn visit_manu_filler_combos<'a>(
     entries: &'a [ManuPoolEntry],
     need: usize,
     start: usize,
+    cancel: &crate::cancel::CancelToken,
+    ticks: &mut usize,
     current: &mut Vec<&'a ManuPoolEntry>,
-    visit: &mut impl FnMut(&[&'a ManuPoolEntry]),
-) {
+    visit: &mut impl FnMut(&[&'a ManuPoolEntry]) -> Result<()>,
+) -> Result<()> {
     if need == 0 {
-        visit(current);
-        return;
+        *ticks += 1;
+        if (*ticks & 255) == 0 {
+            cancel.check()?;
+        }
+        visit(current)?;
+        return Ok(());
     }
     for idx in start..entries.len() {
         if entries.len().saturating_sub(idx) < need {
             break;
         }
         current.push(&entries[idx]);
-        visit_manu_filler_combos(entries, need - 1, idx + 1, current, visit);
+        visit_manu_filler_combos(entries, need - 1, idx + 1, cancel, ticks, current, visit)?;
         current.pop();
     }
+    Ok(())
 }
 
 fn score_manu_entries(
@@ -772,23 +809,34 @@ fn score_manu_entries(
     options: &AssignBaseOptions,
     recipe: RecipeKind,
     room_level: u8,
-) -> Option<ManuSearchHit> {
+) -> Result<Option<ManuSearchHit>> {
     let operators = entries
         .iter()
         .map(|entry| entry.to_manu_operator())
         .collect::<Vec<_>>();
     if !crate::search::manufacture_peers_compatible(&operators, table) {
-        return None;
+        return Ok(None);
     }
-    let hours = layout.evaluation_hours(options.shift_hours).ok()?;
+    let hours = layout.evaluation_hours(options.shift_hours)?;
+    let effective_mood = options.effective_mood()?;
     let input = ManuRoomInput {
         level: room_level,
         operators,
         active_recipe: recipe,
-        mood: options.mood,
+        mood: effective_mood,
         layout: Arc::clone(layout),
     };
-    let result = crate::manufacture::solve_manufacture_with_shift(&input, table, hours).ok()?;
+    let result = match crate::manufacture::solve_manufacture_with_shift_with_model_and_cancel(
+        &input,
+        table,
+        hours,
+        options.mood_model.as_deref(),
+        &options.cancel,
+    ) {
+        Ok(result) => result,
+        Err(Error::NoCandidate(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
     let names = entries.iter().map(|entry| entry.name.clone()).collect();
     let mut per_station = crate::manufacture::ManuProdBreakdown::default();
     let mut storage = crate::manufacture::ManuStorageBreakdown::default();
@@ -810,7 +858,7 @@ fn score_manu_entries(
         }
         RecipeKind::All => "all",
     };
-    Some(ManuSearchHit {
+    Ok(Some(ManuSearchHit {
         names,
         gold_names: vec![],
         battle_record_names: vec![],
@@ -828,7 +876,7 @@ fn score_manu_entries(
             storage_limit: result.storage_limit,
             recipe: recipe_label.to_string(),
         },
-    })
+    }))
 }
 
 pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
@@ -845,9 +893,10 @@ pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
         let ready_pool = filter_manufacture_pool_by_lookup(pool, used);
         // 缺员兜底也枚举最终名单（包含自动化等完整合法池）；单人前缀撑不满，不能推出补齐后撑不满。
         for count in (1..=capacity.min(ready_pool.entries.len())).rev() {
-            let mut opts = manu_options(layout, options, recipe, room_level);
+            options.cancel.check()?;
+            let mut opts = manu_options(layout, options, recipe, room_level)?;
             opts.operator_capacity = count;
-            if let Ok(hit) = search_manu_hit_in_pool(
+            match search_manu_hit_in_pool(
                 &ready_pool,
                 table,
                 opts,
@@ -855,13 +904,16 @@ pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
                 options.top_k,
                 "partial manufacture pool",
             ) {
-                return Ok(hit);
+                Ok(hit) => return Ok(hit),
+                Err(Error::NoCandidate(_)) => {}
+                Err(err) => return Err(err),
             }
         }
         return Err(Error::no_candidate(
             "no admitted partial manufacture candidate",
         ));
     }
+    let effective_mood = options.effective_mood()?;
     let general_pool = filter_general_manufacture_search_pool(pool);
     let entries: Vec<_> = general_pool
         .entries
@@ -878,11 +930,17 @@ pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
         level: room_level,
         operators,
         active_recipe: recipe,
-        mood: options.mood,
+        mood: effective_mood,
         layout: Arc::new(layout.clone()),
     };
-    let result =
-        crate::manufacture::solve_manufacture_with_shift(&input, table, options.shift_hours)?;
+    let hours = layout.evaluation_hours(options.shift_hours)?;
+    let result = crate::manufacture::solve_manufacture_with_shift_with_model_and_cancel(
+        &input,
+        table,
+        hours,
+        options.mood_model.as_deref(),
+        &options.cancel,
+    )?;
     let names = entries.iter().map(|entry| entry.name.clone()).collect();
     let mut per_station = crate::manufacture::ManuProdBreakdown::default();
     let mut storage = crate::manufacture::ManuStorageBreakdown::default();
@@ -978,16 +1036,18 @@ pub(super) fn manu_options(
     options: &AssignBaseOptions,
     recipe: RecipeKind,
     room_level: u8,
-) -> ManuSearchOptions {
-    ManuSearchOptions {
+) -> Result<ManuSearchOptions> {
+    Ok(ManuSearchOptions {
         level: room_level,
         operator_capacity: station_operator_capacity(room_level),
         top_k: options.top_k,
-        mood: options.mood,
+        mood: options.effective_mood()?,
         shift_hours: Some(options.shift_hours),
         layout: Arc::new(layout.clone()),
         recipe_mode: ManuSearchRecipeMode::Single(recipe),
         full_pool: true,
+        mood_model: options.mood_model.clone(),
+        cancel: options.cancel.clone(),
         ..ManuSearchOptions::default()
-    }
+    })
 }

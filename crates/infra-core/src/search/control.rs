@@ -99,6 +99,7 @@ pub struct ControlSearchOptions {
     pub saileach_best_office_pct: Option<f64>,
     /// Plan 是否硬要求琴柳。硬要求时不能由该特判移除。
     pub saileach_required: bool,
+    pub mood_model: Option<std::sync::Arc<crate::mood::MoodModel>>,
     pub cancel: crate::cancel::CancelToken,
 }
 
@@ -115,6 +116,7 @@ impl Default for ControlSearchOptions {
             fill_policy: ControlFillPolicy::default(),
             saileach_best_office_pct: None,
             saileach_required: false,
+            mood_model: None,
             cancel: crate::cancel::CancelToken::none(),
         }
     }

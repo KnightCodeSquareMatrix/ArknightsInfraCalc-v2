@@ -575,6 +575,63 @@ pub(crate) fn assert_final_control_rotation(
     Ok(())
 }
 
+const DELEGATED_CONTROL_MOOD_BUFFS: [&str; 12] = [
+    "control_mp_cost[000]",
+    "control_mp_cost[001]",
+    "control_mp_cost[002]",
+    "control_mp_cost[003]",
+    "control_mp_cost[004]",
+    "control_mp_cost[005]",
+    "control_mp_cost[006]",
+    "control_mp_cost[009]",
+    "control_mp_cost[011]",
+    "control_mp_cost[013]",
+    "control_mp_cost[014]",
+    "control_mp_cost&faction[900]",
+];
+
+pub(crate) fn validate_control_mood_runtime_config(
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    model: &crate::mood::MoodModel,
+) -> Result<()> {
+    model.validate()?;
+    for (key, inst) in instances.iter() {
+        for bid in inst.control_buff_ids() {
+            match table.get(bid) {
+                Some(skill) if skill.facility == "control" => {}
+                Some(skill) => {
+                    return Err(Error::msg(format!(
+                        "assert-invariants control_mood_projection: {key} control buff {bid} has wrong facility {}",
+                        skill.facility
+                    )));
+                }
+                None if crate::skill_table::is_legacy_unmodeled_control_binding(
+                    key.as_str(),
+                    bid,
+                ) => {}
+                None => {
+                    return Err(Error::msg(format!(
+                        "assert-invariants control_mood_projection: {key} references unknown control buff {bid}"
+                    )));
+                }
+            }
+        }
+    }
+    validate_control_pair_recovery_config(instances, table, model)?;
+    for id in DELEGATED_CONTROL_MOOD_BUFFS {
+        if table
+            .get(id)
+            .is_none_or(|skill| skill.facility != "control" || !skill.atoms.is_empty())
+        {
+            return Err(Error::msg(format!(
+                "assert-invariants control_mood_projection: missing delegated source {id}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Data-contract witnesses for the sources repaired in this change. These run
 /// in the final Rust gate, using the same model and instances as the report.
 pub(crate) fn collect_control_mood_mapping_issues(
@@ -582,132 +639,58 @@ pub(crate) fn collect_control_mood_mapping_issues(
     instances: &OperatorInstances,
     table: &SkillTable,
     report: &TeamRotationReport,
-) -> Vec<super::RotationIssue> {
+    mood_model: Option<&crate::mood::MoodModel>,
+) -> Result<Vec<super::RotationIssue>> {
     let mut issues = Vec::new();
     macro_rules! check {
         ($rule:literal, $body:block) => {
-            if let Err(error) = (|| -> Result<()> {
+            match (|| -> Result<()> {
                 $body;
                 Ok(())
             })() {
-                issues.push(super::RotationIssue {
-                    rule: $rule,
-                    message: error.to_string(),
-                });
+                Ok(()) => {}
+                Err(
+                    error @ (Error::Cancelled
+                    | Error::Io(_)
+                    | Error::Json(_)
+                    | Error::Csv(_)
+                    | Error::Unsupported(_)),
+                ) => return Err(error),
+                Err(error) => {
+                    issues.push(super::RotationIssue {
+                        rule: $rule,
+                        message: error.to_string(),
+                    });
+                }
             }
         };
     }
-    let model = crate::mood::default_mood_model();
-    check!("control_pair_mapping", {
-        let model = model.as_ref().map_err(|error| {
-            Error::msg(format!("cannot evaluate control pair mapping: {error}"))
-        })?;
-        assert_control_pair_recovery(blueprint, instances, table, report, model)?;
-    });
-    check!("control_rainbow_mapping", {
-        let model = model.as_ref().map_err(|error| {
-            Error::msg(format!("cannot evaluate control rainbow mapping: {error}"))
-        })?;
-        let rainbow = model
-            .control_faction_recovery
-            .iter()
-            .find(|entry| entry.id == "rainbow_six")
-            .ok_or_else(|| {
-                Error::msg("assert-invariants control_mood_projection: missing rainbow mapping")
-            })?;
-        let providers: HashSet<_> = rainbow.providers.iter().map(String::as_str).collect();
-        let members: HashSet<_> = rainbow.members.iter().map(String::as_str).collect();
-        if providers != HashSet::from(["灰烬", "战车", "闪击", "霜华"])
-            || members
-                != HashSet::from([
-                    "灰烬",
-                    "战车",
-                    "闪击",
-                    "霜华",
-                    "艾拉",
-                    "医生",
-                    "双月",
-                    "导火索",
-                ])
-            || providers.len() != rainbow.providers.len()
-            || members.len() != rainbow.members.len()
-            || (rainbow.per_member - 0.05).abs() > 1e-9
-        {
-            return Err(Error::msg(
-                "assert-invariants control_mood_projection: provider/member contract mismatch",
-            ));
-        }
-    });
-    check!("control_smiley_mapping", {
-        let model = model.as_ref().map_err(|error| {
-            Error::msg(format!("cannot evaluate control smiley mapping: {error}"))
-        })?;
-        let smiley = model.control_smiley_recovery.as_ref().ok_or_else(|| {
-            Error::msg("assert-invariants control_mood_projection: missing smiley mapping")
-        })?;
-        if smiley
-            .providers
-            .iter()
-            .any(|provider| provider.name == "三角初华")
-        {
-            return Err(Error::msg(
-            "assert-invariants control_mood_projection: dorm recovery treated as control smiley",
-        ));
-        }
-    });
-    let delegated = [
-        "control_mp_cost[000]",
-        "control_mp_cost[001]",
-        "control_mp_cost[002]",
-        "control_mp_cost[003]",
-        "control_mp_cost[004]",
-        "control_mp_cost[005]",
-        "control_mp_cost[006]",
-        "control_mp_cost[009]",
-        "control_mp_cost[011]",
-        "control_mp_cost[013]",
-        "control_mp_cost[014]",
-        "control_mp_cost&faction[900]",
-    ];
-    check!("control_delegated_mapping", {
-        for id in delegated {
-            if table
-                .get(id)
-                .is_none_or(|skill| skill.facility != "control" || !skill.atoms.is_empty())
+    let model = crate::mood::resolve_mood_model(mood_model)?;
+    validate_control_mood_runtime_config(instances, table, model)?;
+    for shift in &report.shifts {
+        for op in shift.assignment.control_operators() {
+            if instances
+                .resolve_control_buff_ids(&op.name, op.tier())
+                .iter()
+                .any(|id| {
+                    DELEGATED_CONTROL_MOOD_BUFFS.contains(&id.as_str()) && table.get(id).is_none()
+                })
             {
-                return Err(Error::msg(format!(
-                    "assert-invariants control_mood_projection: missing delegated source {id}"
-                )));
+                return Err(Error::msg(
+                    "assert-invariants control_mood_projection: unresolved actual source",
+                ));
             }
         }
-    });
-    check!("control_scope_witness", {
-        let model = model.as_ref().map_err(|error| {
-            Error::msg(format!("cannot evaluate control scope witness: {error}"))
-        })?;
-        let witness = ["灰烬", "战车", "闪击", "医生", "双月"].map(|name| (name.to_string(), 0));
-        if (model.control_faction_recovery_value(&witness) - 0.75).abs() > 1e-9
-            || model
-                .control_smiley_recovery_value(&[("三角初华".to_string(), 2)])
-                .abs()
-                > 1e-9
-            || model
-                .control_smiley_recovery_for_facility(
-                    FacilityKind::Dormitory,
-                    &[("玛恩纳".to_string(), 2), ("临光".to_string(), 0)],
-                )
-                .abs()
-                > 1e-9
-        {
-            return Err(Error::msg("assert-invariants control_mood_projection: provider/member or target scope witness failed"));
-        }
-    });
+    }
+    match assert_control_pair_recovery_report(blueprint, instances, report, model) {
+        Ok(()) => {}
+        Err(Error::ScheduleQuality(message)) => issues.push(super::RotationIssue {
+            rule: "control_pair_mapping",
+            message,
+        }),
+        Err(error) => return Err(error),
+    }
     check!("control_actual_projection", {
-        let model = model.as_ref().map_err(|error| {
-            Error::msg(format!(
-                "cannot evaluate control actual projection: {error}"
-            ))
-        })?;
         for shift in &report.shifts {
             let actual: Vec<_> = shift
                 .assignment
@@ -730,29 +713,12 @@ pub(crate) fn collect_control_mood_mapping_issues(
             }
         }
     });
-    check!("control_actual_sources", {
-        for shift in &report.shifts {
-            for op in shift.assignment.control_operators() {
-                if instances
-                    .resolve_control_buff_ids(&op.name, op.tier())
-                    .iter()
-                    .any(|id| delegated.contains(&id.as_str()) && table.get(id).is_none())
-                {
-                    return Err(Error::msg(
-                        "assert-invariants control_mood_projection: unresolved actual source",
-                    ));
-                }
-            }
-        }
-    });
-    issues
+    Ok(issues)
 }
 
-fn assert_control_pair_recovery(
-    blueprint: &BaseBlueprint,
+fn validate_control_pair_recovery_config(
     instances: &OperatorInstances,
     table: &SkillTable,
-    report: &TeamRotationReport,
     model: &crate::mood::MoodModel,
 ) -> Result<()> {
     use crate::tier::PromotionTier;
@@ -835,21 +801,33 @@ fn assert_control_pair_recovery(
             )));
         }
     }
+    Ok(())
+}
 
+fn assert_control_pair_recovery_report(
+    blueprint: &BaseBlueprint,
+    instances: &OperatorInstances,
+    report: &TeamRotationReport,
+    model: &crate::mood::MoodModel,
+) -> Result<()> {
     let mut disabled = model.clone();
     disabled.control_pair_recovery.clear();
     for shift in &report.shifts {
-        let enabled_eta =
-            crate::mood::shift_eta_with_instances(model, blueprint, &shift.assignment, instances);
-        let disabled_eta = crate::mood::shift_eta_with_instances(
+        let enabled_eta = crate::mood::try_shift_eta_with_instances(
+            model,
+            blueprint,
+            &shift.assignment,
+            instances,
+        )?;
+        let disabled_eta = crate::mood::try_shift_eta_with_instances(
             &disabled,
             blueprint,
             &shift.assignment,
             instances,
-        );
+        )?;
         if enabled_eta.per_op.len() != disabled_eta.per_op.len() {
-            return Err(Error::msg(
-                "assert-invariants control_pair_recovery: working membership changed",
+            return Err(Error::ScheduleQuality(
+                "assert-invariants control_pair_recovery: working membership changed".into(),
             ));
         }
         for room in &blueprint.rooms {
@@ -879,7 +857,7 @@ fn assert_control_pair_recovery(
                 let projected =
                     model.control_pair_recovery_for_operator(room.kind, &op.name, &room_ops);
                 if !projected.is_finite() || (projected - expected).abs() > 1e-9 {
-                    return Err(Error::msg(format!(
+                    return Err(Error::ScheduleQuality(format!(
                         "assert-invariants control_pair_recovery: shift {} room {} operator {} projection {projected}, expected {expected}",
                         shift.index + 1, room.id.0, op.name
                     )));
@@ -890,7 +868,7 @@ fn assert_control_pair_recovery(
                 let enabled = enabled_eta.operator_in_room(&op.name, &room.id.0);
                 let baseline = disabled_eta.operator_in_room(&op.name, &room.id.0);
                 let (Some(enabled), Some(baseline)) = (enabled, baseline) else {
-                    return Err(Error::msg(format!(
+                    return Err(Error::ScheduleQuality(format!(
                         "assert-invariants control_pair_recovery: missing contextual ETA for {} in {}",
                         op.name, room.id.0
                     )));
@@ -900,14 +878,14 @@ fn assert_control_pair_recovery(
                     || baseline.drain_per_hour < 0.0
                     || enabled.drain_per_hour < 0.0
                 {
-                    return Err(Error::msg(format!(
+                    return Err(Error::ScheduleQuality(format!(
                         "assert-invariants control_pair_recovery: nonfinite or negative contextual drain for {} in {}",
                         op.name, room.id.0
                     )));
                 }
                 let expected_drain = (baseline.drain_per_hour - expected).max(0.0);
                 if (enabled.drain_per_hour - expected_drain).abs() > 1e-9 {
-                    return Err(Error::msg(format!(
+                    return Err(Error::ScheduleQuality(format!(
                         "assert-invariants control_pair_recovery: shift {} room {} operator {} contextual drain {}, disabled {}, recovery {expected}, expected {expected_drain}",
                         shift.index + 1, room.id.0, op.name,
                         enabled.drain_per_hour, baseline.drain_per_hour
@@ -919,7 +897,7 @@ fn assert_control_pair_recovery(
                             .workable_hours
                             .is_some_and(|hours| !hours.is_finite() || hours <= 0.0)
                     {
-                        return Err(Error::msg(format!(
+                        return Err(Error::ScheduleQuality(format!(
                             "assert-invariants control_pair_recovery: contextual ETA zero-drain contract failed for {} in {}",
                             op.name, room.id.0
                         )));

@@ -10,39 +10,47 @@ use crate::layout::{
     RoomProduct, SelectedRuleAlternative, ShiftBind, SystemAnchor,
 };
 use crate::mood::{
-    default_mood_model, dorm_recovery_rates, shift_eta_with_instances, DormOccupant,
+    resolve_mood_model, try_dorm_recovery_rates, try_shift_eta_with_instances, DormOccupant,
+    MoodModel,
 };
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
-use super::super::base_rotation::evaluate_base_assignment_efficiencies;
+use super::super::base_rotation::evaluate_base_assignment_efficiencies_with_model_and_cancel;
 use super::super::rotation_types::{DormRestPlan, TimedRotationProfile};
 use super::*;
 
-pub(super) fn choose_four(items: &[String]) -> Vec<Vec<String>> {
+pub(super) fn choose_four(
+    items: &[String],
+    cancel: &crate::cancel::CancelToken,
+) -> Result<Vec<Vec<String>>> {
     fn visit(
         items: &[String],
         start: usize,
         current: &mut Vec<String>,
         out: &mut Vec<Vec<String>>,
-    ) {
+        cancel: &crate::cancel::CancelToken,
+    ) -> Result<()> {
+        cancel.check()?;
         if current.len() == 4 {
             out.push(current.clone());
-            return;
+            return Ok(());
         }
         let needed = 4 - current.len();
         for index in start..=items.len().saturating_sub(needed) {
             current.push(items[index].clone());
-            visit(items, index + 1, current, out);
+            visit(items, index + 1, current, out, cancel)?;
             current.pop();
         }
+        Ok(())
     }
 
+    cancel.check()?;
     let mut out = Vec::new();
     if items.len() >= 4 {
-        visit(items, 0, &mut Vec::new(), &mut out);
+        visit(items, 0, &mut Vec::new(), &mut out, cancel)?;
     }
-    out
+    Ok(out)
 }
 
 pub(super) fn enumerate_capacity_counts(
@@ -50,19 +58,22 @@ pub(super) fn enumerate_capacity_counts(
     capacities: &[usize],
     current: &mut Vec<usize>,
     out: &mut Vec<Vec<usize>>,
-) {
+    cancel: &crate::cancel::CancelToken,
+) -> Result<()> {
+    cancel.check()?;
     if current.len() == capacities.len() {
         if remaining == 0 {
             out.push(current.clone());
         }
-        return;
+        return Ok(());
     }
     let capacity = capacities[current.len()];
     for count in 0..=remaining.min(capacity) {
         current.push(count);
-        enumerate_capacity_counts(remaining - count, capacities, current, out);
+        enumerate_capacity_counts(remaining - count, capacities, current, out, cancel)?;
         current.pop();
     }
+    Ok(())
 }
 
 pub(super) fn augment_abyssal_profile_plan(
@@ -142,7 +153,12 @@ pub(super) fn solve_abyssal_profile_main(
     table: &SkillTable,
     options: &AssignBaseOptions,
 ) -> Result<ProfileOwnerCandidate> {
-    let admitted = operbox.with_roster_eta(blueprint, instances, 7.0)?;
+    let admitted = operbox.with_roster_eta_with_model(
+        blueprint,
+        instances,
+        7.0,
+        options.mood_model.as_deref(),
+    )?;
     let operbox = &admitted;
     let empty = HashSet::new();
     let Some(producer) = abyssal_control_producer(operbox, instances, &empty) else {
@@ -180,14 +196,23 @@ pub(super) fn solve_abyssal_profile_main(
         ));
     }
     let mut distributions = Vec::new();
-    enumerate_capacity_counts(4, &capacities, &mut Vec::new(), &mut distributions);
+    enumerate_capacity_counts(
+        4,
+        &capacities,
+        &mut Vec::new(),
+        &mut distributions,
+        &options.cancel,
+    )?;
+    options.cancel.check()?;
     let mut profile_options = options.clone();
     profile_options.shift_hours = 7.0;
     profile_options.skip_standalone_control = true;
     let mut best: Option<(OwnedRotationAssignment, Efficiency, Vec<String>)> = None;
 
-    for group in choose_four(&hunters) {
+    for group in choose_four(&hunters, &options.cancel)? {
+        options.cancel.check()?;
         for counts in &distributions {
+            options.cancel.check()?;
             let mut planning_seed = BaseAssignment::default();
             planning_seed.set_room(
                 control_room.id.clone(),
@@ -247,8 +272,15 @@ pub(super) fn solve_abyssal_profile_main(
                     )
                 },
             );
-            let Ok(mut result) = result else {
-                continue;
+            let mut result = match result {
+                Ok(result) => result,
+                Err(
+                    Error::NoCandidate(_)
+                    | Error::ControlRotationRequiredAnchorsExceedCapacity { .. }
+                    | Error::OptionalRotationPlacementInfeasible { .. }
+                    | Error::ManufactureAnchoredCompletionInfeasible { .. },
+                ) => continue,
+                Err(error) => return Err(error),
             };
             result.plan.resolve_actual_producer_dependencies(
                 blueprint,
@@ -263,13 +295,15 @@ pub(super) fn solve_abyssal_profile_main(
             ) {
                 continue;
             }
-            let scores = evaluate_base_assignment_efficiencies(
+            let scores = evaluate_base_assignment_efficiencies_with_model_and_cancel(
                 blueprint,
                 &result.assignment,
                 instances,
                 table,
                 7.0,
                 operbox.durin_dorm_planning_count(instances).into(),
+                options.mood_model.as_deref(),
+                &options.cancel,
             )?;
             let stable = sorted_assignment_names(&result.assignment);
             let replace = best.as_ref().is_none_or(|(_, best_score, best_stable)| {
@@ -302,8 +336,11 @@ pub(super) fn plan_abyssal_dorm_rest(
     instances: &OperatorInstances,
     main: &BaseAssignment,
     backup: &BaseAssignment,
+    mood_model: Option<&MoodModel>,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<Option<DormRestPlan>> {
-    let model = default_mood_model()?;
+    cancel.check()?;
+    let model = resolve_mood_model(mood_model)?;
     let producer = main
         .control_operators()
         .into_iter()
@@ -314,7 +351,7 @@ pub(super) fn plan_abyssal_dorm_rest(
                 .any(|buff_id| buff_id == ABYSSAL_CONTROL_BETA_BUFF)
         })
         .ok_or_else(|| Error::msg("abyssal dorm plan lost its control producer"))?;
-    let producer_eta = shift_eta_with_instances(&model, blueprint, main, instances)
+    let producer_eta = try_shift_eta_with_instances(&model, blueprint, main, instances)?
         .per_op
         .into_iter()
         .find(|operator| operator.name == producer.name)
@@ -377,6 +414,7 @@ pub(super) fn plan_abyssal_dorm_rest(
 
     let mut best: Option<(DormRestPlan, f64, String)> = None;
     for single in &single_managers {
+        cancel.check()?;
         for group in &group_managers {
             if single.0 == group.0 {
                 continue;
@@ -417,8 +455,15 @@ pub(super) fn plan_abyssal_dorm_rest(
                     elite: operator.elite,
                     drain_hint: 0.0,
                 }));
-                let rates = dorm_recovery_rates(&model, dorm.dorm_skill_level(), &occupants);
-                let recovery = rates.get(&producer.name).copied().unwrap_or(0.0) * 5.0;
+                let rates = try_dorm_recovery_rates(&model, dorm.dorm_skill_level(), &occupants)?;
+                let rate = rates.get(&producer.name).copied().unwrap_or(0.0);
+                let recovery = rate * 5.0;
+                if !rate.is_finite() || !recovery.is_finite() {
+                    return Err(Error::msg(format!(
+                        "non-finite dorm recovery for {}",
+                        producer.name
+                    )));
+                }
                 let stable = format!("{}:{}:{}", dorm.id.0, single.0, group.0);
                 let replace = best.as_ref().is_none_or(|(_, best_recovery, best_stable)| {
                     recovery > *best_recovery
@@ -497,16 +542,19 @@ pub(super) fn schedule_abyssal_7_5_7_5(
         instances,
         &main.assignment,
         &backup.assignment,
+        options.mood_model.as_deref(),
+        &options.cancel,
     )?;
     let teams = build_two_team_roster(&main, &backup);
     let states = build_alternating_states(&[7.0, 5.0, 7.0, 5.0], &None, &None, &dorm_rest);
-    let mut report = build_rotation_report_shell(
+    let mut report = build_rotation_report_shell_with_model(
         TimedRotationProfile::Abyssal7_5_7_5,
         blueprint,
         instances,
         vec![main, backup],
         teams,
         states,
+        options.mood_model.clone(),
         started,
     )?;
     if dorm_rest.is_none() {

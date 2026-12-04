@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use crate::efficiency::Efficiency;
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{AssignBaseOptions, BaseAssignment, BaseBlueprint, FacilityKind, RoomId};
-use crate::mood::default_mood_model;
+use crate::mood::{resolve_mood_model, MoodModel};
 use crate::operbox::OperBox;
 use crate::pool::build_trade_pool;
 use crate::skill_table::SkillTable;
@@ -110,7 +111,9 @@ pub(super) fn main_backup_24_24_probe_report(
     main: &OwnedRotationAssignment,
     backup: &OwnedRotationAssignment,
     actions: &[Option<FiammettaShiftAction>; 2],
-) -> RotationDraft {
+    mood_model: Option<Arc<MoodModel>>,
+    initial_mood: f64,
+) -> Result<RotationDraft> {
     let make_shift = |index: usize, owner: &OwnedRotationAssignment| TeamShiftResult {
         index,
         plan_index: index,
@@ -156,11 +159,17 @@ pub(super) fn main_backup_24_24_probe_report(
                 .collect(),
         })
         .collect();
-    RotationDraft {
+    if !initial_mood.is_finite() {
+        return Err(Error::msg(format!(
+            "AssignBaseOptions.mood must be finite, got {initial_mood}"
+        )));
+    }
+    Ok(RotationDraft {
         prepared: false,
+        mood_model,
         report: TeamRotationReport {
             profile: TimedRotationProfile::MainBackup24_24,
-            auxiliary_initial_mood: 24.0,
+            auxiliary_initial_mood: initial_mood,
             peak_plan: main.plan.clone(),
             runtime_shift_binds: assignment_plans
                 .iter()
@@ -174,9 +183,10 @@ pub(super) fn main_backup_24_24_probe_report(
             warnings: Vec::new(),
             elapsed: std::time::Duration::ZERO,
         },
-    }
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
@@ -185,11 +195,15 @@ pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
     main: &OwnedRotationAssignment,
     backup: &OwnedRotationAssignment,
     actions: &[Option<FiammettaShiftAction>; 2],
+    mood_model: Option<&MoodModel>,
+    initial_mood: f64,
+    cancel: &crate::cancel::CancelToken,
 ) -> Result<(
     OwnedRotationAssignment,
     OwnedRotationAssignment,
     Vec<TeamAssignment>,
 )> {
+    cancel.check()?;
     if !actions.iter().any(Option::is_some) {
         return Err(Error::msg(
             "fiammetta_24_24_candidate requires at least one action",
@@ -204,8 +218,22 @@ pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
             "fiammetta_24_24_candidate requires distinct action targets",
         ));
     }
-    let mut report = main_backup_24_24_probe_report(main, backup, actions);
-    prepare_rotation_state(blueprint, operbox, instances, table, &mut report, true)?;
+    let mut report = main_backup_24_24_probe_report(
+        main,
+        backup,
+        actions,
+        mood_model.cloned().map(Arc::new),
+        initial_mood,
+    )?;
+    prepare_rotation_state(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        &mut report,
+        true,
+        cancel,
+    )?;
     let mut repeated_shifts = Vec::with_capacity(report.shifts.len() * 2);
     for cycle in 0..2 {
         for shift in &report.shifts {
@@ -214,9 +242,18 @@ pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
             repeated_shifts.push(repeated);
         }
     }
-    let model = default_mood_model()?;
-    fiammetta_events::validate_actions(&repeated_shifts, &model, blueprint, instances)
-        .map_err(|error| Error::FiammettaCandidateUnavailable(error.to_string()))?;
+    let model = resolve_mood_model(mood_model)?;
+    fiammetta_events::validate_actions(
+        &repeated_shifts,
+        model,
+        blueprint,
+        instances,
+        report.report.auxiliary_initial_mood,
+    )
+    .map_err(|error| match error {
+        Error::ScheduleQuality(message) => Error::FiammettaCandidateUnavailable(message),
+        other => other,
+    })?;
     Ok((
         OwnedRotationAssignment {
             assignment: report.shifts[0].assignment.clone(),
@@ -288,6 +325,8 @@ pub(super) fn resolve_24_24_fiammetta_backup(
     let mut fiammetta_action_search_path = None;
     let mut backup_candidate = None;
 
+    let mood_model = resolve_mood_model(options.mood_model.as_deref())?;
+    let initial_mood = options.resolved_mood(mood_model)?;
     let selected_main_targets = main_backup_24_24_fiammetta_targets(blueprint, &main);
 
     'reentered_targets: for first_target in &selected_main_targets {
@@ -374,6 +413,9 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                     &main,
                     &candidate_backup,
                     &actions,
+                    options.mood_model.as_deref(),
+                    initial_mood,
+                    &options.cancel,
                 ) {
                     Ok(prepared) => prepared,
                     Err(error) => {
@@ -412,6 +454,9 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                 &main,
                 &candidate_backup,
                 &actions,
+                options.mood_model.as_deref(),
+                initial_mood,
+                &options.cancel,
             ) {
                 Ok((prepared_main, prepared_backup, teams)) => {
                     prepared_teams = Some(teams);
@@ -454,7 +499,9 @@ pub(super) fn resolve_24_24_fiammetta_backup(
             let disjoint_backup_targets =
                 main_backup_24_24_fiammetta_targets(blueprint, &disjoint_backup);
             'disjoint_targets: for first_target in &selected_main_targets {
+                options.cancel.check()?;
                 for second_target in &disjoint_backup_targets {
+                    options.cancel.check()?;
                     if first_target == second_target {
                         continue;
                     }
@@ -476,6 +523,9 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                             &main,
                             &disjoint_backup,
                             &actions,
+                            options.mood_model.as_deref(),
+                            initial_mood,
+                            &options.cancel,
                         ) {
                             Ok(prepared) => prepared,
                             Err(error) => {
@@ -524,6 +574,9 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                             &main,
                             &disjoint_backup,
                             &actions,
+                            options.mood_model.as_deref(),
+                            initial_mood,
+                            &options.cancel,
                         ) {
                             Ok((prepared_main, prepared_backup, teams)) => {
                                 prepared_teams = Some(teams);

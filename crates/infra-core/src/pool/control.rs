@@ -107,26 +107,42 @@ pub fn filter_control_pool(pool: &ControlPool, exclude: &HashSet<String>) -> Con
 
 /// Initial single-operator ETA admission. Called while building the roster,
 /// before search; fixed Plan members have already passed Plan admission.
+#[allow(dead_code)]
 pub(crate) fn admit_control_roster(
     pool: &mut ControlPool,
     work_hours: Option<f64>,
     initial_mood: f64,
     protected: &HashSet<String>,
 ) -> Result<()> {
+    admit_control_roster_with_model(pool, work_hours, initial_mood, protected, None)
+}
+
+pub(crate) fn admit_control_roster_with_model(
+    pool: &mut ControlPool,
+    work_hours: Option<f64>,
+    initial_mood: f64,
+    protected: &HashSet<String>,
+    mood_model: Option<&crate::mood::MoodModel>,
+) -> Result<()> {
     let Some(hours) = work_hours else {
         return Ok(());
     };
-    let model = crate::mood::default_mood_model()?;
-    pool.entries.retain(|entry| {
-        protected.contains(&entry.name)
+    let model = crate::mood::resolve_mood_model(mood_model)?;
+    let mut kept = Vec::with_capacity(pool.entries.len());
+    for entry in pool.entries.drain(..) {
+        if protected.contains(&entry.name)
             || crate::mood::control_roster_fits(
                 model,
                 &entry.name,
                 entry.elite,
                 initial_mood,
                 hours,
-            )
-    });
+            )?
+        {
+            kept.push(entry);
+        }
+    }
+    pool.entries = kept;
     Ok(())
 }
 
