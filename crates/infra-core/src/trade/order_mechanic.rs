@@ -29,6 +29,7 @@ pub enum SpecialOrderKind {
     NormalGold,
     NormalOriginium,
     ClosureSpecial,
+    Eureka,
     PepeExclusive,
 }
 
@@ -167,16 +168,16 @@ pub fn resolve_order_mechanic(
         GoldDistribution::for_trade_level(level)
     };
 
+    if ctx.order_tags.iter().any(|t| t == "pepe_exclusive") {
+        return pepe_result(&dist);
+    }
+
     if caps.closure {
         return closure_result(order_eff_total_pct, &dist);
     }
 
     if ctx.order_tags.iter().any(|t| t == "eureka") {
         return eureka_result(order_eff_total_pct, &dist);
-    }
-
-    if ctx.order_tags.iter().any(|t| t == "pepe_exclusive") {
-        return pepe_result(&dist);
     }
 
     let vanilla = MechanicCaps {
@@ -236,18 +237,38 @@ pub fn order_lmd_and_gold(
     (dur, lmd, gold as f64)
 }
 
+pub fn eureka_unit_per_slot_per_day(dist: &GoldDistribution) -> (f64, f64) {
+    let mut weighted_dur = 0.0;
+    let mut total_p = 0.0;
+    for (g, p) in [(2u8, dist.p2), (3, dist.p3), (4, dist.p4)] {
+        if p <= 0.0 {
+            continue;
+        }
+        weighted_dur += p * tier_params(g).0;
+        total_p += p;
+    }
+    if weighted_dur <= 0.0 || total_p <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let orders_per_day = (MINUTES_PER_DAY * total_p) / weighted_dur;
+    (1000.0 * orders_per_day, 2.0 * orders_per_day)
+}
+
 fn eureka_result(order_eff_total_pct: f64, dist: &GoldDistribution) -> OrderMechanicResult {
-    let baseline_mpg = weighted_minutes_per_gold(dist, &MechanicCaps::default(), 0);
-    let eureka_mpg = 144.0 / 2.0;
-    let mechanic_equiv = if baseline_mpg > 0.0 {
-        (baseline_mpg / eureka_mpg - 1.0) * 100.0
+    let baseline_unit = unit_per_slot_per_day(dist, &MechanicCaps::default(), 0).0;
+    let (eureka_unit, _) = eureka_unit_per_slot_per_day(dist);
+    let weighted_dur =
+        dist.p2 * tier_params(2).0 + dist.p3 * tier_params(3).0 + dist.p4 * tier_params(4).0;
+    let eureka_mpg = weighted_dur / 2.0;
+    let mechanic_equiv = if baseline_unit > 0.0 {
+        (eureka_unit / baseline_unit - 1.0) * 100.0
     } else {
         0.0
     };
     let _ = order_eff_total_pct;
     OrderMechanicResult {
         order_kind: TradeOrderKind::Gold,
-        dominant_kind: SpecialOrderKind::NormalGold,
+        dominant_kind: SpecialOrderKind::Eureka,
         gold_distribution: dist.clone(),
         originium_distribution: None,
         mechanic_equivalent_efficiency: Efficiency::from_percent_points(mechanic_equiv),

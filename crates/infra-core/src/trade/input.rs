@@ -24,6 +24,7 @@ pub(crate) const PRED_PEPE_FORBIDDEN_FLAT_EFF: u16 = 1 << 8;
 pub(crate) const PRED_CLOSURE: u16 = 1 << 9;
 pub(crate) const PRED_BLACKKEY_PERCEPTION: u16 = 1 << 10;
 pub(crate) const PRED_TEX_MOQI: u16 = 1 << 11;
+pub(crate) const PRED_EUREKA: u16 = 1 << 12;
 
 /// 德克萨斯 E2「默契」；企鹅物流德能 bond 识别用。
 pub(crate) const TEX_MOQI_BUFF: &str = "trade_ord_limit&cost_P[010]";
@@ -162,6 +163,9 @@ pub(crate) fn compute_trade_static_predicate_mask(
     }
     if is_tex_moqi_uncached(name, buff_ids) {
         mask |= PRED_TEX_MOQI;
+    }
+    if is_eureka_uncached(buff_ids, table) {
+        mask |= PRED_EUREKA;
     }
     mask
 }
@@ -317,6 +321,19 @@ pub(crate) fn is_blackkey_perception_uncached(tier: PromotionTier, buff_ids: &[S
 
 pub(crate) fn is_tex_moqi_uncached(name: &str, buff_ids: &[String]) -> bool {
     name == "德克萨斯" && buff_ids.iter().any(|b| b == TEX_MOQI_BUFF)
+}
+
+pub(crate) fn is_eureka_uncached(buff_ids: &[String], table: &SkillTable) -> bool {
+    buff_ids.iter().any(|bid| {
+        table.get(bid).is_some_and(|s| {
+            s.atoms.iter().any(|a| {
+                matches!(
+                    a.action,
+                    Action::TagOrder { ref tag } if tag == "eureka"
+                )
+            })
+        })
+    })
 }
 
 impl Default for TradeOperator {

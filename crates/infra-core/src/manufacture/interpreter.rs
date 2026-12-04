@@ -223,10 +223,10 @@ impl<'a, L: Deref<Target = LayoutContext>> ManuContext<'a, L> {
 
 pub fn facility_base_storage(level: u8) -> i32 {
     match level {
-        1 => 10,
-        2 => 15,
-        3 => 20,
-        _ => 20,
+        1 => 24,
+        2 => 36,
+        3 => 54,
+        _ => 54,
     }
 }
 

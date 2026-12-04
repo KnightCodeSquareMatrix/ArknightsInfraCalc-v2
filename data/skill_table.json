@@ -2368,7 +2368,7 @@
     },
     {
       "id": "manu_cost_all[000]",
-      "skill_name": "配合意识",
+      "skill_name": "团队精神",
       "facility": "manufacture",
       "tier": "tier_0",
       "atoms": []
@@ -3724,7 +3724,7 @@
     },
     {
       "id": "manu_prod_spd&limit&cost[100]",
-      "skill_name": "得心应手",
+      "skill_name": "量体裁衣",
       "facility": "manufacture",
       "tier": "tier_0",
       "atoms": [
@@ -3732,7 +3732,7 @@
           "action": {
             "kind": "add_flat_eff",
             "params": {
-              "value": 25.0
+              "value": 20.0
             }
           },
           "phase": "constant",
@@ -3740,12 +3740,13 @@
         },
         {
           "action": {
-            "kind": "add_limit_delta",
+            "kind": "mood_drain_delta",
             "params": {
-              "delta": 6
+              "delta": 0.25,
+              "scope": "self"
             }
           },
-          "phase": "limit",
+          "phase": "mood",
           "phase_order": 21
         }
       ]
@@ -3810,15 +3811,15 @@
     },
     {
       "id": "manu_prod_spd&limit&cost[200]",
-      "skill_name": "量体裁衣",
+      "skill_name": "得心应手",
       "facility": "manufacture",
-      "tier": "tier_0",
+      "tier": "tier_up",
       "atoms": [
         {
           "action": {
             "kind": "add_flat_eff",
             "params": {
-              "value": 20.0
+              "value": 25.0
             }
           },
           "phase": "constant",
@@ -3826,13 +3827,12 @@
         },
         {
           "action": {
-            "kind": "mood_drain_delta",
+            "kind": "add_limit_delta",
             "params": {
-              "delta": 0.25,
-              "scope": "self"
+              "delta": 6
             }
           },
-          "phase": "mood",
+          "phase": "limit",
           "phase_order": 21
         }
       ]
@@ -4594,7 +4594,7 @@
     },
     {
       "id": "manu_prod_spd_bd[400]",
-      "skill_name": "差遣使魔·β",
+      "skill_name": "意想不到的美味",
       "facility": "manufacture",
       "tier": "tier_up",
       "atoms": [
@@ -4745,7 +4745,7 @@
     },
     {
       "id": "manu_prod_spd_variable2[000]",
-      "skill_name": "团队精神",
+      "skill_name": "配合意识",
       "facility": "manufacture",
       "tier": "tier_up",
       "atoms": [
@@ -4766,7 +4766,7 @@
     },
     {
       "id": "manu_prod_spd_variable3[000]",
-      "skill_name": "囤积者",
+      "skill_name": "大就是好！",
       "facility": "manufacture",
       "tier": "tier_up",
       "atoms": [
@@ -5033,7 +5033,9 @@
           "id": "control_hire_spd_all[000]:office_hire_speed",
           "action": {
             "kind": "global_inject_office_hire_speed",
-            "params": {"value": 10.0}
+            "params": {
+              "value": 10.0
+            }
           },
           "phase": "global_inject",
           "phase_order": 10
@@ -5048,10 +5050,16 @@
       "atoms": [
         {
           "id": "control_hire_spd[000]:office_hire_speed_unique",
-          "condition": {"office_hire_speed_below": {"n": 30}},
+          "condition": {
+            "office_hire_speed_below": {
+              "n": 30
+            }
+          },
           "action": {
             "kind": "global_inject_office_hire_speed",
-            "params": {"value": 20.0}
+            "params": {
+              "value": 20.0
+            }
           },
           "phase": "global_inject",
           "phase_order": 20
@@ -5868,6 +5876,20 @@
       "atoms": []
     },
     {
+      "id": "control_clue_cost[010]",
+      "skill_name": "至察",
+      "facility": "control",
+      "tier": "tier_0",
+      "atoms": []
+    },
+    {
+      "id": "control_clue_cost[011]",
+      "skill_name": "断事如神",
+      "facility": "control",
+      "tier": "tier_up",
+      "atoms": []
+    },
+    {
       "id": "control_clue_cost&faction[990]",
       "skill_name": "反抗者",
       "facility": "control",
@@ -5890,7 +5912,7 @@
     },
     {
       "id": "control_mp_cost[012]",
-      "skill_name": "监管者",
+      "skill_name": "博识生手",
       "facility": "control",
       "tier": "tier_0",
       "atoms": []
@@ -5991,21 +6013,21 @@
     },
     {
       "id": "control_mp_cost[008]",
-      "skill_name": "解脱",
+      "skill_name": "独善其身",
       "facility": "control",
       "tier": "tier_0",
       "atoms": []
     },
     {
       "id": "control_mp_lonely[000]",
-      "skill_name": "游侠",
+      "skill_name": "公事公办",
       "facility": "control",
       "tier": "tier_up",
       "atoms": []
     },
     {
       "id": "control_mp_expand_double[000]",
-      "skill_name": "同类相识",
+      "skill_name": "巴别塔之帜",
       "facility": "control",
       "tier": "tier_up",
       "atoms": []
@@ -6017,19 +6039,97 @@
       "tier": "tier_0",
       "atoms": []
     },
-    { "id": "control_mp_cost[000]", "skill_name": "左膀右臂", "facility": "control", "tier": "tier_0", "atoms": [] },
-    { "id": "control_mp_cost[001]", "skill_name": "S.W.E.E.P.", "facility": "control", "tier": "tier_0", "atoms": [] },
-    { "id": "control_mp_cost[002]", "skill_name": "零食网络", "facility": "control", "tier": "tier_up", "atoms": [] },
-    { "id": "control_mp_cost[003]", "skill_name": "清理协议", "facility": "control", "tier": "tier_up", "atoms": [] },
-    { "id": "control_mp_cost[004]", "skill_name": "替身", "facility": "control", "tier": "tier_up", "atoms": [] },
-    { "id": "control_mp_cost[005]", "skill_name": "必要责任", "facility": "control", "tier": "tier_0", "atoms": [] },
-    { "id": "control_mp_cost[006]", "skill_name": "护卫", "facility": "control", "tier": "tier_0", "atoms": [] },
-    { "id": "control_mp_cost[009]", "skill_name": "笑靥如春", "facility": "control", "tier": "tier_0", "atoms": [] },
-    { "id": "control_mp_cost[011]", "skill_name": "捍卫之道", "facility": "control", "tier": "tier_up", "atoms": [] },
-    { "id": "control_mp_cost[013]", "skill_name": "点滴关照", "facility": "control", "tier": "tier_0", "atoms": [] },
-    { "id": "control_mp_cost[014]", "skill_name": "总工程师", "facility": "control", "tier": "tier_0", "atoms": [] },
-    { "id": "control_mp_cost_double[000]", "skill_name": "魔王传承", "facility": "control", "tier": "tier_0", "atoms": [] },
-    { "id": "control_mp_cost_double[001]", "skill_name": "“未完的故事”", "facility": "control", "tier": "tier_up", "atoms": [] },
+    {
+      "id": "control_mp_cost[000]",
+      "skill_name": "左膀右臂",
+      "facility": "control",
+      "tier": "tier_0",
+      "atoms": []
+    },
+    {
+      "id": "control_mp_cost[001]",
+      "skill_name": "S.W.E.E.P.",
+      "facility": "control",
+      "tier": "tier_0",
+      "atoms": []
+    },
+    {
+      "id": "control_mp_cost[002]",
+      "skill_name": "零食网络",
+      "facility": "control",
+      "tier": "tier_up",
+      "atoms": []
+    },
+    {
+      "id": "control_mp_cost[003]",
+      "skill_name": "清理协议",
+      "facility": "control",
+      "tier": "tier_up",
+      "atoms": []
+    },
+    {
+      "id": "control_mp_cost[004]",
+      "skill_name": "替身",
+      "facility": "control",
+      "tier": "tier_up",
+      "atoms": []
+    },
+    {
+      "id": "control_mp_cost[005]",
+      "skill_name": "必要责任",
+      "facility": "control",
+      "tier": "tier_0",
+      "atoms": []
+    },
+    {
+      "id": "control_mp_cost[006]",
+      "skill_name": "护卫",
+      "facility": "control",
+      "tier": "tier_0",
+      "atoms": []
+    },
+    {
+      "id": "control_mp_cost[009]",
+      "skill_name": "笑靥如春",
+      "facility": "control",
+      "tier": "tier_0",
+      "atoms": []
+    },
+    {
+      "id": "control_mp_cost[011]",
+      "skill_name": "捍卫之道",
+      "facility": "control",
+      "tier": "tier_up",
+      "atoms": []
+    },
+    {
+      "id": "control_mp_cost[013]",
+      "skill_name": "点滴关照",
+      "facility": "control",
+      "tier": "tier_0",
+      "atoms": []
+    },
+    {
+      "id": "control_mp_cost[014]",
+      "skill_name": "总工程师",
+      "facility": "control",
+      "tier": "tier_0",
+      "atoms": []
+    },
+    {
+      "id": "control_mp_cost_double[000]",
+      "skill_name": "魔王传承",
+      "facility": "control",
+      "tier": "tier_0",
+      "atoms": []
+    },
+    {
+      "id": "control_mp_cost_double[001]",
+      "skill_name": "“未完的故事”",
+      "facility": "control",
+      "tier": "tier_up",
+      "atoms": []
+    },
     {
       "id": "control_upMeetingSpeed[000]",
       "skill_name": "世事洞明",
@@ -6739,7 +6839,7 @@
     },
     {
       "id": "power_rec_spd[021]",
-      "skill_name": "电荷释放",
+      "skill_name": "脉冲电弧·β",
       "facility": "power",
       "tier": "tier_up",
       "atoms": [
@@ -6974,7 +7074,7 @@
     },
     {
       "id": "dorm_rec_bd_n1_n2[000]",
-      "skill_name": "梦境呓语",
+      "skill_name": "睡前故事",
       "facility": "dorm",
       "tier": "tier_0",
       "atoms": [
@@ -6995,7 +7095,7 @@
     },
     {
       "id": "dorm_rec_bd_n1_n3[000]",
-      "skill_name": "琴键漫步",
+      "skill_name": "慢板行歌",
       "facility": "dorm",
       "tier": "tier_0",
       "atoms": [
@@ -7070,118 +7170,117 @@
         }
       ]
     },
-{
+    {
       "id": "control_prod_spd_999",
       "skill_name": "领袖魅力",
       "facility": "control",
       "tier": "tier_0",
       "atoms": [
-          {
-              "id": "control_prod_spd_999:manufacture_productivity",
-              "action": {
-                  "kind": "global_inject_manu_eff",
-                  "params": {
-                      "value": 2.0
-                  }
-              },
-              "phase": "global_inject",
-              "phase_order": 10,
-              "tag": "manu_global_all"
-          }
+        {
+          "id": "control_prod_spd_999:manufacture_productivity",
+          "action": {
+            "kind": "global_inject_manu_eff",
+            "params": {
+              "value": 2.0
+            }
+          },
+          "phase": "global_inject",
+          "phase_order": 10,
+          "tag": "manu_global_all"
+        }
       ],
       "control_candidate_role": "ordinary"
-  },
-  {
+    },
+    {
       "id": "manu_prod_spd&bd_000",
       "skill_name": "社群的意义",
       "facility": "manufacture",
       "tier": "tier_up",
       "atoms": [
-          {
-              "id": "manu_prod_spd&bd_000:base",
-              "action": {
-                  "kind": "add_flat_eff",
-                  "params": {
-                      "value": 20.0
-                  }
-              },
-              "phase": "constant",
-              "phase_order": 20
+        {
+          "id": "manu_prod_spd&bd_000:base",
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 20.0
+            }
           },
-          {
-              "selector": {
-                  "tagged_count_in_base": {
-                      "tag": "cc_tag_sees"
-                  }
-              },
-              "id": "manu_prod_spd&bd_000:sees",
-              "action": {
-                  "kind": "add_flat_eff_from_selector",
-                  "params": {
-                      "multiplier": 5.0,
-                      "cap": 20.0
-                  }
-              },
-              "phase": "eff_var",
-              "phase_order": 20
-          }
+          "phase": "constant",
+          "phase_order": 20
+        },
+        {
+          "selector": {
+            "tagged_count_in_base": {
+              "tag": "cc_tag_sees"
+            }
+          },
+          "id": "manu_prod_spd&bd_000:sees",
+          "action": {
+            "kind": "add_flat_eff_from_selector",
+            "params": {
+              "multiplier": 5.0,
+              "cap": 20.0
+            }
+          },
+          "phase": "eff_var",
+          "phase_order": 20
+        }
       ]
-  },
-  {
+    },
+    {
       "id": "hire_spd_cost_999",
       "skill_name": "独立调查",
       "facility": "office",
       "tier": "tier_0",
       "atoms": [
-          {
-              "id": "hire_spd_cost_999:hire_speed",
-              "phase": "constant",
-              "phase_order": 10,
-              "action": {
-                  "kind": "add_flat_eff",
-                  "params": {
-                      "value": 30.0
-                  }
-              }
+        {
+          "id": "hire_spd_cost_999:hire_speed",
+          "phase": "constant",
+          "phase_order": 10,
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 30.0
+            }
           }
+        }
       ]
-  },
-  {
+    },
+    {
       "id": "power_rec_spd_P2_999",
       "skill_name": "机械工学",
       "facility": "power",
       "tier": "tier_0",
       "atoms": [
-          {
-              "action": {
-                  "kind": "add_flat_eff",
-                  "params": {
-                      "value": 15.0
-                  }
-              },
-              "phase": "constant",
-              "phase_order": 20,
-              "id": "power_rec_spd_P2_999:base"
+        {
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 15.0
+            }
           },
-          {
-              "action": {
-                  "kind": "add_flat_eff",
-                  "params": {
-                      "value": 5.0
-                  }
-              },
-              "phase": "constant",
-              "phase_order": 21,
-              "id": "power_rec_spd_P2_999:manufacture_partner",
-              "condition": {
-                  "operator_in_manufacture": {
-                      "name": "结城理"
-                  }
-              }
+          "phase": "constant",
+          "phase_order": 20,
+          "id": "power_rec_spd_P2_999:base"
+        },
+        {
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 5.0
+            }
+          },
+          "phase": "constant",
+          "phase_order": 21,
+          "id": "power_rec_spd_P2_999:manufacture_partner",
+          "condition": {
+            "operator_in_manufacture": {
+              "name": "结城理"
+            }
           }
+        }
       ]
-  },
-
+    },
     {
       "id": "hire_spd_cost[113]",
       "skill_name": "拉拢听众",
@@ -7215,6 +7314,82 @@
             "kind": "add_flat_eff",
             "params": {
               "value": 30.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hire_spd_cost[240]",
+      "skill_name": "社会化训练·α",
+      "facility": "office",
+      "tier": "tier_0",
+      "atoms": [
+        {
+          "id": "hire_spd_cost[240]:hire_speed",
+          "phase": "constant",
+          "phase_order": 10,
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 30.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hire_spd_cost[250]",
+      "skill_name": "社会化训练·β",
+      "facility": "office",
+      "tier": "tier_up",
+      "atoms": [
+        {
+          "id": "hire_spd_cost[250]:hire_speed",
+          "phase": "constant",
+          "phase_order": 10,
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 45.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hire_spd&clue2[230]",
+      "skill_name": "内幕",
+      "facility": "office",
+      "tier": "tier_0",
+      "atoms": [
+        {
+          "id": "hire_spd&clue2[230]:hire_speed",
+          "phase": "constant",
+          "phase_order": 10,
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 20.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hire_spd[013]",
+      "skill_name": "前任金牌接线员",
+      "facility": "office",
+      "tier": "tier_up",
+      "atoms": [
+        {
+          "id": "hire_spd[013]:hire_speed",
+          "phase": "constant",
+          "phase_order": 10,
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 45.0
             }
           }
         }
@@ -7344,6 +7519,158 @@
             }
           },
           "phase": "constant",
+          "phase_order": 20
+        }
+      ]
+    },
+    {
+      "id": "trade_ord_wt&cost[004]",
+      "skill_name": "千金的眼光",
+      "facility": "trade",
+      "tier": "tier_0",
+      "atoms": [
+        {
+          "action": {
+            "kind": "tag_order",
+            "params": {
+              "tag": "tailor_alpha"
+            }
+          },
+          "phase": "order_mechanic",
+          "phase_order": 10
+        },
+        {
+          "action": {
+            "kind": "mood_drain_delta",
+            "params": {
+              "delta": -0.25,
+              "scope": "self"
+            }
+          },
+          "phase": "mood",
+          "phase_order": 10
+        }
+      ]
+    },
+    {
+      "id": "trade_ord_spd&limit&bd[001]",
+      "skill_name": "去吧！卡尔顿",
+      "facility": "trade",
+      "tier": "tier_0",
+      "atoms": [
+        {
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 20.0
+            }
+          },
+          "phase": "constant",
+          "phase_order": 20
+        }
+      ]
+    },
+    {
+      "id": "trade_ord_spd&limit&bd[002]",
+      "skill_name": "去吧！卡尔顿们",
+      "facility": "trade",
+      "tier": "tier_up",
+      "atoms": [
+        {
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 25.0
+            }
+          },
+          "phase": "constant",
+          "phase_order": 20
+        },
+        {
+          "action": {
+            "kind": "state_consume_to_eff",
+            "params": {
+              "key": "Dream",
+              "div": 1.0,
+              "multiplier": 3.0
+            }
+          },
+          "phase": "constant",
+          "phase_order": 21
+        }
+      ]
+    },
+    {
+      "id": "power_rec_spd[027]",
+      "skill_name": "迟到前六分钟",
+      "facility": "power",
+      "tier": "tier_up",
+      "atoms": [
+        {
+          "action": {
+            "kind": "add_flat_eff",
+            "params": {
+              "value": 20.0
+            }
+          },
+          "phase": "constant",
+          "phase_order": 20
+        }
+      ]
+    },
+    {
+      "id": "manu_prod_cost_min[001]",
+      "skill_name": "“我睡过了”",
+      "facility": "manufacture",
+      "tier": "tier_up",
+      "atoms": []
+    },
+    {
+      "id": "control_meeting&mp_cost[000]",
+      "skill_name": "英雄的骄傲·α",
+      "facility": "control",
+      "tier": "tier_0",
+      "atoms": [
+        {
+          "id": "control_meeting&mp_cost[000]:mood_delta",
+          "condition": {
+            "peer_tag_in_room": {
+              "tag": "cc.g.sargon"
+            }
+          },
+          "action": {
+            "kind": "mood_drain_delta",
+            "params": {
+              "delta": 0.02,
+              "scope": "self"
+            }
+          },
+          "phase": "mood",
+          "phase_order": 20
+        }
+      ]
+    },
+    {
+      "id": "control_meeting&mp_cost[100]",
+      "skill_name": "英雄的骄傲·β",
+      "facility": "control",
+      "tier": "tier_up",
+      "atoms": [
+        {
+          "id": "control_meeting&mp_cost[100]:mood_delta",
+          "condition": {
+            "peer_tag_in_room": {
+              "tag": "cc.g.sargon"
+            }
+          },
+          "action": {
+            "kind": "mood_drain_delta",
+            "params": {
+              "delta": 0.02,
+              "scope": "self"
+            }
+          },
+          "phase": "mood",
           "phase_order": 20
         }
       ]

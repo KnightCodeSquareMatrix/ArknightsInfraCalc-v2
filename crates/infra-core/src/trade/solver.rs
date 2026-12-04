@@ -72,7 +72,9 @@ fn resolve_unit_output(
     } else {
         order_mechanic::baseline_unit_trade_lv3_originium()
     };
-    let docus = mechanic.order_kind.is_gold() && ctx.mechanic_caps().law;
+    let docus = mechanic.order_kind.is_gold()
+        && ctx.mechanic_caps().law
+        && mechanic.dominant_kind == SpecialOrderKind::NormalGold;
     let mut unit = if docus {
         let caps = ctx.mechanic_caps();
         compute_unit_output(ctx, &mechanic.gold_distribution, &caps, mechanic)
