@@ -157,13 +157,7 @@ fn compute_plan_attempt(
     requested: RequestedOutputs,
 ) -> PlanComputeAttempt {
     let outcome = execute_plan_with_resources(
-        PlanAppResources {
-            instances: resources.instances,
-            table: resources.table,
-            mood_model: None,
-            training_advice_knowledge: None,
-            baseline_snapshot: None,
-        },
+        PlanAppResources::manual(resources.instances, resources.table),
         PlanAppInput {
             schema_version: 8,
             blueprint: input.blueprint,

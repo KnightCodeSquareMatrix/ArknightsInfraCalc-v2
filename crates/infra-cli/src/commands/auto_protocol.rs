@@ -122,13 +122,11 @@ pub(super) fn compute_auto_result(
     knowledge: &TrainingAdviceKnowledge,
 ) -> Result<serde_json::Value, Error> {
     let outcome = execute_plan_with_resources(
-        PlanAppResources {
-            instances: resources.instances,
-            table: resources.table,
-            mood_model: None,
-            training_advice_knowledge: Some(knowledge),
-            baseline_snapshot: None,
-        },
+        PlanAppResources::manual_with_training_advice(
+            resources.instances,
+            resources.table,
+            knowledge,
+        ),
         PlanAppInput {
             schema_version: 8,
             blueprint,

@@ -54,11 +54,62 @@ pub const MAX_OPERBOX_ENTRIES: usize = 1000;
 /// Read-only solver datasets borrowed for one orchestration pass.
 #[derive(Clone, Copy)]
 pub struct PlanAppResources<'a> {
-    pub instances: &'a OperatorInstances,
-    pub table: &'a SkillTable,
-    pub mood_model: Option<&'a MoodModel>,
-    pub training_advice_knowledge: Option<&'a TrainingAdviceKnowledge>,
-    pub baseline_snapshot: Option<&'a std::sync::Arc<BaselineSnapshot>>,
+    instances: &'a OperatorInstances,
+    table: &'a SkillTable,
+    mood_model: Option<&'a MoodModel>,
+    training_advice_knowledge: Option<&'a TrainingAdviceKnowledge>,
+    baseline_snapshot: Option<&'a std::sync::Arc<BaselineSnapshot>>,
+    source_core: Option<&'a SolverCoreData>,
+}
+
+impl<'a> PlanAppResources<'a> {
+    /// Construct resources manually from standalone CLI-loaded datasets without a `SolverCoreData` snapshot.
+    pub fn manual(instances: &'a OperatorInstances, table: &'a SkillTable) -> Self {
+        Self {
+            instances,
+            table,
+            mood_model: None,
+            training_advice_knowledge: None,
+            baseline_snapshot: None,
+            source_core: None,
+        }
+    }
+
+    /// Construct standalone CLI resources with preloaded training-advice knowledge.
+    pub fn manual_with_training_advice(
+        instances: &'a OperatorInstances,
+        table: &'a SkillTable,
+        knowledge: &'a TrainingAdviceKnowledge,
+    ) -> Self {
+        Self {
+            instances,
+            table,
+            mood_model: None,
+            training_advice_knowledge: Some(knowledge),
+            baseline_snapshot: None,
+            source_core: None,
+        }
+    }
+
+    pub fn instances(&self) -> &'a OperatorInstances {
+        self.instances
+    }
+
+    pub fn table(&self) -> &'a SkillTable {
+        self.table
+    }
+
+    pub fn mood_model(&self) -> Option<&'a MoodModel> {
+        self.mood_model
+    }
+
+    pub fn training_advice_knowledge(&self) -> Option<&'a TrainingAdviceKnowledge> {
+        self.training_advice_knowledge
+    }
+
+    pub fn baseline_snapshot(&self) -> Option<&'a std::sync::Arc<BaselineSnapshot>> {
+        self.baseline_snapshot
+    }
 }
 
 impl<'a> From<&'a SolverCoreData> for PlanAppResources<'a> {
@@ -69,6 +120,7 @@ impl<'a> From<&'a SolverCoreData> for PlanAppResources<'a> {
             mood_model: Some(&core.mood_model),
             training_advice_knowledge: Some(&core.training_advice_knowledge),
             baseline_snapshot: core.baseline_snapshot.as_ref(),
+            source_core: Some(core),
         }
     }
 }
@@ -333,6 +385,9 @@ pub fn execute_plan_with_resources(
     cancel: &CancelToken,
 ) -> Result<AppSolveOutcome> {
     cancel.check()?;
+    if let Some(core) = resources.source_core {
+        core.warmup_once_locks()?;
+    }
     if let Some(model) = resources.mood_model {
         model.validate()?;
     }
