@@ -34,7 +34,7 @@ pub(super) struct RotationStateSpec {
     pub(super) owner_index: usize,
     pub(super) duration_hours: f64,
     pub(super) active_teams: Vec<TeamLabel>,
-    pub(super) resting_team: TeamLabel,
+    pub(super) resting_team: Option<TeamLabel>,
     pub(super) fiammetta: Option<FiammettaShiftAction>,
     pub(super) dorm_rest: Option<DormRestPlan>,
     pub(super) transition: ShiftTransition,
@@ -45,7 +45,7 @@ impl RotationStateSpec {
         owner_index: usize,
         duration_hours: f64,
         active_teams: Vec<TeamLabel>,
-        resting_team: TeamLabel,
+        resting_team: Option<TeamLabel>,
     ) -> Self {
         Self {
             owner_index,
@@ -62,7 +62,7 @@ impl RotationStateSpec {
         owner_index: usize,
         duration_hours: f64,
         active_teams: Vec<TeamLabel>,
-        resting_team: TeamLabel,
+        resting_team: Option<TeamLabel>,
     ) -> Self {
         Self {
             owner_index,
@@ -125,11 +125,11 @@ pub(super) fn build_alternating_states(
                 } else {
                     TeamLabel::Beta
                 }],
-                resting_team: if main_active {
+                resting_team: Some(if main_active {
                     TeamLabel::Beta
                 } else {
                     TeamLabel::Alpha
-                },
+                }),
                 fiammetta: if main_active {
                     first_fiammetta.clone()
                 } else {

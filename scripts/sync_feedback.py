@@ -9,7 +9,7 @@ Run (one command, all three stages):
 Stages:
 1. Import new feedback bundles into feedback/<date>/<time>-<note>/.
 2. Import the matching remote cli-runs reproduction bundle for each diagnosticId.
-3. Capture failed solve runs (serve responses with ok=false) that have no user
+3. Capture failed solve runs (responses with ok=false or HTTP errors) that have no user
    feedback into evidence/<date>-<error-class>/raw-runs/, deduplicated by run id.
 
 Optional overrides:
@@ -58,13 +58,14 @@ FAILURE_SLUG_RULES = [
     ("all peak prefix candidates are infeasible", "aic-plan-3004"),
 ]
 
-# These files make a run bundle usable for both the safe debug-rerun adapter
-# and direct inspection of the original online request and result.
-REQUIRED_REPRODUCTION_ARTIFACTS = (
-    "debug-bundle.json",
+# These files make a run bundle usable for either HTTP or legacy debug-rerun inspection.
+REQUIRED_BASE_REPRODUCTION_ARTIFACTS = (
     "operbox.json",
     "layout.json",
     "command.txt",
+)
+REQUIRED_REPRODUCTION_ARTIFACTS = REQUIRED_BASE_REPRODUCTION_ARTIFACTS + (
+    "debug-bundle.json",
     "serve-request.jsonl",
     "result.json",
 )
@@ -135,6 +136,8 @@ def issue_data(item: Path) -> dict:
 
 
 def json_file_data(path: Path) -> dict:
+    if not path.is_file():
+        return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -345,7 +348,7 @@ def diagnostic_id(item: Path) -> str | None:
 
 
 def reproduction_artifacts_ready(case_dir: Path) -> bool:
-    return all((case_dir / name).is_file() for name in REQUIRED_REPRODUCTION_ARTIFACTS)
+    return not incomplete_artifacts(case_dir)
 
 
 def remote_run_dir(remote_feedback_dir: str) -> str:
@@ -434,11 +437,15 @@ def remote_failed_runs(target: str, cli_runs_dir: str, password: str) -> dict[st
     quoted = shlex.quote(cli_runs_dir)
     script = (
         f"for path in {quoted}/*; do "
-        'test -f "$path/serve-request.jsonl" || continue; '
-        'test -f "$path/serve-response.json" || continue; '
-        'ok=$(jq -r \'.ok\' "$path/serve-response.json"); '
-        'test "$ok" = "false" || continue; '
-        'message=$(jq -r \'.error.message // empty\' "$path/serve-response.json"); '
+        'resp=""; '
+        'if [ -f "$path/http-response.json" ]; then '
+        'resp="$path/http-response.json"; '
+        'elif [ -f "$path/serve-response.json" ] && { [ -f "$path/serve-request.jsonl" ] || [ -f "$path/serve-request.json" ]; }; then '
+        'resp="$path/serve-response.json"; '
+        'else continue; fi; '
+        'is_err=$(jq -r \'if .ok == false or .error != null or (.status? == "failed") or (has("code") and has("message") and (has("contract_version") | not) and (has("schedule") | not) and (has("http_api_version") | not)) then "true" else "false" end\' "$resp"); '
+        'test "$is_err" = "true" || continue; '
+        'message=$(jq -r \'.error.message // .message // empty\' "$resp"); '
         'test -n "$message" || continue; '
         'printf \'%s\\t%s\\n\' "$(basename "$path")" "$message"; '
         "done"
@@ -508,17 +515,44 @@ def manifest_rows(group_dir: Path) -> list[str]:
         if not run_dir.is_dir():
             continue
         name = run_dir.name
-        request = json_file_data(run_dir / "serve-request.json")
+        request = json_file_data(run_dir / "http-request.json")
+        if not request:
+            request = json_file_data(run_dir / "serve-request.json")
+        if not request and (run_dir / "serve-request.jsonl").is_file():
+            try:
+                first_line = (run_dir / "serve-request.jsonl").read_text(encoding="utf-8").splitlines()[0]
+                parsed_line = json.loads(first_line)
+                if isinstance(parsed_line, dict):
+                    request = parsed_line
+            except (OSError, IndexError, json.JSONDecodeError):
+                pass
         params = request.get("params", {}) if isinstance(request, dict) else {}
-        options = params.get("options", {}) if isinstance(params, dict) else {}
+        options = request.get("options", {}) if isinstance(request, dict) and isinstance(request.get("options"), dict) else (params.get("options", {}) if isinstance(params, dict) else {})
         rotation = options.get("rotation") or params.get("rotation") or "?"
         top = options.get("top") or params.get("top") or "?"
         operbox_sha = run_dir / "operbox.json"
         layout_sha = run_dir / "layout.json"
-        response = json_file_data(run_dir / "serve-response.json")
+        response = json_file_data(run_dir / "http-response.json")
+        if not response:
+            response = json_file_data(run_dir / "serve-response.json")
         ok = response.get("ok") if isinstance(response, dict) else None
+        if ok is None and isinstance(response, dict):
+            if response.get("error") is not None or response.get("status") == "failed":
+                ok = False
+            elif (
+                isinstance(response.get("code"), str)
+                and isinstance(response.get("message"), str)
+                and "contract_version" not in response
+                and "schedule" not in response
+                and "http_api_version" not in response
+            ):
+                ok = False
         error = response.get("error", {}) if isinstance(response, dict) else {}
-        message = error.get("message", "") if isinstance(error, dict) else ""
+        message = (
+            error.get("message", "")
+            if isinstance(error, dict) and error.get("message")
+            else (response.get("message", "") if isinstance(response, dict) else "")
+        )
         rows.append(
             "\t".join(
                 [
@@ -555,14 +589,14 @@ def write_manifest(group_dir: Path) -> None:
 def write_evidence_readme(group_dir: Path, first_run: str, message: str) -> None:
     text = f"""# 求解失败自动回放包
 
-捕获来源：生产 cli-runs 中无用户反馈的失败 `serve` 运行（自动同步，{datetime.now(LOCAL_TZ):%Y-%m-%d %H:%M}）。
+捕获来源：生产 cli-runs 中无用户反馈的失败求解运行（自动同步，{datetime.now(LOCAL_TZ):%Y-%m-%d %H:%M}）。
 
 - 首个失败运行：{first_run}
 - 错误原文：{message}
 
-目录：`raw-runs/` 为原样失败运行（serve-request.jsonl / serve-response.json / layout / operbox / debug-bundle / 日志）。`manifest.tsv` 为输入摘要。本目录含真实练度盒，保持私有，不提交公共仓库。
+目录：`raw-runs/` 为原样失败运行（HTTP/运行请求与响应、layout / operbox / debug-bundle / 日志）。`manifest.tsv` 为输入摘要。本目录含真实练度盒，保持私有，不提交公共仓库。
 
-复现：
+复现（使用 `debug rerun` 或 `http-serve` `/v1/solve`）：
 
 ```bash
 cd <solver-repo-root>
@@ -585,26 +619,145 @@ test -x "$cli"
 mkdir -p "$out"
 
 failures=0
+retired=0
+missing=0
 total=0
 for dir in "$root"/raw-runs/*/; do
-  [ -f "$dir/serve-request.jsonl" ] || continue
-  total=$((total + 1))
+  [ -d "$dir" ] || continue
   name="$(basename "$dir")"
-  response="$out/$name.jsonl"
-  timeout --kill-after=15s 600s "$cli" serve < "$dir/serve-request.jsonl" > "$response" 2> "$out/$name.stderr.log"
-  ok=$(jq -r '.ok' "$response")
-  message=$(jq -r '.error.message // ""' "$response")
-  printf '%s ok=%s error=%s\\n' "$name" "$ok" "$message"
-  if [ "$ok" = "false" ]; then
-    :
+  use_http=0
+  if [ -f "$dir/http-request.json" ]; then
+    if [ ! -f "$dir/debug-bundle.json" ]; then
+      use_http=1
+    elif python3 -c 'import json, sys; d=json.load(open(sys.argv[1], encoding="utf-8")); sr=d.get("serveRequest") if isinstance(d.get("serveRequest"), dict) else {{}}; sresp=d.get("serveResponse") if isinstance(d.get("serveResponse"), dict) else {{}}; sys.exit(0 if (d.get("method")=="plan.compute" or sr.get("method")=="plan.compute" or sresp.get("ok") is not True) else 1)' "$dir/debug-bundle.json" 2>/dev/null; then
+      use_http=1
+    fi
+  fi
+  if [ "$use_http" -eq 1 ]; then
+    total=$((total + 1))
+    if python3 - "$cli" "$dir/http-request.json" "$out/$name.json" 2> "$out/$name.stderr.log" <<'PY'
+import json, os, re, selectors, subprocess, sys, time, urllib.error, urllib.request
+from pathlib import Path
+
+cli, req_path, out_path = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+payload = json.loads(req_path.read_text(encoding="utf-8"))
+if "client_job_key" in payload:
+    endpoint = "/v1/jobs"
+elif "raw_text" in payload:
+    endpoint = "/v1/schedule/import"
+elif "target_format" in payload:
+    endpoint = "/v1/schedule/export"
+elif "mode" in payload and "shifts" in payload:
+    endpoint = "/v1/manual/evaluate"
+elif "shifts" in payload and "operbox" in payload:
+    endpoint = "/v1/mood/simulate"
+else:
+    endpoint = "/v1/solve"
+
+proc = subprocess.Popen([cli, "http-serve", "--bind", "127.0.0.1:0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    stderr_fd = proc.stderr.fileno()
+    os.set_blocking(stderr_fd, False)
+    sel = selectors.DefaultSelector()
+    sel.register(stderr_fd, selectors.EVENT_READ)
+    buf = b""
+    base_url = None
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline and base_url is None:
+        events = sel.select(timeout=max(0.0, deadline - time.monotonic()))
+        if not events:
+            if proc.poll() is not None:
+                break
+            continue
+        try:
+            chunk = os.read(stderr_fd, 4096)
+        except BlockingIOError:
+            continue
+        if not chunk:
+            if proc.poll() is not None:
+                break
+            continue
+        buf += chunk
+        while b"\\n" in buf:
+            line, buf = buf.split(b"\\n", 1)
+            m = re.search(r"listening on (http://127\\.0\\.0\\.1:\\d+)", line.decode("utf-8", "replace"))
+            if m:
+                base_url = m.group(1)
+                break
+    sel.close()
+    if not base_url:
+        raise RuntimeError("http-serve failed to start")
+    req = urllib.request.Request(
+        f"{{base_url}}{{endpoint}}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={{"Content-Type": "application/json"}},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            status_code = resp.status
+            raw = resp.read().decode("utf-8")
+            out_path.write_text(raw, encoding="utf-8")
+            parsed = json.loads(raw)
+    except urllib.error.HTTPError as e:
+        out_path.write_text(e.read().decode("utf-8", "replace"), encoding="utf-8")
+        sys.exit(1)
+
+    if status_code == 202 or (isinstance(parsed, dict) and "job_id" in parsed and parsed.get("status") in ("queued", "running")):
+        job_id = parsed.get("job_id")
+        if not job_id:
+            sys.exit(1)
+        poll_deadline = time.monotonic() + 60.0
+        while parsed.get("status") in ("queued", "running"):
+            if time.monotonic() >= poll_deadline:
+                sys.exit(1)
+            time.sleep(0.2)
+            with urllib.request.urlopen(f"{{base_url}}/v1/jobs/{{job_id}}", timeout=30) as jresp:
+                jraw = jresp.read().decode("utf-8")
+                out_path.write_text(jraw, encoding="utf-8")
+                parsed = json.loads(jraw)
+        if parsed.get("status") != "succeeded":
+            sys.exit(1)
+        result_obj = parsed.get("result")
+        if isinstance(result_obj, dict) and result_obj.get("error") is not None:
+            sys.exit(1)
+    elif isinstance(parsed, dict) and parsed.get("error") is not None:
+        sys.exit(1)
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+PY
+    then
+      printf '%s http-replay=ok\\n' "$name"
+    else
+      failures=$((failures + 1))
+      printf '%s http-replay=failed (see %s.stderr.log)\\n' "$name" "$name"
+    fi
+  elif [ -f "$dir/debug-bundle.json" ]; then
+    total=$((total + 1))
+    run_out="$out/$name"
+    rm -rf "$run_out"
+    if "$cli" debug rerun --bundle "$dir/debug-bundle.json" --output-dir "$run_out" > "$out/$name.json" 2> "$out/$name.stderr.log"; then
+      printf '%s debug-rerun=ok\\n' "$name"
+    else
+      failures=$((failures + 1))
+      printf '%s debug-rerun=failed (see %s.stderr.log)\\n' "$name" "$name"
+    fi
+  elif [ -f "$dir/serve-request.json" ] || [ -f "$dir/serve-request.jsonl" ]; then
+    retired=$((retired + 1))
+    printf '%s retired=plan.compute (missing debug-bundle.json/http-request.json)\\n' "$name"
   else
-    printf '  UNEXPECTED: expected ok=false\\n' >&2
-    failures=$((failures + 1))
+    missing=$((missing + 1))
+    printf '%s missing=no debug-bundle.json or http-request.json\\n' "$name"
   fi
 done
 
-printf 'replays=%s unexpected=%s out=%s\\n' "$total" "$failures" "$out"
-test "$failures" -eq 0
+printf 'replays=%s failures=%s retired=%s missing=%s out=%s\\n' "$total" "$failures" "$retired" "$missing" "$out"
+test "$total" -gt 0 -a "$failures" -eq 0 -a "$retired" -eq 0 -a "$missing" -eq 0
 """
     path = group_dir / "replay.sh"
     path.write_text(script, encoding="utf-8")
@@ -622,6 +775,16 @@ def capture_failed_runs(
     remote_dir = remote_run_dir(remote_feedback_dir)
     if not remote_dir_exists(target, remote_dir, password):
         return []
+
+    if evidence_root.is_dir():
+        for existing_dir in sorted(evidence_root.iterdir()):
+            if (
+                existing_dir.is_dir()
+                and (existing_dir / "manifest.tsv").is_file()
+                and (existing_dir / "raw-runs").is_dir()
+                and manifest_managed(existing_dir)
+            ):
+                write_evidence_replay_script(existing_dir)
 
     failed = remote_failed_runs(target, remote_dir, password)
     if not failed:
@@ -669,6 +832,7 @@ def capture_failed_runs(
     for group_dir in sorted(groups):
         if manifest_managed(group_dir):
             write_manifest(group_dir)
+            write_evidence_replay_script(group_dir)
             captured.append((group_dir, len(groups[group_dir])))
         else:
             print(
@@ -685,6 +849,7 @@ def capture_failed_runs(
             continue
         if manifest_managed(group_dir):
             write_manifest(group_dir)
+            write_evidence_replay_script(group_dir)
 
     return captured
 
@@ -702,7 +867,16 @@ def manifest_managed(group_dir: Path) -> bool:
 
 
 def incomplete_artifacts(run_dir: Path) -> list[str]:
-    return [name for name in REQUIRED_REPRODUCTION_ARTIFACTS if not (run_dir / name).is_file()]
+    missing = [name for name in REQUIRED_BASE_REPRODUCTION_ARTIFACTS if not (run_dir / name).is_file()]
+    has_http = (run_dir / "http-request.json").is_file() and (run_dir / "http-response.json").is_file()
+    has_legacy = (
+        (run_dir / "debug-bundle.json").is_file()
+        and (run_dir / "serve-request.jsonl").is_file()
+        and (run_dir / "result.json").is_file()
+    )
+    if not (has_http or has_legacy):
+        missing.append("http-request.json+http-response.json|debug-bundle.json+serve-request.jsonl+result.json")
+    return missing
 
 
 def sync_reproduction_artifacts(

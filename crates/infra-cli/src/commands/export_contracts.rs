@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use infra_core::contracts::HttpV1ContractBundle;
+use infra_core::contracts::{HttpV1ContractBundle, HTTP_CONTRACT_VERSION, SCHEDULE_MODEL_ID};
 use infra_core::Error;
 use schemars::gen::SchemaSettings;
 use schemars::schema::{
@@ -56,14 +56,15 @@ pub fn export_contracts_cmd(args: &[String]) -> Result<(), Error> {
     let root_schema = SchemaSettings::draft07()
         .into_generator()
         .into_root_schema_for::<HttpV1ContractBundle>();
+    assert_no_unconstrained_schemas(&root_schema)?;
     let schema_json = format!("{}\n", serde_json::to_string_pretty(&root_schema)?);
     write_if_changed(&out_dir.join("http-v1.schema.json"), &schema_json)?;
 
-    let openapi_doc = build_openapi_document();
+    let openapi_doc = build_openapi_document()?;
     let openapi_json = format!("{}\n", serde_json::to_string_pretty(&openapi_doc)?);
     write_if_changed(&out_dir.join("http-v1.openapi.json"), &openapi_json)?;
 
-    let ts_source = render_typescript_contracts(&root_schema);
+    let ts_source = render_typescript_contracts(&root_schema)?;
     write_if_changed(&out_dir.join("solver-http.ts"), &ts_source)?;
     if let Some(extra_ts_path) = ts_out {
         if let Some(parent) = extra_ts_path.parent() {
@@ -92,11 +93,12 @@ fn write_if_changed(path: &Path, content: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn build_openapi_document() -> Value {
+fn build_openapi_document() -> Result<Value, Error> {
     let mut settings = SchemaSettings::openapi3();
     settings.definitions_path = "#/components/schemas/".to_string();
     let generator = settings.into_generator();
     let root = generator.into_root_schema_for::<HttpV1ContractBundle>();
+    assert_no_unconstrained_schemas(&root)?;
 
     let mut schemas = BTreeMap::<String, Value>::new();
     for (name, schema) in &root.definitions {
@@ -250,7 +252,7 @@ fn build_openapi_document() -> Value {
         json!({
             "post": {
                 "operationId": "postManualEvaluate",
-                "summary": "Evaluate manual schedule in schedule or efficiency mode and export MAA plan",
+                "summary": "Evaluate manual schedule using isomorphic shifts[] model",
                 "requestBody": json_request_body("ManualEvaluateRequest"),
                 "responses": {
                     "200": json_response("Manual evaluation completed", "ManualEvaluateResponse"),
@@ -289,8 +291,52 @@ fn build_openapi_document() -> Value {
             }
         }),
     );
+    paths.insert(
+        "/v1/schedule/import".to_string(),
+        json!({
+            "post": {
+                "operationId": "postScheduleImport",
+                "summary": "Import external MAA (JSON/JSONC) or Mower schedule into isomorphic shifts[] model",
+                "requestBody": json_request_body("ScheduleImportRequest"),
+                "responses": {
+                    "200": json_response("Schedule imported", "ScheduleImportResponse"),
+                    "400": json_response("Invalid JSON or protocol envelope", "ApiErrorResponse"),
+                    "408": json_response("Request timed out or cancelled", "ApiErrorResponse"),
+                    "413": payload_too_large_response(),
+                    "415": json_response("Unsupported Media Type (expected application/json)", "ApiErrorResponse"),
+                    "422": json_response("Import validation or size limit failed", "ApiErrorResponse"),
+                    "429": json_response("Fast lane queue limit exceeded", "ApiErrorResponse"),
+                    "500": json_response("Internal solver error", "ApiErrorResponse"),
+                    "501": json_response("Schedule import unsupported (`UNSUPPORTED`)", "ApiErrorResponse"),
+                    "503": json_response("Solver overloaded or shutting down", "ApiErrorResponse")
+                }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/schedule/export".to_string(),
+        json!({
+            "post": {
+                "operationId": "postScheduleExport",
+                "summary": "Export isomorphic shifts[] schedule into MAA or Mower JSON document",
+                "requestBody": json_request_body("ScheduleExportRequest"),
+                "responses": {
+                    "200": json_response("Schedule exported", "ScheduleExportResponse"),
+                    "400": json_response("Invalid JSON or protocol envelope", "ApiErrorResponse"),
+                    "408": json_response("Request timed out or cancelled", "ApiErrorResponse"),
+                    "413": payload_too_large_response(),
+                    "415": json_response("Unsupported Media Type (expected application/json)", "ApiErrorResponse"),
+                    "422": json_response("Export validation failed", "ApiErrorResponse"),
+                    "429": json_response("Fast lane queue limit exceeded", "ApiErrorResponse"),
+                    "500": json_response("Internal solver error", "ApiErrorResponse"),
+                    "501": json_response("Schedule export unsupported (`UNSUPPORTED`)", "ApiErrorResponse"),
+                    "503": json_response("Solver overloaded or shutting down", "ApiErrorResponse")
+                }
+            }
+        }),
+    );
 
-    json!({
+    Ok(json!({
         "openapi": "3.0.3",
         "info": {
             "title": "ArkInfraCalc Solver HTTP API",
@@ -301,7 +347,7 @@ fn build_openapi_document() -> Value {
         "components": {
             "schemas": schemas
         }
-    })
+    }))
 }
 
 fn json_request_body(schema_name: &str) -> Value {
@@ -669,21 +715,142 @@ fn sanitize_openapi3_schema(schema: Value) -> Value {
     }
 }
 
-fn render_typescript_contracts(root: &RootSchema) -> String {
+fn assert_no_unconstrained_schemas(root: &RootSchema) -> Result<(), Error> {
+    if let Some(title) = root
+        .schema
+        .metadata
+        .as_ref()
+        .and_then(|m| m.title.as_deref())
+    {
+        validate_schema_object(title, &root.schema)?;
+    } else {
+        validate_schema_object("<root>", &root.schema)?;
+    }
+    for (name, schema) in &root.definitions {
+        validate_schema(name, schema)?;
+    }
+    Ok(())
+}
+
+fn validate_schema(path: &str, schema: &Schema) -> Result<(), Error> {
+    match schema {
+        Schema::Bool(true) => Err(Error::msg(format!(
+            "unconstrained `Any` schema (`true`) is forbidden in contract exports: {path}"
+        ))),
+        Schema::Bool(false) => Ok(()),
+        Schema::Object(obj) => validate_schema_object(path, obj),
+    }
+}
+
+fn validate_schema_object(path: &str, obj: &SchemaObject) -> Result<(), Error> {
+    if obj.reference.is_some() || obj.const_value.is_some() || obj.enum_values.is_some() {
+        return Ok(());
+    }
+    if let Some(sub) = &obj.subschemas {
+        let mut has_branch = false;
+        for (idx, item) in sub.one_of.iter().flatten().enumerate() {
+            has_branch = true;
+            validate_schema(&format!("{path}.oneOf[{idx}]"), item)?;
+        }
+        for (idx, item) in sub.any_of.iter().flatten().enumerate() {
+            has_branch = true;
+            validate_schema(&format!("{path}.anyOf[{idx}]"), item)?;
+        }
+        for (idx, item) in sub.all_of.iter().flatten().enumerate() {
+            has_branch = true;
+            validate_schema(&format!("{path}.allOf[{idx}]"), item)?;
+        }
+        if let Some(not) = &sub.not {
+            has_branch = true;
+            validate_schema(&format!("{path}.not"), not)?;
+        }
+        if !has_branch {
+            return Err(Error::msg(format!(
+                "empty subschema validation is forbidden in contract exports: {path}"
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(array) = &obj.array {
+        match &array.items {
+            Some(SingleOrVec::Single(item)) => {
+                validate_schema(&format!("{path}[]"), item)?;
+            }
+            Some(SingleOrVec::Vec(items)) => {
+                for (idx, item) in items.iter().enumerate() {
+                    validate_schema(&format!("{path}[{idx}]"), item)?;
+                }
+            }
+            None => {
+                return Err(Error::msg(format!(
+                    "untyped array schema is forbidden in contract exports: {path}"
+                )));
+            }
+        }
+        return Ok(());
+    }
+    if let Some(object) = &obj.object {
+        for (prop, prop_schema) in &object.properties {
+            validate_schema(&format!("{path}.{prop}"), prop_schema)?;
+        }
+        if let Some(key_schema) = &object.property_names {
+            validate_schema(&format!("{path}.<propertyNames>"), key_schema)?;
+        }
+        if let Some(additional) = &object.additional_properties {
+            match additional.as_ref() {
+                Schema::Bool(false) => {}
+                Schema::Bool(true) => {
+                    return Err(Error::msg(format!(
+                        "unconstrained `additionalProperties: true` is forbidden in contract exports: {path}"
+                    )));
+                }
+                other => validate_schema(&format!("{path}.<additionalProperties>"), other)?,
+            }
+        } else if object.properties.is_empty() {
+            return Err(Error::msg(format!(
+                "unconstrained empty object schema is forbidden in contract exports: {path}"
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(instance_type) = &obj.instance_type {
+        let check_ty = |ty: InstanceType| -> Result<(), Error> {
+            match ty {
+                InstanceType::Object | InstanceType::Array => Err(Error::msg(format!(
+                    "untyped `{ty:?}` schema without properties/items is forbidden in contract exports: {path}"
+                ))),
+                _ => Ok(()),
+            }
+        };
+        match instance_type {
+            SingleOrVec::Single(ty) => check_ty(**ty)?,
+            SingleOrVec::Vec(types) => {
+                for ty in types {
+                    check_ty(*ty)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    Err(Error::msg(format!(
+        "unconstrained empty schema object (`Any`) is forbidden in contract exports: {path}"
+    )))
+}
+
+fn render_typescript_contracts(root: &RootSchema) -> Result<String, Error> {
     let mut out = String::new();
     out.push_str("// GENERATED BY `infra-cli export-contracts` FROM `infra_core::contracts`.\n");
     out.push_str("// DO NOT EDIT MANUALLY.\n\n");
-    out.push_str("export const SOLVER_HTTP_API_VERSION = \"v1\" as const;\n\n");
-    out.push_str("export type SolverJsonValue =\n");
-    out.push_str("  | null\n");
-    out.push_str("  | boolean\n");
-    out.push_str("  | number\n");
-    out.push_str("  | string\n");
-    out.push_str("  | SolverJsonValue[]\n");
-    out.push_str("  | { [key: string]: SolverJsonValue };\n\n");
+    out.push_str("export const SOLVER_HTTP_API_VERSION = \"v1\" as const;\n");
+    out.push_str(&format!(
+        "export const SOLVER_HTTP_CONTRACT_VERSION = {HTTP_CONTRACT_VERSION} as const;\n"
+    ));
+    out.push_str(&format!(
+        "export const SOLVER_SCHEDULE_MODEL = {SCHEDULE_MODEL_ID:?} as const;\n\n"
+    ));
 
     for (name, schema) in &root.definitions {
-        render_ts_definition(&mut out, name, schema);
+        render_ts_definition(&mut out, name, schema)?;
         out.push('\n');
     }
 
@@ -693,30 +860,32 @@ fn render_typescript_contracts(root: &RootSchema) -> String {
         .as_ref()
         .and_then(|m| m.title.as_deref())
     {
-        render_ts_definition(&mut out, title, &Schema::Object(root.schema.clone()));
+        render_ts_definition(&mut out, title, &Schema::Object(root.schema.clone()))?;
     }
 
-    out
+    Ok(out)
 }
 
-fn render_ts_definition(out: &mut String, name: &str, schema: &Schema) {
+fn render_ts_definition(out: &mut String, name: &str, schema: &Schema) -> Result<(), Error> {
     match schema {
-        Schema::Bool(true) => {
-            out.push_str(&format!("export type {name} = SolverJsonValue;\n"));
-        }
+        Schema::Bool(true) => Err(Error::msg(format!(
+            "unconstrained `Any` definition `{name}` cannot be emitted to TypeScript"
+        ))),
         Schema::Bool(false) => {
             out.push_str(&format!("export type {name} = never;\n"));
+            Ok(())
         }
         Schema::Object(obj) => {
             if is_plain_interface_object(obj) {
                 let object = obj.object.as_ref().expect("checked object");
                 out.push_str(&format!("export interface {name} {{\n"));
-                render_ts_object_body(out, object, 1);
+                render_ts_object_body(out, name, object, 1)?;
                 out.push_str("}\n");
             } else {
-                let ts_expr = schema_object_to_ts(obj, 0);
+                let ts_expr = schema_object_to_ts(name, obj, 0)?;
                 out.push_str(&format!("export type {name} = {ts_expr};\n"));
             }
+            Ok(())
         }
     }
 }
@@ -733,7 +902,12 @@ fn is_plain_interface_object(obj: &SchemaObject) -> bool {
             .is_some_and(|o| !o.properties.is_empty() && o.additional_properties.is_none())
 }
 
-fn render_ts_object_body(out: &mut String, object: &ObjectValidation, indent: usize) {
+fn render_ts_object_body(
+    out: &mut String,
+    owner: &str,
+    object: &ObjectValidation,
+    indent: usize,
+) -> Result<(), Error> {
     let pad = "  ".repeat(indent);
     let required: BTreeSet<&str> = object.required.iter().map(String::as_str).collect();
     for (prop, prop_schema) in &object.properties {
@@ -742,10 +916,11 @@ fn render_ts_object_body(out: &mut String, object: &ObjectValidation, indent: us
         } else {
             "?"
         };
-        let prop_ts = schema_to_ts(prop_schema, indent);
+        let prop_ts = schema_to_ts(&format!("{owner}.{prop}"), prop_schema, indent)?;
         let key = format_ts_prop_name(prop);
         out.push_str(&format!("{pad}{key}{opt}: {prop_ts};\n"));
     }
+    Ok(())
 }
 
 fn format_ts_prop_name(name: &str) -> String {
@@ -764,150 +939,181 @@ fn format_ts_prop_name(name: &str) -> String {
     }
 }
 
-fn schema_to_ts(schema: &Schema, indent: usize) -> String {
+fn schema_to_ts(path: &str, schema: &Schema, indent: usize) -> Result<String, Error> {
     match schema {
-        Schema::Bool(true) => "SolverJsonValue".to_string(),
-        Schema::Bool(false) => "never".to_string(),
-        Schema::Object(obj) => schema_object_to_ts(obj, indent),
+        Schema::Bool(true) => Err(Error::msg(format!(
+            "unconstrained `Any` schema cannot be emitted to TypeScript: {path}"
+        ))),
+        Schema::Bool(false) => Ok("never".to_string()),
+        Schema::Object(obj) => schema_object_to_ts(path, obj, indent),
     }
 }
 
-fn schema_object_to_ts(obj: &SchemaObject, indent: usize) -> String {
+fn schema_object_to_ts(path: &str, obj: &SchemaObject, indent: usize) -> Result<String, Error> {
     if let Some(reference) = &obj.reference {
         return reference
             .rsplit('/')
             .next()
-            .unwrap_or("SolverJsonValue")
-            .to_string();
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::msg(format!("invalid schema $ref {reference:?} at {path}")));
     }
     if let Some(const_val) = &obj.const_value {
-        return json_literal_to_ts(const_val);
+        return json_literal_to_ts(path, const_val);
     }
     if let Some(enum_vals) = &obj.enum_values {
-        let parts: Vec<String> = enum_vals.iter().map(json_literal_to_ts).collect();
-        return if parts.is_empty() {
+        let mut parts = Vec::with_capacity(enum_vals.len());
+        for val in enum_vals {
+            parts.push(json_literal_to_ts(path, val)?);
+        }
+        return Ok(if parts.is_empty() {
             "never".to_string()
         } else {
             parts.join(" | ")
-        };
+        });
     }
     if let Some(sub) = &obj.subschemas {
-        return subschema_to_ts(sub, indent);
+        return subschema_to_ts(path, sub, indent);
     }
     if let Some(array) = &obj.array {
-        return array_to_ts(array, indent);
+        return array_to_ts(path, array, indent);
     }
     if let Some(object) = &obj.object {
-        return object_to_ts(object, indent);
+        return object_to_ts(path, object, indent);
     }
     if let Some(instance_type) = &obj.instance_type {
-        return instance_type_to_ts(instance_type);
+        return instance_type_to_ts(path, instance_type);
     }
-    "SolverJsonValue".to_string()
+    Err(Error::msg(format!(
+        "unconstrained empty schema object cannot be emitted to TypeScript: {path}"
+    )))
 }
 
-fn subschema_to_ts(sub: &SubschemaValidation, indent: usize) -> String {
+fn subschema_to_ts(path: &str, sub: &SubschemaValidation, indent: usize) -> Result<String, Error> {
     if let Some(variants) = sub.one_of.as_ref().or(sub.any_of.as_ref()) {
-        let parts: Vec<String> = variants.iter().map(|s| schema_to_ts(s, indent)).collect();
-        return if parts.is_empty() {
+        let mut parts = Vec::with_capacity(variants.len());
+        for (idx, s) in variants.iter().enumerate() {
+            parts.push(schema_to_ts(&format!("{path}|[{idx}]"), s, indent)?);
+        }
+        return Ok(if parts.is_empty() {
             "never".to_string()
         } else {
             parts.join(" | ")
-        };
+        });
     }
     if let Some(all_of) = &sub.all_of {
-        let parts: Vec<String> = all_of.iter().map(|s| schema_to_ts(s, indent)).collect();
+        let mut parts = Vec::with_capacity(all_of.len());
+        for (idx, s) in all_of.iter().enumerate() {
+            parts.push(schema_to_ts(&format!("{path}&[{idx}]"), s, indent)?);
+        }
         return if parts.is_empty() {
-            "SolverJsonValue".to_string()
+            Err(Error::msg(format!(
+                "empty allOf schema cannot be emitted to TypeScript: {path}"
+            )))
         } else {
-            parts.join(" & ")
+            Ok(parts.join(" & "))
         };
     }
-    "SolverJsonValue".to_string()
+    Err(Error::msg(format!(
+        "unsupported subschema validation cannot be emitted to TypeScript: {path}"
+    )))
 }
 
-fn array_to_ts(array: &ArrayValidation, indent: usize) -> String {
+fn array_to_ts(path: &str, array: &ArrayValidation, indent: usize) -> Result<String, Error> {
     match &array.items {
         Some(SingleOrVec::Single(item_schema)) => {
-            let item_ts = schema_to_ts(item_schema, indent);
+            let item_ts = schema_to_ts(&format!("{path}[]"), item_schema, indent)?;
             if let (Some(min), Some(max)) = (array.min_items, array.max_items) {
                 if min == max && min > 0 && min <= 8 {
                     let tuple = vec![item_ts; min as usize].join(", ");
-                    return format!("[{tuple}]");
+                    return Ok(format!("[{tuple}]"));
                 }
             }
             if item_ts.contains('|') || item_ts.contains('&') {
-                format!("Array<{item_ts}>")
+                Ok(format!("Array<{item_ts}>"))
             } else {
-                format!("{item_ts}[]")
+                Ok(format!("{item_ts}[]"))
             }
         }
         Some(SingleOrVec::Vec(tuple_items)) => {
-            let elems: Vec<String> = tuple_items
-                .iter()
-                .map(|s| schema_to_ts(s, indent))
-                .collect();
-            format!("[{}]", elems.join(", "))
+            let mut elems = Vec::with_capacity(tuple_items.len());
+            for (idx, s) in tuple_items.iter().enumerate() {
+                elems.push(schema_to_ts(&format!("{path}[{idx}]"), s, indent)?);
+            }
+            Ok(format!("[{}]", elems.join(", ")))
         }
-        None => "SolverJsonValue[]".to_string(),
+        None => Err(Error::msg(format!(
+            "untyped array schema cannot be emitted to TypeScript: {path}"
+        ))),
     }
 }
 
-fn object_to_ts(object: &ObjectValidation, indent: usize) -> String {
+fn object_to_ts(path: &str, object: &ObjectValidation, indent: usize) -> Result<String, Error> {
     if object.properties.is_empty() {
-        let key_ts = object
-            .property_names
-            .as_ref()
-            .map(|s| schema_to_ts(s, indent))
-            .unwrap_or_else(|| "string".to_string());
-        let val_ts = object
-            .additional_properties
-            .as_ref()
-            .map(|s| schema_to_ts(s, indent))
-            .unwrap_or_else(|| "SolverJsonValue".to_string());
-        return format!("Record<{key_ts}, {val_ts}>");
+        let key_ts = match object.property_names.as_ref() {
+            Some(s) => schema_to_ts(&format!("{path}.<key>"), s, indent)?,
+            None => "string".to_string(),
+        };
+        let additional = object.additional_properties.as_ref().ok_or_else(|| {
+            Error::msg(format!(
+                "unconstrained object map cannot be emitted to TypeScript: {path}"
+            ))
+        })?;
+        let val_ts = schema_to_ts(&format!("{path}.<value>"), additional, indent)?;
+        return Ok(format!("Record<{key_ts}, {val_ts}>"));
     }
 
     let mut s = String::from("{\n");
-    render_ts_object_body(&mut s, object, indent + 1);
+    render_ts_object_body(&mut s, path, object, indent + 1)?;
     if let Some(additional) = &object.additional_properties {
-        let pad = "  ".repeat(indent + 1);
-        let val_ts = schema_to_ts(additional, indent + 1);
-        s.push_str(&format!("{pad}[key: string]: {val_ts};\n"));
+        if !matches!(additional.as_ref(), Schema::Bool(false)) {
+            let pad = "  ".repeat(indent + 1);
+            let val_ts = schema_to_ts(&format!("{path}.<value>"), additional, indent + 1)?;
+            s.push_str(&format!("{pad}[key: string]: {val_ts};\n"));
+        }
     }
     s.push_str(&"  ".repeat(indent));
     s.push('}');
-    s
+    Ok(s)
 }
 
-fn instance_type_to_ts(instance_type: &SingleOrVec<InstanceType>) -> String {
+fn instance_type_to_ts(
+    path: &str,
+    instance_type: &SingleOrVec<InstanceType>,
+) -> Result<String, Error> {
     match instance_type {
-        SingleOrVec::Single(ty) => single_instance_type_to_ts(**ty).to_string(),
-        SingleOrVec::Vec(types) => types
-            .iter()
-            .map(|ty| single_instance_type_to_ts(*ty))
-            .collect::<Vec<_>>()
-            .join(" | "),
+        SingleOrVec::Single(ty) => single_instance_type_to_ts(path, **ty).map(str::to_string),
+        SingleOrVec::Vec(types) => {
+            let mut out = Vec::with_capacity(types.len());
+            for ty in types {
+                out.push(single_instance_type_to_ts(path, *ty)?);
+            }
+            Ok(out.join(" | "))
+        }
     }
 }
 
-fn single_instance_type_to_ts(ty: InstanceType) -> &'static str {
+fn single_instance_type_to_ts(path: &str, ty: InstanceType) -> Result<&'static str, Error> {
     match ty {
-        InstanceType::Null => "null",
-        InstanceType::Boolean => "boolean",
-        InstanceType::Object => "Record<string, SolverJsonValue>",
-        InstanceType::Array => "SolverJsonValue[]",
-        InstanceType::Number | InstanceType::Integer => "number",
-        InstanceType::String => "string",
+        InstanceType::Null => Ok("null"),
+        InstanceType::Boolean => Ok("boolean"),
+        InstanceType::Number | InstanceType::Integer => Ok("number"),
+        InstanceType::String => Ok("string"),
+        InstanceType::Object | InstanceType::Array => Err(Error::msg(format!(
+            "untyped `{ty:?}` schema cannot be emitted to TypeScript: {path}"
+        ))),
     }
 }
 
-fn json_literal_to_ts(val: &Value) -> String {
+fn json_literal_to_ts(path: &str, val: &Value) -> Result<String, Error> {
     match val {
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| format!("{s:?}")),
-        _ => "SolverJsonValue".to_string(),
+        Value::Null => Ok("null".to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::String(s) => serde_json::to_string(s)
+            .map_err(|err| Error::msg(format!("failed to encode string literal at {path}: {err}"))),
+        _ => Err(Error::msg(format!(
+            "non-scalar const/enum literal cannot be emitted to TypeScript: {path}"
+        ))),
     }
 }

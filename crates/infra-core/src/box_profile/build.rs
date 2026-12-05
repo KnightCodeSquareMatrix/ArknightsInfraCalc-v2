@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use crate::efficiency::Efficiency;
 use crate::error::Result;
@@ -69,7 +71,7 @@ impl Default for BoxProfileOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum GapSeverity {
     Ok,
@@ -77,7 +79,7 @@ pub enum GapSeverity {
     Critical,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ComboSnapshot {
     pub operators: Vec<String>,
     pub final_efficiency: Efficiency,
@@ -85,17 +87,17 @@ pub struct ComboSnapshot {
     pub mechanic_equivalent_efficiency: Option<Efficiency>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DomainMetric {
-    pub id: &'static str,
-    pub label: &'static str,
+    pub id: Cow<'static, str>,
+    pub label: Cow<'static, str>,
     pub current: ComboSnapshot,
     pub baseline: ComboSnapshot,
     pub gap_ratio: f64,
     pub severity: GapSeverity,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionKind {
     PromoteTierUp,
@@ -103,7 +105,7 @@ pub enum ActionKind {
     Note,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProfileAction {
     pub priority: String,
     pub kind: ActionKind,
@@ -116,7 +118,7 @@ pub struct ProfileAction {
     pub tier_up_requirement: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OperboxSummary {
     pub owned: usize,
     #[serde(alias = "elite2")]
@@ -125,7 +127,7 @@ pub struct OperboxSummary {
     pub manufacture_pool_ready: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RotationSnapshot {
     pub daily_trade_efficiency: Efficiency,
     pub daily_manufacture_efficiency: Efficiency,
@@ -161,7 +163,7 @@ impl<'a> From<&'a LayoutProbe> for BoxProfileMetrics<'a> {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BoxProfile {
     pub schema_version: u32,
     pub rotation_profile: TimedRotationProfile,
@@ -394,8 +396,8 @@ pub(super) fn build_domains(
     ) {
         let gap = efficiency_gap(g.final_efficiency, bg.final_efficiency);
         out.push(DomainMetric {
-            id: "trade_gold",
-            label: "贸易·赤金线",
+            id: Cow::Borrowed("trade_gold"),
+            label: Cow::Borrowed("贸易·赤金线"),
             current: ComboSnapshot {
                 operators: g.names.clone(),
                 final_efficiency: g.final_efficiency,
@@ -417,8 +419,8 @@ pub(super) fn build_domains(
     ) {
         let gap = efficiency_gap(o.final_efficiency, bo.final_efficiency);
         out.push(DomainMetric {
-            id: "trade_originium",
-            label: "贸易·订单/源石线",
+            id: Cow::Borrowed("trade_originium"),
+            label: Cow::Borrowed("贸易·订单/源石线"),
             current: ComboSnapshot {
                 operators: o.names.clone(),
                 final_efficiency: o.final_efficiency,
@@ -439,8 +441,8 @@ pub(super) fn build_domains(
         let b = &baseline.manu_report.best;
         let gap = efficiency_gap(c.final_efficiency, b.final_efficiency);
         out.push(DomainMetric {
-            id: "manufacture_total",
-            label: "制造·综合",
+            id: Cow::Borrowed("manufacture_total"),
+            label: Cow::Borrowed("制造·综合"),
             current: ComboSnapshot {
                 operators: c.names.clone(),
                 final_efficiency: c.final_efficiency,
@@ -462,8 +464,8 @@ pub(super) fn build_domains(
     ) {
         let gap = efficiency_gap(g.final_efficiency, bg.final_efficiency);
         out.push(DomainMetric {
-            id: "manufacture_gold",
-            label: "制造·赤金产线",
+            id: Cow::Borrowed("manufacture_gold"),
+            label: Cow::Borrowed("制造·赤金产线"),
             current: ComboSnapshot {
                 operators: g.names.clone(),
                 final_efficiency: g.final_efficiency,
@@ -485,8 +487,8 @@ pub(super) fn build_domains(
     ) {
         let gap = efficiency_gap(e.final_efficiency, be.final_efficiency);
         out.push(DomainMetric {
-            id: "manufacture_battle_record",
-            label: "制造·经验产线",
+            id: Cow::Borrowed("manufacture_battle_record"),
+            label: Cow::Borrowed("制造·经验产线"),
             current: ComboSnapshot {
                 operators: e.names.clone(),
                 final_efficiency: e.final_efficiency,
@@ -514,8 +516,8 @@ pub(super) fn build_domains(
         ("轮休·24h贸易加权", "轮休·24h制造加权")
     };
     out.push(DomainMetric {
-        id: "rotation_trade",
-        label: trade_label,
+        id: Cow::Borrowed("rotation_trade"),
+        label: Cow::Borrowed(trade_label),
         current: ComboSnapshot {
             operators: vec![],
             final_efficiency: current.daily.trade,
@@ -532,8 +534,8 @@ pub(super) fn build_domains(
 
     let gap = efficiency_gap(current.daily.manufacture, baseline.daily.manufacture);
     out.push(DomainMetric {
-        id: "rotation_manufacture",
-        label: manufacture_label,
+        id: Cow::Borrowed("rotation_manufacture"),
+        label: Cow::Borrowed(manufacture_label),
         current: ComboSnapshot {
             operators: vec![],
             final_efficiency: current.daily.manufacture,

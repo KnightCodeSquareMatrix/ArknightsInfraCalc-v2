@@ -18,14 +18,13 @@ mkdir -p "$DIST"/{contracts,data,docs,fixtures,layout-gen,plans}
 
 TARGET_DIR="${CARGO_TARGET_DIR:-"$ROOT/target"}"
 cp "$TARGET_DIR/release/infra-cli" "$DIST/infra-cli"
-cp contracts/plan-compute-v1.schema.json "$DIST/contracts/plan-compute-v1.schema.json"
-cp contracts/plan-compute-v1.md "$DIST/contracts/plan-compute-v1.md"
-cp contracts/plan-compute-v2.schema.json "$DIST/contracts/plan-compute-v2.schema.json"
-cp contracts/plan-compute-v2.md "$DIST/contracts/plan-compute-v2.md"
+cp contracts/http-v1.schema.json "$DIST/contracts/http-v1.schema.json"
+cp contracts/http-v1.openapi.json "$DIST/contracts/http-v1.openapi.json"
+cp contracts/solver-http.ts "$DIST/contracts/solver-http.ts"
 (
   cd "$DIST"
-  sha256sum contracts/plan-compute-v1.schema.json contracts/plan-compute-v1.md \
-    contracts/plan-compute-v2.schema.json contracts/plan-compute-v2.md > contracts/SHA256SUMS
+  sha256sum contracts/http-v1.schema.json contracts/http-v1.openapi.json \
+    contracts/solver-http.ts > contracts/SHA256SUMS
 )
 while IFS= read -r -d '' file; do
   target="$DIST/$file"

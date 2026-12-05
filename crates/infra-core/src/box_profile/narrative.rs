@@ -85,13 +85,13 @@ fn overall_assessment(profile: &BoxProfile) -> String {
         .domains
         .iter()
         .filter(|d| d.severity == GapSeverity::Critical)
-        .map(|d| d.label)
+        .map(|d| d.label.as_ref())
         .collect();
     let warn: Vec<_> = profile
         .domains
         .iter()
         .filter(|d| d.severity == GapSeverity::Warn)
-        .map(|d| d.label)
+        .map(|d| d.label.as_ref())
         .collect();
 
     if critical.is_empty() && warn.is_empty() {

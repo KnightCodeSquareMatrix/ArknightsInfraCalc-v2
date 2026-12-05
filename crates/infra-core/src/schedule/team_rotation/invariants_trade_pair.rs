@@ -319,7 +319,7 @@ pub(super) fn gold_flow_core_rooms_for_shift(
                 shift.index + 1
             )));
         }
-        if shift.resting_team == core_team {
+        if shift.resting_team == Some(core_team) {
             if working.into_iter().any(|is_working| is_working) {
                 return Err(Error::msg(format!(
                     "assert-invariants gold_flow_shift_bind failed in shift {}: a core member works while the bound team rests",
@@ -509,8 +509,9 @@ pub(super) fn assert_final_originium_pair(
         let alpha_active = shift.active_teams.contains(&TeamLabel::Alpha);
         if report.profile.is_ordinary_abc() {
             if shift.active_teams.len() != 2
-                || shift.active_teams.contains(&shift.resting_team)
-                || !TeamLabel::ALL.contains(&shift.resting_team)
+                || shift.resting_team.is_none_or(|resting| {
+                    shift.active_teams.contains(&resting) || !TeamLabel::ALL.contains(&resting)
+                })
             {
                 return Err(Error::msg(format!(
                     "assert-invariants {ORIGINIUM_PAIR_SYSTEM_ID} failed: ABC shift {} has inconsistent active/resting teams",
@@ -518,8 +519,9 @@ pub(super) fn assert_final_originium_pair(
                 )));
             }
         } else if shift.active_teams.len() != 1
-            || shift.active_teams.contains(&shift.resting_team)
-            || !TeamLabel::ALL.contains(&shift.resting_team)
+            || shift.resting_team.is_none_or(|resting| {
+                shift.active_teams.contains(&resting) || !TeamLabel::ALL.contains(&resting)
+            })
         {
             return Err(Error::msg(format!(
                 "assert-invariants {ORIGINIUM_PAIR_SYSTEM_ID} failed: main/backup shift {} has inconsistent active/resting teams",

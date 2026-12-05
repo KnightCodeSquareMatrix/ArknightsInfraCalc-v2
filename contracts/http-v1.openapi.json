@@ -1,6 +1,39 @@
 {
   "components": {
     "schemas": {
+      "AcquisitionInfo": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AcquisitionKind"
+          }
+        },
+        "required": [
+          "detail",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "AcquisitionKind": {
+        "enum": [
+          "shop",
+          "public_recruitment",
+          "event",
+          "redeem_code",
+          "integrated_strategy"
+        ],
+        "type": "string"
+      },
+      "ActionKind": {
+        "enum": [
+          "promote_tier_up",
+          "acquire",
+          "note"
+        ],
+        "type": "string"
+      },
       "ApiErrorResponse": {
         "description": "Deterministic JSON error envelope for HTTP endpoints.",
         "properties": {
@@ -21,9 +54,87 @@
         ],
         "type": "object"
       },
+      "BoxProfile": {
+        "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/ProfileAction"
+            },
+            "type": "array"
+          },
+          "baseline_label": {
+            "type": "string"
+          },
+          "baseline_rotation": {
+            "$ref": "#/components/schemas/RotationSnapshot"
+          },
+          "daily_is_estimate": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "domains": {
+            "items": {
+              "$ref": "#/components/schemas/DomainMetric"
+            },
+            "type": "array"
+          },
+          "flags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "layout_label": {
+            "type": "string"
+          },
+          "narration_hints": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "operbox_label": {
+            "type": "string"
+          },
+          "rotation": {
+            "$ref": "#/components/schemas/RotationSnapshot"
+          },
+          "rotation_profile": {
+            "$ref": "#/components/schemas/TimedRotationProfile"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/OperboxSummary"
+          }
+        },
+        "required": [
+          "actions",
+          "baseline_label",
+          "baseline_rotation",
+          "domains",
+          "flags",
+          "layout_label",
+          "narration_hints",
+          "operbox_label",
+          "rotation",
+          "rotation_profile",
+          "schema_version",
+          "summary"
+        ],
+        "type": "object"
+      },
       "CapabilitiesResponse": {
         "description": "Capability and fingerprint negotiation response for `GET /v1/capabilities`.",
         "properties": {
+          "contract_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
           "data_fingerprint": {
             "type": "string"
           },
@@ -39,10 +150,8 @@
           "lanes": {
             "$ref": "#/components/schemas/LanesStatusDto"
           },
-          "protocol_version": {
-            "format": "uint32",
-            "minimum": 0.0,
-            "type": "integer"
+          "schedule_model": {
+            "type": "string"
           },
           "solver_built_at": {
             "nullable": true,
@@ -54,124 +163,413 @@
           "solver_git_commit": {
             "nullable": true,
             "type": "string"
+          }
+        },
+        "required": [
+          "contract_version",
+          "data_fingerprint",
+          "features",
+          "http_api_version",
+          "lanes",
+          "schedule_model",
+          "solver_executable_sha256"
+        ],
+        "type": "object"
+      },
+      "CombinationMemberProgress": {
+        "properties": {
+          "counts_toward_completion": {
+            "type": "boolean"
           },
-          "supported_plan_schema_versions": {
+          "current": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OperatorTrainingState"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "operator": {
+            "type": "string"
+          },
+          "owned": {
+            "type": "boolean"
+          },
+          "progress": {
+            "$ref": "#/components/schemas/MemberProgress"
+          },
+          "role": {
+            "$ref": "#/components/schemas/KnowledgeRole"
+          },
+          "target": {
+            "$ref": "#/components/schemas/KnowledgeTarget"
+          },
+          "target_met": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "counts_toward_completion",
+          "operator",
+          "owned",
+          "progress",
+          "role",
+          "target",
+          "target_met"
+        ],
+        "type": "object"
+      },
+      "CombinationProgress": {
+        "properties": {
+          "completed_slots": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "completion_percent": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "consumer_products": {
             "items": {
-              "format": "uint32",
-              "minimum": 0.0,
-              "type": "integer"
+              "$ref": "#/components/schemas/ProductBucket"
+            },
+            "type": "array"
+          },
+          "facilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/CombinationMemberProgress"
+            },
+            "type": "array"
+          },
+          "missing_core": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "missing_important": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "product": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProductBucket"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "scale": {
+            "$ref": "#/components/schemas/CombinationScale"
+          },
+          "selected_alternative": {
+            "format": "uint",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/CombinationProgressState"
+          },
+          "tier": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CombinationTier"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "total_slots": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "untrained_core": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "untrained_important": {
+            "items": {
+              "type": "string"
             },
             "type": "array"
           }
         },
         "required": [
-          "data_fingerprint",
-          "features",
-          "http_api_version",
-          "lanes",
-          "protocol_version",
-          "solver_executable_sha256",
-          "supported_plan_schema_versions"
+          "completed_slots",
+          "completion_percent",
+          "facilities",
+          "id",
+          "members",
+          "name",
+          "scale",
+          "state",
+          "total_slots"
         ],
         "type": "object"
       },
-      "ContractAutoRoomSummary": {
-        "description": "Auto-rotation room summary DTO.",
+      "CombinationProgressState": {
+        "enum": [
+          "complete",
+          "needs_training",
+          "missing_core",
+          "missing_important",
+          "needs_review"
+        ],
+        "type": "string"
+      },
+      "CombinationScale": {
+        "enum": [
+          "small",
+          "system"
+        ],
+        "type": "string"
+      },
+      "CombinationTier": {
+        "enum": [
+          "high_efficiency",
+          "low_efficiency"
+        ],
+        "type": "string"
+      },
+      "ComboSnapshot": {
         "properties": {
-          "backup": {},
-          "backup_complete": {
-            "type": "boolean"
+          "final_efficiency": {
+            "$ref": "#/components/schemas/Efficiency"
           },
-          "backup_missing_seats": {
-            "format": "uint",
-            "minimum": 0.0,
-            "type": "integer"
+          "mechanic_equivalent_efficiency": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Efficiency"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
           },
-          "facility": {
-            "$ref": "#/components/schemas/ContractFacilityKind"
-          },
-          "main": {},
-          "main_complete": {
-            "type": "boolean"
-          },
-          "main_missing_seats": {
-            "format": "uint",
-            "minimum": 0.0,
-            "type": "integer"
+          "operators": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "final_efficiency",
+          "operators"
+        ],
+        "type": "object"
+      },
+      "ConditionKind": {
+        "enum": [
+          "layout",
+          "facility",
+          "same_station",
+          "dormitory",
+          "engineering_robots",
+          "custom"
+        ],
+        "type": "string"
+      },
+      "ContractAutoDormSupport": {
+        "description": "Constant dormitory support operators for auto rotation.",
+        "properties": {
+          "operators": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "room_id": {
             "type": "string"
           }
         },
         "required": [
-          "backup",
-          "backup_complete",
-          "backup_missing_seats",
-          "facility",
-          "main",
-          "main_complete",
-          "main_missing_seats",
+          "operators",
           "room_id"
         ],
         "type": "object"
       },
-      "ContractAutoRotationMetadata": {
-        "description": "Auto-rotation metadata projection (`auto_rotation` field).",
+      "ContractAutoFiammettaConfig": {
+        "description": "Strongly-typed auto-rotation Fiammetta service configuration.",
         "properties": {
-          "assignment_plans": {
-            "items": {},
+          "available": {
+            "type": "boolean"
+          },
+          "dorm_room_id": {
+            "nullable": true,
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "exchanges": {
+            "items": {
+              "$ref": "#/components/schemas/ContractAutoFiammettaExchange"
+            },
             "type": "array"
           },
+          "priority": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "recovery_per_hour": {
+            "format": "double",
+            "type": "number"
+          },
+          "service_period_hours": {
+            "format": "double",
+            "type": "number"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/ContractAutoFiammettaTarget"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "available",
+          "enabled",
+          "exchanges",
+          "priority",
+          "recovery_per_hour",
+          "service_period_hours",
+          "targets"
+        ],
+        "type": "object"
+      },
+      "ContractAutoFiammettaExchange": {
+        "description": "Auto-rotation Fiammetta exchange timeline event.",
+        "properties": {
+          "at_hours": {
+            "format": "double",
+            "type": "number"
+          },
+          "fiammetta_mood_after": {
+            "format": "double",
+            "type": "number"
+          },
+          "fiammetta_mood_before": {
+            "format": "double",
+            "type": "number"
+          },
+          "ready_after_hours": {
+            "format": "double",
+            "type": "number"
+          },
+          "target": {
+            "type": "string"
+          },
+          "target_mood_after": {
+            "format": "double",
+            "type": "number"
+          },
+          "target_mood_before": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "at_hours",
+          "fiammetta_mood_after",
+          "fiammetta_mood_before",
+          "ready_after_hours",
+          "target",
+          "target_mood_after",
+          "target_mood_before"
+        ],
+        "type": "object"
+      },
+      "ContractAutoFiammettaTarget": {
+        "description": "Auto-rotation Fiammetta target state entry.",
+        "properties": {
+          "room_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "room_id",
+          "state",
+          "target"
+        ],
+        "type": "object"
+      },
+      "ContractAutoRotationMeta": {
+        "description": "Lean auto-rotation metadata with no duplicate room/assignment copies.",
+        "properties": {
           "complete": {
             "type": "boolean"
           },
           "constant_dorm_support": {
-            "description": "Ordered `[room_id, operators]` pairs matching `auto_protocol.rs` serialization order.",
             "items": {
-              "items": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  }
-                ]
-              },
-              "maxItems": 2,
-              "minItems": 2,
-              "type": "array"
+              "$ref": "#/components/schemas/ContractAutoDormSupport"
             },
             "type": "array"
           },
-          "fiammetta": {},
-          "maa_execution_complete": {
-            "type": "boolean"
+          "fiammetta": {
+            "$ref": "#/components/schemas/ContractAutoFiammettaConfig"
           },
           "mode": {
             "type": "string"
-          },
-          "rooms": {
-            "items": {
-              "$ref": "#/components/schemas/ContractAutoRoomSummary"
-            },
-            "type": "array"
           },
           "timing": {
             "$ref": "#/components/schemas/ContractAutoRotationTiming"
           }
         },
         "required": [
-          "assignment_plans",
           "complete",
           "constant_dorm_support",
           "fiammetta",
-          "maa_execution_complete",
           "mode",
-          "rooms",
           "timing"
         ],
         "type": "object"
@@ -195,6 +593,7 @@
         "type": "object"
       },
       "ContractBaseBlueprint": {
+        "additionalProperties": false,
         "description": "Base layout blueprint wire DTO.",
         "properties": {
           "drone_cap": {
@@ -228,6 +627,7 @@
         "type": "object"
       },
       "ContractBlueprintScenario": {
+        "additionalProperties": false,
         "description": "Blueprint scenario overrides.",
         "properties": {
           "base_workforce": {
@@ -383,6 +783,7 @@
         "type": "string"
       },
       "ContractFactoryProductSpec": {
+        "additionalProperties": false,
         "description": "Factory room product payload.",
         "properties": {
           "recipe": {
@@ -404,6 +805,19 @@
         ],
         "type": "string"
       },
+      "ContractFactoryRoomProduct": {
+        "additionalProperties": false,
+        "description": "Factory room product wrapper (`{ factory: ... }`).",
+        "properties": {
+          "factory": {
+            "$ref": "#/components/schemas/ContractFactoryProductSpec"
+          }
+        },
+        "required": [
+          "factory"
+        ],
+        "type": "object"
+      },
       "ContractJobState": {
         "description": "Job execution lifecycle state.",
         "enum": [
@@ -415,7 +829,27 @@
         ],
         "type": "string"
       },
+      "ContractMaaDetailedOperator": {
+        "additionalProperties": false,
+        "description": "Detailed MAA operator entry (`{ name, skill? }`).",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "skill": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "ContractMaaDrones": {
+        "additionalProperties": false,
         "description": "MAA drone configuration DTO.",
         "properties": {
           "enable": {
@@ -446,6 +880,7 @@
         "type": "object"
       },
       "ContractMaaFiammetta": {
+        "additionalProperties": false,
         "description": "MAA Fiammetta configuration DTO.",
         "properties": {
           "enable": {
@@ -465,32 +900,40 @@
         ],
         "type": "object"
       },
+      "ContractMaaGroup": {
+        "additionalProperties": false,
+        "description": "MAA operator group definition (`{ name, operators }`).",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "operators": {
+            "items": {
+              "nullable": true,
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "operators"
+        ],
+        "type": "object"
+      },
       "ContractMaaOperatorEntry": {
         "anyOf": [
           {
             "type": "string"
           },
           {
-            "properties": {
-              "name": {
-                "type": "string"
-              },
-              "skill": {
-                "format": "uint8",
-                "minimum": 0.0,
-                "nullable": true,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "name"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/ContractMaaDetailedOperator"
           }
         ],
         "description": "Polymorphic MAA operator slot entry (`string` name or `{ name, skill? }`)."
       },
       "ContractMaaPlan": {
+        "additionalProperties": false,
         "description": "MAA single shift plan DTO.",
         "properties": {
           "Fiammetta": {
@@ -520,7 +963,11 @@
             "type": "number"
           },
           "groups": {
-            "nullable": true
+            "items": {
+              "$ref": "#/components/schemas/ContractMaaGroup"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "name": {
             "type": "string"
@@ -549,9 +996,11 @@
         "type": "object"
       },
       "ContractMaaRecycleSlot": {
+        "additionalProperties": false,
         "description": "MAA recycle room slot DTO.",
         "properties": {
           "autofill": {
+            "nullable": true,
             "type": "boolean"
           },
           "candidates": {
@@ -592,15 +1041,16 @@
           }
         },
         "required": [
-          "autofill",
           "operators"
         ],
         "type": "object"
       },
       "ContractMaaRoomSlot": {
+        "additionalProperties": false,
         "description": "MAA room slot DTO.",
         "properties": {
           "autofill": {
+            "nullable": true,
             "type": "boolean"
           },
           "autofill_slots": {
@@ -652,7 +1102,6 @@
           }
         },
         "required": [
-          "autofill",
           "operators",
           "skip",
           "sort"
@@ -660,6 +1109,7 @@
         "type": "object"
       },
       "ContractMaaRooms": {
+        "additionalProperties": false,
         "description": "MAA room collections DTO.",
         "properties": {
           "control": {
@@ -779,6 +1229,7 @@
         "type": "object"
       },
       "ContractMaaTrainingSlot": {
+        "additionalProperties": false,
         "description": "MAA training room slot DTO (`operatorsA` / `operatorsB` / `skip`).",
         "properties": {
           "operatorsA": {
@@ -802,7 +1253,209 @@
         },
         "type": "object"
       },
+      "ContractMowerBackupPlan": {
+        "description": "Mower backup plan entry.",
+        "properties": {
+          "conf": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ContractMowerConfigScalar"
+            },
+            "default": {},
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "plan": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ContractMowerFacility"
+                },
+                {
+                  "enum": [
+                    null
+                  ],
+                  "nullable": true,
+                  "type": "string"
+                }
+              ]
+            },
+            "default": {},
+            "type": "object"
+          },
+          "task": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "nullable": true,
+              "type": "array"
+            },
+            "default": {},
+            "type": "object"
+          },
+          "trigger": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ContractMowerConfigScalar"
+            },
+            "default": {},
+            "type": "object"
+          },
+          "trigger_timing": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "trigger_timing"
+        ],
+        "type": "object"
+      },
+      "ContractMowerConf": {
+        "description": "Mower configuration block (`conf`).",
+        "properties": {
+          "exhaust_require": {
+            "type": "string"
+          },
+          "ling_xi": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "ope_resting_priority": {
+            "type": "string"
+          },
+          "refresh_drained": {
+            "type": "string"
+          },
+          "refresh_trading": {
+            "type": "string"
+          },
+          "rest_in_full": {
+            "type": "string"
+          },
+          "resting_priority": {
+            "type": "string"
+          },
+          "workaholic": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "exhaust_require",
+          "ling_xi",
+          "ope_resting_priority",
+          "refresh_drained",
+          "refresh_trading",
+          "rest_in_full",
+          "resting_priority",
+          "workaholic"
+        ],
+        "type": "object"
+      },
+      "ContractMowerConfigScalar": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "format": "double",
+            "type": "number"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "description": "Scalar configuration value used in Mower backup plans."
+      },
+      "ContractMowerFacility": {
+        "description": "Single facility entry inside Mower `plan1`.",
+        "properties": {
+          "name": {
+            "nullable": true,
+            "type": "string"
+          },
+          "plans": {
+            "items": {
+              "$ref": "#/components/schemas/ContractMowerPlanEntry"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "product": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ContractMowerPlanDocument": {
+        "description": "Complete Mower `plan.json` document DTO.",
+        "properties": {
+          "backup_plans": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ContractMowerBackupPlan"
+            },
+            "type": "array"
+          },
+          "conf": {
+            "$ref": "#/components/schemas/ContractMowerConf"
+          },
+          "default": {
+            "default": "plan1",
+            "type": "string"
+          },
+          "plan1": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ContractMowerFacility"
+                },
+                {
+                  "enum": [
+                    null
+                  ],
+                  "nullable": true,
+                  "type": "string"
+                }
+              ]
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "conf",
+          "plan1"
+        ],
+        "type": "object"
+      },
+      "ContractMowerPlanEntry": {
+        "description": "Single operator entry in a Mower facility plan.",
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "group": {
+            "nullable": true,
+            "type": "string"
+          },
+          "replacement": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          }
+        },
+        "required": [
+          "agent"
+        ],
+        "type": "object"
+      },
       "ContractOperBoxEntry": {
+        "additionalProperties": false,
         "description": "Operator progression box entry.",
         "properties": {
           "elite": {
@@ -867,6 +1520,7 @@
         "type": "object"
       },
       "ContractPlanLabels": {
+        "additionalProperties": false,
         "description": "Request labels for diagnostics.",
         "properties": {
           "layout": {
@@ -883,6 +1537,7 @@
         "type": "object"
       },
       "ContractRoomBlueprint": {
+        "additionalProperties": false,
         "description": "Blueprint room definition.",
         "properties": {
           "dorm_ambience_level": {
@@ -930,161 +1585,94 @@
         ],
         "type": "object"
       },
-      "ContractRoomEfficiencyLine": {
-        "description": "Single room efficiency line inside a shift.",
+      "ContractRoomEfficiencyDetail": {
+        "description": "Per-room efficiency breakdown owned directly by `ContractShiftRoom.efficiency`.",
         "properties": {
           "base_efficiency": {
-            "default": 0.0,
             "format": "double",
             "type": "number"
           },
-          "combined_output_value": {
-            "default": 0.0,
+          "daily_output": {
             "format": "double",
+            "nullable": true,
             "type": "number"
           },
-          "equivalent_efficiency": {
-            "default": 0.0,
+          "final_efficiency": {
             "format": "double",
             "type": "number"
           },
           "global_efficiency": {
-            "default": 0.0,
             "format": "double",
             "type": "number"
           },
           "gold_equivalent_efficiency": {
-            "default": 0.0,
             "format": "double",
             "type": "number"
           },
-          "manufacture_efficiency": {
-            "default": 0.0,
+          "gold_output_multiplier": {
             "format": "double",
-            "type": "number"
-          },
-          "manufacture_output_per_day": {
-            "default": 0.0,
-            "format": "double",
-            "type": "number"
-          },
-          "manufacture_skill_efficiency": {
-            "default": 0.0,
-            "format": "double",
-            "type": "number"
-          },
-          "manufacture_unit_output_per_day": {
-            "default": 0.0,
-            "format": "double",
-            "type": "number"
-          },
-          "operator_count": {
-            "format": "uint",
-            "minimum": 0.0,
-            "type": "integer"
-          },
-          "operator_efficiency": {
-            "default": 0.0,
-            "format": "double",
+            "nullable": true,
             "type": "number"
           },
           "order_multiplier": {
-            "default": 0.0,
             "format": "double",
             "type": "number"
           },
-          "power_efficiency": {
-            "default": 0.0,
-            "format": "double",
-            "type": "number"
+          "output_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ManualOutputKind"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
           },
-          "power_skill_efficiency": {
-            "default": 0.0,
-            "format": "double",
-            "type": "number"
-          },
-          "room_id": {
+          "rule_id": {
+            "nullable": true,
             "type": "string"
           },
-          "station_efficiency": {
-            "default": 0.0,
+          "skill_efficiency": {
             "format": "double",
             "type": "number"
           },
           "total_efficiency": {
-            "default": 0.0,
-            "format": "double",
-            "type": "number"
-          },
-          "trade_efficiency": {
-            "default": 0.0,
             "format": "double",
             "type": "number"
           },
           "trade_equivalent_efficiency": {
-            "default": 0.0,
             "format": "double",
-            "type": "number"
-          },
-          "trade_output_per_day": {
-            "default": 0.0,
-            "format": "double",
-            "type": "number"
-          },
-          "trade_rule_id": {
             "nullable": true,
-            "type": "string"
-          },
-          "trade_skill_efficiency": {
-            "default": 0.0,
-            "format": "double",
             "type": "number"
           },
-          "unit_gold_per_day": {
-            "default": 0.0,
+          "used_manual_skill_override": {
             "format": "double",
-            "type": "number"
-          },
-          "unit_originium_per_day": {
-            "default": 0.0,
-            "format": "double",
-            "type": "number"
-          },
-          "unit_trade_per_day": {
-            "default": 0.0,
-            "format": "double",
+            "nullable": true,
             "type": "number"
           }
         },
         "required": [
-          "operator_count",
-          "room_id"
+          "base_efficiency",
+          "final_efficiency",
+          "global_efficiency",
+          "gold_equivalent_efficiency",
+          "order_multiplier",
+          "skill_efficiency",
+          "total_efficiency"
         ],
         "type": "object"
       },
       "ContractRoomProduct": {
         "anyOf": [
           {
-            "properties": {
-              "trade": {
-                "$ref": "#/components/schemas/ContractTradeProductSpec"
-              }
-            },
-            "required": [
-              "trade"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/ContractTradeRoomProduct"
           },
           {
-            "properties": {
-              "factory": {
-                "$ref": "#/components/schemas/ContractFactoryProductSpec"
-              }
-            },
-            "required": [
-              "factory"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/ContractFactoryRoomProduct"
           }
         ],
         "description": "Production room product configuration."
@@ -1093,13 +1681,15 @@
         "description": "Explicit rotation execution mode discriminator.",
         "enum": [
           "auto_rotation",
-          "timed"
+          "timed",
+          "manual"
         ],
         "type": "string"
       },
       "ContractRotationPreset": {
         "description": "Named rotation profiles accepted on the wire.",
         "enum": [
+          "single_24",
           "abc_12_6_6",
           "abc_12_12_12",
           "main_backup_12_12",
@@ -1110,60 +1700,36 @@
         ],
         "type": "string"
       },
-      "ContractRotationShiftSummary": {
-        "description": "Shift summary inside solve rotation response.",
-        "properties": {
-          "active_teams": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "assignment": {},
-          "duration_hours": {
-            "format": "double",
-            "type": "number"
-          },
-          "efficiencies": {
-            "$ref": "#/components/schemas/ContractShiftEfficiencies"
-          },
-          "index": {
-            "format": "uint",
-            "minimum": 0.0,
-            "type": "integer"
-          },
-          "resting_team": {
-            "nullable": true,
-            "type": "string"
-          },
-          "weighted_manufacture": {
-            "format": "double",
-            "type": "number"
-          },
-          "weighted_power": {
-            "format": "double",
-            "type": "number"
-          },
-          "weighted_trade": {
-            "format": "double",
-            "type": "number"
-          }
-        },
-        "required": [
-          "assignment",
-          "duration_hours",
-          "efficiencies",
-          "index",
-          "weighted_manufacture",
-          "weighted_power",
-          "weighted_trade"
-        ],
-        "type": "object"
-      },
       "ContractRotationTopologySpec": {
         "description": "Explicit rotation topology + duration specification.",
         "oneOf": [
           {
+            "additionalProperties": false,
+            "properties": {
+              "shift_hours": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "maxItems": 1,
+                "minItems": 1,
+                "type": "array"
+              },
+              "topology": {
+                "enum": [
+                  "single"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "shift_hours",
+              "topology"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "properties": {
               "shift_hours": {
                 "items": {
@@ -1188,6 +1754,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "shift_hours": {
                 "items": {
@@ -1212,6 +1779,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "shift_hours": {
                 "items": {
@@ -1237,8 +1805,619 @@
           }
         ]
       },
+      "ContractScheduleDraft": {
+        "description": "Isomorphic imported schedule draft returned by `POST /v1/schedule/import`.",
+        "properties": {
+          "external_operator_names": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "schedule_mode": {
+            "$ref": "#/components/schemas/ManualScheduleMode"
+          },
+          "shifts": {
+            "items": {
+              "$ref": "#/components/schemas/ContractScheduleExportShiftInput"
+            },
+            "type": "array"
+          },
+          "start_time": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "schedule_mode",
+          "shifts"
+        ],
+        "type": "object"
+      },
+      "ContractScheduleExportOptions": {
+        "additionalProperties": false,
+        "description": "Export formatting options for `POST /v1/schedule/export`.",
+        "properties": {
+          "allow_replacement_sort": {
+            "default": true,
+            "type": "boolean"
+          },
+          "author": {
+            "nullable": true,
+            "type": "string"
+          },
+          "description": {
+            "nullable": true,
+            "type": "string"
+          },
+          "strict_operator_order": {
+            "default": false,
+            "type": "boolean"
+          },
+          "title": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ContractScheduleExportRoomInput": {
+        "additionalProperties": false,
+        "description": "Isomorphic room input shared by `ContractScheduleDraft`, `ManualEvaluateRequest`, `MoodSimulateRequest`, and `ScheduleExportRequest`.",
+        "properties": {
+          "autofill": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "autofill_slots": {
+            "default": [],
+            "items": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "candidates": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "facility": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractFacilityKind"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "level": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "maa_group_name": {
+            "nullable": true,
+            "type": "string"
+          },
+          "manual_skill_efficiency_pct": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "product": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractRoomProduct"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "skip": {
+            "default": false,
+            "type": "boolean"
+          },
+          "slots": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ContractShiftSlotAssignment"
+            },
+            "type": "array"
+          },
+          "use_groups": {
+            "nullable": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "room_id"
+        ],
+        "type": "object"
+      },
+      "ContractScheduleExportShiftInput": {
+        "additionalProperties": false,
+        "description": "Isomorphic shift input shared by `ContractScheduleDraft`, `ManualEvaluateRequest`, `MoodSimulateRequest`, and `ScheduleExportRequest`.",
+        "properties": {
+          "drone_target_room_id": {
+            "nullable": true,
+            "type": "string"
+          },
+          "duration_hours": {
+            "format": "double",
+            "type": "number"
+          },
+          "empty_recycle": {
+            "default": false,
+            "type": "boolean"
+          },
+          "fiammetta_target": {
+            "nullable": true,
+            "type": "string"
+          },
+          "maa_groups": {
+            "items": {
+              "$ref": "#/components/schemas/ContractMaaGroup"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "name": {
+            "nullable": true,
+            "type": "string"
+          },
+          "periods": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "rooms": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ContractScheduleExportRoomInput"
+            },
+            "type": "array"
+          },
+          "training_assist": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "duration_hours"
+        ],
+        "type": "object"
+      },
+      "ContractScheduleImportContext": {
+        "additionalProperties": false,
+        "description": "Structured baseline context captured from an imported external schedule so untouched plans/slots stay lossless on export.",
+        "properties": {
+          "author": {
+            "nullable": true,
+            "type": "string"
+          },
+          "building_type": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "description": {
+            "nullable": true,
+            "type": "string"
+          },
+          "id": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "plan_times": {
+            "nullable": true,
+            "type": "string"
+          },
+          "plans": {
+            "default": [],
+            "description": "Complete imported MAA plans skeleton (including inactive/unexpanded plans & original `period` ordering).",
+            "items": {
+              "$ref": "#/components/schemas/ContractMaaPlan"
+            },
+            "type": "array"
+          },
+          "shift_baselines": {
+            "default": [],
+            "description": "Per-shift metadata baseline captured at import time for exact unchanged-shift detection.",
+            "items": {
+              "$ref": "#/components/schemas/ContractScheduleImportShiftBaseline"
+            },
+            "type": "array"
+          },
+          "shift_room_baselines": {
+            "default": [],
+            "description": "Per-shift room baseline captured at import time for surgical Bug #2 unchanged-room detection.",
+            "items": {
+              "items": {
+                "$ref": "#/components/schemas/ContractScheduleImportRoomBaseline"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "source_indexes": {
+            "default": [],
+            "description": "Mapping from expanded `draft.shifts[i]` to its source plan index in `plans`.",
+            "items": {
+              "format": "uint",
+              "minimum": 0.0,
+              "nullable": true,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "title": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ContractScheduleImportRoomBaseline": {
+        "additionalProperties": false,
+        "description": "Preserved original room baseline metadata captured at import time for lossless round-trip export.",
+        "properties": {
+          "autofill": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "autofill_slots": {
+            "default": [],
+            "items": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "candidates": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "locked": {
+            "default": false,
+            "type": "boolean"
+          },
+          "maa_group_name": {
+            "nullable": true,
+            "type": "string"
+          },
+          "operators": {
+            "default": [],
+            "items": {
+              "nullable": true,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "product": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractRoomProduct"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "skill_indexes": {
+            "default": [],
+            "items": {
+              "format": "uint8",
+              "minimum": 0.0,
+              "nullable": true,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "skip": {
+            "default": false,
+            "type": "boolean"
+          },
+          "use_groups": {
+            "nullable": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "room_id"
+        ],
+        "type": "object"
+      },
+      "ContractScheduleImportShiftBaseline": {
+        "additionalProperties": false,
+        "description": "Preserved shift-level baseline metadata captured at import time for exact unchanged-shift detection.",
+        "properties": {
+          "drone_target_room_id": {
+            "nullable": true,
+            "type": "string"
+          },
+          "duration_hours": {
+            "format": "double",
+            "type": "number"
+          },
+          "empty_recycle": {
+            "default": false,
+            "type": "boolean"
+          },
+          "fiammetta_target": {
+            "nullable": true,
+            "type": "string"
+          },
+          "maa_groups": {
+            "items": {
+              "$ref": "#/components/schemas/ContractMaaGroup"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "name": {
+            "nullable": true,
+            "type": "string"
+          },
+          "periods": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "training_assist": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "duration_hours"
+        ],
+        "type": "object"
+      },
+      "ContractScheduleModel": {
+        "description": "Unified isomorphic `shifts[]` schedule model returned by `/v1/solve` and `/v1/manual/evaluate`.",
+        "properties": {
+          "auto_metadata": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractAutoRotationMeta"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "daily": {
+            "$ref": "#/components/schemas/ContractDailyTotals"
+          },
+          "daily_is_estimate": {
+            "type": "boolean"
+          },
+          "dorm_locks": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "drone_accounting": {
+            "$ref": "#/components/schemas/ManualDroneAccounting"
+          },
+          "execution_complete": {
+            "type": "boolean"
+          },
+          "profile_key": {
+            "type": "string"
+          },
+          "rotation_mode": {
+            "$ref": "#/components/schemas/ContractRotationMode"
+          },
+          "schedule_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ManualScheduleMode"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "shifts": {
+            "items": {
+              "$ref": "#/components/schemas/ContractScheduleShift"
+            },
+            "type": "array"
+          },
+          "start_time": {
+            "nullable": true,
+            "type": "string"
+          },
+          "warnings": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ContractScheduleWarning"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "daily",
+          "daily_is_estimate",
+          "drone_accounting",
+          "execution_complete",
+          "profile_key",
+          "rotation_mode",
+          "shifts"
+        ],
+        "type": "object"
+      },
+      "ContractScheduleShift": {
+        "description": "Isomorphic single shift within `ContractScheduleModel`.",
+        "properties": {
+          "active_teams": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "duration_hours": {
+            "format": "double",
+            "type": "number"
+          },
+          "efficiencies": {
+            "$ref": "#/components/schemas/ContractShiftEfficiencies"
+          },
+          "events": {
+            "$ref": "#/components/schemas/ContractShiftEvents"
+          },
+          "index": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "maa_groups": {
+            "items": {
+              "$ref": "#/components/schemas/ContractMaaGroup"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "name": {
+            "nullable": true,
+            "type": "string"
+          },
+          "periods": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "resting_team": {
+            "nullable": true,
+            "type": "string"
+          },
+          "rooms": {
+            "items": {
+              "$ref": "#/components/schemas/ContractShiftRoom"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ContractScheduleWarning"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "duration_hours",
+          "efficiencies",
+          "events",
+          "index",
+          "rooms"
+        ],
+        "type": "object"
+      },
+      "ContractScheduleWarning": {
+        "description": "Structured warning attached to a schedule or shift.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "operator": {
+            "nullable": true,
+            "type": "string"
+          },
+          "operators": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "room_id": {
+            "nullable": true,
+            "type": "string"
+          },
+          "shift_index": {
+            "format": "uint",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
       "ContractShiftEfficiencies": {
-        "description": "Shift-level efficiency summary.",
+        "description": "Shift-level aggregate efficiency summary without duplicated `room_lines`.",
         "properties": {
           "manufacture_efficiency": {
             "format": "double",
@@ -1248,13 +2427,19 @@
             "format": "double",
             "type": "number"
           },
-          "room_lines": {
-            "items": {
-              "$ref": "#/components/schemas/ContractRoomEfficiencyLine"
-            },
-            "type": "array"
-          },
           "trade_efficiency": {
+            "format": "double",
+            "type": "number"
+          },
+          "weighted_manufacture": {
+            "format": "double",
+            "type": "number"
+          },
+          "weighted_power": {
+            "format": "double",
+            "type": "number"
+          },
+          "weighted_trade": {
             "format": "double",
             "type": "number"
           }
@@ -1262,12 +2447,197 @@
         "required": [
           "manufacture_efficiency",
           "power_efficiency",
-          "room_lines",
-          "trade_efficiency"
+          "trade_efficiency",
+          "weighted_manufacture",
+          "weighted_power",
+          "weighted_trade"
         ],
         "type": "object"
       },
+      "ContractShiftEvents": {
+        "description": "Shift-level events (Fiammetta, drones, training assist, recycle).",
+        "properties": {
+          "drone_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ManualShiftDroneSummary"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "drone_target_facility": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractFacilityKind"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "drone_target_room_id": {
+            "nullable": true,
+            "type": "string"
+          },
+          "empty_recycle": {
+            "default": false,
+            "type": "boolean"
+          },
+          "fiammetta_applied": {
+            "default": false,
+            "type": "boolean"
+          },
+          "fiammetta_target": {
+            "nullable": true,
+            "type": "string"
+          },
+          "training_assist": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ContractShiftRoom": {
+        "description": "Ordered per-room state within a single shift.",
+        "properties": {
+          "autofill": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "autofill_slots": {
+            "default": [],
+            "items": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "candidates": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "efficiency": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractRoomEfficiencyDetail"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "facility": {
+            "$ref": "#/components/schemas/ContractFacilityKind"
+          },
+          "level": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "maa_group_name": {
+            "nullable": true,
+            "type": "string"
+          },
+          "missing_seats": {
+            "format": "uint",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "product": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractRoomProduct"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "seat_complete": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "skip": {
+            "default": false,
+            "type": "boolean"
+          },
+          "slots": {
+            "items": {
+              "$ref": "#/components/schemas/ContractShiftSlotAssignment"
+            },
+            "type": "array"
+          },
+          "use_groups": {
+            "nullable": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "facility",
+          "level",
+          "room_id",
+          "slots"
+        ],
+        "type": "object"
+      },
+      "ContractShiftSlotAssignment": {
+        "additionalProperties": false,
+        "description": "Single slot assignment inside a shift room.",
+        "properties": {
+          "is_autofill": {
+            "default": false,
+            "type": "boolean"
+          },
+          "is_external": {
+            "default": false,
+            "type": "boolean"
+          },
+          "is_locked": {
+            "default": false,
+            "type": "boolean"
+          },
+          "operator": {
+            "nullable": true,
+            "type": "string"
+          },
+          "skill_index": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
       "ContractSolveOptions": {
+        "additionalProperties": false,
         "description": "Solver execution options.",
         "properties": {
           "assert_invariants": {
@@ -1311,58 +2681,6 @@
         },
         "type": "object"
       },
-      "ContractSolveRotation": {
-        "description": "Rotation summary in `SolveResponse`.",
-        "properties": {
-          "auto_rotation": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ContractAutoRotationMetadata"
-              },
-              {
-                "enum": [
-                  null
-                ],
-                "nullable": true,
-                "type": "string"
-              }
-            ]
-          },
-          "daily": {
-            "$ref": "#/components/schemas/ContractDailyTotals"
-          },
-          "daily_is_estimate": {
-            "type": "boolean"
-          },
-          "profile": {
-            "type": "string"
-          },
-          "rotation_mode": {
-            "$ref": "#/components/schemas/ContractRotationMode"
-          },
-          "shifts": {
-            "items": {
-              "$ref": "#/components/schemas/ContractRotationShiftSummary"
-            },
-            "type": "array"
-          },
-          "warnings": {
-            "default": [],
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "daily",
-          "daily_is_estimate",
-          "profile",
-          "rotation_mode",
-          "shifts"
-        ],
-        "type": "object"
-      },
       "ContractSolveRotationInput": {
         "anyOf": [
           {
@@ -1383,6 +2701,7 @@
         "type": "string"
       },
       "ContractTradeProductSpec": {
+        "additionalProperties": false,
         "description": "Trade room product payload.",
         "properties": {
           "order": {
@@ -1393,6 +2712,90 @@
           "order"
         ],
         "type": "object"
+      },
+      "ContractTradeRoomProduct": {
+        "additionalProperties": false,
+        "description": "Trade room product wrapper (`{ trade: ... }`).",
+        "properties": {
+          "trade": {
+            "$ref": "#/components/schemas/ContractTradeProductSpec"
+          }
+        },
+        "required": [
+          "trade"
+        ],
+        "type": "object"
+      },
+      "DomainMetric": {
+        "properties": {
+          "baseline": {
+            "$ref": "#/components/schemas/ComboSnapshot"
+          },
+          "current": {
+            "$ref": "#/components/schemas/ComboSnapshot"
+          },
+          "gap_ratio": {
+            "format": "double",
+            "type": "number"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/GapSeverity"
+          }
+        },
+        "required": [
+          "baseline",
+          "current",
+          "gap_ratio",
+          "id",
+          "label",
+          "severity"
+        ],
+        "type": "object"
+      },
+      "Efficiency": {
+        "type": "number"
+      },
+      "EfficiencyFact": {
+        "properties": {
+          "note": {
+            "default": null,
+            "nullable": true,
+            "type": "string"
+          },
+          "unit": {
+            "$ref": "#/components/schemas/EfficiencyUnit"
+          },
+          "value": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "unit",
+          "value"
+        ],
+        "type": "object"
+      },
+      "EfficiencyUnit": {
+        "enum": [
+          "order_percent",
+          "production_percent"
+        ],
+        "type": "string"
+      },
+      "GapSeverity": {
+        "enum": [
+          "ok",
+          "warn",
+          "critical"
+        ],
+        "type": "string"
       },
       "HealthResponse": {
         "description": "Health probe response for `GET /healthz`.",
@@ -1453,6 +2856,18 @@
           "mood_simulate_response": {
             "$ref": "#/components/schemas/MoodSimulateResponse"
           },
+          "schedule_export_request": {
+            "$ref": "#/components/schemas/ScheduleExportRequest"
+          },
+          "schedule_export_response": {
+            "$ref": "#/components/schemas/ScheduleExportResponse"
+          },
+          "schedule_import_request": {
+            "$ref": "#/components/schemas/ScheduleImportRequest"
+          },
+          "schedule_import_response": {
+            "$ref": "#/components/schemas/ScheduleImportResponse"
+          },
           "solve_request": {
             "$ref": "#/components/schemas/SolveRequest"
           },
@@ -1473,6 +2888,10 @@
           "mood_rates_snapshot_response",
           "mood_simulate_request",
           "mood_simulate_response",
+          "schedule_export_request",
+          "schedule_export_response",
+          "schedule_import_request",
+          "schedule_import_response",
           "solve_request",
           "solve_response"
         ],
@@ -1511,7 +2930,6 @@
             ]
           },
           "job_id": {
-            "description": "Unique backend job identifier mapped 1-to-1 from `client_job_key` / `(task_id, attempt)`.",
             "type": "string"
           },
           "result": {
@@ -1545,10 +2963,11 @@
         "type": "object"
       },
       "JobSubmitRequest": {
+        "additionalProperties": false,
         "description": "Asynchronous solve job submission request for `POST /v1/jobs`.",
         "properties": {
           "client_job_key": {
-            "description": "Required idempotency key formatted as `\"task:<task_id>:attempt:<attempt>\"`. `POST /v1/jobs` maps each `client_job_key` (1-to-1 with `(task_id, attempt)`) idempotently to its dedicated `job_id`.",
+            "description": "Required idempotency key formatted as `\"task:<task_id>:attempt:<attempt>\"`.",
             "type": "string"
           },
           "request": {
@@ -1573,7 +2992,6 @@
             "type": "string"
           },
           "job_id": {
-            "description": "Unique backend job identifier mapped 1-to-1 from `client_job_key` / `(task_id, attempt)`.",
             "type": "string"
           },
           "status": {
@@ -1589,6 +3007,88 @@
           "job_id",
           "status",
           "task_id"
+        ],
+        "type": "object"
+      },
+      "KnowledgeCondition": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ConditionKind"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/KnowledgeConditionValue"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "description",
+          "key",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "KnowledgeConditionValue": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "format": "double",
+            "type": "number"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "KnowledgeRole": {
+        "enum": [
+          "core",
+          "important",
+          "secondary",
+          "hanger"
+        ],
+        "type": "string"
+      },
+      "KnowledgeTarget": {
+        "properties": {
+          "elite": {
+            "default": null,
+            "format": "uint8",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TargetKind"
+          },
+          "level": {
+            "default": null,
+            "format": "uint32",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind"
         ],
         "type": "object"
       },
@@ -1679,8 +3179,14 @@
         "type": "string"
       },
       "ManualEvaluateRequest": {
+        "additionalProperties": false,
         "description": "Manual schedule evaluation request for `POST /v1/manual/evaluate`.",
         "properties": {
+          "contract_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
           "cycles": {
             "format": "uint8",
             "minimum": 0.0,
@@ -1693,13 +3199,6 @@
               "type": "string"
             },
             "type": "array"
-          },
-          "export_cycle": {
-            "description": "Selected cycle index (0-based, defaults to `0`) for the primary `maa_plan` export.",
-            "format": "uint8",
-            "minimum": 0.0,
-            "nullable": true,
-            "type": "integer"
           },
           "external_operator_names": {
             "default": [],
@@ -1714,24 +3213,6 @@
           },
           "layout": {
             "$ref": "#/components/schemas/ContractBaseBlueprint"
-          },
-          "maa_import": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ManualMaaImportMeta"
-              },
-              {
-                "enum": [
-                  null
-                ],
-                "nullable": true,
-                "type": "string"
-              }
-            ]
-          },
-          "maa_title": {
-            "nullable": true,
-            "type": "string"
           },
           "mode": {
             "$ref": "#/components/schemas/ManualEvaluateMode"
@@ -1758,7 +3239,7 @@
           },
           "shifts": {
             "items": {
-              "$ref": "#/components/schemas/ManualShiftInput"
+              "$ref": "#/components/schemas/ContractScheduleExportShiftInput"
             },
             "type": "array"
           },
@@ -1768,6 +3249,7 @@
           }
         },
         "required": [
+          "contract_version",
           "layout",
           "mode",
           "operbox",
@@ -1778,57 +3260,21 @@
       "ManualEvaluateResponse": {
         "description": "Manual schedule evaluation response for `POST /v1/manual/evaluate`.",
         "properties": {
-          "daily": {
-            "$ref": "#/components/schemas/ContractDailyTotals"
-          },
-          "drone_accounting": {
-            "$ref": "#/components/schemas/ManualDroneAccounting"
-          },
-          "effective_dorm_locks": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
+          "contract_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
           },
           "elapsed_ms": {
             "format": "uint64",
             "minimum": 0.0,
             "type": "integer"
           },
-          "maa_lossy_notes": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "maa_plan": {
-            "$ref": "#/components/schemas/ContractMaaSchedule"
-          },
-          "maa_plans_by_cycle": {
-            "description": "Lossless per-cycle MAA schedule projections when multiple cycles have distinct dorm locks.",
-            "items": {
-              "$ref": "#/components/schemas/ContractMaaSchedule"
-            },
-            "nullable": true,
-            "type": "array"
-          },
           "mode": {
             "$ref": "#/components/schemas/ManualEvaluateMode"
           },
-          "rooms_by_shift": {
-            "items": {
-              "items": {
-                "$ref": "#/components/schemas/ManualRoomEvaluation"
-              },
-              "type": "array"
-            },
-            "type": "array"
-          },
-          "shifts": {
-            "items": {
-              "$ref": "#/components/schemas/ManualShiftSummary"
-            },
-            "type": "array"
+          "schedule": {
+            "$ref": "#/components/schemas/ContractScheduleModel"
           },
           "warnings": {
             "items": {
@@ -1838,15 +3284,10 @@
           }
         },
         "required": [
-          "daily",
-          "drone_accounting",
-          "effective_dorm_locks",
+          "contract_version",
           "elapsed_ms",
-          "maa_lossy_notes",
-          "maa_plan",
           "mode",
-          "rooms_by_shift",
-          "shifts",
+          "schedule",
           "warnings"
         ],
         "type": "object"
@@ -1887,190 +3328,17 @@
         ],
         "type": "object"
       },
-      "ManualMaaImportMeta": {
-        "description": "Preserved MAA import metadata for manual schedule round-trip export.",
-        "properties": {
-          "author": {
-            "nullable": true,
-            "type": "string"
-          },
-          "description": {
-            "nullable": true,
-            "type": "string"
-          },
-          "raw_json": {
-            "nullable": true,
-            "type": "string"
-          },
-          "title": {
-            "nullable": true,
-            "type": "string"
-          }
-        },
-        "type": "object"
-      },
       "ManualOutputKind": {
-        "description": "Output kind for a manual room evaluation.",
+        "description": "Output kind for a room evaluation.",
         "enum": [
           "lmd",
           "pure_gold",
           "battle_records",
           "originium_shards",
+          "orundum",
           "power"
         ],
         "type": "string"
-      },
-      "ManualRoomAssignmentInput": {
-        "description": "Per-shift room assignment input for manual evaluation and mood simulation.",
-        "properties": {
-          "autofill": {
-            "nullable": true,
-            "type": "boolean"
-          },
-          "autofill_slots": {
-            "items": {
-              "format": "uint",
-              "minimum": 0.0,
-              "type": "integer"
-            },
-            "nullable": true,
-            "type": "array"
-          },
-          "candidates": {
-            "items": {
-              "type": "string"
-            },
-            "nullable": true,
-            "type": "array"
-          },
-          "manual_skill_efficiency_pct": {
-            "format": "double",
-            "nullable": true,
-            "type": "number"
-          },
-          "operators": {
-            "default": [],
-            "items": {
-              "nullable": true,
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "product": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ContractRoomProduct"
-              },
-              {
-                "enum": [
-                  null
-                ],
-                "nullable": true,
-                "type": "string"
-              }
-            ]
-          },
-          "skip": {
-            "nullable": true,
-            "type": "boolean"
-          },
-          "use_groups": {
-            "nullable": true,
-            "type": "boolean"
-          }
-        },
-        "type": "object"
-      },
-      "ManualRoomEvaluation": {
-        "description": "Per-room evaluation metrics in a manual shift.",
-        "properties": {
-          "base_efficiency": {
-            "format": "double",
-            "type": "number"
-          },
-          "daily_output": {
-            "format": "double",
-            "nullable": true,
-            "type": "number"
-          },
-          "facility": {
-            "$ref": "#/components/schemas/ContractFacilityKind"
-          },
-          "final_efficiency": {
-            "format": "double",
-            "type": "number"
-          },
-          "global_efficiency": {
-            "format": "double",
-            "type": "number"
-          },
-          "gold_equivalent_efficiency": {
-            "format": "double",
-            "type": "number"
-          },
-          "gold_output_multiplier": {
-            "format": "double",
-            "nullable": true,
-            "type": "number"
-          },
-          "members": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "order_multiplier": {
-            "format": "double",
-            "type": "number"
-          },
-          "output_kind": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ManualOutputKind"
-              },
-              {
-                "enum": [
-                  null
-                ],
-                "nullable": true,
-                "type": "string"
-              }
-            ]
-          },
-          "room_id": {
-            "type": "string"
-          },
-          "rule_id": {
-            "nullable": true,
-            "type": "string"
-          },
-          "skill_efficiency": {
-            "format": "double",
-            "type": "number"
-          },
-          "total_efficiency": {
-            "format": "double",
-            "type": "number"
-          },
-          "trade_equivalent_efficiency": {
-            "format": "double",
-            "nullable": true,
-            "type": "number"
-          }
-        },
-        "required": [
-          "base_efficiency",
-          "facility",
-          "final_efficiency",
-          "global_efficiency",
-          "gold_equivalent_efficiency",
-          "members",
-          "order_multiplier",
-          "room_id",
-          "skill_efficiency",
-          "total_efficiency"
-        ],
-        "type": "object"
       },
       "ManualScheduleMode": {
         "description": "Manual schedule timing mode.",
@@ -2127,90 +3395,14 @@
         ],
         "type": "object"
       },
-      "ManualShiftInput": {
-        "description": "Per-shift manual schedule definition.",
-        "properties": {
-          "drone_target_room_id": {
-            "nullable": true,
-            "type": "string"
-          },
-          "duration_hours": {
-            "format": "double",
-            "type": "number"
-          },
-          "empty_recycle": {
-            "nullable": true,
-            "type": "boolean"
-          },
-          "fiammetta_target": {
-            "nullable": true,
-            "type": "string"
-          },
-          "rooms": {
-            "additionalProperties": {
-              "$ref": "#/components/schemas/ManualRoomAssignmentInput"
-            },
-            "default": {},
-            "type": "object"
-          },
-          "training_assist": {
-            "nullable": true,
-            "type": "string"
-          }
-        },
-        "required": [
-          "duration_hours"
+      "MemberProgress": {
+        "enum": [
+          "missing",
+          "owned_needs_training",
+          "ready",
+          "needs_review"
         ],
-        "type": "object"
-      },
-      "ManualShiftSummary": {
-        "description": "Per-shift summary for manual evaluation.",
-        "properties": {
-          "duration_hours": {
-            "format": "double",
-            "type": "number"
-          },
-          "index": {
-            "format": "uint",
-            "minimum": 0.0,
-            "type": "integer"
-          },
-          "manufacture_efficiency": {
-            "format": "double",
-            "type": "number"
-          },
-          "power_efficiency": {
-            "format": "double",
-            "type": "number"
-          },
-          "trade_efficiency": {
-            "format": "double",
-            "type": "number"
-          },
-          "weighted_manufacture": {
-            "format": "double",
-            "type": "number"
-          },
-          "weighted_power": {
-            "format": "double",
-            "type": "number"
-          },
-          "weighted_trade": {
-            "format": "double",
-            "type": "number"
-          }
-        },
-        "required": [
-          "duration_hours",
-          "index",
-          "manufacture_efficiency",
-          "power_efficiency",
-          "trade_efficiency",
-          "weighted_manufacture",
-          "weighted_power",
-          "weighted_trade"
-        ],
-        "type": "object"
+        "type": "string"
       },
       "MoodEventKind": {
         "description": "Mood event classification.",
@@ -2234,6 +3426,7 @@
         "type": "string"
       },
       "MoodFiammettaRuleInput": {
+        "additionalProperties": false,
         "description": "Fiammetta auxiliary rule configuration for a shift boundary.",
         "properties": {
           "enabled": {
@@ -2334,6 +3527,7 @@
         "type": "object"
       },
       "MoodIdleRuleInput": {
+        "additionalProperties": false,
         "description": "Idle auxiliary rule configuration for `\"cycle:shift:operator\"`.",
         "properties": {
           "dorm": {
@@ -2433,7 +3627,8 @@
         "type": "string"
       },
       "MoodRatesSnapshotRequest": {
-        "description": "Static room mood rate snapshot request (for 3,131-case rate verification probe).",
+        "additionalProperties": false,
+        "description": "Static room mood rate snapshot request.",
         "properties": {
           "layout": {
             "$ref": "#/components/schemas/ContractBaseBlueprint"
@@ -2492,8 +3687,14 @@
         "type": "object"
       },
       "MoodSimulateRequest": {
+        "additionalProperties": false,
         "description": "Mood trajectory simulation request for `POST /v1/mood/simulate`.",
         "properties": {
+          "contract_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
           "cycles": {
             "default": 1,
             "format": "uint8",
@@ -2530,6 +3731,7 @@
             "type": "object"
           },
           "input_version": {
+            "nullable": true,
             "type": "string"
           },
           "layout": {
@@ -2543,13 +3745,13 @@
           },
           "shifts": {
             "items": {
-              "$ref": "#/components/schemas/ManualShiftInput"
+              "$ref": "#/components/schemas/ContractScheduleExportShiftInput"
             },
             "type": "array"
           }
         },
         "required": [
-          "input_version",
+          "contract_version",
           "layout",
           "operbox",
           "shifts"
@@ -2560,7 +3762,6 @@
         "description": "Mood trajectory simulation response for `POST /v1/mood/simulate`.",
         "properties": {
           "breakpoints": {
-            "description": "Sorted breakpoint timestamps (`t = 0`, threshold crossings, event boundaries, `t = total_hours`).",
             "items": {
               "format": "double",
               "type": "number"
@@ -2610,7 +3811,6 @@
             "type": "array"
           },
           "points": {
-            "description": "Exact mood and rate ledger snapshots at each breakpoint for lossless client-side cursor lookup.",
             "items": {
               "$ref": "#/components/schemas/MoodTimelinePoint"
             },
@@ -2737,25 +3937,22 @@
         "type": "object"
       },
       "MoodTimelinePoint": {
-        "description": "Exact mood values and rate ledgers evaluated at a timeline breakpoint (`t = 0`, mood threshold crossings, event boundaries, or `t = total_hours`).",
+        "description": "Exact mood values and rate ledgers evaluated at a timeline breakpoint.",
         "properties": {
           "moods": {
             "additionalProperties": {
               "format": "double",
               "type": "number"
             },
-            "description": "Exact operator mood snapshot (`operator -> mood` in `[0.0, 24.0]`) evaluated at `time`.",
             "type": "object"
           },
           "rates": {
             "additionalProperties": {
               "$ref": "#/components/schemas/MoodOperatorRateLedger"
             },
-            "description": "Exact per-operator mood rate ledgers evaluated at `time`.",
             "type": "object"
           },
           "time": {
-            "description": "Breakpoint timestamp in hours from simulation start (`[0, total_hours]`).",
             "format": "double",
             "type": "number"
           }
@@ -2768,16 +3965,14 @@
         "type": "object"
       },
       "MoodTimelineSegment": {
-        "description": "Half-open timeline segment `[start, end)` strictly between consecutive breakpoints (no mood threshold crossing occurs inside `(start, end)`).\n\nFor any cursor `t` strictly inside `(start, end)`, operator moods interpolate linearly from the adjacent `points` / post-event boundary state using `rates`, and `rates` applies identically at `t - epsilon` and `t + epsilon` inside the segment; exact queries at `t = 0`, threshold crossings, events, or `t = total_hours` read `points` (and `events` left/right limits on instantaneous jumps) with zero backend requests.",
+        "description": "Half-open timeline segment `[start, end)` strictly between consecutive breakpoints.",
         "properties": {
           "cycle": {
-            "description": "Zero-based cycle index covering `[start, end)`.",
             "format": "uint8",
             "minimum": 0.0,
             "type": "integer"
           },
           "end": {
-            "description": "Segment end time in hours (exclusive, or `total_hours` at simulation end).",
             "format": "double",
             "type": "number"
           },
@@ -2785,7 +3980,6 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/MoodOperatorRateLedger"
             },
-            "description": "Exact per-operator mood consumption/recovery rate ledgers active across `(start, end)`.",
             "type": "object"
           },
           "rooms": {
@@ -2795,17 +3989,14 @@
               },
               "type": "array"
             },
-            "description": "Active room occupancy (`room_id -> operator names`) throughout `[start, end)`.",
             "type": "object"
           },
           "shift": {
-            "description": "Zero-based shift index within `cycle`.",
             "format": "uint",
             "minimum": 0.0,
             "type": "integer"
           },
           "start": {
-            "description": "Segment start time in hours (inclusive).",
             "format": "double",
             "type": "number"
           }
@@ -2820,9 +4011,731 @@
         ],
         "type": "object"
       },
+      "NewbieProgress": {
+        "properties": {
+          "acquisition": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AcquisitionInfo"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "action": {
+            "$ref": "#/components/schemas/PlayerAction"
+          },
+          "current": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OperatorTrainingState"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "operator": {
+            "type": "string"
+          },
+          "product": {
+            "$ref": "#/components/schemas/ProductBucket"
+          },
+          "target": {
+            "$ref": "#/components/schemas/KnowledgeTarget"
+          }
+        },
+        "required": [
+          "action",
+          "operator",
+          "product",
+          "target"
+        ],
+        "type": "object"
+      },
+      "OperatorTrainingState": {
+        "properties": {
+          "elite": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "level": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "elite"
+        ],
+        "type": "object"
+      },
+      "OperboxSummary": {
+        "properties": {
+          "manufacture_pool_ready": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "owned": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "tier_up_owned": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "trade_pool_ready": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "manufacture_pool_ready",
+          "owned",
+          "tier_up_owned",
+          "trade_pool_ready"
+        ],
+        "type": "object"
+      },
+      "PlayerAction": {
+        "enum": [
+          "acquire",
+          "train"
+        ],
+        "type": "string"
+      },
+      "PlayerAdviceContext": {
+        "properties": {
+          "dormitory_level_sum": {
+            "format": "uint16",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "engineering_robot_count": {
+            "format": "uint16",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "has_originium_shard_factory": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "manufacturing_average_efficiency_percent": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "meeting_room_max_level": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "trade_average_efficiency_percent": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "PlayerConditionEvaluation": {
+        "properties": {
+          "condition": {
+            "$ref": "#/components/schemas/KnowledgeCondition"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PlayerConditionStatus"
+          }
+        },
+        "required": [
+          "condition",
+          "status"
+        ],
+        "type": "object"
+      },
+      "PlayerConditionStatus": {
+        "enum": [
+          "satisfied",
+          "unsatisfied",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "PlayerNewbieSectionStatus": {
+        "enum": [
+          "shown",
+          "complete",
+          "skipped_by_efficiency"
+        ],
+        "type": "string"
+      },
+      "PlayerRecommendation": {
+        "properties": {
+          "acquisition": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AcquisitionInfo"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "action": {
+            "$ref": "#/components/schemas/PlayerAction"
+          },
+          "combination_id": {
+            "nullable": true,
+            "type": "string"
+          },
+          "combination_name": {
+            "nullable": true,
+            "type": "string"
+          },
+          "conditions": {
+            "items": {
+              "$ref": "#/components/schemas/PlayerConditionEvaluation"
+            },
+            "type": "array"
+          },
+          "current": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OperatorTrainingState"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "efficiency": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EfficiencyFact"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "operator": {
+            "type": "string"
+          },
+          "priority": {
+            "$ref": "#/components/schemas/PlayerRecommendationPriority"
+          },
+          "priority_rank": {
+            "format": "uint16",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "product": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProductBucket"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "reason": {
+            "$ref": "#/components/schemas/PlayerRecommendationReason"
+          },
+          "target": {
+            "$ref": "#/components/schemas/KnowledgeTarget"
+          }
+        },
+        "required": [
+          "action",
+          "operator",
+          "priority",
+          "priority_rank",
+          "reason",
+          "target"
+        ],
+        "type": "object"
+      },
+      "PlayerRecommendationPriority": {
+        "enum": [
+          "newbie_four_star_elite_one",
+          "flagship_newbie",
+          "other_newbie",
+          "owned_tailor",
+          "automation_must_train",
+          "small_high_efficiency_core",
+          "small_high_efficiency_important",
+          "system_single_core_gap",
+          "other_important",
+          "lower_priority_core",
+          "high_efficiency_standalone"
+        ],
+        "type": "string"
+      },
+      "PlayerRecommendationReason": {
+        "enum": [
+          "newbie_required",
+          "combination_core",
+          "combination_important",
+          "standalone"
+        ],
+        "type": "string"
+      },
+      "PlayerTrainingAdviceReport": {
+        "properties": {
+          "combinations": {
+            "items": {
+              "$ref": "#/components/schemas/CombinationProgress"
+            },
+            "type": "array"
+          },
+          "context": {
+            "$ref": "#/components/schemas/PlayerAdviceContext"
+          },
+          "incomplete_newbie": {
+            "items": {
+              "$ref": "#/components/schemas/NewbieProgress"
+            },
+            "type": "array"
+          },
+          "newbie_section_status": {
+            "$ref": "#/components/schemas/PlayerNewbieSectionStatus"
+          },
+          "recommendations": {
+            "items": {
+              "$ref": "#/components/schemas/PlayerRecommendation"
+            },
+            "type": "array"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "combinations",
+          "context",
+          "incomplete_newbie",
+          "newbie_section_status",
+          "recommendations",
+          "schema_version"
+        ],
+        "type": "object"
+      },
+      "ProductBucket": {
+        "enum": [
+          "trade",
+          "gold",
+          "experience",
+          "general_manufacturing",
+          "originium_shards"
+        ],
+        "type": "string"
+      },
+      "ProfileAction": {
+        "properties": {
+          "current_elite": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "domain_id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ActionKind"
+          },
+          "message": {
+            "type": "string"
+          },
+          "operator": {
+            "type": "string"
+          },
+          "priority": {
+            "type": "string"
+          },
+          "tier_up_requirement": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain_id",
+          "kind",
+          "message",
+          "operator",
+          "priority"
+        ],
+        "type": "object"
+      },
+      "RotationSnapshot": {
+        "properties": {
+          "daily_manufacture_efficiency": {
+            "$ref": "#/components/schemas/Efficiency"
+          },
+          "daily_power_efficiency": {
+            "$ref": "#/components/schemas/Efficiency"
+          },
+          "daily_trade_efficiency": {
+            "$ref": "#/components/schemas/Efficiency"
+          }
+        },
+        "required": [
+          "daily_manufacture_efficiency",
+          "daily_power_efficiency",
+          "daily_trade_efficiency"
+        ],
+        "type": "object"
+      },
+      "ScheduleExportRequest": {
+        "additionalProperties": false,
+        "description": "Edge schedule export request for `POST /v1/schedule/export`.",
+        "properties": {
+          "active_shift": {
+            "format": "uint",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "contract_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "cycles": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "dorm_locks": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "execution_complete": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "export_cycle": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "fiammetta_enabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "import_context": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractScheduleImportContext"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "layout": {
+            "$ref": "#/components/schemas/ContractBaseBlueprint"
+          },
+          "options": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ContractScheduleExportOptions"
+              }
+            ],
+            "default": {
+              "allow_replacement_sort": true,
+              "strict_operator_order": false
+            }
+          },
+          "preserve_fresh_candidates": {
+            "default": false,
+            "type": "boolean"
+          },
+          "profile_key": {
+            "nullable": true,
+            "type": "string"
+          },
+          "rotation_mode": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ContractRotationMode"
+              }
+            ],
+            "default": "manual"
+          },
+          "schedule_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ManualScheduleMode"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "shifts": {
+            "items": {
+              "$ref": "#/components/schemas/ContractScheduleExportShiftInput"
+            },
+            "type": "array"
+          },
+          "source_kind": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleExportSourceKind"
+              }
+            ],
+            "default": "manual"
+          },
+          "start_time": {
+            "nullable": true,
+            "type": "string"
+          },
+          "target_format": {
+            "$ref": "#/components/schemas/ScheduleExternalFormat"
+          }
+        },
+        "required": [
+          "contract_version",
+          "layout",
+          "shifts",
+          "target_format"
+        ],
+        "type": "object"
+      },
+      "ScheduleExportResponse": {
+        "description": "Edge schedule export response for `POST /v1/schedule/export`.",
+        "properties": {
+          "lossy_notes": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "maa_document": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractMaaSchedule"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "maa_documents_by_cycle": {
+            "items": {
+              "$ref": "#/components/schemas/ContractMaaSchedule"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "mower_document": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractMowerPlanDocument"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "target_format": {
+            "$ref": "#/components/schemas/ScheduleExternalFormat"
+          }
+        },
+        "required": [
+          "target_format"
+        ],
+        "type": "object"
+      },
+      "ScheduleExportSourceKind": {
+        "description": "Source kind discriminator for `/v1/schedule/export`.",
+        "enum": [
+          "calculator",
+          "manual"
+        ],
+        "type": "string"
+      },
+      "ScheduleExternalFormat": {
+        "description": "Concrete external schedule format discriminator.",
+        "enum": [
+          "maa",
+          "mower"
+        ],
+        "type": "string"
+      },
+      "ScheduleImportFormatHint": {
+        "description": "Format hint for `/v1/schedule/import`.",
+        "enum": [
+          "auto",
+          "maa",
+          "mower"
+        ],
+        "type": "string"
+      },
+      "ScheduleImportRequest": {
+        "additionalProperties": false,
+        "description": "Edge schedule import request for `POST /v1/schedule/import`.",
+        "properties": {
+          "contract_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "current_layout": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractBaseBlueprint"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "format_hint": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleImportFormatHint"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "operbox": {
+            "items": {
+              "$ref": "#/components/schemas/ContractOperBoxEntry"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "raw_text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "contract_version",
+          "raw_text"
+        ],
+        "type": "object"
+      },
+      "ScheduleImportResponse": {
+        "description": "Edge schedule import response for `POST /v1/schedule/import`.",
+        "properties": {
+          "detected_format": {
+            "$ref": "#/components/schemas/ScheduleExternalFormat"
+          },
+          "import_context": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractScheduleImportContext"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
+          },
+          "layout": {
+            "$ref": "#/components/schemas/ContractBaseBlueprint"
+          },
+          "lossy_notes": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/ContractScheduleDraft"
+          }
+        },
+        "required": [
+          "detected_format",
+          "layout",
+          "schedule"
+        ],
+        "type": "object"
+      },
       "SolveRequest": {
+        "additionalProperties": false,
         "description": "Synchronous solve request for `POST /v1/solve`.",
         "properties": {
+          "contract_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
           "labels": {
             "allOf": [
               {
@@ -2858,15 +4771,10 @@
               "system_preferences": {},
               "top": 20
             }
-          },
-          "schema_version": {
-            "default": 8,
-            "format": "uint32",
-            "minimum": 0.0,
-            "type": "integer"
           }
         },
         "required": [
+          "contract_version",
           "layout",
           "operbox"
         ],
@@ -2875,8 +4783,10 @@
       "SolveResponse": {
         "description": "Unified HTTP solve response for `POST /v1/solve` and completed `/v1/jobs/:id`.",
         "properties": {
-          "daily_is_estimate": {
-            "type": "boolean"
+          "contract_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
           },
           "error": {
             "anyOf": [
@@ -2892,30 +4802,10 @@
               }
             ]
           },
-          "maa": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ContractMaaSchedule"
-              },
-              {
-                "enum": [
-                  null
-                ],
-                "nullable": true,
-                "type": "string"
-              }
-            ]
-          },
-          "maa_execution_complete": {
-            "type": "boolean"
-          },
           "profile": {
-            "nullable": true
-          },
-          "rotation": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ContractSolveRotation"
+                "$ref": "#/components/schemas/BoxProfile"
               },
               {
                 "enum": [
@@ -2926,25 +4816,130 @@
               }
             ]
           },
-          "rotation_mode": {
-            "$ref": "#/components/schemas/ContractRotationMode"
-          },
-          "schema_version": {
-            "format": "uint32",
-            "minimum": 0.0,
-            "type": "integer"
+          "schedule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractScheduleModel"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
           },
           "training_advice": {
-            "nullable": true
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlayerTrainingAdviceReport"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
           }
         },
         "required": [
-          "daily_is_estimate",
-          "maa_execution_complete",
-          "rotation_mode",
-          "schema_version"
+          "contract_version"
         ],
         "type": "object"
+      },
+      "TargetKind": {
+        "enum": [
+          "explicit",
+          "no_requirement",
+          "derive_from_skill_binding",
+          "needs_review"
+        ],
+        "type": "string"
+      },
+      "TimedRotationProfile": {
+        "description": "Supported timed-rotation profiles plus a hidden legacy wire tombstone.",
+        "oneOf": [
+          {
+            "description": "Single continuous shift with no backup or resting team.",
+            "enum": [
+              "single_24"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Single shift whose explicit duration is supplied separately.",
+            "enum": [
+              "generic_single"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Backward-compatible αβγ rotation.",
+            "enum": [
+              "abc_12_6_6"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "ABC rotation with a 36-hour cycle of three 12-hour shifts.",
+            "enum": [
+              "abc_12_12_12"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Two complete, disjoint main/backup states.",
+            "enum": [
+              "main_backup_12_12"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Two complete, disjoint 24-hour main/backup states over a 48-hour cycle.",
+            "enum": [
+              "main_backup_24_24"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "An ordinary two-team topology whose ordered durations are supplied separately.",
+            "enum": [
+              "generic_main_backup"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "An ordinary αβγ topology whose ordered durations are supplied separately.",
+            "enum": [
+              "generic_abc"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Legacy wire token retained only so older requests can be explicitly rejected.",
+            "enum": [
+              "fiammetta_witch_12_12"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Split 16/4/4 at the Fiammetta event boundary.",
+            "enum": [
+              "fiammetta_8_8_4_4"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Required Abyssal main alternating with an independent backup.",
+            "enum": [
+              "abyssal_7_5_7_5"
+            ],
+            "type": "string"
+          }
+        ]
       }
     }
   },
@@ -4240,7 +6235,7 @@
             }
           }
         },
-        "summary": "Evaluate manual schedule in schedule or efficiency mode and export MAA plan"
+        "summary": "Evaluate manual schedule using isomorphic shifts[] model"
       }
     },
     "/v1/mood/simulate": {
@@ -4582,6 +6577,688 @@
           }
         },
         "summary": "Simulate multi-cycle mood trajectory and rate ledgers"
+      }
+    },
+    "/v1/schedule/export": {
+      "post": {
+        "operationId": "postScheduleExport",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduleExportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleExportResponse"
+                }
+              }
+            },
+            "description": "Schedule exported",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid JSON or protocol envelope",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Request timed out or cancelled",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeded the 8 MiB limit",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type (expected application/json)",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Export validation failed",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Fast lane queue limit exceeded",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Internal solver error",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Schedule export unsupported (`UNSUPPORTED`)",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Solver overloaded or shutting down",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Export isomorphic shifts[] schedule into MAA or Mower JSON document"
+      }
+    },
+    "/v1/schedule/import": {
+      "post": {
+        "operationId": "postScheduleImport",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduleImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleImportResponse"
+                }
+              }
+            },
+            "description": "Schedule imported",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid JSON or protocol envelope",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Request timed out or cancelled",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeded the 8 MiB limit",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type (expected application/json)",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Import validation or size limit failed",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Fast lane queue limit exceeded",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Internal solver error",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Schedule import unsupported (`UNSUPPORTED`)",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Solver overloaded or shutting down",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Import external MAA (JSON/JSONC) or Mower schedule into isomorphic shifts[] model"
       }
     },
     "/v1/solve": {

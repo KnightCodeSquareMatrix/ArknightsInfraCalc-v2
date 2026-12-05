@@ -279,7 +279,10 @@ fn write_team_rotation_csv(
             &(shift.index + 1).to_string(),
             &format!("{:.0}", shift.duration_hours),
             &active.join("+"),
-            team_label(report.profile, shift.resting_team),
+            shift
+                .resting_team
+                .map(|team| team_label(report.profile, team))
+                .unwrap_or("无"),
             &shift.efficiencies.trade_efficiency.to_string(),
             &shift.efficiencies.manufacture_efficiency.to_string(),
             &shift.efficiencies.power_efficiency.to_string(),
@@ -445,7 +448,10 @@ fn write_team_rotation_text(
             format!("shift{}", shift.index + 1),
             shift.duration_hours,
             active.join("+"),
-            team_label(report.profile, shift.resting_team),
+            shift
+                .resting_team
+                .map(|team| team_label(report.profile, team))
+                .unwrap_or("无"),
         ));
     }
 
@@ -455,7 +461,9 @@ fn write_team_rotation_text(
             .iter()
             .map(|team| team_label(report.profile, *team))
             .collect();
-        let resting = team_by_label(&report.teams, shift.resting_team);
+        let resting = shift
+            .resting_team
+            .map(|label| team_by_label(&report.teams, label));
         let working_fiammetta_targets: std::collections::HashSet<_> =
             if fiammetta_targets.is_empty() {
                 std::collections::HashSet::new()
@@ -467,16 +475,23 @@ fn write_team_rotation_text(
                     .collect()
             };
         let resting_operators: Vec<_> = resting
-            .operators
-            .iter()
-            .filter(|name| !working_fiammetta_targets.contains(*name))
-            .collect();
+            .map(|resting| {
+                resting
+                    .operators
+                    .iter()
+                    .filter(|name| !working_fiammetta_targets.contains(*name))
+                    .collect()
+            })
+            .unwrap_or_default();
         report_line(&format!(
             "\n======== Shift {} · {:.0}h · 上班 {} · 休息 {} ========",
             shift.index + 1,
             shift.duration_hours,
             active_names.join("+"),
-            team_label(report.profile, shift.resting_team),
+            shift
+                .resting_team
+                .map(|team| team_label(report.profile, team))
+                .unwrap_or("无"),
         ));
         if report.profile == infra_core::schedule::TimedRotationProfile::MainBackup24_24 {
             if let Some(action) = &shift.fiammetta {
@@ -487,15 +502,19 @@ fn write_team_rotation_text(
                 ));
             }
         }
-        report_line(&format!(
-            "  休息干员（{}队）: {}",
-            team_label(report.profile, resting.label),
-            resting_operators
-                .iter()
-                .map(|name| name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        if let Some(resting_team) = resting {
+            report_line(&format!(
+                "  休息干员（{}队）: {}",
+                team_label(report.profile, resting_team.label),
+                resting_operators
+                    .iter()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        } else {
+            report_line("  休息干员: 无（单班模式无轮换休息队）");
+        }
         if let Some(rest) = &shift.dorm_rest {
             report_line(&format!(
                 "  指定宿舍恢复（{}）: 单回 {} + 群回 {} + 目标 {}",

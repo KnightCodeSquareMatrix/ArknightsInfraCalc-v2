@@ -154,6 +154,17 @@ pub(crate) fn execute_timed_rotation_request(
             schedule_timed_rotation_named(blueprint, operbox, instances, table, options, profile)
         }
         super::rotation_types::TimedRotationRequest::Generic(
+            super::rotation_types::GenericRotationTiming::Single { shift_hours },
+        ) => schedule_single_shift(
+            blueprint,
+            operbox,
+            instances,
+            table,
+            options,
+            shift_hours[0],
+            TimedRotationProfile::GenericSingle,
+        ),
+        super::rotation_types::TimedRotationRequest::Generic(
             super::rotation_types::GenericRotationTiming::MainBackup { shift_hours },
         ) => {
             schedule_generic_main_backup(blueprint, operbox, instances, table, options, shift_hours)
@@ -207,6 +218,17 @@ fn schedule_timed_rotation_inner(
     profile: TimedRotationProfile,
 ) -> Result<TeamRotationReport> {
     let (report, fiammetta_24_diagnostic) = match profile {
+        TimedRotationProfile::Single24 => {
+            return schedule_single_shift(
+                blueprint,
+                operbox,
+                instances,
+                table,
+                options,
+                24.0,
+                TimedRotationProfile::Single24,
+            );
+        }
         TimedRotationProfile::Abc12_6_6 | TimedRotationProfile::Abc12_12_12 => {
             return schedule_abc_rotation_candidates(
                 blueprint, operbox, instances, table, options, profile,
@@ -219,7 +241,9 @@ fn schedule_timed_rotation_inner(
         TimedRotationProfile::MainBackup24_24 => {
             schedule_main_backup_24_24(blueprint, operbox, instances, table, options)?
         }
-        TimedRotationProfile::GenericMainBackup | TimedRotationProfile::GenericAbc => {
+        TimedRotationProfile::GenericSingle
+        | TimedRotationProfile::GenericMainBackup
+        | TimedRotationProfile::GenericAbc => {
             return Err(Error::msg(
                 "generic rotation profiles require an explicit ordered timing request",
             ));
@@ -340,6 +364,69 @@ pub(super) fn restore_input_shift_order(
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| Error::msg("generic rotation omitted an input shift"))?;
     Ok(())
+}
+
+fn schedule_single_shift(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+    shift_hours: f64,
+    profile: TimedRotationProfile,
+) -> Result<TeamRotationReport> {
+    let started = Instant::now();
+    let mut profile_options = options.clone();
+    profile_options.control_work_hours = Some(shift_hours);
+    let mut main = solve_owned_peak_assignment(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        &profile_options,
+        shift_hours,
+    )?;
+    fill_owner_office_seats(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        &profile_options,
+        shift_hours,
+        &mut main,
+        &std::collections::HashSet::new(),
+    )?;
+    let teams = vec![super::rotation_types::TeamAssignment {
+        label: super::rotation_types::TeamLabel::Alpha,
+        operators: sorted_assignment_names(&main.assignment),
+    }];
+    let states = vec![RotationStateSpec::replace_rooms(
+        0,
+        shift_hours,
+        vec![super::rotation_types::TeamLabel::Alpha],
+        None,
+    )];
+    let report = build_rotation_report_shell_with_model(
+        profile,
+        blueprint,
+        instances,
+        vec![main],
+        teams,
+        states,
+        options.mood_model.clone(),
+        started,
+    )?;
+    let initial_mood = options.effective_mood()?;
+    complete_timed_rotation(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        initial_mood,
+        options.fiammetta_enable,
+        report,
+        &options.cancel,
+    )
 }
 
 fn schedule_generic_main_backup(

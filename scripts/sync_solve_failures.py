@@ -86,11 +86,15 @@ def family_stats(family_dir: Path) -> dict:
     fingerprints: set[str] = set()
     for run in runs:
         if not first_error:
-            response = json_file_data(run / "serve-response.json")
+            response = json_file_data(run / "http-response.json")
+            if not isinstance(response, dict):
+                response = json_file_data(run / "serve-response.json")
             if isinstance(response, dict):
                 error = response.get("error", {})
                 if isinstance(error, dict) and isinstance(error.get("message"), str):
                     first_error = error["message"]
+                elif isinstance(response.get("message"), str):
+                    first_error = response["message"]
         fingerprint = bundle_fingerprint(run / "debug-bundle.json")
         if fingerprint:
             fingerprints.add(fingerprint)
@@ -147,7 +151,7 @@ LEDGER_TEMPLATE = """# Solve-Failure Evidence Ledger（求解失败证据台账�
 > 当前真源：docs/质量与验证规范.md
 > 摘要：登记无用户反馈的求解失败证据族（`evidence/<日期>-<错误族>/raw-runs/`）。
 
-与 `feedback/TRACKING.md` 分工：反馈台账记用户反馈；本台账记 solver 自身失败族（无反馈入口的失败 `serve` 运行）。
+与 `feedback/TRACKING.md` 分工：反馈台账记用户反馈；本台账记 solver 自身失败族（无反馈入口的失败求解运行）。
 
 ## 处置规则
 
@@ -209,11 +213,15 @@ def fingerprint_records(roots: list[Path]) -> list[dict]:
             except ValueError:
                 label = str(parent)
             error = ""
-            response = json_file_data(parent / "serve-response.json")
+            response = json_file_data(parent / "http-response.json")
+            if not isinstance(response, dict):
+                response = json_file_data(parent / "serve-response.json")
             if isinstance(response, dict):
                 error_obj = response.get("error", {})
                 if isinstance(error_obj, dict) and isinstance(error_obj.get("message"), str):
                     error = error_obj["message"]
+                elif isinstance(response.get("message"), str):
+                    error = response["message"]
             records.append(
                 {
                     "root": root.name,

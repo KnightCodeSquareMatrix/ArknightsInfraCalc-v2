@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::efficiency::Efficiency;
@@ -553,9 +554,15 @@ pub struct RuntimeShiftBind {
 }
 
 /// Supported timed-rotation profiles plus a hidden legacy wire tombstone.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TimedRotationProfile {
+    /// Single continuous shift with no backup or resting team.
+    #[serde(rename = "single_24")]
+    Single24,
+    /// Single shift whose explicit duration is supplied separately.
+    #[serde(rename = "generic_single")]
+    GenericSingle,
     /// Backward-compatible αβγ rotation.
     #[default]
     #[serde(rename = "abc_12_6_6")]
@@ -590,6 +597,8 @@ pub enum TimedRotationProfile {
 impl TimedRotationProfile {
     pub const fn cli_name(self) -> &'static str {
         match self {
+            Self::Single24 => "single-24",
+            Self::GenericSingle => "single-custom",
             Self::Abc12_6_6 => "3",
             Self::Abc12_12_12 => "abc-121212",
             Self::MainBackup12_12 => "2",
@@ -604,6 +613,8 @@ impl TimedRotationProfile {
 
     pub const fn display_name(self) -> &'static str {
         match self {
+            Self::Single24 => "单班 24h",
+            Self::GenericSingle => "单班自定义时长",
             Self::Abc12_6_6 => "ABC 三班 12/6/6",
             Self::Abc12_12_12 => "ABC 三班 12/12/12",
             Self::MainBackup12_12 => "二班主替 12/12",
@@ -618,6 +629,7 @@ impl TimedRotationProfile {
 
     pub const fn plan_times(self) -> &'static str {
         match self {
+            Self::Single24 | Self::GenericSingle => "1班",
             Self::Abc12_6_6 => "3班",
             Self::Abc12_12_12 => "3班",
             Self::MainBackup12_12 | Self::MainBackup24_24 => "2班",
@@ -626,6 +638,10 @@ impl TimedRotationProfile {
             Self::FiammettaWitch12_12 => "不支持",
             Self::Fiammetta8_8_4_4 | Self::Abyssal7_5_7_5 => "4班",
         }
+    }
+
+    pub const fn is_single_shift(self) -> bool {
+        matches!(self, Self::Single24 | Self::GenericSingle)
     }
 
     pub const fn maa_uses_rest_team_dorm_autofill(self) -> bool {
@@ -659,7 +675,7 @@ impl TimedRotationProfile {
 
 /// Explicit timing input for the ordinary two-team or αβγ rotation topologies.
 /// Legacy named profiles remain plain strings on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum TimedRotationRequest {
     Named(TimedRotationProfile),
@@ -667,9 +683,10 @@ pub enum TimedRotationRequest {
 }
 
 /// Ordered durations for an ordinary rotation topology.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "topology", rename_all = "snake_case")]
 pub enum GenericRotationTiming {
+    Single { shift_hours: [f64; 1] },
     MainBackup { shift_hours: [f64; 2] },
     Abc { shift_hours: [f64; 3] },
 }
@@ -759,6 +776,9 @@ impl TimedRotationRequest {
     pub fn profile(&self) -> TimedRotationProfile {
         match self {
             Self::Named(profile) => *profile,
+            Self::Generic(GenericRotationTiming::Single { .. }) => {
+                TimedRotationProfile::GenericSingle
+            }
             Self::Generic(GenericRotationTiming::MainBackup { .. }) => {
                 TimedRotationProfile::GenericMainBackup
             }
@@ -776,6 +796,10 @@ impl TimedRotationRequest {
     pub(crate) fn validate_duration_input(&self) -> Result<()> {
         match self {
             Self::Named(_) => Ok(()),
+            Self::Generic(GenericRotationTiming::Single { shift_hours }) => {
+                validate_rotation_duration_hours(*shift_hours)?;
+                Ok(())
+            }
             Self::Generic(GenericRotationTiming::MainBackup { shift_hours }) => {
                 validate_rotation_duration_hours(*shift_hours)?;
                 Ok(())
@@ -791,6 +815,11 @@ impl TimedRotationRequest {
     /// through the generic syntax; other duration sequences stay generic.
     pub fn preserve_named_timing(self) -> Self {
         match self {
+            Self::Generic(GenericRotationTiming::Single { shift_hours })
+                if shift_hours == [24.0] =>
+            {
+                Self::Named(TimedRotationProfile::Single24)
+            }
             Self::Generic(GenericRotationTiming::MainBackup { shift_hours })
                 if shift_hours == [12.0, 12.0] =>
             {
@@ -824,6 +853,10 @@ impl std::str::FromStr for TimedRotationRequest {
             return value.parse::<TimedRotationProfile>().map(Self::Named);
         };
         let request = match topology.trim().to_ascii_lowercase().as_str() {
+            "single" | "single_24" | "single-24" => {
+                let shift_hours = parse_rotation_hours(durations, "single")?;
+                Self::Generic(GenericRotationTiming::Single { shift_hours })
+            }
             "main-backup" | "main_backup" => {
                 let shift_hours = parse_rotation_hours(durations, "main-backup")?;
                 Self::Generic(GenericRotationTiming::MainBackup { shift_hours })
@@ -834,8 +867,8 @@ impl std::str::FromStr for TimedRotationRequest {
             }
             _ => {
                 return Err(Error::msg(format!(
-                    "unsupported rotation topology {topology:?}; expected main-backup or abc"
-                )))
+                "unsupported rotation topology {topology:?}; expected single, main-backup, or abc"
+            )))
             }
         };
         request.validate_duration_input()?;
@@ -848,6 +881,7 @@ impl std::str::FromStr for TimedRotationProfile {
 
     fn from_str(value: &str) -> Result<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "single" | "single_24" | "single-24" | "24" | "24/0" => Ok(Self::Single24),
             "3" | "abc" | "12/6/6" | "abc-1266" => Ok(Self::Abc12_6_6),
             "abc-121212" | "12/12/12" | "abc-12-12-12" => Ok(Self::Abc12_12_12),
             "2" | "12/12" | "two-shift" | "main-backup" => Ok(Self::MainBackup12_12),
@@ -865,7 +899,7 @@ impl std::str::FromStr for TimedRotationProfile {
                 "rotation 4 requires a named profile: fiammetta-8844 or abyssal-7575",
             )),
             other => Err(Error::msg(format!(
-                "unsupported rotation {other:?}; expected 2, 3, 12/12/12, 24/24, fiammetta-8844, abyssal-7575, main-backup@H1/H2 or abc@H1/H2/H3"
+                "unsupported rotation {other:?}; expected 1, single_24, 2, 3, 12/12/12, 24/24, fiammetta-8844, abyssal-7575, single@H, main-backup@H1/H2 or abc@H1/H2/H3"
             ))),
         }
     }
@@ -937,7 +971,8 @@ pub struct TeamShiftResult {
     pub plan_index: usize,
     pub duration_hours: f64,
     pub active_teams: Vec<TeamLabel>,
-    pub resting_team: TeamLabel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resting_team: Option<TeamLabel>,
     pub assignment: BaseAssignment,
     /// 本班消费开始前执行的菲亚梅塔心情交换；没有可接受目标时为 `None`。
     #[serde(skip_serializing_if = "Option::is_none")]

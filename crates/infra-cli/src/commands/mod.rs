@@ -1,5 +1,4 @@
 mod advice;
-mod auto_protocol;
 mod debug;
 mod export_contracts;
 mod http_serve;
@@ -8,7 +7,6 @@ mod plan;
 mod plan_compute;
 mod prefix_shadow;
 mod profile;
-mod serve;
 pub(crate) mod verify;
 
 pub use advice::advice_cmd;
@@ -18,7 +16,6 @@ pub use http_serve::http_serve_cmd;
 pub use layout::layout_cmd;
 pub use plan::plan_cmd;
 pub use profile::profile_cmd;
-pub use serve::serve_cmd;
 pub use verify::verify_cmd;
 
 fn timed_rotation_request_from_args(

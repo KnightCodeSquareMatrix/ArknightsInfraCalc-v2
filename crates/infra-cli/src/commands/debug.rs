@@ -13,16 +13,12 @@ use infra_core::schedule::TimedRotationProfile;
 use infra_core::skill_table::{default_skill_table_path, SkillTable};
 use infra_core::Error;
 
-use super::plan_compute::{
-    compute_plan, inline_operbox_for_debug_rerun, PlanComputeInput, PlanComputeParams,
-    PlanResources, RequestedOutputs,
-};
+use super::plan_compute::{compute_plan, PlanComputeInput, PlanResources, RequestedOutputs};
 use crate::output::emit_debug_json;
 
 use bundle::{
-    normalize_legacy_operbox_progress, normalize_plan_compute_operbox_compat, optional_value,
-    required_path, rerun_rotation, rerun_top_k, select_compute_snapshot, select_snapshot,
-    validate_supported_bundle, write_rerun_artifacts,
+    normalize_legacy_operbox_progress, optional_value, required_path, rerun_rotation, rerun_top_k,
+    select_snapshot, validate_supported_bundle, write_rerun_artifacts,
 };
 use fingerprint::{canonical_sha256, current_runtime_fingerprint, sha256_bytes};
 use projection::{
@@ -73,94 +69,30 @@ fn rerun_cmd(args: &[String]) -> Result<(), Error> {
         .serve_request
         .as_ref()
         .ok_or_else(|| Error::msg("debug bundle missing serveRequest"))?;
-    let layout_value = if request.method == "plan.compute" {
-        select_compute_snapshot(
-            bundle.layout.as_ref(),
-            request.params.get("layout"),
-            &bundle_dir.join("layout.json"),
-            "layout",
-        )?
-    } else {
-        select_snapshot(
-            bundle.layout.as_ref(),
-            &bundle_dir.join("layout.json"),
-            "layout",
-        )?
-    };
-    let operbox_value = if request.method == "plan.compute" {
-        select_compute_snapshot(
-            bundle.operbox.as_ref(),
-            request.params.get("operbox"),
-            &bundle_dir.join("operbox.json"),
-            "operbox",
-        )?
-    } else {
-        select_snapshot(
-            bundle.operbox.as_ref(),
-            &bundle_dir.join("operbox.json"),
-            "operbox",
-        )?
-    };
-    let (
-        blueprint,
-        operbox,
-        legacy_progress_normalized_entries,
-        system_preferences,
-        fiammetta_enable,
-        support_combinations_enable,
-        labels,
-    ) = if request.method == "plan.compute" {
-        super::serve::validate_recorded_plan_compute_params(&request.params)
-            .map_err(|error| Error::msg(format!("recorded plan.compute contract: {error}")))?;
-        let rotation = &request.params["options"]["rotation"];
-        if rotation.as_str() == Some("auto") || rotation["topology"].as_str() == Some("auto") {
-            return Err(Error::msg("debug rerun currently supports timed rotations only; reproduce auto with plan --rotation auto@H1/H2 using the recorded layout and operbox"));
-        }
-        let params: PlanComputeParams = serde_json::from_value(request.params.clone())
-            .map_err(|error| Error::msg(format!("plan.compute params parse: {error}")))?;
-        let labels = (
-            params
-                .labels
-                .layout
-                .unwrap_or_else(|| "inline-layout".to_string()),
-            params
-                .labels
-                .operbox
-                .unwrap_or_else(|| "inline-operbox".to_string()),
-        );
-        let options = params.options;
-        let mut entries = params.operbox;
-        let legacy_progress_normalized_entries =
-            normalize_plan_compute_operbox_compat(&mut entries);
-        (
-            params.layout,
-            inline_operbox_for_debug_rerun(entries)?,
-            legacy_progress_normalized_entries,
-            options.system_preferences,
-            options.fiammetta_enable,
-            options.support_combinations_enable,
-            labels,
-        )
-    } else {
-        let blueprint: BaseBlueprint = serde_json::from_value(layout_value.clone())
-            .map_err(|error| Error::msg(format!("debug bundle layout parse: {error}")))?;
-        let mut entries: Vec<OperBoxEntry> = serde_json::from_value(operbox_value.clone())
-            .map_err(|error| Error::msg(format!("debug bundle operbox parse: {error}")))?;
-        let legacy_progress_normalized_entries = normalize_legacy_operbox_progress(&mut entries);
-        (
-            blueprint,
-            OperBox::from_entries(entries)?,
-            legacy_progress_normalized_entries,
-            std::collections::HashMap::new(),
-            true,
-            request
-                .params
-                .get("support_combinations_enable")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
-            ("legacy-layout".to_string(), "legacy-operbox".to_string()),
-        )
-    };
+    let layout_value = select_snapshot(
+        bundle.layout.as_ref(),
+        &bundle_dir.join("layout.json"),
+        "layout",
+    )?;
+    let operbox_value = select_snapshot(
+        bundle.operbox.as_ref(),
+        &bundle_dir.join("operbox.json"),
+        "operbox",
+    )?;
+    let blueprint: BaseBlueprint = serde_json::from_value(layout_value.clone())
+        .map_err(|error| Error::msg(format!("debug bundle layout parse: {error}")))?;
+    let mut entries: Vec<OperBoxEntry> = serde_json::from_value(operbox_value.clone())
+        .map_err(|error| Error::msg(format!("debug bundle operbox parse: {error}")))?;
+    let legacy_progress_normalized_entries = normalize_legacy_operbox_progress(&mut entries);
+    let operbox = OperBox::from_entries(entries)?;
+    let system_preferences = std::collections::HashMap::new();
+    let fiammetta_enable = true;
+    let support_combinations_enable = request
+        .params
+        .get("support_combinations_enable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let labels = ("legacy-layout".to_string(), "legacy-operbox".to_string());
 
     let top_k = rerun_top_k(args, &bundle)?;
     let rotation = rerun_rotation(args, &bundle)?;

@@ -1,4 +1,4 @@
-//! Manual schedule evaluation (`schedule` and `efficiency` dual modes) and MAA export.
+//! Manual schedule evaluation (`schedule` and `efficiency` dual modes).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
@@ -6,12 +6,14 @@ use std::time::Instant;
 use crate::cancel::CancelToken;
 use crate::contracts::{
     ContractDailyProduction, ContractDailyTotals, ContractDroneProduction, ContractFacilityKind,
+    ContractRoomEfficiencyDetail, ContractRotationMode, ContractScheduleExportRoomInput,
+    ContractScheduleExportShiftInput, ContractScheduleModel, ContractScheduleShift,
+    ContractShiftEfficiencies, ContractShiftEvents, ContractShiftRoom, ContractShiftSlotAssignment,
     ManualDroneAccounting, ManualEvaluateMode, ManualEvaluateRequest, ManualEvaluateResponse,
-    ManualEvaluationWarning, ManualOutputKind, ManualRoomAssignmentInput, ManualRoomEvaluation,
-    ManualShiftDroneSummary, ManualShiftInput, ManualShiftSummary,
+    ManualEvaluationWarning, ManualOutputKind, ManualShiftDroneSummary, HTTP_CONTRACT_VERSION,
 };
 use crate::error::{Error, Result};
-use crate::export::maa::{build_manual_maa_schedule, validate_start_time_hhmm};
+use crate::export::maa::validate_start_time_hhmm;
 use crate::instances::OperatorInstances;
 use crate::layout::{
     AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomBlueprint, RoomId,
@@ -49,7 +51,31 @@ fn room_capacity(room: &RoomBlueprint) -> usize {
     }
 }
 
-/// Evaluate a manual schedule draft in `schedule` or `efficiency` mode and project MAA export.
+pub(crate) fn find_shift_room<'a>(
+    shift: &'a ContractScheduleExportShiftInput,
+    room_id: &str,
+) -> Option<&'a ContractScheduleExportRoomInput> {
+    shift.rooms.iter().find(|r| r.room_id == room_id)
+}
+
+#[derive(Debug, Clone)]
+struct EvalRoomRecord {
+    room_id: String,
+    facility: ContractFacilityKind,
+    members: Vec<String>,
+    trade_output_per_day: Option<f64>,
+    detail: ContractRoomEfficiencyDetail,
+}
+
+#[derive(Debug, Clone)]
+struct EvalShiftSummary {
+    duration_hours: f64,
+    weighted_trade: f64,
+    weighted_manufacture: f64,
+    weighted_power: f64,
+}
+
+/// Evaluate a manual schedule draft in `schedule` or `efficiency` mode using the isomorphic `shifts[]` model.
 pub fn evaluate_manual_schedule(
     core: &SolverCoreData,
     request: &ManualEvaluateRequest,
@@ -59,6 +85,12 @@ pub fn evaluate_manual_schedule(
     cancel.check()?;
     core.warmup_once_locks()?;
 
+    if request.contract_version != HTTP_CONTRACT_VERSION {
+        return Err(Error::msg(format!(
+            "unsupported contract_version {}; expected {HTTP_CONTRACT_VERSION}",
+            request.contract_version
+        )));
+    }
     if request.shifts.is_empty() {
         return Err(Error::msg("manual schedule requires at least one shift"));
     }
@@ -76,13 +108,21 @@ pub fn evaluate_manual_schedule(
                 idx + 1
             )));
         }
-        for (room_id, room_input) in &shift.rooms {
+        let mut seen_rooms = HashSet::new();
+        for room_input in &shift.rooms {
+            if !seen_rooms.insert(room_input.room_id.as_str()) {
+                return Err(Error::msg(format!(
+                    "shift {} has duplicate room entry: {}",
+                    idx + 1,
+                    room_input.room_id
+                )));
+            }
             if let Some(pct) = room_input.manual_skill_efficiency_pct {
                 if !pct.is_finite() || !(0.0..=MAX_MANUAL_SKILL_EFFICIENCY_PCT).contains(&pct) {
                     return Err(Error::msg(format!(
                         "shift {} room {} manual_skill_efficiency_pct must be finite in 0..={MAX_MANUAL_SKILL_EFFICIENCY_PCT}",
                         idx + 1,
-                        room_id
+                        room_input.room_id
                     )));
                 }
             }
@@ -93,12 +133,6 @@ pub fn evaluate_manual_schedule(
     if !(1..=7).contains(&cycles) {
         return Err(Error::msg(format!(
             "cycles must be between 1 and 7, got {cycles}"
-        )));
-    }
-    let export_cycle = request.export_cycle.unwrap_or(0);
-    if export_cycle >= cycles {
-        return Err(Error::msg(format!(
-            "export_cycle {export_cycle} out of range for cycles={cycles}"
         )));
     }
 
@@ -113,10 +147,16 @@ pub fn evaluate_manual_schedule(
     )?;
 
     let owned_progress = build_owned_progress_map(request)?;
+    let external_set: HashSet<&str> = request
+        .external_operator_names
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     let durin_plan = durin_planning_count(&owned_progress, &core.instances);
 
     let mut warnings = Vec::new();
-    let (effective_locks, effective_dorm_locks) = normalize_dorm_locks(
+    let (_effective_locks, effective_dorm_locks) = normalize_dorm_locks(
         &request.dorm_locks,
         cycles,
         &request.shifts,
@@ -138,16 +178,19 @@ pub fn evaluate_manual_schedule(
         .collect();
     let mut rooms_by_shift = Vec::with_capacity(request.shifts.len());
     let mut shifts_summary = Vec::with_capacity(request.shifts.len());
+    let mut shift_efficiencies = Vec::with_capacity(request.shifts.len());
     let mut shift_blueprints = Vec::with_capacity(request.shifts.len());
+    let mut shift_assignments = Vec::with_capacity(request.shifts.len());
 
     for (shift_index, shift) in request.shifts.iter().enumerate() {
         cancel.check()?;
 
-        for room_id in shift.rooms.keys() {
-            if !valid_room_ids.contains(room_id.as_str()) {
+        for room_input in &shift.rooms {
+            if !valid_room_ids.contains(room_input.room_id.as_str()) {
                 return Err(Error::msg(format!(
-                    "shift {} references unknown room: {room_id}",
-                    shift_index + 1
+                    "shift {} references unknown room: {}",
+                    shift_index + 1,
+                    room_input.room_id
                 )));
             }
         }
@@ -255,20 +298,20 @@ pub fn evaluate_manual_schedule(
             eval_rooms
                 .iter()
                 .filter(|r| r.facility == ContractFacilityKind::TradePost)
-                .map(|r| r.final_efficiency)
+                .map(|r| r.detail.final_efficiency)
                 .sum::<f64>(),
         );
         let manu_eff = round3(
             eval_rooms
                 .iter()
                 .filter(|r| r.facility == ContractFacilityKind::Factory)
-                .map(|r| r.final_efficiency)
+                .map(|r| r.detail.final_efficiency)
                 .sum::<f64>(),
         );
         let power_increment: f64 = eval_rooms
             .iter()
             .filter(|r| r.facility == ContractFacilityKind::PowerPlant)
-            .map(|r| r.final_efficiency - 1.0)
+            .map(|r| r.detail.final_efficiency - 1.0)
             .sum();
         let power_eff = if power_increment > 0.0 {
             round3(1.0 + power_increment)
@@ -276,24 +319,36 @@ pub fn evaluate_manual_schedule(
             0.0
         };
 
-        shifts_summary.push(ManualShiftSummary {
-            index: shift_index,
+        let weighted_trade = round3(trade_eff * shift.duration_hours / total_hours);
+        let weighted_manufacture = round3(manu_eff * shift.duration_hours / total_hours);
+        let weighted_power = round3(power_eff * shift.duration_hours / total_hours);
+        shifts_summary.push(EvalShiftSummary {
             duration_hours: shift.duration_hours,
+            weighted_trade,
+            weighted_manufacture,
+            weighted_power,
+        });
+        shift_efficiencies.push(ContractShiftEfficiencies {
             trade_efficiency: trade_eff,
             manufacture_efficiency: manu_eff,
             power_efficiency: power_eff,
-            weighted_trade: round3(trade_eff * shift.duration_hours / total_hours),
-            weighted_manufacture: round3(manu_eff * shift.duration_hours / total_hours),
-            weighted_power: round3(power_eff * shift.duration_hours / total_hours),
+            weighted_trade,
+            weighted_manufacture,
+            weighted_power,
         });
         rooms_by_shift.push(eval_rooms);
         shift_blueprints.push(shift_blueprint);
+        shift_assignments.push(shift_assignment);
     }
 
     cancel.check()?;
 
-    let drone_accounting =
-        compute_drone_accounting(request, &shift_blueprints, &rooms_by_shift, total_hours);
+    let drone_accounting = compute_drone_accounting(
+        &request.shifts,
+        &shift_blueprints,
+        &rooms_by_shift,
+        total_hours,
+    );
     let daily = compute_daily_totals(
         &shifts_summary,
         &shift_blueprints,
@@ -302,101 +357,135 @@ pub fn evaluate_manual_schedule(
         total_hours,
     );
 
-    let mut per_cycle_schedules = Vec::with_capacity(cycles as usize);
-    let mut per_cycle_notes = Vec::with_capacity(cycles as usize);
-    for cycle in 0..cycles {
-        cancel.check()?;
-        let (schedule, notes) =
-            build_manual_maa_schedule(request, &shift_blueprints, &effective_locks, cycle, cancel)?;
-        per_cycle_schedules.push(schedule);
-        per_cycle_notes.push(notes);
+    let mut schedule_shifts = Vec::with_capacity(request.shifts.len());
+    for (shift_index, shift) in request.shifts.iter().enumerate() {
+        let bp = &shift_blueprints[shift_index];
+        let evals = &rooms_by_shift[shift_index];
+        let eval_by_id: HashMap<&str, &ContractRoomEfficiencyDetail> = evals
+            .iter()
+            .map(|e| (e.room_id.as_str(), &e.detail))
+            .collect();
+        let drone_summary = drone_accounting.per_shift.get(shift_index).cloned();
+
+        let mut contract_rooms = Vec::with_capacity(bp.rooms.len());
+        for bp_room in &bp.rooms {
+            let room_input = find_shift_room(shift, &bp_room.id.0);
+            let slots: Vec<ContractShiftSlotAssignment> = if let Some(ri) = room_input {
+                ri.slots
+                    .iter()
+                    .map(|slot| {
+                        let op_name = slot
+                            .operator
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let is_ext = slot.is_external
+                            || op_name
+                                .as_deref()
+                                .is_some_and(|name| external_set.contains(name));
+                        ContractShiftSlotAssignment {
+                            operator: op_name,
+                            skill_index: slot.skill_index,
+                            is_locked: slot.is_locked,
+                            is_autofill: slot.is_autofill,
+                            is_external: is_ext,
+                        }
+                    })
+                    .collect()
+            } else {
+                shift_assignments[shift_index]
+                    .operators_in(&bp_room.id)
+                    .iter()
+                    .map(|op| ContractShiftSlotAssignment {
+                        operator: Some(op.name.clone()),
+                        skill_index: None,
+                        is_locked: false,
+                        is_autofill: false,
+                        is_external: external_set.contains(op.name.as_str()),
+                    })
+                    .collect()
+            };
+
+            contract_rooms.push(ContractShiftRoom {
+                room_id: bp_room.id.0.clone(),
+                facility: bp_room.kind.into(),
+                level: bp_room.level,
+                product: bp_room.product.clone().map(Into::into),
+                slots,
+                efficiency: eval_by_id.get(bp_room.id.0.as_str()).copied().cloned(),
+                autofill: room_input.and_then(|r| r.autofill),
+                autofill_slots: room_input
+                    .map(|r| r.autofill_slots.clone())
+                    .unwrap_or_default(),
+                skip: room_input.is_some_and(|r| r.skip),
+                candidates: room_input.map(|r| r.candidates.clone()).unwrap_or_default(),
+                use_groups: room_input.and_then(|r| r.use_groups),
+                maa_group_name: room_input.and_then(|r| r.maa_group_name.clone()),
+                missing_seats: None,
+                seat_complete: None,
+            });
+        }
+
+        let fiammetta_target = shift
+            .fiammetta_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let events = ContractShiftEvents {
+            fiammetta_applied: request.fiammetta_enabled && fiammetta_target.is_some(),
+            fiammetta_target,
+            drone_target_room_id: drone_summary
+                .as_ref()
+                .and_then(|d| d.target_room_id.clone()),
+            drone_target_facility: drone_summary.as_ref().and_then(|d| d.target_facility),
+            drone_summary,
+            training_assist: shift
+                .training_assist
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            empty_recycle: shift.empty_recycle,
+        };
+
+        schedule_shifts.push(ContractScheduleShift {
+            index: shift_index,
+            name: shift.name.clone(),
+            duration_hours: shift.duration_hours,
+            periods: shift.periods.clone(),
+            active_teams: Vec::new(),
+            resting_team: None,
+            efficiencies: shift_efficiencies[shift_index].clone(),
+            rooms: contract_rooms,
+            events,
+            maa_groups: shift.maa_groups.clone(),
+            warnings: Vec::new(),
+        });
     }
 
-    cancel.check()?;
-
-    let mut maa_lossy_notes = Vec::new();
-    let mut seen_notes = HashSet::new();
-    if cycles == 1 {
-        for (idx, note) in per_cycle_notes
-            .into_iter()
-            .next()
-            .unwrap_or_default()
-            .into_iter()
-            .enumerate()
-        {
-            if (idx & 63) == 0 {
-                cancel.check()?;
-            }
-            if seen_notes.insert(note.clone()) {
-                maa_lossy_notes.push(note);
-            }
-        }
-    } else {
-        let total_cycles = usize::from(cycles);
-        let mut note_cycle_counts: HashMap<String, usize> = HashMap::new();
-        for cycle_notes in &mut per_cycle_notes {
-            cancel.check()?;
-            let mut cycle_seen = HashSet::with_capacity(cycle_notes.len());
-            let mut deduped = Vec::with_capacity(cycle_notes.len());
-            for (idx, note) in cycle_notes.drain(..).enumerate() {
-                if (idx & 63) == 0 {
-                    cancel.check()?;
-                }
-                if cycle_seen.insert(note.clone()) {
-                    *note_cycle_counts.entry(note.clone()).or_insert(0) += 1;
-                    deduped.push(note);
-                }
-            }
-            *cycle_notes = deduped;
-        }
-        let cycle_order = std::iter::once(export_cycle as usize)
-            .chain((0..total_cycles).filter(|&idx| idx != export_cycle as usize));
-        for cycle_idx in cycle_order {
-            cancel.check()?;
-            for (idx, note) in per_cycle_notes[cycle_idx].iter().enumerate() {
-                if (idx & 63) == 0 {
-                    cancel.check()?;
-                }
-                let is_common = note_cycle_counts.get(note).copied().unwrap_or(0) == total_cycles;
-                let formatted = if is_common {
-                    note.clone()
-                } else {
-                    format!("周期 {}: {note}", cycle_idx + 1)
-                };
-                if seen_notes.insert(formatted.clone()) {
-                    maa_lossy_notes.push(formatted);
-                }
-            }
-        }
-    }
-
-    let maa_plan = per_cycle_schedules[export_cycle as usize].clone();
-    let has_distinct_cycles = cycles > 1
-        && per_cycle_schedules
-            .windows(2)
-            .any(|pair| pair[0] != pair[1]);
-    let maa_plans_by_cycle = if has_distinct_cycles {
-        let multi_cycle_note = "多周期存在差异化宿舍锁，标准 MAA 单周期格式无法同时表达；完整逐周期导出已附于 maa_plans_by_cycle。".to_string();
-        if seen_notes.insert(multi_cycle_note.clone()) {
-            maa_lossy_notes.push(multi_cycle_note);
-        }
-        Some(per_cycle_schedules)
-    } else {
-        None
+    let schedule = ContractScheduleModel {
+        rotation_mode: ContractRotationMode::Manual,
+        profile_key: "manual".to_string(),
+        schedule_mode: request.schedule_mode,
+        start_time: request.start_time.clone(),
+        daily_is_estimate: false,
+        execution_complete: true,
+        daily,
+        drone_accounting,
+        dorm_locks: effective_dorm_locks,
+        shifts: schedule_shifts,
+        auto_metadata: None,
+        warnings: Vec::new(),
     };
 
     cancel.check()?;
 
     Ok(ManualEvaluateResponse {
+        contract_version: HTTP_CONTRACT_VERSION,
         mode: request.mode,
-        rooms_by_shift,
-        shifts: shifts_summary,
-        daily,
-        drone_accounting,
-        effective_dorm_locks,
-        maa_plan,
-        maa_plans_by_cycle,
-        maa_lossy_notes,
+        schedule,
         warnings,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
@@ -468,7 +557,7 @@ fn durin_planning_count(
 }
 
 pub(crate) fn validate_training_assist_presence(
-    shifts: &[ManualShiftInput],
+    shifts: &[ContractScheduleExportShiftInput],
     has_training_room: bool,
 ) -> Result<()> {
     if has_training_room {
@@ -497,18 +586,22 @@ pub(crate) struct ResolvedTrainingSlots {
 }
 
 pub(crate) fn resolve_training_room_slots(
-    assignment: Option<&ManualRoomAssignmentInput>,
-    shift: &ManualShiftInput,
+    assignment: Option<&ContractScheduleExportRoomInput>,
+    shift: &ContractScheduleExportShiftInput,
     shift_index: usize,
     room_id: &str,
     cancel: &CancelToken,
 ) -> Result<ResolvedTrainingSlots> {
     if let Some(a) = assignment {
-        for (idx, opt) in a.operators.iter().skip(2).enumerate() {
+        for (idx, slot) in a.slots.iter().skip(2).enumerate() {
             if (idx & 255) == 0 {
                 cancel.check()?;
             }
-            if opt.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            if slot
+                .operator
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
                 return Err(Error::msg(format!(
                     "shift {} room {} capacity 2 exceeded",
                     shift_index + 1,
@@ -518,14 +611,14 @@ pub(crate) fn resolve_training_room_slots(
         }
     }
     let trainee = assignment
-        .and_then(|a| a.operators.first())
-        .and_then(|o| o.as_deref())
+        .and_then(|a| a.slots.first())
+        .and_then(|s| s.operator.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let slot1_trainer = assignment
-        .and_then(|a| a.operators.get(1))
-        .and_then(|o| o.as_deref())
+        .and_then(|a| a.slots.get(1))
+        .and_then(|s| s.operator.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
@@ -544,7 +637,7 @@ pub(crate) fn resolve_training_room_slots(
 pub(crate) fn normalize_dorm_locks_for_rooms(
     raw_locks: &[String],
     cycles: u8,
-    shifts: &[ManualShiftInput],
+    shifts: &[ContractScheduleExportShiftInput],
     dorm_ids: &BTreeSet<&str>,
     cancel: &CancelToken,
 ) -> Result<(BTreeSet<(u8, usize, String)>, Vec<String>)> {
@@ -605,19 +698,24 @@ pub(crate) fn normalize_dorm_locks_for_rooms(
         if dorm_occupants_by_shift[shift_idx].is_none() {
             let mut ops_set = HashSet::new();
             let mut slot_scan = 0usize;
-            for (room_idx, (room_id, assignment)) in shifts[shift_idx].rooms.iter().enumerate() {
+            for (room_idx, room_input) in shifts[shift_idx].rooms.iter().enumerate() {
                 if (room_idx & 63) == 0 {
                     cancel.check()?;
                 }
-                if !dorm_ids.contains(room_id.as_str()) {
+                if !dorm_ids.contains(room_input.room_id.as_str()) {
                     continue;
                 }
-                for opt in &assignment.operators {
+                for slot in &room_input.slots {
                     if (slot_scan & 255) == 0 {
                         cancel.check()?;
                     }
                     slot_scan += 1;
-                    if let Some(trimmed) = opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(trimmed) = slot
+                        .operator
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         ops_set.insert(trimmed);
                     }
                 }
@@ -653,10 +751,10 @@ pub(crate) fn normalize_dorm_locks_for_rooms(
     Ok((effective, formatted))
 }
 
-fn normalize_dorm_locks(
+pub(crate) fn normalize_dorm_locks(
     raw_locks: &[String],
     cycles: u8,
-    shifts: &[ManualShiftInput],
+    shifts: &[ContractScheduleExportShiftInput],
     blueprint: &BaseBlueprint,
     cancel: &CancelToken,
 ) -> Result<(BTreeSet<(u8, usize, String)>, Vec<String>)> {
@@ -668,15 +766,16 @@ fn normalize_dorm_locks(
     normalize_dorm_locks_for_rooms(raw_locks, cycles, shifts, &dorm_ids, cancel)
 }
 
-fn shift_blueprint_with_overrides(
+pub(crate) fn shift_blueprint_with_overrides(
     base: &BaseBlueprint,
-    shift: &ManualShiftInput,
+    shift: &ContractScheduleExportShiftInput,
     shift_index: usize,
 ) -> Result<(BaseBlueprint, Vec<ManualEvaluationWarning>)> {
     let mut bp = base.clone();
     let mut warnings = Vec::new();
     for room in &mut bp.rooms {
-        let Some(override_product) = shift.rooms.get(&room.id.0).and_then(|a| a.product.as_ref())
+        let Some(override_product) =
+            find_shift_room(shift, &room.id.0).and_then(|a| a.product.as_ref())
         else {
             continue;
         };
@@ -750,7 +849,7 @@ fn warn_if_missing_instance(
 
 fn build_shift_assignment(
     blueprint: &BaseBlueprint,
-    shift: &ManualShiftInput,
+    shift: &ContractScheduleExportShiftInput,
     shift_index: usize,
     owned: &HashMap<String, OperatorProgress>,
     instances: &OperatorInstances,
@@ -762,7 +861,7 @@ fn build_shift_assignment(
 
     for room in &blueprint.rooms {
         cancel.check()?;
-        let room_input = shift.rooms.get(&room.id.0);
+        let room_input = find_shift_room(shift, &room.id.0);
         if room.kind == FacilityKind::TrainingRoom {
             if room_input.is_none()
                 && shift
@@ -831,11 +930,16 @@ fn build_shift_assignment(
         };
         let cap = room_capacity(room);
         let mut names: Vec<String> = Vec::with_capacity(cap);
-        for (idx, opt) in room_input.operators.iter().enumerate() {
+        for (idx, slot) in room_input.slots.iter().enumerate() {
             if (idx & 255) == 0 {
                 cancel.check()?;
             }
-            if let Some(trimmed) = opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(trimmed) = slot
+                .operator
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if names.len() >= cap {
                     return Err(Error::msg(format!(
                         "shift {} room {} capacity {} exceeded: got >= {}",
@@ -902,10 +1006,10 @@ fn build_shift_assignment(
 fn build_shift_room_evaluations(
     blueprint: &BaseBlueprint,
     assignment: &BaseAssignment,
-    shift: &ManualShiftInput,
+    shift: &ContractScheduleExportShiftInput,
     efficiencies: &crate::schedule::ShiftEfficiencies,
     mode: ManualEvaluateMode,
-) -> Vec<ManualRoomEvaluation> {
+) -> Vec<EvalRoomRecord> {
     let lines_by_id: HashMap<&str, &crate::schedule::RoomEfficiencyLine> = efficiencies
         .room_lines
         .iter()
@@ -921,7 +1025,7 @@ fn build_shift_room_evaluations(
             .collect();
         let line = lines_by_id.get(room.id.0.as_str()).copied();
 
-        let mut eval = match room.kind {
+        let (mut detail, mut trade_output_per_day) = match room.kind {
             FacilityKind::TradePost => {
                 let order = match room.product.as_ref() {
                     Some(RoomProduct::Trade { order }) => *order,
@@ -929,7 +1033,7 @@ fn build_shift_room_evaluations(
                 };
                 let output_kind = Some(match order {
                     TradeOrderKind::Gold => ManualOutputKind::Lmd,
-                    TradeOrderKind::Originium => ManualOutputKind::OriginiumShards,
+                    TradeOrderKind::Originium => ManualOutputKind::Orundum,
                 });
                 if let Some(line) = line.filter(|_| !members.is_empty()) {
                     let total_eff = line.total_efficiency.as_f64();
@@ -945,43 +1049,45 @@ fn build_shift_room_evaluations(
                             ORUNDUM_ORDER_BASE_DAILY * line.final_efficiency.as_f64()
                         }
                     };
-                    ManualRoomEvaluation {
-                        room_id: room.id.0.clone(),
-                        facility: ContractFacilityKind::TradePost,
-                        members,
-                        base_efficiency: line.base_efficiency.as_f64(),
-                        skill_efficiency: line.trade_skill_efficiency.as_f64(),
-                        global_efficiency: line.global_efficiency.as_f64(),
-                        total_efficiency: total_eff,
-                        order_multiplier: line.order_multiplier.as_f64(),
-                        final_efficiency: line.final_efficiency.as_f64(),
-                        gold_equivalent_efficiency: gold_eq,
-                        gold_output_multiplier: Some(gold_mult),
-                        trade_equivalent_efficiency: Some(
-                            line.trade_equivalent_efficiency.as_f64(),
-                        ),
-                        daily_output: Some(daily_output),
-                        output_kind,
-                        rule_id: line.trade_rule_id.clone(),
-                    }
+                    (
+                        ContractRoomEfficiencyDetail {
+                            base_efficiency: line.base_efficiency.as_f64(),
+                            skill_efficiency: line.trade_skill_efficiency.as_f64(),
+                            global_efficiency: line.global_efficiency.as_f64(),
+                            total_efficiency: total_eff,
+                            order_multiplier: line.order_multiplier.as_f64(),
+                            final_efficiency: line.final_efficiency.as_f64(),
+                            gold_equivalent_efficiency: gold_eq,
+                            gold_output_multiplier: Some(gold_mult),
+                            trade_equivalent_efficiency: Some(
+                                line.trade_equivalent_efficiency.as_f64(),
+                            ),
+                            daily_output: Some(daily_output),
+                            output_kind,
+                            rule_id: line.trade_rule_id.clone(),
+                            used_manual_skill_override: None,
+                        },
+                        Some(daily_output),
+                    )
                 } else {
-                    ManualRoomEvaluation {
-                        room_id: room.id.0.clone(),
-                        facility: ContractFacilityKind::TradePost,
-                        members,
-                        base_efficiency: 0.0,
-                        skill_efficiency: 0.0,
-                        global_efficiency: 0.0,
-                        total_efficiency: 0.0,
-                        order_multiplier: 1.0,
-                        final_efficiency: 0.0,
-                        gold_equivalent_efficiency: 0.0,
-                        gold_output_multiplier: Some(0.0),
-                        trade_equivalent_efficiency: Some(0.0),
-                        daily_output: Some(0.0),
-                        output_kind,
-                        rule_id: None,
-                    }
+                    (
+                        ContractRoomEfficiencyDetail {
+                            base_efficiency: 0.0,
+                            skill_efficiency: 0.0,
+                            global_efficiency: 0.0,
+                            total_efficiency: 0.0,
+                            order_multiplier: 1.0,
+                            final_efficiency: 0.0,
+                            gold_equivalent_efficiency: 0.0,
+                            gold_output_multiplier: Some(0.0),
+                            trade_equivalent_efficiency: Some(0.0),
+                            daily_output: Some(0.0),
+                            output_kind,
+                            rule_id: None,
+                            used_manual_skill_override: None,
+                        },
+                        Some(0.0),
+                    )
                 }
             }
             FacilityKind::Factory => {
@@ -996,41 +1102,43 @@ fn build_shift_room_evaluations(
                     RecipeKind::All => None,
                 };
                 if let Some(line) = line.filter(|_| !members.is_empty()) {
-                    ManualRoomEvaluation {
-                        room_id: room.id.0.clone(),
-                        facility: ContractFacilityKind::Factory,
-                        members,
-                        base_efficiency: line.base_efficiency.as_f64(),
-                        skill_efficiency: line.manufacture_skill_efficiency.as_f64(),
-                        global_efficiency: line.global_efficiency.as_f64(),
-                        total_efficiency: line.total_efficiency.as_f64(),
-                        order_multiplier: 1.0,
-                        final_efficiency: line.final_efficiency.as_f64(),
-                        gold_equivalent_efficiency: 0.0,
-                        gold_output_multiplier: None,
-                        trade_equivalent_efficiency: None,
-                        daily_output: Some(line.manufacture_output_per_day),
-                        output_kind,
-                        rule_id: None,
-                    }
+                    (
+                        ContractRoomEfficiencyDetail {
+                            base_efficiency: line.base_efficiency.as_f64(),
+                            skill_efficiency: line.manufacture_skill_efficiency.as_f64(),
+                            global_efficiency: line.global_efficiency.as_f64(),
+                            total_efficiency: line.total_efficiency.as_f64(),
+                            order_multiplier: 1.0,
+                            final_efficiency: line.final_efficiency.as_f64(),
+                            gold_equivalent_efficiency: 0.0,
+                            gold_output_multiplier: None,
+                            trade_equivalent_efficiency: None,
+                            daily_output: Some(line.manufacture_output_per_day),
+                            output_kind,
+                            rule_id: None,
+                            used_manual_skill_override: None,
+                        },
+                        None,
+                    )
                 } else {
-                    ManualRoomEvaluation {
-                        room_id: room.id.0.clone(),
-                        facility: ContractFacilityKind::Factory,
-                        members,
-                        base_efficiency: 0.0,
-                        skill_efficiency: 0.0,
-                        global_efficiency: 0.0,
-                        total_efficiency: 0.0,
-                        order_multiplier: 1.0,
-                        final_efficiency: 0.0,
-                        gold_equivalent_efficiency: 0.0,
-                        gold_output_multiplier: None,
-                        trade_equivalent_efficiency: None,
-                        daily_output: Some(0.0),
-                        output_kind,
-                        rule_id: None,
-                    }
+                    (
+                        ContractRoomEfficiencyDetail {
+                            base_efficiency: 0.0,
+                            skill_efficiency: 0.0,
+                            global_efficiency: 0.0,
+                            total_efficiency: 0.0,
+                            order_multiplier: 1.0,
+                            final_efficiency: 0.0,
+                            gold_equivalent_efficiency: 0.0,
+                            gold_output_multiplier: None,
+                            trade_equivalent_efficiency: None,
+                            daily_output: Some(0.0),
+                            output_kind,
+                            rule_id: None,
+                            used_manual_skill_override: None,
+                        },
+                        None,
+                    )
                 }
             }
             FacilityKind::PowerPlant => {
@@ -1039,43 +1147,45 @@ fn build_shift_room_evaluations(
                     .map(|l| l.operator_efficiency.as_f64())
                     .unwrap_or(0.0);
                 let total_eff = round3(1.0 + skill_eff);
-                ManualRoomEvaluation {
-                    room_id: room.id.0.clone(),
-                    facility: ContractFacilityKind::PowerPlant,
-                    members,
-                    base_efficiency: 1.0,
-                    skill_efficiency: skill_eff,
-                    global_efficiency: 0.0,
-                    total_efficiency: total_eff,
-                    order_multiplier: 1.0,
-                    final_efficiency: total_eff,
-                    gold_equivalent_efficiency: 0.0,
-                    gold_output_multiplier: None,
-                    trade_equivalent_efficiency: None,
-                    daily_output: None,
-                    output_kind: Some(ManualOutputKind::Power),
-                    rule_id: None,
-                }
-            }
-            FacilityKind::Recycle => {
-                if let Some(line) = line {
-                    ManualRoomEvaluation {
-                        room_id: room.id.0.clone(),
-                        facility: ContractFacilityKind::Recycle,
-                        members,
-                        base_efficiency: line.base_efficiency.as_f64(),
-                        skill_efficiency: line.operator_efficiency.as_f64(),
+                (
+                    ContractRoomEfficiencyDetail {
+                        base_efficiency: 1.0,
+                        skill_efficiency: skill_eff,
                         global_efficiency: 0.0,
-                        total_efficiency: line.total_efficiency.as_f64(),
+                        total_efficiency: total_eff,
                         order_multiplier: 1.0,
-                        final_efficiency: line.total_efficiency.as_f64(),
+                        final_efficiency: total_eff,
                         gold_equivalent_efficiency: 0.0,
                         gold_output_multiplier: None,
                         trade_equivalent_efficiency: None,
                         daily_output: None,
-                        output_kind: None,
+                        output_kind: Some(ManualOutputKind::Power),
                         rule_id: None,
-                    }
+                        used_manual_skill_override: None,
+                    },
+                    None,
+                )
+            }
+            FacilityKind::Recycle => {
+                if let Some(line) = line {
+                    (
+                        ContractRoomEfficiencyDetail {
+                            base_efficiency: line.base_efficiency.as_f64(),
+                            skill_efficiency: line.operator_efficiency.as_f64(),
+                            global_efficiency: 0.0,
+                            total_efficiency: line.total_efficiency.as_f64(),
+                            order_multiplier: 1.0,
+                            final_efficiency: line.total_efficiency.as_f64(),
+                            gold_equivalent_efficiency: 0.0,
+                            gold_output_multiplier: None,
+                            trade_equivalent_efficiency: None,
+                            daily_output: None,
+                            output_kind: None,
+                            rule_id: None,
+                            used_manual_skill_override: None,
+                        },
+                        None,
+                    )
                 } else {
                     continue;
                 }
@@ -1084,24 +1194,36 @@ fn build_shift_room_evaluations(
         };
 
         if mode == ManualEvaluateMode::Efficiency {
-            if let Some(pct) = shift
-                .rooms
-                .get(&room.id.0)
+            if let Some(pct) = find_shift_room(shift, &room.id.0)
                 .and_then(|r| r.manual_skill_efficiency_pct)
                 .filter(|v| v.is_finite() && *v >= 0.0)
             {
-                apply_manual_skill_efficiency(room, &mut eval, pct);
+                apply_manual_skill_efficiency(
+                    room,
+                    &members,
+                    &mut detail,
+                    &mut trade_output_per_day,
+                    pct,
+                );
             }
         }
 
-        out.push(eval);
+        out.push(EvalRoomRecord {
+            room_id: room.id.0.clone(),
+            facility: room.kind.into(),
+            members,
+            trade_output_per_day,
+            detail,
+        });
     }
     out
 }
 
 fn apply_manual_skill_efficiency(
     room: &RoomBlueprint,
-    eval: &mut ManualRoomEvaluation,
+    members: &[String],
+    eval: &mut ContractRoomEfficiencyDetail,
+    trade_output_per_day: &mut Option<f64>,
     manual_skill_efficiency_pct: f64,
 ) {
     let orig_total = eval.total_efficiency;
@@ -1115,11 +1237,12 @@ fn apply_manual_skill_efficiency(
     eval.skill_efficiency = skill_efficiency;
     eval.total_efficiency = total_efficiency;
     eval.final_efficiency = final_efficiency;
+    eval.used_manual_skill_override = Some(manual_skill_efficiency_pct);
 
     if gold_mult > 0.0 {
         eval.gold_equivalent_efficiency = round3(total_efficiency * gold_mult);
     }
-    if eval.facility == ContractFacilityKind::TradePost && !eval.members.is_empty() {
+    if room.kind == FacilityKind::TradePost && !members.is_empty() {
         eval.trade_equivalent_efficiency = Some(round3(
             final_efficiency - eval.base_efficiency - eval.global_efficiency,
         ));
@@ -1142,6 +1265,7 @@ fn apply_manual_skill_efficiency(
                 TradeOrderKind::Originium => ORUNDUM_ORDER_BASE_DAILY * final_efficiency,
             };
             eval.daily_output = Some(new_daily);
+            *trade_output_per_day = Some(new_daily);
         }
         FacilityKind::Factory => {
             let unit_daily = match room.product.as_ref() {
@@ -1163,9 +1287,9 @@ fn apply_manual_skill_efficiency(
 }
 
 fn compute_drone_accounting(
-    request: &ManualEvaluateRequest,
+    shifts: &[ContractScheduleExportShiftInput],
     shift_blueprints: &[BaseBlueprint],
-    rooms_by_shift: &[Vec<ManualRoomEvaluation>],
+    rooms_by_shift: &[Vec<EvalRoomRecord>],
     total_hours: f64,
 ) -> ManualDroneAccounting {
     let scale = if total_hours > 0.0 {
@@ -1173,12 +1297,12 @@ fn compute_drone_accounting(
     } else {
         1.0
     };
-    let mut per_shift = Vec::with_capacity(request.shifts.len());
+    let mut per_shift = Vec::with_capacity(shifts.len());
     let mut total_lmd = 0.0;
     let mut total_gold = 0.0;
     let mut total_br = 0.0;
 
-    for (shift_index, shift) in request.shifts.iter().enumerate() {
+    for (shift_index, shift) in shifts.iter().enumerate() {
         let bp = &shift_blueprints[shift_index];
         let evals = &rooms_by_shift[shift_index];
 
@@ -1187,7 +1311,7 @@ fn compute_drone_accounting(
                 .iter()
                 .filter(|r| r.facility == ContractFacilityKind::PowerPlant)
                 .map(|r| {
-                    let equiv = r.skill_efficiency.max(0.0);
+                    let equiv = r.detail.skill_efficiency.max(0.0);
                     let working_bonus = if !r.members.is_empty() && equiv > 0.0 {
                         0.05
                     } else {
@@ -1224,9 +1348,10 @@ fn compute_drone_accounting(
                         );
                         if is_gold_order {
                             let eval_room = evals.iter().find(|r| r.room_id == tid);
-                            let order_mult = eval_room.map(|r| r.order_multiplier).unwrap_or(1.0);
+                            let order_mult =
+                                eval_room.map(|r| r.detail.order_multiplier).unwrap_or(1.0);
                             let gold_mult = eval_room
-                                .and_then(|r| r.gold_output_multiplier)
+                                .and_then(|r| r.detail.gold_output_multiplier)
                                 .unwrap_or(0.0);
                             lmd = equiv_eff
                                 * regular_trade_unit_output_per_day(room.level)
@@ -1278,9 +1403,9 @@ fn compute_drone_accounting(
 }
 
 fn compute_daily_totals(
-    shifts: &[ManualShiftSummary],
+    shifts: &[EvalShiftSummary],
     shift_blueprints: &[BaseBlueprint],
-    rooms_by_shift: &[Vec<ManualRoomEvaluation>],
+    rooms_by_shift: &[Vec<EvalRoomRecord>],
     drone_accounting: &ManualDroneAccounting,
     total_hours: f64,
 ) -> ContractDailyTotals {
@@ -1298,15 +1423,20 @@ fn compute_daily_totals(
             let Some(room_bp) = bp.room(&RoomId::new(room_eval.room_id.clone())) else {
                 continue;
             };
-            equivalent_gold +=
-                room_eval.gold_equivalent_efficiency.max(0.0) * GOLD_VALUE_BASE_DAILY * weight;
-            let daily_out = room_eval.daily_output.unwrap_or(0.0);
+            equivalent_gold += room_eval.detail.gold_equivalent_efficiency.max(0.0)
+                * GOLD_VALUE_BASE_DAILY
+                * weight;
+            let daily_out = room_eval.detail.daily_output.unwrap_or(0.0);
             match (room_bp.kind, room_bp.product.as_ref()) {
                 (FacilityKind::TradePost, Some(RoomProduct::Trade { order })) => match order {
-                    TradeOrderKind::Gold => lmd += daily_out * weight,
+                    TradeOrderKind::Gold => {
+                        lmd += room_eval.trade_output_per_day.unwrap_or(daily_out) * weight
+                    }
                     TradeOrderKind::Originium => orundum_trade += daily_out * weight,
                 },
-                (FacilityKind::TradePost, None) => lmd += daily_out * weight,
+                (FacilityKind::TradePost, None) => {
+                    lmd += room_eval.trade_output_per_day.unwrap_or(daily_out) * weight
+                }
                 (FacilityKind::Factory, Some(RoomProduct::Factory { recipe })) => match recipe {
                     RecipeKind::Gold => pure_gold += daily_out * weight,
                     RecipeKind::BattleRecord => battle_records += daily_out * weight,

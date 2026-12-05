@@ -51,20 +51,6 @@ pub(super) fn normalize_legacy_operbox_progress(entries: &mut [OperBoxEntry]) ->
     normalized
 }
 
-pub(super) fn normalize_plan_compute_operbox_compat(entries: &mut [OperBoxEntry]) -> usize {
-    let mut normalized = 0;
-    for entry in entries {
-        // Historical plan.compute payloads used rarity=1 as an unknown-rarity
-        // sentinel while preserving the real elite and level fields. Record the
-        // compatibility case; the dedicated replay constructor accepts it
-        // without demoting E1/E2 operators.
-        if entry.rarity <= 2 && (entry.elite > 0 || entry.level > 30) {
-            normalized += 1;
-        }
-    }
-    normalized
-}
-
 pub(super) fn validate_supported_bundle(bundle: &DebugBundleEnvelope) -> Result<(), Error> {
     let version = bundle
         .version
@@ -79,9 +65,14 @@ pub(super) fn validate_supported_bundle(bundle: &DebugBundleEnvelope) -> Result<
         .serve_request
         .as_ref()
         .ok_or_else(|| Error::msg("debug bundle missing serveRequest"))?;
-    if request.method != "plan" && request.method != "plan.compute" {
+    if request.method == "plan.compute" {
+        return Err(Error::msg(
+            "historical serve method \"plan.compute\" has been retired; use `infra-cli http-serve` HTTP v1 (contract_version=2)",
+        ));
+    }
+    if request.method != "plan" {
         return Err(Error::msg(format!(
-            "debug rerun supports method=plan and method=plan.compute bundles; got {:?}",
+            "debug rerun supports method=plan bundles only; got {:?}",
             request.method
         )));
     }
@@ -137,26 +128,6 @@ pub(super) fn select_snapshot(
             sibling.display()
         ))),
     }
-}
-
-pub(super) fn select_compute_snapshot(
-    inline: Option<&Value>,
-    request: Option<&Value>,
-    sibling: &Path,
-    label: &str,
-) -> Result<Value, Error> {
-    if let (Some(inline), Some(request)) = (inline, request) {
-        if canonical_sha256(inline)? != canonical_sha256(request)? {
-            return Err(Error::msg(format!(
-                "plan.compute {label} conflicts between bundle and request"
-            )));
-        }
-        return Ok(inline.clone());
-    }
-    if let Some(value) = inline.or(request) {
-        return Ok(value.clone());
-    }
-    select_snapshot(None, sibling, label)
 }
 
 pub(super) fn rerun_top_k(

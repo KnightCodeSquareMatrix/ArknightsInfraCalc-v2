@@ -1,13 +1,15 @@
-//! Single source of truth for HTTP v1 protocol DTOs, JSON Schema, OpenAPI, and TypeScript generation.
+//! Single source of truth for HTTP v1 (contract v2) DTOs, JSON Schema, OpenAPI, and TypeScript generation.
 //!
 //! All associative maps in this module use [`BTreeMap`] rather than `HashMap` to guarantee
-//! deterministic schema and OpenAPI output ordering.
+//! deterministic schema and OpenAPI output ordering. Every reachable schema type is strictly
+//! typed without `serde_json::Value` fallbacks.
 
 use std::collections::{BTreeMap, HashMap};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::box_profile::BoxProfile;
 use crate::error::{Error, Result};
 use crate::global_resource::GlobalResourceKey;
 use crate::layout::{
@@ -19,9 +21,36 @@ use crate::schedule::{
     TimedRotationRequest,
 };
 use crate::trade::TradeOrderKind;
+use crate::training_advice::PlayerTrainingAdviceReport;
 use crate::types::RecipeKind;
 
 pub const HTTP_API_VERSION: &str = "v1";
+pub const HTTP_CONTRACT_VERSION: u32 = 2;
+pub const SCHEDULE_MODEL_ID: &str = "isomorphic_shifts_v1";
+
+pub const fn default_contract_version() -> u32 {
+    HTTP_CONTRACT_VERSION
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_top_k() -> usize {
+    20
+}
+
+fn default_cycles() -> u8 {
+    1
+}
+
+fn default_drone_cap() -> u32 {
+    135
+}
+
+fn default_mower_conf_version() -> String {
+    "plan1".to_string()
+}
 
 /// Deterministic JSON error envelope for HTTP endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -58,9 +87,9 @@ pub struct LanesStatusDto {
 /// Capability and fingerprint negotiation response for `GET /v1/capabilities`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CapabilitiesResponse {
-    pub protocol_version: u32,
-    pub supported_plan_schema_versions: Vec<u32>,
     pub http_api_version: String,
+    pub contract_version: u32,
+    pub schedule_model: String,
     pub features: Vec<String>,
     pub solver_executable_sha256: String,
     pub solver_git_commit: Option<String>,
@@ -71,7 +100,7 @@ pub struct CapabilitiesResponse {
 
 /// Facility kind wire enum.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ContractFacilityKind {
@@ -181,31 +210,61 @@ impl From<RecipeKind> for ContractFactoryRecipeKind {
 
 /// Trade room product payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractTradeProductSpec {
     pub order: ContractTradeOrderKind,
 }
 
 /// Factory room product payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractFactoryProductSpec {
     pub recipe: ContractFactoryRecipeKind,
+}
+
+/// Trade room product wrapper (`{ trade: ... }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContractTradeRoomProduct {
+    pub trade: ContractTradeProductSpec,
+}
+
+/// Factory room product wrapper (`{ factory: ... }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContractFactoryRoomProduct {
+    pub factory: ContractFactoryProductSpec,
 }
 
 /// Production room product configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum ContractRoomProduct {
-    Trade { trade: ContractTradeProductSpec },
-    Factory { factory: ContractFactoryProductSpec },
+    Trade(ContractTradeRoomProduct),
+    Factory(ContractFactoryRoomProduct),
+}
+
+impl ContractRoomProduct {
+    pub fn trade(order: ContractTradeOrderKind) -> Self {
+        Self::Trade(ContractTradeRoomProduct {
+            trade: ContractTradeProductSpec { order },
+        })
+    }
+
+    pub fn factory(recipe: ContractFactoryRecipeKind) -> Self {
+        Self::Factory(ContractFactoryRoomProduct {
+            factory: ContractFactoryProductSpec { recipe },
+        })
+    }
 }
 
 impl From<ContractRoomProduct> for RoomProduct {
     fn from(value: ContractRoomProduct) -> Self {
         match value {
-            ContractRoomProduct::Trade { trade } => Self::Trade {
+            ContractRoomProduct::Trade(ContractTradeRoomProduct { trade }) => Self::Trade {
                 order: trade.order.into(),
             },
-            ContractRoomProduct::Factory { factory } => Self::Factory {
+            ContractRoomProduct::Factory(ContractFactoryRoomProduct { factory }) => Self::Factory {
                 recipe: factory.recipe.into(),
             },
         }
@@ -215,16 +274,8 @@ impl From<ContractRoomProduct> for RoomProduct {
 impl From<RoomProduct> for ContractRoomProduct {
     fn from(value: RoomProduct) -> Self {
         match value {
-            RoomProduct::Trade { order } => Self::Trade {
-                trade: ContractTradeProductSpec {
-                    order: order.into(),
-                },
-            },
-            RoomProduct::Factory { recipe } => Self::Factory {
-                factory: ContractFactoryProductSpec {
-                    recipe: recipe.into(),
-                },
-            },
+            RoomProduct::Trade { order } => Self::trade(order.into()),
+            RoomProduct::Factory { recipe } => Self::factory(recipe.into()),
         }
     }
 }
@@ -278,6 +329,7 @@ impl From<ContractGlobalResourceKey> for GlobalResourceKey {
 
 /// Blueprint room definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractRoomBlueprint {
     pub id: String,
     pub kind: ContractFacilityKind,
@@ -292,6 +344,7 @@ pub struct ContractRoomBlueprint {
 
 /// Blueprint scenario overrides.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractBlueprintScenario {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elite_facility_count: Option<u8>,
@@ -305,12 +358,9 @@ pub struct ContractBlueprintScenario {
     pub initial_global: BTreeMap<ContractGlobalResourceKey, f64>,
 }
 
-fn default_drone_cap() -> u32 {
-    135
-}
-
 /// Base layout blueprint wire DTO.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractBaseBlueprint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -355,8 +405,63 @@ impl From<&ContractBaseBlueprint> for BaseBlueprint {
     }
 }
 
+impl From<&BaseBlueprint> for ContractBaseBlueprint {
+    fn from(bp: &BaseBlueprint) -> Self {
+        let mut initial_global = BTreeMap::new();
+        for (k, v) in &bp.scenario.initial_global {
+            let ck = match k {
+                GlobalResourceKey::Matatabi => ContractGlobalResourceKey::Matatabi,
+                GlobalResourceKey::Perception => ContractGlobalResourceKey::Perception,
+                GlobalResourceKey::VirtualPower => ContractGlobalResourceKey::VirtualPower,
+                GlobalResourceKey::VirtualGoldLines => ContractGlobalResourceKey::VirtualGoldLines,
+                GlobalResourceKey::HumanFireworks => ContractGlobalResourceKey::HumanFireworks,
+                GlobalResourceKey::SilentEcho => ContractGlobalResourceKey::SilentEcho,
+                GlobalResourceKey::MonsterCuisine => ContractGlobalResourceKey::MonsterCuisine,
+                GlobalResourceKey::Dream => ContractGlobalResourceKey::Dream,
+                GlobalResourceKey::MusicalSection => ContractGlobalResourceKey::MusicalSection,
+                GlobalResourceKey::MemoryFragment => ContractGlobalResourceKey::MemoryFragment,
+                GlobalResourceKey::WitchcraftCrystal => {
+                    ContractGlobalResourceKey::WitchcraftCrystal
+                }
+                GlobalResourceKey::ThoughtChainRing => ContractGlobalResourceKey::ThoughtChainRing,
+                GlobalResourceKey::IntelligenceReserve => {
+                    ContractGlobalResourceKey::IntelligenceReserve
+                }
+                GlobalResourceKey::UsautDrink => ContractGlobalResourceKey::UsautDrink,
+                GlobalResourceKey::Passion => ContractGlobalResourceKey::Passion,
+                GlobalResourceKey::EngineeringRobot => ContractGlobalResourceKey::EngineeringRobot,
+            };
+            initial_global.insert(ck, *v);
+        }
+        Self {
+            template: bp.template.clone(),
+            drone_cap: bp.drone_cap,
+            scenario: ContractBlueprintScenario {
+                elite_facility_count: bp.scenario.elite_facility_count,
+                sui_facility_count: bp.scenario.sui_facility_count,
+                dorm_occupant_count: bp.scenario.dorm_occupant_count,
+                base_workforce: bp.scenario.base_workforce.clone(),
+                initial_global,
+            },
+            rooms: bp
+                .rooms
+                .iter()
+                .map(|r| ContractRoomBlueprint {
+                    id: r.id.0.clone(),
+                    kind: r.kind.into(),
+                    level: r.level,
+                    product: r.product.clone().map(Into::into),
+                    dorm_beds: r.dorm_beds,
+                    dorm_ambience_level: r.dorm_ambience_level,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Operator progression box entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractOperBoxEntry {
     pub id: String,
     pub name: String,
@@ -386,6 +491,7 @@ impl From<&ContractOperBoxEntry> for OperBoxEntry {
 
 /// Request labels for diagnostics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractPlanLabels {
     #[serde(default)]
     pub layout: Option<String>,
@@ -396,6 +502,8 @@ pub struct ContractPlanLabels {
 /// Named rotation profiles accepted on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum ContractRotationPreset {
+    #[serde(rename = "single_24")]
+    Single24,
     #[serde(rename = "abc_12_6_6")]
     Abc12_6_6,
     #[serde(rename = "abc_12_12_12")]
@@ -414,8 +522,9 @@ pub enum ContractRotationPreset {
 
 /// Explicit rotation topology + duration specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "topology", rename_all = "snake_case")]
+#[serde(tag = "topology", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContractRotationTopologySpec {
+    Single { shift_hours: [f64; 1] },
     MainBackup { shift_hours: [f64; 2] },
     Abc { shift_hours: [f64; 3] },
     Auto { shift_hours: [f64; 2] },
@@ -438,6 +547,9 @@ impl Default for ContractSolveRotationInput {
 impl ContractSolveRotationInput {
     pub fn to_core(&self) -> Result<RotationRequest> {
         match self {
+            Self::Preset(ContractRotationPreset::Single24) => Ok(RotationRequest::Timed(
+                TimedRotationRequest::Named(TimedRotationProfile::Single24),
+            )),
             Self::Preset(ContractRotationPreset::Abc12_6_6) => Ok(RotationRequest::Timed(
                 TimedRotationRequest::Named(TimedRotationProfile::Abc12_6_6),
             )),
@@ -460,6 +572,13 @@ impl ContractSolveRotationInput {
                 Ok(RotationRequest::Auto(AutoRotationTiming {
                     shift_hours: [24.0, 24.0],
                 }))
+            }
+            Self::Topology(ContractRotationTopologySpec::Single { shift_hours }) => {
+                let req = TimedRotationRequest::Generic(GenericRotationTiming::Single {
+                    shift_hours: *shift_hours,
+                });
+                req.validate_duration_input()?;
+                Ok(RotationRequest::Timed(req.preserve_named_timing()))
             }
             Self::Topology(ContractRotationTopologySpec::MainBackup { shift_hours }) => {
                 let req = TimedRotationRequest::Generic(GenericRotationTiming::MainBackup {
@@ -486,16 +605,9 @@ impl ContractSolveRotationInput {
     }
 }
 
-fn default_top_k() -> usize {
-    20
-}
-
-fn default_true() -> bool {
-    true
-}
-
 /// Solver execution options.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractSolveOptions {
     #[serde(default)]
     pub rotation: ContractSolveRotationInput,
@@ -527,15 +639,11 @@ impl Default for ContractSolveOptions {
     }
 }
 
-fn default_solve_schema_version() -> u32 {
-    8
-}
-
 /// Synchronous solve request for `POST /v1/solve`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SolveRequest {
-    #[serde(default = "default_solve_schema_version")]
-    pub schema_version: u32,
+    pub contract_version: u32,
     pub layout: ContractBaseBlueprint,
     pub operbox: Vec<ContractOperBoxEntry>,
     #[serde(default)]
@@ -550,6 +658,7 @@ pub struct SolveRequest {
 pub enum ContractRotationMode {
     AutoRotation,
     Timed,
+    Manual,
 }
 
 /// Daily production totals.
@@ -583,66 +692,182 @@ pub struct ContractDailyTotals {
     pub drone_production: Option<ContractDroneProduction>,
 }
 
-/// Single room efficiency line inside a shift.
+/// Drone accounting entry per shift.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ContractRoomEfficiencyLine {
-    pub room_id: String,
-    pub operator_count: usize,
-    #[serde(default)]
-    pub operator_efficiency: f64,
-    #[serde(default)]
-    pub base_efficiency: f64,
-    #[serde(default)]
-    pub station_efficiency: f64,
-    #[serde(default)]
-    pub global_efficiency: f64,
-    #[serde(default)]
-    pub total_efficiency: f64,
-    #[serde(default)]
-    pub order_multiplier: f64,
-    #[serde(default)]
-    pub equivalent_efficiency: f64,
-    #[serde(default)]
-    pub trade_output_per_day: f64,
-    #[serde(default)]
-    pub unit_trade_per_day: f64,
-    #[serde(default)]
-    pub unit_gold_per_day: f64,
-    #[serde(default)]
-    pub unit_originium_per_day: f64,
+pub struct ManualShiftDroneSummary {
+    pub shift_index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trade_rule_id: Option<String>,
-    #[serde(default)]
-    pub manufacture_unit_output_per_day: f64,
-    #[serde(default)]
-    pub manufacture_output_per_day: f64,
-    #[serde(default)]
-    pub trade_equivalent_efficiency: f64,
-    #[serde(default)]
-    pub gold_equivalent_efficiency: f64,
-    #[serde(default)]
-    pub combined_output_value: f64,
-    #[serde(default)]
-    pub trade_efficiency: f64,
-    #[serde(default)]
-    pub trade_skill_efficiency: f64,
-    #[serde(default)]
-    pub manufacture_efficiency: f64,
-    #[serde(default)]
-    pub manufacture_skill_efficiency: f64,
-    #[serde(default)]
-    pub power_efficiency: f64,
-    #[serde(default)]
-    pub power_skill_efficiency: f64,
+    pub target_room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_facility: Option<ContractFacilityKind>,
+    pub lmd_per_day: f64,
+    pub pure_gold_per_day: f64,
+    pub battle_records_per_day: f64,
 }
 
-/// Shift-level efficiency summary.
+/// Aggregated drone accounting across all shifts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ManualDroneAccounting {
+    pub total_lmd_per_day: f64,
+    pub total_pure_gold_per_day: f64,
+    pub total_battle_records_per_day: f64,
+    pub per_shift: Vec<ManualShiftDroneSummary>,
+}
+
+/// Output kind for a room evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualOutputKind {
+    Lmd,
+    PureGold,
+    BattleRecords,
+    OriginiumShards,
+    Orundum,
+    Power,
+}
+
+/// Single slot assignment inside a shift room.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContractShiftSlotAssignment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_index: Option<u8>,
+    #[serde(default)]
+    pub is_locked: bool,
+    #[serde(default)]
+    pub is_autofill: bool,
+    #[serde(default)]
+    pub is_external: bool,
+}
+
+/// Per-room efficiency breakdown owned directly by `ContractShiftRoom.efficiency`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractRoomEfficiencyDetail {
+    pub base_efficiency: f64,
+    pub skill_efficiency: f64,
+    pub global_efficiency: f64,
+    pub total_efficiency: f64,
+    pub order_multiplier: f64,
+    pub final_efficiency: f64,
+    pub gold_equivalent_efficiency: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gold_output_multiplier: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trade_equivalent_efficiency: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_output: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_kind: Option<ManualOutputKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_manual_skill_override: Option<f64>,
+}
+
+/// Shift-level aggregate efficiency summary without duplicated `room_lines`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ContractShiftEfficiencies {
     pub trade_efficiency: f64,
     pub manufacture_efficiency: f64,
     pub power_efficiency: f64,
-    pub room_lines: Vec<ContractRoomEfficiencyLine>,
+    pub weighted_trade: f64,
+    pub weighted_manufacture: f64,
+    pub weighted_power: f64,
+}
+
+/// MAA operator group definition (`{ name, operators }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContractMaaGroup {
+    pub name: String,
+    pub operators: Vec<Option<String>>,
+}
+
+/// Ordered per-room state within a single shift.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractShiftRoom {
+    pub room_id: String,
+    pub facility: ContractFacilityKind,
+    pub level: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<ContractRoomProduct>,
+    pub slots: Vec<ContractShiftSlotAssignment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efficiency: Option<ContractRoomEfficiencyDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autofill: Option<bool>,
+    #[serde(default)]
+    pub autofill_slots: Vec<usize>,
+    #[serde(default)]
+    pub skip: bool,
+    #[serde(default)]
+    pub candidates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_groups: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maa_group_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_seats: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat_complete: Option<bool>,
+}
+
+/// Shift-level events (Fiammetta, drones, training assist, recycle).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractShiftEvents {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fiammetta_target: Option<String>,
+    #[serde(default)]
+    pub fiammetta_applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drone_target_room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drone_target_facility: Option<ContractFacilityKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drone_summary: Option<ManualShiftDroneSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training_assist: Option<String>,
+    #[serde(default)]
+    pub empty_recycle: bool,
+}
+
+/// Structured warning attached to a schedule or shift.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractScheduleWarning {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operators: Vec<String>,
+}
+
+/// Isomorphic single shift within `ContractScheduleModel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractScheduleShift {
+    pub index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub duration_hours: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periods: Option<Vec<[String; 2]>>,
+    #[serde(default)]
+    pub active_teams: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resting_team: Option<String>,
+    pub efficiencies: ContractShiftEfficiencies,
+    pub rooms: Vec<ContractShiftRoom>,
+    pub events: ContractShiftEvents,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maa_groups: Option<Vec<ContractMaaGroup>>,
+    #[serde(default)]
+    pub warnings: Vec<ContractScheduleWarning>,
 }
 
 /// Auto-rotation timing DTO.
@@ -651,65 +876,82 @@ pub struct ContractAutoRotationTiming {
     pub shift_hours: [f64; 2],
 }
 
-/// Auto-rotation room summary DTO.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ContractAutoRoomSummary {
+/// Auto-rotation Fiammetta target state entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractAutoFiammettaTarget {
+    pub target: String,
     pub room_id: String,
-    pub facility: ContractFacilityKind,
-    pub main_missing_seats: usize,
-    pub backup_missing_seats: usize,
-    pub main_complete: bool,
-    pub backup_complete: bool,
-    pub main: serde_json::Value,
-    pub backup: serde_json::Value,
+    pub state: String,
 }
 
-/// Auto-rotation metadata projection (`auto_rotation` field).
+/// Auto-rotation Fiammetta exchange timeline event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ContractAutoRotationMetadata {
+pub struct ContractAutoFiammettaExchange {
+    pub target: String,
+    pub at_hours: f64,
+    pub target_mood_before: f64,
+    pub target_mood_after: f64,
+    pub fiammetta_mood_before: f64,
+    pub fiammetta_mood_after: f64,
+    pub ready_after_hours: f64,
+}
+
+/// Strongly-typed auto-rotation Fiammetta service configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractAutoFiammettaConfig {
+    pub enabled: bool,
+    pub available: bool,
+    pub priority: Vec<String>,
+    pub targets: Vec<ContractAutoFiammettaTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dorm_room_id: Option<String>,
+    pub service_period_hours: f64,
+    pub recovery_per_hour: f64,
+    pub exchanges: Vec<ContractAutoFiammettaExchange>,
+}
+
+/// Constant dormitory support operators for auto rotation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractAutoDormSupport {
+    pub room_id: String,
+    pub operators: Vec<String>,
+}
+
+/// Lean auto-rotation metadata with no duplicate room/assignment copies.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractAutoRotationMeta {
     pub mode: String,
     pub timing: ContractAutoRotationTiming,
     pub complete: bool,
-    pub rooms: Vec<ContractAutoRoomSummary>,
-    /// Ordered `[room_id, operators]` pairs matching `auto_protocol.rs` serialization order.
-    pub constant_dorm_support: Vec<(String, Vec<String>)>,
-    pub assignment_plans: Vec<serde_json::Value>,
-    pub fiammetta: serde_json::Value,
-    pub maa_execution_complete: bool,
+    pub constant_dorm_support: Vec<ContractAutoDormSupport>,
+    pub fiammetta: ContractAutoFiammettaConfig,
 }
 
-/// Shift summary inside solve rotation response.
+/// Unified isomorphic `shifts[]` schedule model returned by `/v1/solve` and `/v1/manual/evaluate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ContractRotationShiftSummary {
-    pub index: usize,
-    pub duration_hours: f64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub active_teams: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resting_team: Option<String>,
-    pub assignment: serde_json::Value,
-    pub efficiencies: ContractShiftEfficiencies,
-    pub weighted_trade: f64,
-    pub weighted_manufacture: f64,
-    pub weighted_power: f64,
-}
-
-/// Rotation summary in `SolveResponse`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ContractSolveRotation {
-    pub profile: String,
+pub struct ContractScheduleModel {
     pub rotation_mode: ContractRotationMode,
-    pub daily: ContractDailyTotals,
-    pub daily_is_estimate: bool,
-    pub shifts: Vec<ContractRotationShiftSummary>,
-    #[serde(default)]
-    pub warnings: Vec<String>,
+    pub profile_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_rotation: Option<ContractAutoRotationMetadata>,
+    pub schedule_mode: Option<ManualScheduleMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<String>,
+    pub daily_is_estimate: bool,
+    pub execution_complete: bool,
+    pub daily: ContractDailyTotals,
+    pub drone_accounting: ManualDroneAccounting,
+    #[serde(default)]
+    pub dorm_locks: Vec<String>,
+    pub shifts: Vec<ContractScheduleShift>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_metadata: Option<ContractAutoRotationMeta>,
+    #[serde(default)]
+    pub warnings: Vec<ContractScheduleWarning>,
 }
 
 /// MAA Fiammetta configuration DTO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractMaaFiammetta {
     pub enable: bool,
     pub target: String,
@@ -718,6 +960,7 @@ pub struct ContractMaaFiammetta {
 
 /// MAA drone configuration DTO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractMaaDrones {
     pub enable: bool,
     pub room: String,
@@ -727,27 +970,34 @@ pub struct ContractMaaDrones {
     pub order: String,
 }
 
+/// Detailed MAA operator entry (`{ name, skill? }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContractMaaDetailedOperator {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<u8>,
+}
+
 /// Polymorphic MAA operator slot entry (`string` name or `{ name, skill? }`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum ContractMaaOperatorEntry {
     Name(String),
-    Detailed {
-        name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        skill: Option<u8>,
-    },
+    Detailed(ContractMaaDetailedOperator),
 }
 
 /// MAA room slot DTO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractMaaRoomSlot {
     pub skip: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product: Option<String>,
     pub operators: Vec<Option<ContractMaaOperatorEntry>>,
     pub sort: bool,
-    pub autofill: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autofill: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidates: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -758,9 +1008,11 @@ pub struct ContractMaaRoomSlot {
 
 /// MAA recycle room slot DTO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractMaaRecycleSlot {
     pub operators: Vec<Option<ContractMaaOperatorEntry>>,
-    pub autofill: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autofill: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -773,6 +1025,7 @@ pub struct ContractMaaRecycleSlot {
 
 /// MAA training room slot DTO (`operatorsA` / `operatorsB` / `skip`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractMaaTrainingSlot {
     #[serde(
         rename = "operatorsA",
@@ -792,6 +1045,7 @@ pub struct ContractMaaTrainingSlot {
 
 /// MAA room collections DTO.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractMaaRooms {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trading: Option<Vec<ContractMaaRoomSlot>>,
@@ -817,6 +1071,7 @@ pub struct ContractMaaRooms {
 
 /// MAA single shift plan DTO.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContractMaaPlan {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -826,7 +1081,7 @@ pub struct ContractMaaPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period: Option<Vec<[String; 2]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub groups: Option<serde_json::Value>,
+    pub groups: Option<Vec<ContractMaaGroup>>,
     #[serde(rename = "Fiammetta")]
     pub fiammetta: ContractMaaFiammetta,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -867,28 +1122,22 @@ pub struct ContractPlanComputeError {
 /// Unified HTTP solve response for `POST /v1/solve` and completed `/v1/jobs/:id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SolveResponse {
-    pub schema_version: u32,
-    pub rotation_mode: ContractRotationMode,
-    pub daily_is_estimate: bool,
-    pub maa_execution_complete: bool,
+    pub contract_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<serde_json::Value>,
+    pub schedule: Option<ContractScheduleModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rotation: Option<ContractSolveRotation>,
+    pub profile: Option<BoxProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub maa: Option<ContractMaaSchedule>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub training_advice: Option<serde_json::Value>,
+    pub training_advice: Option<PlayerTrainingAdviceReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ContractPlanComputeError>,
 }
 
 /// Asynchronous solve job submission request for `POST /v1/jobs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct JobSubmitRequest {
     /// Required idempotency key formatted as `"task:<task_id>:attempt:<attempt>"`.
-    /// `POST /v1/jobs` maps each `client_job_key` (1-to-1 with `(task_id, attempt)`)
-    /// idempotently to its dedicated `job_id`.
     pub client_job_key: String,
     pub request: SolveRequest,
 }
@@ -907,7 +1156,6 @@ pub enum ContractJobState {
 /// Asynchronous job submission response (`202 Accepted`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct JobSubmitResponse {
-    /// Unique backend job identifier mapped 1-to-1 from `client_job_key` / `(task_id, attempt)`.
     pub job_id: String,
     pub task_id: String,
     pub client_job_key: String,
@@ -918,7 +1166,6 @@ pub struct JobSubmitResponse {
 /// Asynchronous job status/result/cancel response (`GET /v1/jobs/:id`, `DELETE /v1/jobs/:id`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct JobStatusResponse {
-    /// Unique backend job identifier mapped 1-to-1 from `client_job_key` / `(task_id, attempt)`.
     pub job_id: String,
     pub task_id: String,
     pub client_job_key: String,
@@ -948,59 +1195,63 @@ pub enum ManualScheduleMode {
     Period,
 }
 
-/// Per-shift room assignment input for manual evaluation and mood simulation.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ManualRoomAssignmentInput {
+/// Isomorphic room input shared by `ContractScheduleDraft`, `ManualEvaluateRequest`, `MoodSimulateRequest`, and `ScheduleExportRequest`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContractScheduleExportRoomInput {
+    pub room_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facility: Option<ContractFacilityKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u8>,
     #[serde(default)]
-    pub operators: Vec<Option<String>>,
+    pub slots: Vec<ContractShiftSlotAssignment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autofill: Option<bool>,
+    #[serde(default)]
+    pub autofill_slots: Vec<usize>,
+    #[serde(default)]
+    pub candidates: Vec<String>,
+    #[serde(default)]
+    pub skip: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub autofill_slots: Option<Vec<usize>>,
+    pub use_groups: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maa_group_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product: Option<ContractRoomProduct>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_skill_efficiency_pct: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidates: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skip: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub use_groups: Option<bool>,
 }
 
-/// Per-shift manual schedule definition.
+/// Isomorphic shift input shared by `ContractScheduleDraft`, `ManualEvaluateRequest`, `MoodSimulateRequest`, and `ScheduleExportRequest`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ManualShiftInput {
+#[serde(deny_unknown_fields)]
+pub struct ContractScheduleExportShiftInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub duration_hours: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periods: Option<Vec<[String; 2]>>,
     #[serde(default)]
-    pub rooms: BTreeMap<String, ManualRoomAssignmentInput>,
+    pub rooms: Vec<ContractScheduleExportRoomInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fiammetta_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drone_target_room_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub training_assist: Option<String>,
+    #[serde(default)]
+    pub empty_recycle: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub empty_recycle: Option<bool>,
-}
-
-/// Preserved MAA import metadata for manual schedule round-trip export.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ManualMaaImportMeta {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raw_json: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub author: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    pub maa_groups: Option<Vec<ContractMaaGroup>>,
 }
 
 /// Manual schedule evaluation request for `POST /v1/manual/evaluate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ManualEvaluateRequest {
+    pub contract_version: u32,
     pub mode: ManualEvaluateMode,
     pub layout: ContractBaseBlueprint,
     pub operbox: Vec<ContractOperBoxEntry>,
@@ -1014,87 +1265,9 @@ pub struct ManualEvaluateRequest {
     pub cycles: Option<u8>,
     #[serde(default)]
     pub dorm_locks: Vec<String>,
-    pub shifts: Vec<ManualShiftInput>,
+    pub shifts: Vec<ContractScheduleExportShiftInput>,
     #[serde(default)]
     pub external_operator_names: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub maa_import: Option<ManualMaaImportMeta>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub maa_title: Option<String>,
-    /// Selected cycle index (0-based, defaults to `0`) for the primary `maa_plan` export.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub export_cycle: Option<u8>,
-}
-
-/// Output kind for a manual room evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ManualOutputKind {
-    Lmd,
-    PureGold,
-    BattleRecords,
-    OriginiumShards,
-    Power,
-}
-
-/// Per-room evaluation metrics in a manual shift.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ManualRoomEvaluation {
-    pub room_id: String,
-    pub facility: ContractFacilityKind,
-    pub members: Vec<String>,
-    pub base_efficiency: f64,
-    pub skill_efficiency: f64,
-    pub global_efficiency: f64,
-    pub total_efficiency: f64,
-    pub order_multiplier: f64,
-    pub final_efficiency: f64,
-    pub gold_equivalent_efficiency: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gold_output_multiplier: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trade_equivalent_efficiency: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub daily_output: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_kind: Option<ManualOutputKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rule_id: Option<String>,
-}
-
-/// Drone accounting entry per shift.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ManualShiftDroneSummary {
-    pub shift_index: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_room_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_facility: Option<ContractFacilityKind>,
-    pub lmd_per_day: f64,
-    pub pure_gold_per_day: f64,
-    pub battle_records_per_day: f64,
-}
-
-/// Aggregated drone accounting across all shifts.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ManualDroneAccounting {
-    pub total_lmd_per_day: f64,
-    pub total_pure_gold_per_day: f64,
-    pub total_battle_records_per_day: f64,
-    pub per_shift: Vec<ManualShiftDroneSummary>,
-}
-
-/// Per-shift summary for manual evaluation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ManualShiftSummary {
-    pub index: usize,
-    pub duration_hours: f64,
-    pub trade_efficiency: f64,
-    pub manufacture_efficiency: f64,
-    pub power_efficiency: f64,
-    pub weighted_trade: f64,
-    pub weighted_manufacture: f64,
-    pub weighted_power: f64,
 }
 
 /// Structured warning emitted by manual evaluation.
@@ -1115,17 +1288,9 @@ pub struct ManualEvaluationWarning {
 /// Manual schedule evaluation response for `POST /v1/manual/evaluate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ManualEvaluateResponse {
+    pub contract_version: u32,
     pub mode: ManualEvaluateMode,
-    pub rooms_by_shift: Vec<Vec<ManualRoomEvaluation>>,
-    pub shifts: Vec<ManualShiftSummary>,
-    pub daily: ContractDailyTotals,
-    pub drone_accounting: ManualDroneAccounting,
-    pub effective_dorm_locks: Vec<String>,
-    pub maa_plan: ContractMaaSchedule,
-    /// Lossless per-cycle MAA schedule projections when multiple cycles have distinct dorm locks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub maa_plans_by_cycle: Option<Vec<ContractMaaSchedule>>,
-    pub maa_lossy_notes: Vec<String>,
+    pub schedule: ContractScheduleModel,
     pub warnings: Vec<ManualEvaluationWarning>,
     pub elapsed_ms: u64,
 }
@@ -1141,6 +1306,7 @@ pub enum MoodFiammettaMode {
 
 /// Fiammetta auxiliary rule configuration for a shift boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MoodFiammettaRuleInput {
     pub enabled: bool,
     pub mode: MoodFiammettaMode,
@@ -1149,6 +1315,7 @@ pub struct MoodFiammettaRuleInput {
 
 /// Idle auxiliary rule configuration for `"cycle:shift:operator"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MoodIdleRuleInput {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1157,17 +1324,16 @@ pub struct MoodIdleRuleInput {
     pub dorm: Option<String>,
 }
 
-fn default_cycles() -> u8 {
-    1
-}
-
 /// Mood trajectory simulation request for `POST /v1/mood/simulate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MoodSimulateRequest {
-    pub input_version: String,
+    pub contract_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_version: Option<String>,
     pub layout: ContractBaseBlueprint,
     pub operbox: Vec<ContractOperBoxEntry>,
-    pub shifts: Vec<ManualShiftInput>,
+    pub shifts: Vec<ContractScheduleExportShiftInput>,
     #[serde(default = "default_cycles")]
     pub cycles: u8,
     #[serde(default = "default_true")]
@@ -1247,39 +1413,22 @@ pub struct MoodTimelineEvent {
     pub rooms_after: BTreeMap<String, Vec<String>>,
 }
 
-/// Exact mood values and rate ledgers evaluated at a timeline breakpoint (`t = 0`,
-/// mood threshold crossings, event boundaries, or `t = total_hours`).
+/// Exact mood values and rate ledgers evaluated at a timeline breakpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MoodTimelinePoint {
-    /// Breakpoint timestamp in hours from simulation start (`[0, total_hours]`).
     pub time: f64,
-    /// Exact operator mood snapshot (`operator -> mood` in `[0.0, 24.0]`) evaluated at `time`.
     pub moods: BTreeMap<String, f64>,
-    /// Exact per-operator mood rate ledgers evaluated at `time`.
     pub rates: BTreeMap<String, MoodOperatorRateLedger>,
 }
 
-/// Half-open timeline segment `[start, end)` strictly between consecutive breakpoints
-/// (no mood threshold crossing occurs inside `(start, end)`).
-///
-/// For any cursor `t` strictly inside `(start, end)`, operator moods interpolate linearly
-/// from the adjacent `points` / post-event boundary state using `rates`, and `rates`
-/// applies identically at `t - epsilon` and `t + epsilon` inside the segment; exact
-/// queries at `t = 0`, threshold crossings, events, or `t = total_hours` read `points`
-/// (and `events` left/right limits on instantaneous jumps) with zero backend requests.
+/// Half-open timeline segment `[start, end)` strictly between consecutive breakpoints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MoodTimelineSegment {
-    /// Segment start time in hours (inclusive).
     pub start: f64,
-    /// Segment end time in hours (exclusive, or `total_hours` at simulation end).
     pub end: f64,
-    /// Zero-based cycle index covering `[start, end)`.
     pub cycle: u8,
-    /// Zero-based shift index within `cycle`.
     pub shift: usize,
-    /// Active room occupancy (`room_id -> operator names`) throughout `[start, end)`.
     pub rooms: BTreeMap<String, Vec<String>>,
-    /// Exact per-operator mood consumption/recovery rate ledgers active across `(start, end)`.
     pub rates: BTreeMap<String, MoodOperatorRateLedger>,
 }
 
@@ -1316,9 +1465,7 @@ pub struct MoodSimulateResponse {
     pub input_version: String,
     pub names: Vec<String>,
     pub total_hours: f64,
-    /// Sorted breakpoint timestamps (`t = 0`, threshold crossings, event boundaries, `t = total_hours`).
     pub breakpoints: Vec<f64>,
-    /// Exact mood and rate ledger snapshots at each breakpoint for lossless client-side cursor lookup.
     pub points: Vec<MoodTimelinePoint>,
     pub events: Vec<MoodTimelineEvent>,
     pub segments: Vec<MoodTimelineSegment>,
@@ -1329,8 +1476,9 @@ pub struct MoodSimulateResponse {
     pub elapsed_ms: u64,
 }
 
-/// Static room mood rate snapshot request (for 3,131-case rate verification probe).
+/// Static room mood rate snapshot request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MoodRatesSnapshotRequest {
     pub layout: ContractBaseBlueprint,
     pub operbox: Vec<ContractOperBoxEntry>,
@@ -1344,6 +1492,307 @@ pub struct MoodRatesSnapshotRequest {
 pub struct MoodRatesSnapshotResponse {
     pub rates: BTreeMap<String, MoodOperatorRateLedger>,
     pub warnings: Vec<String>,
+}
+
+/// Format hint for `/v1/schedule/import`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleImportFormatHint {
+    Auto,
+    Maa,
+    Mower,
+}
+
+/// Concrete external schedule format discriminator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleExternalFormat {
+    Maa,
+    Mower,
+}
+
+/// Source kind discriminator for `/v1/schedule/export`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleExportSourceKind {
+    Calculator,
+    #[default]
+    Manual,
+}
+
+/// Preserved original room baseline metadata captured at import time for lossless round-trip export.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContractScheduleImportRoomBaseline {
+    pub room_id: String,
+    #[serde(default)]
+    pub operators: Vec<Option<String>>,
+    #[serde(default)]
+    pub skill_indexes: Vec<Option<u8>>,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autofill: Option<bool>,
+    #[serde(default)]
+    pub autofill_slots: Vec<usize>,
+    #[serde(default)]
+    pub candidates: Vec<String>,
+    #[serde(default)]
+    pub skip: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_groups: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maa_group_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<ContractRoomProduct>,
+}
+
+/// Preserved shift-level baseline metadata captured at import time for exact unchanged-shift detection.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContractScheduleImportShiftBaseline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub duration_hours: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periods: Option<Vec<[String; 2]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fiammetta_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drone_target_room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training_assist: Option<String>,
+    #[serde(default)]
+    pub empty_recycle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maa_groups: Option<Vec<ContractMaaGroup>>,
+}
+
+/// Structured baseline context captured from an imported external schedule so untouched plans/slots stay lossless on export.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContractScheduleImportContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub building_type: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_times: Option<String>,
+    /// Complete imported MAA plans skeleton (including inactive/unexpanded plans & original `period` ordering).
+    #[serde(default)]
+    pub plans: Vec<ContractMaaPlan>,
+    /// Mapping from expanded `draft.shifts[i]` to its source plan index in `plans`.
+    #[serde(default)]
+    pub source_indexes: Vec<Option<usize>>,
+    /// Per-shift metadata baseline captured at import time for exact unchanged-shift detection.
+    #[serde(default)]
+    pub shift_baselines: Vec<ContractScheduleImportShiftBaseline>,
+    /// Per-shift room baseline captured at import time for surgical Bug #2 unchanged-room detection.
+    #[serde(default)]
+    pub shift_room_baselines: Vec<Vec<ContractScheduleImportRoomBaseline>>,
+}
+
+/// Isomorphic imported schedule draft returned by `POST /v1/schedule/import`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractScheduleDraft {
+    pub schedule_mode: ManualScheduleMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<String>,
+    #[serde(default)]
+    pub external_operator_names: Vec<String>,
+    pub shifts: Vec<ContractScheduleExportShiftInput>,
+}
+
+/// Edge schedule import request for `POST /v1/schedule/import`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleImportRequest {
+    pub contract_version: u32,
+    pub raw_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_hint: Option<ScheduleImportFormatHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_layout: Option<ContractBaseBlueprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operbox: Option<Vec<ContractOperBoxEntry>>,
+}
+
+/// Edge schedule import response for `POST /v1/schedule/import`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleImportResponse {
+    pub detected_format: ScheduleExternalFormat,
+    pub layout: ContractBaseBlueprint,
+    pub schedule: ContractScheduleDraft,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_context: Option<ContractScheduleImportContext>,
+    #[serde(default)]
+    pub lossy_notes: Vec<String>,
+}
+
+/// Export formatting options for `POST /v1/schedule/export`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContractScheduleExportOptions {
+    #[serde(default)]
+    pub strict_operator_order: bool,
+    #[serde(default = "default_true")]
+    pub allow_replacement_sort: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl Default for ContractScheduleExportOptions {
+    fn default() -> Self {
+        Self {
+            strict_operator_order: false,
+            allow_replacement_sort: true,
+            title: None,
+            author: None,
+            description: None,
+        }
+    }
+}
+
+/// Edge schedule export request for `POST /v1/schedule/export`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleExportRequest {
+    pub contract_version: u32,
+    pub target_format: ScheduleExternalFormat,
+    #[serde(default)]
+    pub source_kind: ScheduleExportSourceKind,
+    #[serde(default = "default_rotation_mode")]
+    pub rotation_mode: ContractRotationMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_key: Option<String>,
+    pub layout: ContractBaseBlueprint,
+    pub shifts: Vec<ContractScheduleExportShiftInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_mode: Option<ManualScheduleMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<String>,
+    #[serde(default = "default_true")]
+    pub fiammetta_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycles: Option<u8>,
+    #[serde(default)]
+    pub dorm_locks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_shift: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_cycle: Option<u8>,
+    #[serde(default)]
+    pub preserve_fresh_candidates: bool,
+    #[serde(default)]
+    pub options: ContractScheduleExportOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_context: Option<ContractScheduleImportContext>,
+}
+
+impl ScheduleExportRequest {
+    pub(crate) fn effective_execution_complete(&self) -> bool {
+        self.execution_complete
+            .unwrap_or(self.rotation_mode != ContractRotationMode::AutoRotation)
+    }
+}
+
+fn default_rotation_mode() -> ContractRotationMode {
+    ContractRotationMode::Manual
+}
+
+/// Single operator entry in a Mower facility plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractMowerPlanEntry {
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<Vec<String>>,
+}
+
+/// Single facility entry inside Mower `plan1`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractMowerFacility {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plans: Option<Vec<ContractMowerPlanEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
+}
+
+/// Mower configuration block (`conf`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractMowerConf {
+    pub ling_xi: u32,
+    pub exhaust_require: String,
+    pub rest_in_full: String,
+    pub resting_priority: String,
+    pub workaholic: String,
+    pub refresh_trading: String,
+    pub refresh_drained: String,
+    pub ope_resting_priority: String,
+}
+
+/// Scalar configuration value used in Mower backup plans.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ContractMowerConfigScalar {
+    Bool(bool),
+    Number(f64),
+    Text(String),
+}
+
+/// Mower backup plan entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractMowerBackupPlan {
+    pub name: String,
+    #[serde(default)]
+    pub plan: BTreeMap<String, Option<ContractMowerFacility>>,
+    #[serde(default)]
+    pub conf: BTreeMap<String, ContractMowerConfigScalar>,
+    #[serde(default)]
+    pub task: BTreeMap<String, Option<Vec<String>>>,
+    #[serde(default)]
+    pub trigger: BTreeMap<String, ContractMowerConfigScalar>,
+    pub trigger_timing: String,
+}
+
+/// Complete Mower `plan.json` document DTO.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractMowerPlanDocument {
+    #[serde(rename = "default", default = "default_mower_conf_version")]
+    pub default_plan: String,
+    pub plan1: BTreeMap<String, Option<ContractMowerFacility>>,
+    pub conf: ContractMowerConf,
+    #[serde(default)]
+    pub backup_plans: Vec<ContractMowerBackupPlan>,
+}
+
+/// Edge schedule export response for `POST /v1/schedule/export`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleExportResponse {
+    pub target_format: ScheduleExternalFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maa_document: Option<ContractMaaSchedule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maa_documents_by_cycle: Option<Vec<ContractMaaSchedule>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mower_document: Option<ContractMowerPlanDocument>,
+    #[serde(default)]
+    pub lossy_notes: Vec<String>,
 }
 
 /// Aggregate schema root used by `infra-cli export-contracts` to emit a single unified JSON Schema bundle.
@@ -1363,6 +1812,10 @@ pub struct HttpV1ContractBundle {
     pub mood_simulate_response: MoodSimulateResponse,
     pub mood_rates_snapshot_request: MoodRatesSnapshotRequest,
     pub mood_rates_snapshot_response: MoodRatesSnapshotResponse,
+    pub schedule_import_request: ScheduleImportRequest,
+    pub schedule_import_response: ScheduleImportResponse,
+    pub schedule_export_request: ScheduleExportRequest,
+    pub schedule_export_response: ScheduleExportResponse,
 }
 
 /// Validate a non-empty `OperBoxEntry` slice converted from contracts DTOs.

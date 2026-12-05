@@ -418,8 +418,8 @@
         "建议与当前轮换脱节"
       ],
       "entrypoints": [
-        "crates/infra-cli/src/commands/serve/handlers.rs::build_plan_compute_training_advice",
-        "crates/infra-cli/src/commands/plan_compute.rs::compute_plan_for_plan_compute"
+        "crates/infra-core/src/training_advice/player.rs::build_player_training_advice_from_room_lines",
+        "crates/infra-core/src/plan_app.rs::execute_validated_solve"
       ],
       "chain_doc": "docs/练卡与体系清单.md",
       "module_docs": [
@@ -430,7 +430,7 @@
       ],
       "verification": [
         "infra-cli advice --operbox <path> --player --pretty",
-        "infra-cli serve"
+        "infra-cli http-serve --bind 127.0.0.1:0"
       ],
       "knowledge_refs": [
         "docs/2-干员技能/README.md",

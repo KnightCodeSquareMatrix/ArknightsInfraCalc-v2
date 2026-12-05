@@ -242,7 +242,7 @@ pub(super) fn assert_main_backup_24_24_final_state(
             || !shift.duration_hours.is_finite()
             || (shift.duration_hours - 24.0).abs() > 1e-9
             || shift.active_teams.as_slice() != [active].as_slice()
-            || shift.resting_team != resting
+            || shift.resting_team != Some(resting)
             || shift.transition != ShiftTransition::ReplaceRooms
         {
             return Err(Error::ScheduleQuality(format!(
@@ -400,6 +400,27 @@ pub(super) fn validate_profile_structure(
         }
     }
 
+    if report.profile.is_single_shift() {
+        if report.shifts.len() != 1
+            || report.assignment_plans.len() != 1
+            || report.teams.len() != 1
+            || report.teams[0].label != TeamLabel::Alpha
+        {
+            return Err(Error::msg(
+                "single-shift rotation requires exactly one owner, team, and shift",
+            ));
+        }
+        let shift = &report.shifts[0];
+        if shift.index != 0
+            || shift.plan_index != 0
+            || shift.active_teams.as_slice() != [TeamLabel::Alpha].as_slice()
+            || shift.resting_team.is_some()
+        {
+            return Err(Error::msg(
+                "single-shift rotation has inconsistent active/resting team state",
+            ));
+        }
+    }
     Ok(())
 }
 

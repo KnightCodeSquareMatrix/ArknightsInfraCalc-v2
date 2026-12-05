@@ -20,14 +20,15 @@ use infra_core::cancel::CancelToken;
 use infra_core::contracts::{
     ApiErrorResponse, CapabilitiesResponse, ContractJobState, HealthResponse, JobStatusResponse,
     JobSubmitRequest, JobSubmitResponse, LaneStatusDto, LanesStatusDto, ManualEvaluateRequest,
-    MoodSimulateRequest, SolveRequest, SolveResponse, HTTP_API_VERSION,
+    MoodSimulateRequest, ScheduleExportRequest, ScheduleExportResponse, ScheduleImportRequest,
+    ScheduleImportResponse, SolveRequest, SolveResponse, HTTP_API_VERSION, HTTP_CONTRACT_VERSION,
+    SCHEDULE_MODEL_ID,
 };
+use infra_core::export::maa::MAX_RAW_SCHEDULE_IMPORT_BYTES;
+use infra_core::export::{export_schedule, import_schedule_from_raw};
 use infra_core::manual_eval::evaluate_manual_schedule;
 use infra_core::mood_sim::simulate_mood_trajectory;
-use infra_core::plan_app::{
-    execute_validated_solve, validate_solve_request, MAX_PLAN_SCHEMA_VERSION,
-    MIN_PLAN_SCHEMA_VERSION,
-};
+use infra_core::plan_app::{execute_validated_solve, validate_solve_request};
 use infra_core::runtime::{IsolatedLanePool, SolverCoreData};
 use infra_core::Error;
 use sha2::{Digest, Sha256};
@@ -38,7 +39,6 @@ use tower_http::limit::RequestBodyLimitLayer;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CLIENT_JOB_KEY_BYTES: usize = 256;
 const MAX_TASK_ID_BYTES: usize = 128;
-const PROTOCOL_VERSION: u32 = 1;
 const DEFAULT_MAX_RETAINED_JOBS: usize = 16_384;
 const DEFAULT_MAX_SPOOL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const DEFAULT_MAX_UNSPOOL_RAM_BYTES: u64 = 256 * 1024 * 1024;
@@ -435,6 +435,8 @@ fn build_router(state: Arc<HttpAppState>) -> Router {
         )
         .route("/v1/manual/evaluate", post(manual_evaluate_handler))
         .route("/v1/mood/simulate", post(mood_simulate_handler))
+        .route("/v1/schedule/import", post(schedule_import_handler))
+        .route("/v1/schedule/export", post(schedule_export_handler))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -1344,15 +1346,16 @@ async fn capabilities_handler(
     State(state): State<Arc<HttpAppState>>,
 ) -> Json<CapabilitiesResponse> {
     Json(CapabilitiesResponse {
-        protocol_version: PROTOCOL_VERSION,
-        supported_plan_schema_versions: (MIN_PLAN_SCHEMA_VERSION..=MAX_PLAN_SCHEMA_VERSION)
-            .collect(),
         http_api_version: HTTP_API_VERSION.to_string(),
+        contract_version: HTTP_CONTRACT_VERSION,
+        schedule_model: SCHEDULE_MODEL_ID.to_string(),
         features: vec![
             "auto_rotation".to_string(),
             "jobs".to_string(),
             "manual_evaluate".to_string(),
             "mood_simulate".to_string(),
+            "schedule_export".to_string(),
+            "schedule_import".to_string(),
             "solve".to_string(),
         ],
         solver_executable_sha256: state.solver_executable_sha256.clone(),
@@ -2440,6 +2443,226 @@ async fn mood_simulate_handler(
                 "FAST_TIMEOUT",
                 format!(
                     "mood simulation timed out after {} ms",
+                    state.fast_timeout.as_millis()
+                ),
+                true,
+            ))
+        }
+    }
+}
+
+async fn schedule_import_handler(
+    State(state): State<Arc<HttpAppState>>,
+    request: Request,
+) -> std::result::Result<Json<ScheduleImportResponse>, ApiFailure> {
+    let request: ScheduleImportRequest = read_json_body_bounded(&state, request).await?;
+    if state.shutting_down.load(Ordering::Acquire) {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "server is shutting down",
+            true,
+        ));
+    }
+    if request.contract_version != HTTP_CONTRACT_VERSION {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "VALIDATION_ERROR",
+            format!(
+                "unsupported contract_version {} (expected {HTTP_CONTRACT_VERSION})",
+                request.contract_version
+            ),
+            false,
+        ));
+    }
+    if request.raw_text.len() > MAX_RAW_SCHEDULE_IMPORT_BYTES {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "VALIDATION_ERROR",
+            format!(
+                "raw_text exceeded {} UTF-8 byte limit (got {} bytes)",
+                MAX_RAW_SCHEDULE_IMPORT_BYTES,
+                request.raw_text.len()
+            ),
+            false,
+        ));
+    }
+    let lease = state.fast.acquire_permit(None, None).await?;
+    let cancel = CancelToken::new();
+    let _sync_cancel_guard = register_sync_cancel(&state, &cancel)?;
+    let tag = "schedule:import".to_string();
+    let mut drop_guard = CancelOnDrop {
+        cancel: cancel.clone(),
+        armed: true,
+        state: Arc::clone(&state),
+        tag: tag.clone(),
+    };
+    let core = Arc::clone(&state.core);
+    let mut rx = run_isolated_with_supervisor(
+        &state,
+        &state.fast,
+        lease,
+        cancel.clone(),
+        tag.clone(),
+        move |tok| import_schedule_from_raw(Some(&core), &request, &tok),
+    )
+    .await;
+
+    match tokio::time::timeout(state.fast_timeout, &mut rx).await {
+        Ok(Ok(Ok(Ok(resp)))) => {
+            drop_guard.disarm();
+            Ok(Json(resp))
+        }
+        Ok(Ok(Ok(Err(Error::Cancelled)))) if state.shutting_down.load(Ordering::Acquire) => {
+            drop_guard.disarm();
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "request cancelled during server shutdown",
+                true,
+            ))
+        }
+        Ok(Ok(Ok(Err(error)))) => {
+            drop_guard.disarm();
+            Err(map_core_error_to_api(error))
+        }
+        Ok(Ok(Err(_panic))) => {
+            drop_guard.disarm();
+            Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "SCHEDULE_IMPORT_PANIC",
+                "schedule importer panicked",
+                false,
+            ))
+        }
+        Ok(Err(_)) => {
+            drop_guard.disarm();
+            Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "WORKER_JOIN_FAILED",
+                "fast lane worker failed",
+                false,
+            ))
+        }
+        Err(_elapsed) => {
+            cancel.cancel();
+            state.log_lifecycle("cancel_set", &tag);
+            drop_guard.disarm();
+            let _ = rx.await;
+            Err(api_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "FAST_TIMEOUT",
+                format!(
+                    "schedule import timed out after {} ms",
+                    state.fast_timeout.as_millis()
+                ),
+                true,
+            ))
+        }
+    }
+}
+
+async fn schedule_export_handler(
+    State(state): State<Arc<HttpAppState>>,
+    request: Request,
+) -> std::result::Result<Json<ScheduleExportResponse>, ApiFailure> {
+    let request: ScheduleExportRequest = read_json_body_bounded(&state, request).await?;
+    if state.shutting_down.load(Ordering::Acquire) {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "server is shutting down",
+            true,
+        ));
+    }
+    if request.contract_version != HTTP_CONTRACT_VERSION {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "VALIDATION_ERROR",
+            format!(
+                "unsupported contract_version {} (expected {HTTP_CONTRACT_VERSION})",
+                request.contract_version
+            ),
+            false,
+        ));
+    }
+    if let Some(cycles) = request.cycles {
+        if !(1..=7).contains(&cycles) {
+            return Err(api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "VALIDATION_ERROR",
+                format!("cycles must be in 1..=7 (got {cycles})"),
+                false,
+            ));
+        }
+    }
+    let lease = state.fast.acquire_permit(None, None).await?;
+    let cancel = CancelToken::new();
+    let _sync_cancel_guard = register_sync_cancel(&state, &cancel)?;
+    let tag = "schedule:export".to_string();
+    let mut drop_guard = CancelOnDrop {
+        cancel: cancel.clone(),
+        armed: true,
+        state: Arc::clone(&state),
+        tag: tag.clone(),
+    };
+    let core = Arc::clone(&state.core);
+    let mut rx = run_isolated_with_supervisor(
+        &state,
+        &state.fast,
+        lease,
+        cancel.clone(),
+        tag.clone(),
+        move |tok| export_schedule(Some(&core), &request, &tok),
+    )
+    .await;
+
+    match tokio::time::timeout(state.fast_timeout, &mut rx).await {
+        Ok(Ok(Ok(Ok(resp)))) => {
+            drop_guard.disarm();
+            Ok(Json(resp))
+        }
+        Ok(Ok(Ok(Err(Error::Cancelled)))) if state.shutting_down.load(Ordering::Acquire) => {
+            drop_guard.disarm();
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "request cancelled during server shutdown",
+                true,
+            ))
+        }
+        Ok(Ok(Ok(Err(error)))) => {
+            drop_guard.disarm();
+            Err(map_core_error_to_api(error))
+        }
+        Ok(Ok(Err(_panic))) => {
+            drop_guard.disarm();
+            Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "SCHEDULE_EXPORT_PANIC",
+                "schedule exporter panicked",
+                false,
+            ))
+        }
+        Ok(Err(_)) => {
+            drop_guard.disarm();
+            Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "WORKER_JOIN_FAILED",
+                "fast lane worker failed",
+                false,
+            ))
+        }
+        Err(_elapsed) => {
+            cancel.cancel();
+            state.log_lifecycle("cancel_set", &tag);
+            drop_guard.disarm();
+            let _ = rx.await;
+            Err(api_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "FAST_TIMEOUT",
+                format!(
+                    "schedule export timed out after {} ms",
                     state.fast_timeout.as_millis()
                 ),
                 true,

@@ -6,10 +6,12 @@ use std::time::Instant;
 
 use crate::cancel::CancelToken;
 use crate::contracts::{
-    ContractBaseBlueprint, ContractFacilityKind, ContractGlobalResourceKey, ManualShiftInput,
-    MoodEventKind, MoodFiammettaMode, MoodFiammettaRuleInput, MoodIdleCandidate,
-    MoodIdleDormOperator, MoodIdleDormOption, MoodOperatorRateLedger, MoodSimulateRequest,
-    MoodSimulateResponse, MoodTimelineEvent, MoodTimelinePoint, MoodTimelineSegment,
+    ContractBaseBlueprint, ContractFacilityKind, ContractGlobalResourceKey,
+    ContractScheduleExportRoomInput, ContractScheduleExportShiftInput, MoodEventKind,
+    MoodFiammettaMode, MoodFiammettaRuleInput, MoodIdleCandidate, MoodIdleDormOperator,
+    MoodIdleDormOption, MoodOperatorRateLedger, MoodSimulateRequest, MoodSimulateResponse,
+    MoodTimelineEvent, MoodTimelinePoint, MoodTimelineSegment, HTTP_CONTRACT_VERSION,
+    SCHEDULE_MODEL_ID,
 };
 use crate::error::{Error, Result};
 use crate::runtime::SolverCoreData;
@@ -179,17 +181,25 @@ pub(crate) fn build_owned_roster_map(
     Ok(map)
 }
 
+fn find_shift_room<'a>(
+    shift: &'a ContractScheduleExportShiftInput,
+    room_id: &str,
+) -> Option<&'a ContractScheduleExportRoomInput> {
+    shift.rooms.iter().find(|r| r.room_id == room_id)
+}
+
 fn extract_occupied_room_slots(
     room_id: &str,
     room_kind: ContractFacilityKind,
     capacity: usize,
-    shift: &ManualShiftInput,
+    shift: &ContractScheduleExportShiftInput,
     shift_index: usize,
     cancel: &CancelToken,
 ) -> Result<Vec<(usize, String)>> {
+    let room_input = find_shift_room(shift, room_id);
     if room_kind == ContractFacilityKind::TrainingRoom {
         let resolved = crate::manual_eval::resolve_training_room_slots(
-            shift.rooms.get(room_id),
+            room_input,
             shift,
             shift_index,
             room_id,
@@ -206,12 +216,17 @@ fn extract_occupied_room_slots(
     }
 
     let mut occupied = Vec::with_capacity(capacity);
-    if let Some(a) = shift.rooms.get(room_id) {
-        for (idx, opt) in a.operators.iter().enumerate() {
+    if let Some(a) = room_input {
+        for (idx, slot) in a.slots.iter().enumerate() {
             if (idx & 255) == 0 {
                 cancel.check()?;
             }
-            if let Some(trimmed) = opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(trimmed) = slot
+                .operator
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if occupied.len() >= capacity {
                     return Err(Error::msg(format!("Room capacity exceeded: {room_id}")));
                 }
@@ -225,7 +240,7 @@ fn extract_occupied_room_slots(
 fn prepare_operators(
     catalog: &ResolvedCatalog,
     layout: &ContractBaseBlueprint,
-    shifts: &[ManualShiftInput],
+    shifts: &[ContractScheduleExportShiftInput],
     owned_map: &HashMap<String, (u8, u32, u8)>,
     operbox: &[crate::contracts::ContractOperBoxEntry],
     cancel: &CancelToken,
@@ -318,20 +333,29 @@ fn prepare_operators(
 
 fn world_for_shift(
     layout: &ContractBaseBlueprint,
-    shift: &ManualShiftInput,
+    shift: &ContractScheduleExportShiftInput,
     shift_index: usize,
     name_to_id: &HashMap<String, usize>,
     cancel: &CancelToken,
 ) -> Result<SimWorld> {
     let valid_room_ids: HashSet<&str> = layout.rooms.iter().map(|r| r.id.as_str()).collect();
-    for (idx, room_id) in shift.rooms.keys().enumerate() {
+    let mut seen_rooms = HashSet::new();
+    for (idx, room_input) in shift.rooms.iter().enumerate() {
         if (idx & 63) == 0 {
             cancel.check()?;
         }
-        if !valid_room_ids.contains(room_id.as_str()) {
+        if !valid_room_ids.contains(room_input.room_id.as_str()) {
             return Err(Error::msg(format!(
-                "shift {} references unknown room: {room_id}",
-                shift_index + 1
+                "shift {} references unknown room: {}",
+                shift_index + 1,
+                room_input.room_id
+            )));
+        }
+        if !seen_rooms.insert(room_input.room_id.as_str()) {
+            return Err(Error::msg(format!(
+                "shift {} has duplicate room entry: {}",
+                shift_index + 1,
+                room_input.room_id
             )));
         }
     }
@@ -358,7 +382,7 @@ fn world_for_shift(
         }
         let (slot_op_ids, _) = crate::export::maa::normalize_occupied_slots(occupied_ids, capacity);
         let op_ids: Vec<usize> = slot_op_ids.iter().flatten().copied().collect();
-        let shift_product = shift.rooms.get(&r.id).and_then(|a| a.product.as_ref());
+        let shift_product = find_shift_room(shift, &r.id).and_then(|a| a.product.as_ref());
         let recipe = contract_room_product_to_recipe(r.kind, shift_product.or(r.product.as_ref()))?;
         rooms.push(SimRoom {
             id: r.id.clone(),
@@ -391,7 +415,7 @@ fn world_for_shift(
 fn normalize_sim_dorm_locks(
     raw_locks: &[String],
     cycles: u8,
-    shifts: &[ManualShiftInput],
+    shifts: &[ContractScheduleExportShiftInput],
     layout: &ContractBaseBlueprint,
     cancel: &CancelToken,
 ) -> Result<(BTreeSet<(u8, usize, String)>, Vec<String>)> {
@@ -1609,11 +1633,21 @@ pub(crate) fn simulate_mood_trajectory_impl(
 ) -> Result<MoodSimulateResponse> {
     let started = Instant::now();
     cancel.check()?;
+    if request.contract_version != HTTP_CONTRACT_VERSION {
+        return Err(Error::msg(format!(
+            "unsupported contract_version {}; expected {HTTP_CONTRACT_VERSION}",
+            request.contract_version
+        )));
+    }
+    let resolved_input_version = request
+        .input_version
+        .as_deref()
+        .unwrap_or(SCHEDULE_MODEL_ID);
     let mut budget = SimBudget::default();
     budget.consume_output_with_bytes(
         1,
         (std::mem::size_of::<MoodSimulateResponse>() as u64)
-            .saturating_add(request.input_version.len() as u64),
+            .saturating_add(resolved_input_version.len() as u64),
     )?;
 
     if !(1..=7).contains(&request.cycles) {
@@ -2473,7 +2507,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
     cancel.check()?;
 
     Ok(MoodSimulateResponse {
-        input_version: request.input_version.clone(),
+        input_version: resolved_input_version.to_string(),
         names,
         total_hours,
         breakpoints,

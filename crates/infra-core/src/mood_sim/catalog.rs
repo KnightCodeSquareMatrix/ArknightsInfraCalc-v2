@@ -125,13 +125,14 @@ pub(crate) fn contract_room_product_to_recipe(
     product: Option<&ContractRoomProduct>,
 ) -> Result<Option<String>> {
     match (kind, product) {
-        (ContractFacilityKind::Factory, Some(ContractRoomProduct::Factory { factory })) => {
-            Ok(Some(contract_recipe_to_str(factory.recipe).to_string()))
-        }
+        (
+            ContractFacilityKind::Factory,
+            Some(ContractRoomProduct::Factory(crate::contracts::ContractFactoryRoomProduct {
+                factory,
+            })),
+        ) => Ok(Some(contract_recipe_to_str(factory.recipe).to_string())),
         (ContractFacilityKind::Factory, None) => Ok(Some("gold".to_string())),
-        (ContractFacilityKind::TradePost, Some(ContractRoomProduct::Trade { .. }) | None) => {
-            Ok(None)
-        }
+        (ContractFacilityKind::TradePost, Some(ContractRoomProduct::Trade(_)) | None) => Ok(None),
         (_, None) => Ok(None),
         _ => Err(Error::msg(format!(
             "room kind {:?} does not accept product {:?}",

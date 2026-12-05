@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::efficiency::Efficiency;
@@ -12,8 +13,8 @@ use crate::tier::PromotionTier;
 
 use super::knowledge::{
     AcquisitionInfo, ChoiceGroup, CombinationKnowledgeEntry, CombinationScale, CombinationTier,
-    ConditionKind, EfficiencyFact, KnowledgeCondition, KnowledgeRole, KnowledgeTarget,
-    ProductBucket, TargetKind, TrainingAdviceKnowledge,
+    ConditionKind, EfficiencyFact, KnowledgeCondition, KnowledgeConditionValue, KnowledgeRole,
+    KnowledgeTarget, ProductBucket, TargetKind, TrainingAdviceKnowledge,
 };
 use super::types::OperatorTrainingState;
 
@@ -50,7 +51,7 @@ fn is_player_combination_visible(id: &str) -> bool {
     PLAYER_COMBINATION_ORDER.contains(&id)
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PlayerAdviceContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_originium_shard_factory: Option<bool>,
@@ -126,7 +127,7 @@ impl PlayerAdviceContext {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PlayerTrainingAdviceReport {
     pub schema_version: u32,
     pub context: PlayerAdviceContext,
@@ -136,7 +137,7 @@ pub struct PlayerTrainingAdviceReport {
     pub recommendations: Vec<PlayerRecommendation>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PlayerNewbieSectionStatus {
     Shown,
@@ -144,14 +145,14 @@ pub enum PlayerNewbieSectionStatus {
     SkippedByEfficiency,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PlayerAction {
     Acquire,
     Train,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MemberProgress {
     Missing,
@@ -160,7 +161,7 @@ pub enum MemberProgress {
     NeedsReview,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NewbieProgress {
     pub operator: String,
     pub product: ProductBucket,
@@ -172,7 +173,7 @@ pub struct NewbieProgress {
     pub acquisition: Option<AcquisitionInfo>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CombinationProgressState {
     Complete,
@@ -182,7 +183,7 @@ pub enum CombinationProgressState {
     NeedsReview,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CombinationProgress {
     pub id: String,
     pub name: String,
@@ -211,7 +212,7 @@ pub struct CombinationProgress {
     pub members: Vec<CombinationMemberProgress>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CombinationMemberProgress {
     pub operator: String,
     pub role: KnowledgeRole,
@@ -224,7 +225,9 @@ pub struct CombinationMemberProgress {
     pub counts_toward_completion: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum PlayerRecommendationPriority {
     NewbieFourStarEliteOne,
@@ -240,7 +243,7 @@ pub enum PlayerRecommendationPriority {
     HighEfficiencyStandalone,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PlayerRecommendationReason {
     NewbieRequired,
@@ -249,7 +252,7 @@ pub enum PlayerRecommendationReason {
     Standalone,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PlayerRecommendation {
     pub operator: String,
     pub action: PlayerAction,
@@ -273,7 +276,7 @@ pub struct PlayerRecommendation {
     pub acquisition: Option<AcquisitionInfo>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PlayerConditionStatus {
     Satisfied,
@@ -281,7 +284,7 @@ pub enum PlayerConditionStatus {
     Unknown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PlayerConditionEvaluation {
     pub condition: KnowledgeCondition,
     pub status: PlayerConditionStatus,
@@ -911,8 +914,16 @@ fn evaluate_condition(
     }
 }
 
-fn compare_u64(actual: Option<u64>, expected: Option<&serde_json::Value>) -> Option<bool> {
-    Some(actual? >= expected?.as_u64()?)
+fn compare_u64(actual: Option<u64>, expected: Option<&KnowledgeConditionValue>) -> Option<bool> {
+    let expected = match expected? {
+        KnowledgeConditionValue::Number(value)
+            if value.is_finite() && *value >= 0.0 && value.fract() == 0.0 =>
+        {
+            *value as u64
+        }
+        _ => return None,
+    };
+    Some(actual? >= expected)
 }
 
 struct Candidate {

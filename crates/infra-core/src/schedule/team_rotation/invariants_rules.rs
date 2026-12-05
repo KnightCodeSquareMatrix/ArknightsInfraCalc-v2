@@ -738,10 +738,13 @@ pub(super) fn collect_mechanism_issues(
     check!("abc_office_rest", {
         if report.profile.is_ordinary_abc() {
             for shift in &report.shifts {
+                let resting_label = shift.resting_team.ok_or_else(|| {
+                    Error::msg("cannot evaluate ABC office rest without resting Team")
+                })?;
                 let resting_team = report
                     .teams
                     .iter()
-                    .find(|team| team.label == shift.resting_team)
+                    .find(|team| team.label == resting_label)
                     .ok_or_else(|| {
                         Error::msg("cannot evaluate ABC office rest without resting Team")
                     })?;

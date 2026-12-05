@@ -155,10 +155,10 @@ python3 scripts/codex/check_repository_facts.py
 
 Cargo 下载缓存与构建产物分别保存在 Compose 命名卷中。容器的 `CARGO_TARGET_DIR=/home/developer/target`，**不是**仓库的 `target/`，不混用 WSL 宿主机的既有二进制；批量验收或依赖默认 target 路径的脚本应显式传入 `--binary "$CARGO_TARGET_DIR/release/infra-cli"`。本项目按 `AGENTS.md` 使用 release、真实 CLI、终态断言和文档检查，不运行源码测试。
 
-Worker 是 stdin/stdout JSONL，需关闭 TTY；从 Windows PowerShell 验证握手：
+HTTP 后端通过 `infra-cli http-serve` 提供常驻服务（`/healthz`、`/v1/capabilities`、`/v1/solve`、`/v1/jobs`、`/v1/manual/evaluate`、`/v1/mood/simulate`、`/v1/schedule/import`、`/v1/schedule/export`）；从 Windows PowerShell 启动或验证协议导出：
 
 ```powershell
-'{"id":"dev-ping","method":"ping"}' | docker compose --env-file NUL -f compose.dev.yaml exec -T rust-dev /home/developer/target/release/infra-cli serve
+docker compose --env-file NUL -f compose.dev.yaml exec -T rust-dev /home/developer/target/release/infra-cli http-serve --bind 127.0.0.1:0
 ```
 
 如需 Python 第三方依赖，在容器内创建项目虚拟环境后按实际脚本需求安装；本镜像不自动安装 `pyproject.toml` 中的模型/向量库重依赖，也不执行数据同步、Bake 或外部部署。默认不挂载宿主机 SSH、AWS、Docker socket，不提供特权或端口。**容器中的源码、Git 和输出保存在源码卷，不会自动同步回原 Ubuntu 仓库。若把 `.env`、`.aws` 等文件导入源码卷，容器同样能读取它们；命名卷不是密钥保险箱。** 源码卷现在是开发真源，未提交工作应定期导出到 Windows 独立备份文件，Git 提交也只存在本地卷，不能代替异地备份；重置/卸载 Docker Desktop 可能丢失卷。 构建专用忽略规则使这些文件不会发送到镜像构建上下文。

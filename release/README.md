@@ -4,7 +4,7 @@
 **平台**：Windows x64 / Linux x86_64
 **CLI 推荐入口**：`infra-cli plan`
 
-本包面向用户、Linux 主机部署和前端联调。Worker 在构建时自动记录 Git 提交号和 UTC 构建时间，并通过 `serve` 响应提供给前端反馈归因。
+本包面向用户、Linux 主机部署和前端联调。后端在构建时自动记录 Git 提交号和 UTC 构建时间，并通过 `http-serve` `/v1/capabilities` 与响应头提供给前端反馈归因。
 
 ---
 
@@ -14,10 +14,9 @@
 release/
 ├── infra-cli / infra-cli.exe
 ├── contracts/
-│   ├── plan-compute-v1.schema.json
-│   ├── plan-compute-v1.md
-│   ├── plan-compute-v2.schema.json
-│   ├── plan-compute-v2.md
+│   ├── http-v1.schema.json
+│   ├── http-v1.openapi.json
+│   ├── solver-http.ts
 │   └── SHA256SUMS
 ├── data/                  # Linux 独立部署包会内置；Windows 旧包可放在 release 同级
 ├── layout-gen/

@@ -5,17 +5,28 @@ use serde::{Deserialize, Serialize};
 
 use crate::cancel::CancelToken;
 use crate::contracts::{
-    ContractMaaDrones, ContractMaaFiammetta, ContractMaaOperatorEntry, ContractMaaPlan,
-    ContractMaaRecycleSlot, ContractMaaRoomSlot, ContractMaaRooms, ContractMaaSchedule,
-    ContractMaaTrainingSlot, ManualEvaluateRequest, ManualRoomAssignmentInput, ManualScheduleMode,
+    ContractBaseBlueprint, ContractBlueprintScenario, ContractFacilityKind,
+    ContractFactoryProductSpec, ContractFactoryRecipeKind, ContractFactoryRoomProduct,
+    ContractMaaDetailedOperator, ContractMaaDrones, ContractMaaFiammetta, ContractMaaGroup,
+    ContractMaaOperatorEntry, ContractMaaPlan, ContractMaaRecycleSlot, ContractMaaRoomSlot,
+    ContractMaaRooms, ContractMaaSchedule, ContractMaaTrainingSlot, ContractOperBoxEntry,
+    ContractRoomBlueprint, ContractRoomProduct, ContractRotationMode, ContractScheduleDraft,
+    ContractScheduleExportRoomInput, ContractScheduleExportShiftInput,
+    ContractScheduleImportContext, ContractScheduleImportRoomBaseline,
+    ContractScheduleImportShiftBaseline, ContractShiftSlotAssignment, ContractTradeOrderKind,
+    ContractTradeProductSpec, ContractTradeRoomProduct, ManualScheduleMode, ScheduleExportRequest,
+    ScheduleExportResponse, ScheduleExportSourceKind, ScheduleExternalFormat,
+    ScheduleImportFormatHint, ScheduleImportRequest, ScheduleImportResponse, HTTP_CONTRACT_VERSION,
 };
 use crate::error::{Error, Result};
 use crate::layout::{AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomProduct};
 use crate::manual_eval::{
-    resolve_training_room_slots, validate_training_assist_presence, MAX_SHIFT_DURATION_HOURS,
+    find_shift_room, normalize_dorm_locks, resolve_training_room_slots,
+    shift_blueprint_with_overrides, validate_training_assist_presence, MAX_SHIFT_DURATION_HOURS,
     MIN_SHIFT_DURATION_HOURS,
 };
 use crate::operbox::OperBox;
+use crate::runtime::SolverCoreData;
 use crate::schedule::{DroneAction, TeamLabel, TeamRotationReport, TimedRotationProfile};
 use crate::trade::input::TradeOrderKind;
 use crate::types::RecipeKind;
@@ -187,10 +198,13 @@ pub fn build_from_team_rotation(
                     active.join("+")
                 ),
                 description: format!(
-                    "本班 {:.0} 小时；下次在 {:.0} 小时后执行下一计划；休息 {} 队{}{}",
+                    "本班 {:.0} 小时；下次在 {:.0} 小时后执行下一计划；{}{}{}",
                     shift.duration_hours,
                     shift.duration_hours,
-                    team_label_zh(report.profile, shift.resting_team),
+                    shift
+                        .resting_team
+                        .map(|team| format!("休息 {} 队", team_label_zh(report.profile, team)))
+                        .unwrap_or_else(|| "无休息队".to_string()),
                     if report.profile.maa_uses_rest_team_dorm_autofill() {
                         "；宿舍已设为自动填充，请换班后手动把休息队伍倒入宿舍"
                     } else {
@@ -596,10 +610,467 @@ fn push_room_ops(
     }
 }
 
-// ── 手动排班 MAA 导出适配器 ──────────────────────────────────────────────────
+// ── 手动排班 MAA 导出与边缘导入/导出适配器 ────────────────────────────────────
 
 const MINUTES_PER_DAY: u32 = 24 * 60;
 const DEFAULT_START_MINUTES: u32 = 8 * 60;
+const MAX_MANUAL_SHIFT_COUNT: usize = 12;
+pub const MAX_RAW_SCHEDULE_IMPORT_BYTES: usize = 5 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParsedScheduleMetadata {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub description: Option<String>,
+    pub id: Option<u64>,
+    pub building_type: Option<u32>,
+    pub plan_times: Option<String>,
+    pub source_indexes: Option<Vec<Option<usize>>>,
+    pub baseline_plans: Option<Vec<ContractMaaPlan>>,
+}
+
+pub(crate) fn deserialize_jsonc_value(raw: &str, label: &str) -> Result<serde_json::Value> {
+    if raw.len() > MAX_RAW_SCHEDULE_IMPORT_BYTES {
+        return Err(Error::msg(format!(
+            "{label} raw_text exceeds 5 MiB limit ({} bytes)",
+            raw.len()
+        )));
+    }
+    let cleaned = strip_jsonc_comments(raw);
+    if cleaned.trim().is_empty() {
+        return Err(Error::msg(format!("{label} raw_text must not be empty")));
+    }
+    serde_json::from_str(&cleaned)
+        .map_err(|e| Error::msg(format!("invalid {label} JSON payload: {e}")))
+}
+
+/// Edge schedule import entrypoint (`POST /v1/schedule/import`).
+pub fn import_schedule_from_raw(
+    _core: Option<&SolverCoreData>,
+    request: &ScheduleImportRequest,
+    cancel: &CancelToken,
+) -> Result<ScheduleImportResponse> {
+    cancel.check()?;
+    if request.contract_version != HTTP_CONTRACT_VERSION {
+        return Err(Error::msg(format!(
+            "unsupported contract_version {}; expected {HTTP_CONTRACT_VERSION}",
+            request.contract_version
+        )));
+    }
+    if request.raw_text.len() > MAX_RAW_SCHEDULE_IMPORT_BYTES {
+        return Err(Error::msg(format!(
+            "raw_text exceeds 5 MiB UTF-8 byte limit ({} bytes)",
+            request.raw_text.len()
+        )));
+    }
+    let value = deserialize_jsonc_value(&request.raw_text, "schedule import")?;
+    let is_mower = match request.format_hint {
+        Some(ScheduleImportFormatHint::Mower) => {
+            if !super::mower::is_mower_json_candidate(&value) {
+                return Err(Error::msg(
+                    "format_hint 为 mower，但输入 JSON 不符合 Mower plan1 格式（缺少 default=\"plan1\" 或 plan1 对象）",
+                ));
+            }
+            true
+        }
+        Some(ScheduleImportFormatHint::Maa) => false,
+        Some(ScheduleImportFormatHint::Auto) | None => {
+            super::mower::is_mower_json_candidate(&value)
+        }
+    };
+
+    if is_mower {
+        return super::mower::import_mower_schedule_value(
+            &value,
+            request.current_layout.as_ref(),
+            request.operbox.as_deref(),
+            cancel,
+        );
+    }
+
+    let imported = parse_imported_maa_schedule_value(&value)?;
+    let (contract_sched, meta, convert_notes) =
+        imported_schedule_to_contract_maa(&imported, cancel)?;
+    let mut resp = contract_maa_schedule_to_import_response(
+        contract_sched,
+        ScheduleExternalFormat::Maa,
+        meta,
+        request.current_layout.as_ref(),
+        request.operbox.as_deref(),
+        cancel,
+    )?;
+    if !convert_notes.is_empty() {
+        let mut combined = convert_notes;
+        combined.extend(resp.lossy_notes);
+        resp.lossy_notes = combined;
+    }
+    Ok(resp)
+}
+
+/// Edge schedule export entrypoint (`POST /v1/schedule/export`).
+pub fn export_schedule(
+    _core: Option<&SolverCoreData>,
+    request: &ScheduleExportRequest,
+    cancel: &CancelToken,
+) -> Result<ScheduleExportResponse> {
+    cancel.check()?;
+    if request.contract_version != HTTP_CONTRACT_VERSION {
+        return Err(Error::msg(format!(
+            "unsupported contract_version {}; expected {HTTP_CONTRACT_VERSION}",
+            request.contract_version
+        )));
+    }
+    if request.shifts.is_empty() {
+        return Err(Error::msg("schedule export requires at least one shift"));
+    }
+    let cycles = request.cycles.unwrap_or(1);
+    if !(1..=7).contains(&cycles) {
+        return Err(Error::msg(format!(
+            "cycles must be between 1 and 7, got {cycles}"
+        )));
+    }
+    let export_cycle = request.export_cycle.unwrap_or(0);
+    if export_cycle >= cycles {
+        return Err(Error::msg(format!(
+            "export_cycle {export_cycle} out of range for cycles={cycles}"
+        )));
+    }
+    let active_shift = request.active_shift.unwrap_or(0);
+    if active_shift >= request.shifts.len() {
+        return Err(Error::msg(format!(
+            "active_shift {active_shift} out of range for shifts={}",
+            request.shifts.len()
+        )));
+    }
+    if request.rotation_mode == ContractRotationMode::AutoRotation && request.shifts.len() != 2 {
+        return Err(Error::msg(format!(
+            "auto_rotation export requires exactly 2 shifts, got {}",
+            request.shifts.len()
+        )));
+    }
+    if let Some(raw_start) = request.start_time.as_deref() {
+        validate_start_time_hhmm(raw_start)?;
+    }
+
+    let base_blueprint: BaseBlueprint = (&request.layout).into();
+    base_blueprint.validate()?;
+
+    let valid_room_ids: HashSet<&str> = base_blueprint
+        .rooms
+        .iter()
+        .map(|r| r.id.0.as_str())
+        .collect();
+    let mut shift_blueprints = Vec::with_capacity(request.shifts.len());
+    for (shift_index, shift) in request.shifts.iter().enumerate() {
+        let mut seen_rooms = HashSet::new();
+        for room_input in &shift.rooms {
+            if !valid_room_ids.contains(room_input.room_id.as_str()) {
+                return Err(Error::msg(format!(
+                    "shift {} references unknown room: {}",
+                    shift_index + 1,
+                    room_input.room_id
+                )));
+            }
+            if !seen_rooms.insert(room_input.room_id.as_str()) {
+                return Err(Error::msg(format!(
+                    "shift {} has duplicate room entry: {}",
+                    shift_index + 1,
+                    room_input.room_id
+                )));
+            }
+        }
+        let (bp, _) = shift_blueprint_with_overrides(&base_blueprint, shift, shift_index)?;
+        shift_blueprints.push(bp);
+    }
+
+    let (effective_locks, _) = normalize_dorm_locks(
+        &request.dorm_locks,
+        cycles,
+        &request.shifts,
+        &base_blueprint,
+        cancel,
+    )?;
+
+    if request.rotation_mode == ContractRotationMode::AutoRotation
+        && !request.effective_execution_complete()
+    {
+        if request.shifts.len() != 2 {
+            return Err(Error::msg(format!(
+                "auto_rotation export without execution_complete requires exactly 2 shifts, got {}",
+                request.shifts.len()
+            )));
+        }
+        let (auto_maa, mut notes) = build_auto_mode_contract_maa(request, &shift_blueprints)?;
+        return match request.target_format {
+            ScheduleExternalFormat::Maa => Ok(ScheduleExportResponse {
+                target_format: ScheduleExternalFormat::Maa,
+                maa_document: Some(auto_maa),
+                maa_documents_by_cycle: None,
+                mower_document: None,
+                lossy_notes: notes,
+            }),
+            ScheduleExternalFormat::Mower => {
+                let (mower_doc, mower_notes) = super::mower::export_maa_plan_to_mower(
+                    &auto_maa,
+                    active_shift,
+                    active_shift,
+                    &shift_blueprints[active_shift],
+                    &request.shifts[active_shift],
+                    request,
+                    &effective_locks,
+                    export_cycle,
+                )?;
+                notes.extend(mower_notes);
+                Ok(ScheduleExportResponse {
+                    target_format: ScheduleExternalFormat::Mower,
+                    maa_document: None,
+                    maa_documents_by_cycle: None,
+                    mower_document: Some(mower_doc),
+                    lossy_notes: notes,
+                })
+            }
+        };
+    }
+
+    let mut per_cycle_schedules = Vec::with_capacity(cycles as usize);
+    let mut per_cycle_notes = Vec::with_capacity(cycles as usize);
+    let mut per_cycle_shift_plan_indexes = Vec::with_capacity(cycles as usize);
+    for cycle in 0..cycles {
+        cancel.check()?;
+        let (schedule, notes, shift_plan_indexes) = build_schedule_export_maa_for_cycle(
+            request,
+            &shift_blueprints,
+            &effective_locks,
+            cycle,
+            cancel,
+        )?;
+        per_cycle_schedules.push(schedule);
+        per_cycle_notes.push(notes);
+        per_cycle_shift_plan_indexes.push(shift_plan_indexes);
+    }
+
+    let mut lossy_notes = Vec::new();
+    let mut seen_notes = HashSet::new();
+    if cycles == 1 {
+        for note in per_cycle_notes.into_iter().next().unwrap_or_default() {
+            if seen_notes.insert(note.clone()) {
+                lossy_notes.push(note);
+            }
+        }
+    } else {
+        let total_cycles = usize::from(cycles);
+        let mut note_cycle_counts: HashMap<String, usize> = HashMap::new();
+        for cycle_notes in &mut per_cycle_notes {
+            let mut cycle_seen = HashSet::with_capacity(cycle_notes.len());
+            let mut deduped = Vec::with_capacity(cycle_notes.len());
+            for note in cycle_notes.drain(..) {
+                if cycle_seen.insert(note.clone()) {
+                    *note_cycle_counts.entry(note.clone()).or_insert(0) += 1;
+                    deduped.push(note);
+                }
+            }
+            *cycle_notes = deduped;
+        }
+        let cycle_order = std::iter::once(export_cycle as usize)
+            .chain((0..total_cycles).filter(|&idx| idx != export_cycle as usize));
+        for cycle_idx in cycle_order {
+            for note in &per_cycle_notes[cycle_idx] {
+                let is_common = note_cycle_counts.get(note).copied().unwrap_or(0) == total_cycles;
+                let formatted = if is_common {
+                    note.clone()
+                } else {
+                    format!("周期 {}: {note}", cycle_idx + 1)
+                };
+                if seen_notes.insert(formatted.clone()) {
+                    lossy_notes.push(formatted);
+                }
+            }
+        }
+    }
+
+    match request.target_format {
+        ScheduleExternalFormat::Maa => {
+            let maa_document = per_cycle_schedules[export_cycle as usize].clone();
+            let has_distinct_cycles = cycles > 1
+                && per_cycle_schedules
+                    .windows(2)
+                    .any(|pair| pair[0] != pair[1]);
+            let maa_documents_by_cycle = if has_distinct_cycles {
+                let multi_cycle_note =
+                    "多周期存在差异化宿舍锁，标准 MAA 单周期格式无法同时表达；完整逐周期导出已附于 maa_documents_by_cycle。"
+                        .to_string();
+                if seen_notes.insert(multi_cycle_note.clone()) {
+                    lossy_notes.push(multi_cycle_note);
+                }
+                Some(per_cycle_schedules)
+            } else {
+                None
+            };
+            Ok(ScheduleExportResponse {
+                target_format: ScheduleExternalFormat::Maa,
+                maa_document: Some(maa_document),
+                maa_documents_by_cycle,
+                mower_document: None,
+                lossy_notes,
+            })
+        }
+        ScheduleExternalFormat::Mower => {
+            let selected_maa = &per_cycle_schedules[export_cycle as usize];
+            let plan_idx = per_cycle_shift_plan_indexes[export_cycle as usize]
+                .get(active_shift)
+                .copied()
+                .unwrap_or(active_shift);
+            let (mower_doc, mower_notes) = super::mower::export_maa_plan_to_mower(
+                selected_maa,
+                plan_idx,
+                active_shift,
+                &shift_blueprints[active_shift],
+                &request.shifts[active_shift],
+                request,
+                &effective_locks,
+                export_cycle,
+            )?;
+            for note in mower_notes {
+                if seen_notes.insert(note.clone()) {
+                    lossy_notes.push(note);
+                }
+            }
+            Ok(ScheduleExportResponse {
+                target_format: ScheduleExternalFormat::Mower,
+                maa_document: None,
+                maa_documents_by_cycle: None,
+                mower_document: Some(mower_doc),
+                lossy_notes,
+            })
+        }
+    }
+}
+
+fn build_auto_mode_contract_maa(
+    request: &ScheduleExportRequest,
+    shift_blueprints: &[BaseBlueprint],
+) -> Result<(ContractMaaSchedule, Vec<String>)> {
+    let mut plans = Vec::new();
+    let labels = ["主力", "替补"];
+    for (idx, (shift, label)) in request.shifts.iter().take(2).zip(labels).enumerate() {
+        let bp = &shift_blueprints[idx];
+        let mut rooms = ContractMaaRooms::default();
+        for room in &bp.rooms {
+            let Some(group_key) = maa_group_key(room.kind) else {
+                continue;
+            };
+            if group_key == "recycle" {
+                continue;
+            }
+            let room_input = find_shift_room(shift, &room.id.0);
+            let operators: Vec<Option<ContractMaaOperatorEntry>> = room_input
+                .map(|r| {
+                    r.slots
+                        .iter()
+                        .filter_map(|slot| {
+                            slot.operator
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|name| Some(ContractMaaOperatorEntry::Name(name.to_string())))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let slot = ContractMaaRoomSlot {
+                skip: room_input.is_some_and(|r| r.skip),
+                product: effective_maa_product(room, room_input.and_then(|r| r.product.as_ref())),
+                operators,
+                sort: !request.options.strict_operator_order
+                    && request.options.allow_replacement_sort,
+                autofill: Some(false),
+                candidates: None,
+                use_operator_groups: None,
+                autofill_slots: None,
+            };
+            let target_vec = match group_key {
+                "trading" => rooms.trading.get_or_insert_with(Vec::new),
+                "manufacture" => rooms.manufacture.get_or_insert_with(Vec::new),
+                "power" => rooms.power.get_or_insert_with(Vec::new),
+                "dormitory" => rooms.dormitory.get_or_insert_with(Vec::new),
+                "control" => rooms.control.get_or_insert_with(Vec::new),
+                "meeting" => rooms.meeting.get_or_insert_with(Vec::new),
+                "hire" => rooms.hire.get_or_insert_with(Vec::new),
+                "processing" => rooms.processing.get_or_insert_with(Vec::new),
+                _ => continue,
+            };
+            target_vec.push(slot);
+        }
+        plans.push(ContractMaaPlan {
+            name: format!("自动轮换 · {label} · {:.0}h", shift.duration_hours),
+            description: Some(
+                "逐站队列配置；不表示全基建同步换班。菲亚连续服务记录见 auto_metadata.fiammetta，MAA 单目标动作保持关闭。"
+                    .to_string(),
+            ),
+            duration: None,
+            period: None,
+            groups: None,
+            fiammetta: ContractMaaFiammetta {
+                enable: false,
+                target: String::new(),
+                order: "pre".to_string(),
+            },
+            drones: Some(ContractMaaDrones {
+                enable: false,
+                room: "manufacture".to_string(),
+                index: 1,
+                rule: None,
+                order: "pre".to_string(),
+            }),
+            rooms,
+        });
+    }
+    let template = shift_blueprints[0]
+        .template
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("custom");
+    let title = request
+        .options
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{template} 自动轮换（非同步换班）"));
+    let description = request
+        .options
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            Some(
+                "自动轮换两套岗位配置；不包含逐站换班时刻、普通宿舍恢复或菲亚连续交换执行指令。"
+                    .to_string(),
+            )
+        });
+    let mut notes = vec![
+        "自动轮换非完整同步执行计划：已按静态主力/替补 2 套配置投影并关闭普通宿舍 autofill 与 Fiammetta 单目标指令。"
+            .to_string(),
+    ];
+    if !request.dorm_locks.is_empty() {
+        notes.push("自动模式不完整投影已保持固定宿舍辅助，未应用手排宿舍锁。".to_string());
+    }
+    Ok((
+        ContractMaaSchedule {
+            author: request.options.author.clone(),
+            title: Some(title),
+            description,
+            id: None,
+            building_type: None,
+            plan_times: Some("主力/替补".to_string()),
+            plans,
+        },
+        notes,
+    ))
+}
 
 pub(crate) fn validate_start_time_hhmm(raw: &str) -> Result<u32> {
     parse_hhmm(raw).ok_or_else(|| {
@@ -609,21 +1080,14 @@ pub(crate) fn validate_start_time_hhmm(raw: &str) -> Result<u32> {
     })
 }
 
-/// Build a cycle-specific `ContractMaaSchedule` from a manual evaluation request.
-///
-/// - `duration` is emitted in integer **minutes** via minimum-1-minute + largest-remainder
-///   (Hamilton) allocation across shifts so 1-minute shifts are never swallowed by cumulative
-///   rounding and exact 24h schedules preserve `1440` minutes and `period`.
-/// - `drones` for shift `k` is written onto MAA plan `(k + 1) % N`, supporting both
-///   `trading` (`trade_post`) and `manufacture` (`factory`), and omitted (`None`) when unset.
-/// - `dorm_locks` protects locked dormitory operators from being overwritten by `autofill`.
-pub fn build_manual_maa_schedule(
-    request: &ManualEvaluateRequest,
+/// Build a cycle-specific `ContractMaaSchedule` from `ScheduleExportRequest`, returning `(schedule, lossy_notes, shift_to_plan_index)`.
+pub fn build_schedule_export_maa_for_cycle(
+    request: &ScheduleExportRequest,
     shift_blueprints: &[BaseBlueprint],
     effective_locks: &BTreeSet<(u8, usize, String)>,
     cycle: u8,
     cancel: &CancelToken,
-) -> Result<(ContractMaaSchedule, Vec<String>)> {
+) -> Result<(ContractMaaSchedule, Vec<String>, Vec<usize>)> {
     cancel.check()?;
 
     let shift_count = request.shifts.len();
@@ -646,15 +1110,14 @@ pub fn build_manual_maa_schedule(
         }),
     )?;
 
-    let imported_schedule = match request
-        .maa_import
-        .as_ref()
-        .and_then(|meta| meta.raw_json.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => Some(parse_imported_maa_schedule(raw)?),
-        None => None,
+    let imported_schedule = if !request.preserve_fresh_candidates {
+        request
+            .import_context
+            .as_ref()
+            .filter(|ctx| !ctx.plans.is_empty())
+            .map(imported_schedule_from_context)
+    } else {
+        None
     };
 
     let raw_minutes: Vec<f64> = request
@@ -773,13 +1236,6 @@ pub fn build_manual_maa_schedule(
     let (imported_pairs_by_shift, imported_all_mapped): (Vec<ImportedShiftPair<'_>>, bool) =
         match imported_schedule.as_ref() {
             Some(sched) => {
-                if !sched.extra.is_empty() {
-                    let keys: Vec<&str> = sched.extra.keys().map(String::as_str).collect();
-                    lossy_notes.push(format!(
-                        "导入的 MAA 排班包含当前导出结构无法表达的顶层字段：{}。",
-                        keys.join("、")
-                    ));
-                }
                 if sched.is_import_record {
                     let valid_mapping = !sched.invalid_import_record_mapping
                         && sched
@@ -811,45 +1267,13 @@ pub fn build_manual_maa_schedule(
                             let base_plan = imp_plan.and_then(|_| base.get(i));
                             pairs.push((imp_plan, base_plan));
                         }
-                        if shift_count < indexes.len() {
-                            lossy_notes.push(format!(
-                                "导入基线包含 {} 个班次，当前缩减为 {} 个班次；现存班次已按 sourceIndexes 保留对应原计划，被移除班次与原整日计划次数无法完全保留。",
-                                indexes.len(),
-                                shift_count
-                            ));
-                        } else if shift_count > indexes.len() {
-                            lossy_notes.push(format!(
-                                "导入基线包含 {} 个班次，当前扩展为 {} 个班次；前 {} 个班次已按 sourceIndexes 映射对应原计划，新增班次无导入来源。",
-                                indexes.len(),
-                                shift_count,
-                                indexes.len()
-                            ));
-                        } else if !all_shifts_sourced {
-                            lossy_notes.push(
-                                "导入记录中部分班次的 sourceIndexes 为空，对应新增班次无导入来源。"
-                                    .to_string(),
-                            );
-                        }
-                        if mapped_set.len() < sched.plans.len() {
-                            lossy_notes.push(format!(
-                                "导入的原始 MAA 排班包含 {} 个班次，其中 {} 个未映射到当前排班表，导出时无法保留。",
-                                sched.plans.len(),
-                                sched.plans.len() - mapped_set.len()
-                            ));
-                        } else if all_shifts_sourced && shift_count != sched.plans.len() {
-                            lossy_notes.push(format!(
-                                "导入的原始 MAA 排班包含 {} 个计划，当前按 {} 个班次逐班导出，已按实际输出班次数更新 planTimes。",
-                                sched.plans.len(),
-                                shift_count
-                            ));
-                        }
                         let can_preserve_plan_times = all_shifts_sourced
                             && mapped_set.len() == sched.plans.len()
                             && shift_count == sched.plans.len();
                         (pairs, can_preserve_plan_times)
                     } else {
                         lossy_notes.push(
-                            "导入记录的 sourceIndexes 与 baseline 长度或索引不匹配，无法安全确认各班来源；已跳过逐班原计划元信息与分组保留。"
+                            "导入上下文的 source_indexes 与原计划长度或索引不匹配，无法安全确认各班来源；已跳过逐班原计划元信息保留。"
                                 .to_string(),
                         );
                         (vec![(None, None); shift_count], false)
@@ -906,19 +1330,48 @@ pub fn build_manual_maa_schedule(
             .get(shift_index)
             .copied()
             .unwrap_or((None, None));
-        if let Some(imp_plan) = imported_plan {
-            collect_imported_plan_lossy_notes(imp_plan, shift_index, &mut lossy_notes);
-        }
+        let baseline_rooms = (!request.preserve_fresh_candidates)
+            .then(|| {
+                request
+                    .import_context
+                    .as_ref()
+                    .and_then(|ctx| ctx.shift_room_baselines.get(shift_index))
+                    .map(Vec::as_slice)
+            })
+            .flatten();
 
-        // Shift `k`'s drone target is stored as pre-action on plan `(k + 1) % N`.
-        let drone_target_shift_index = (shift_index + shift_count - 1) % shift_count;
-        let drones = resolve_manual_drones(
-            bp,
-            request.shifts[drone_target_shift_index]
-                .drone_target_room_id
-                .as_deref(),
-            drone_target_shift_index,
-        )?;
+        let drones = match request.source_kind {
+            ScheduleExportSourceKind::Calculator => {
+                // Calculator timed reports record shift `k`'s own drone target directly and
+                // explicitly emit `enable: false` when that shift has no drone action.
+                match shift
+                    .drone_target_room_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(target) => resolve_manual_drones(bp, Some(target), shift_index)?,
+                    None => Some(ContractMaaDrones {
+                        enable: false,
+                        room: "manufacture".to_string(),
+                        index: 1,
+                        rule: None,
+                        order: "pre".to_string(),
+                    }),
+                }
+            }
+            ScheduleExportSourceKind::Manual => {
+                // Shift `k`'s drone target is stored as pre-action on plan `(k + 1) % N`.
+                let drone_target_shift_index = (shift_index + shift_count - 1) % shift_count;
+                resolve_manual_drones(
+                    bp,
+                    request.shifts[drone_target_shift_index]
+                        .drone_target_room_id
+                        .as_deref(),
+                    drone_target_shift_index,
+                )?
+            }
+        };
 
         let fiammetta = match shift
             .fiammetta_target
@@ -939,25 +1392,62 @@ pub fn build_manual_maa_schedule(
         };
 
         let locked_in_shift = locks_by_shift.get(&shift_index).unwrap_or(&empty_locks);
-        let (rooms, shift_had_lock) = build_manual_maa_rooms(
+        let (mut rooms, shift_had_lock) = build_manual_maa_rooms(
             bp,
             shift,
             shift_index,
             locked_in_shift,
             imported_plan,
             baseline_plan,
+            baseline_rooms,
+            request.source_kind,
+            request.preserve_fresh_candidates,
+            request.options.strict_operator_order,
+            request.options.allow_replacement_sort,
             &mut lossy_notes,
             cancel,
         )?;
+        if request.options.strict_operator_order || !request.options.allow_replacement_sort {
+            for slot_vec in [
+                rooms.trading.as_mut(),
+                rooms.manufacture.as_mut(),
+                rooms.power.as_mut(),
+                rooms.dormitory.as_mut(),
+                rooms.control.as_mut(),
+                rooms.meeting.as_mut(),
+                rooms.hire.as_mut(),
+                rooms.processing.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for s in slot_vec.iter_mut() {
+                    s.sort = false;
+                }
+            }
+            if let Some(recycle_slots) = rooms.recycle.as_mut() {
+                for s in recycle_slots.iter_mut() {
+                    s.sort = Some(false);
+                }
+            }
+        }
         if shift_had_lock {
             any_locked_in_cycle = true;
         }
 
-        let plan_name = imported_plan
-            .and_then(|p| p.name.as_deref())
+        let plan_name = shift
+            .name
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
+            .or_else(|| {
+                imported_plan
+                    .and_then(|p| p.name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| format!("班次 {}", shift_index + 1));
         let plan_description = imported_plan
             .and_then(|p| p.description.as_deref())
@@ -965,16 +1455,184 @@ pub fn build_manual_maa_schedule(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
+        let groups = shift.maa_groups.as_ref().filter(|g| !g.is_empty()).cloned();
+        let plan_period = if request.schedule_mode == Some(ManualScheduleMode::Sequential) {
+            None
+        } else {
+            shift
+                .periods
+                .as_ref()
+                .filter(|p| !p.is_empty())
+                .cloned()
+                .or(period)
+        };
+
         plans.push(ContractMaaPlan {
             name: plan_name,
             description: plan_description,
             duration: Some(f64::from(duration_min)),
-            period,
-            groups: imported_plan.and_then(|p| p.groups.clone()),
+            period: plan_period,
+            groups,
             fiammetta,
             drones,
             rooms,
         });
+    }
+
+    // Preserve untouched original inactive plans and period skeleton when exporting with `import_context`.
+    let mut shift_to_plan_index: Vec<usize> = (0..shift_count).collect();
+    if request.schedule_mode == Some(ManualScheduleMode::Sequential) {
+        for plan in &mut plans {
+            plan.period = None;
+        }
+    } else if let Some(ctx) = request
+        .import_context
+        .as_ref()
+        .filter(|_| !request.preserve_fresh_candidates)
+    {
+        if ctx.source_indexes.len() == shift_count && !ctx.plans.is_empty() {
+            let mut orig_run_counts: HashMap<usize, usize> = HashMap::new();
+            let mut runs: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
+            for (s_idx, opt) in ctx.source_indexes.iter().enumerate() {
+                let valid_orig = opt.filter(|&idx| idx < ctx.plans.len());
+                if let Some((prev_orig, prev_shifts)) = runs.last_mut() {
+                    if *prev_orig == valid_orig {
+                        prev_shifts.push(s_idx);
+                        continue;
+                    }
+                }
+                if let Some(orig_idx) = valid_orig {
+                    *orig_run_counts.entry(orig_idx).or_insert(0) += 1;
+                }
+                runs.push((valid_orig, vec![s_idx]));
+            }
+
+            let shift_unchanged = |s_idx: usize, orig_plan: &ContractMaaPlan| -> bool {
+                let drones_unchanged = match request.source_kind {
+                    ScheduleExportSourceKind::Calculator => plans[s_idx].drones == orig_plan.drones,
+                    ScheduleExportSourceKind::Manual => {
+                        let d_idx = (s_idx + shift_count - 1) % shift_count;
+                        if let Some(sb) = ctx.shift_baselines.get(d_idx) {
+                            request.shifts[d_idx].drone_target_room_id == sb.drone_target_room_id
+                        } else {
+                            plans[s_idx].drones == orig_plan.drones
+                        }
+                    }
+                };
+                drones_unchanged
+                    && plans[s_idx].fiammetta == orig_plan.fiammetta
+                    && is_shift_unchanged_from_baseline(
+                        &request.shifts[s_idx],
+                        &shift_blueprints[s_idx],
+                        ctx.shift_baselines.get(s_idx),
+                        orig_plan,
+                        ctx.shift_room_baselines
+                            .get(s_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        locks_by_shift.get(&s_idx).unwrap_or(&empty_locks),
+                    )
+            };
+
+            let has_split_non_contiguous = orig_run_counts.values().any(|&cnt| cnt > 1);
+            let mut merged_plans: Vec<ContractMaaPlan> = Vec::new();
+            if !has_split_non_contiguous {
+                // Every mapped `orig_idx` is a single contiguous run: emit strictly in original
+                // `ctx.plans` index order `0..ctx.plans.len()` so period overlap precedence and
+                // shadowed plans stay intact.
+                let mut mapped_by_orig: HashMap<usize, Vec<usize>> = HashMap::new();
+                let mut unmapped_shifts: Vec<usize> = Vec::new();
+                for (orig_opt, run_shifts) in runs {
+                    if let Some(orig_idx) = orig_opt {
+                        mapped_by_orig.insert(orig_idx, run_shifts);
+                    } else {
+                        unmapped_shifts.extend(run_shifts);
+                    }
+                }
+                for (orig_idx, orig_plan) in ctx.plans.iter().enumerate() {
+                    if let Some(shift_indices) = mapped_by_orig.get(&orig_idx) {
+                        let all_unchanged = shift_indices
+                            .iter()
+                            .all(|&s_idx| shift_unchanged(s_idx, orig_plan));
+                        if all_unchanged && orig_plan.period.as_ref().is_some_and(|p| p.len() > 1) {
+                            let out_idx = merged_plans.len();
+                            merged_plans.push(orig_plan.clone());
+                            for &s_idx in shift_indices {
+                                shift_to_plan_index[s_idx] = out_idx;
+                            }
+                        } else {
+                            for &s_idx in shift_indices {
+                                let mut plan = plans[s_idx].clone();
+                                let periods_edited = ctx
+                                    .shift_baselines
+                                    .get(s_idx)
+                                    .is_some_and(|sb| request.shifts[s_idx].periods != sb.periods);
+                                if shift_indices.len() == 1
+                                    && !periods_edited
+                                    && orig_plan.period.is_some()
+                                {
+                                    plan.period = orig_plan.period.clone();
+                                }
+                                let out_idx = merged_plans.len();
+                                merged_plans.push(plan);
+                                shift_to_plan_index[s_idx] = out_idx;
+                            }
+                        }
+                    } else {
+                        merged_plans.push(orig_plan.clone());
+                    }
+                }
+                for s_idx in unmapped_shifts {
+                    let out_idx = merged_plans.len();
+                    merged_plans.push(plans[s_idx].clone());
+                    shift_to_plan_index[s_idx] = out_idx;
+                }
+            } else {
+                // At least one `orig_idx` was split across non-contiguous segments (e.g. `[0,1,0,1]`):
+                // emit contiguous runs in strict shift order (never restoring overlapping `orig_plan.period`),
+                // and append any truly unmapped plans ONLY at the end so they never steal overlap priority.
+                for (orig_opt, run_shifts) in runs {
+                    let _ = orig_opt;
+                    for s_idx in run_shifts {
+                        let out_idx = merged_plans.len();
+                        merged_plans.push(plans[s_idx].clone());
+                        shift_to_plan_index[s_idx] = out_idx;
+                    }
+                }
+                for (orig_idx, orig_plan) in ctx.plans.iter().enumerate() {
+                    if !orig_run_counts.contains_key(&orig_idx) {
+                        merged_plans.push(orig_plan.clone());
+                    }
+                }
+            }
+            plans = merged_plans;
+        }
+    }
+    if request.options.strict_operator_order || !request.options.allow_replacement_sort {
+        for plan in &mut plans {
+            for slot_vec in [
+                plan.rooms.trading.as_mut(),
+                plan.rooms.manufacture.as_mut(),
+                plan.rooms.power.as_mut(),
+                plan.rooms.dormitory.as_mut(),
+                plan.rooms.control.as_mut(),
+                plan.rooms.meeting.as_mut(),
+                plan.rooms.hire.as_mut(),
+                plan.rooms.processing.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for s in slot_vec.iter_mut() {
+                    s.sort = false;
+                }
+            }
+            if let Some(recycle_slots) = plan.rooms.recycle.as_mut() {
+                for s in recycle_slots.iter_mut() {
+                    s.sort = Some(false);
+                }
+            }
+        }
     }
 
     if any_locked_in_cycle {
@@ -989,124 +1647,60 @@ pub fn build_manual_maa_schedule(
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("custom");
+    let ctx_meta = request
+        .import_context
+        .as_ref()
+        .filter(|_| !request.preserve_fresh_candidates);
     let title = request
-        .maa_title
+        .options
+        .title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            request
-                .maa_import
-                .as_ref()
+            ctx_meta
                 .and_then(|m| m.title.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            imported_schedule
-                .as_ref()
-                .and_then(|s| s.title.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         })
         .unwrap_or_else(|| format!("手动排班 · {template}"));
     let author = request
-        .maa_import
-        .as_ref()
-        .and_then(|m| m.author.as_deref())
+        .options
+        .author
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            imported_schedule
-                .as_ref()
-                .and_then(|s| s.author.as_deref())
+            ctx_meta
+                .and_then(|m| m.author.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         });
     let description = request
-        .maa_import
-        .as_ref()
-        .and_then(|m| m.description.as_deref())
+        .options
+        .description
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            imported_schedule
-                .as_ref()
-                .and_then(|s| s.description.as_deref())
+            ctx_meta
+                .and_then(|m| m.description.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         })
         .or_else(|| Some("由可露希尔基建终端手动排班生成".to_string()));
-    let id = match imported_schedule.as_ref().and_then(|s| s.id.as_ref()) {
-        Some(ImportedMaaId::Unsigned(n)) => Some(*n),
-        Some(ImportedMaaId::Signed(n)) if *n >= 0 => Some(*n as u64),
-        Some(ImportedMaaId::Signed(n)) => {
-            lossy_notes.push(format!(
-                "导入的 MAA 排班包含非无符号整数 id（{n}），当前导出契约仅支持无符号整数 id，已省略该字段。"
-            ));
-            None
-        }
-        Some(ImportedMaaId::Float(v)) => {
-            lossy_notes.push(format!(
-                "导入的 MAA 排班包含非整数 id（{v}），当前导出契约仅支持无符号整数 id，已省略该字段。"
-            ));
-            None
-        }
-        Some(ImportedMaaId::Text(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                None
-            } else if let Ok(parsed) = trimmed.parse::<u64>() {
-                Some(parsed)
-            } else {
-                lossy_notes.push(format!(
-                    "导入的 MAA 排班包含字符串 id \"{trimmed}\"，当前导出契约仅支持无符号整数 id，已省略该字段。"
-                ));
-                None
-            }
-        }
-        Some(ImportedMaaId::Other(v)) => {
-            if !v.is_null() {
-                lossy_notes.push(
-                    "导入的 MAA 排班包含非无符号整数 id，当前导出契约仅支持无符号整数 id，已省略该字段。"
-                        .to_string(),
-                );
-            }
-            None
-        }
-        None => None,
-    };
-    let building_type = imported_schedule.as_ref().and_then(|s| s.building_type);
-    let plan_times = imported_schedule
-        .as_ref()
-        .filter(|_| imported_all_mapped)
-        .and_then(|s| s.plan_times.as_ref())
-        .and_then(|pt| match pt {
-            ImportedMaaPlanTimes::Text(s) => {
-                let trimmed = s.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            }
-            ImportedMaaPlanTimes::Unsigned(n) => Some(n.to_string()),
-            ImportedMaaPlanTimes::Signed(n) => Some(n.to_string()),
-            ImportedMaaPlanTimes::Float(v) => v.is_finite().then(|| v.to_string()),
-            ImportedMaaPlanTimes::Other(v) => {
-                if !v.is_null() {
-                    lossy_notes.push(
-                        "导入的 MAA 排班包含无法表达的非文本/数字 planTimes 字段，已按当前班次数量生成。"
-                            .to_string(),
-                    );
-                }
-                None
-            }
-        })
-        .or_else(|| Some(format!("{shift_count}班")));
+    let id = ctx_meta.and_then(|s| s.id);
+    let building_type = ctx_meta.and_then(|s| s.building_type);
+    let plan_times = ctx_meta
+        .filter(|_| imported_all_mapped || plans.len() == ctx_meta.map_or(0, |c| c.plans.len()))
+        .and_then(|s| s.plan_times.clone())
+        .or_else(|| Some(format!("{}班", plans.len())));
 
     cancel.check()?;
 
@@ -1121,6 +1715,7 @@ pub fn build_manual_maa_schedule(
             plans,
         },
         lossy_notes,
+        shift_to_plan_index,
     ))
 }
 
@@ -1209,37 +1804,28 @@ struct ImportedGroup {
     non_empty_names: Vec<String>,
 }
 
-fn extract_imported_groups(
-    imported_plan: Option<&ImportedMaaPlan>,
+fn extract_shift_groups(
+    maa_groups: Option<&[ContractMaaGroup]>,
     cancel: &CancelToken,
 ) -> Result<HashMap<String, ImportedGroup>> {
     let mut map = HashMap::new();
-    let Some(serde_json::Value::Array(items)) = imported_plan.and_then(|p| p.groups.as_ref())
-    else {
+    let Some(groups) = maa_groups else {
         return Ok(map);
     };
-    for (item_idx, item) in items.iter().enumerate() {
+    for (item_idx, group) in groups.iter().enumerate() {
         if (item_idx & 63) == 0 {
             cancel.check()?;
         }
-        let Some(obj) = item.as_object() else {
+        let name = group.name.trim();
+        if name.is_empty() {
             continue;
-        };
-        let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(ops_arr) = obj.get("operators").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        let mut slots = Vec::with_capacity(ops_arr.len());
+        }
+        let mut slots = Vec::with_capacity(group.operators.len());
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut non_empty_names: Vec<String> = Vec::new();
-        for (slot_idx, v) in ops_arr.iter().enumerate() {
-            if (slot_idx & 255) == 0 {
-                cancel.check()?;
-            }
-            let member = v
-                .as_str()
+        for opt in &group.operators {
+            let member = opt
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
@@ -1251,7 +1837,7 @@ fn extract_imported_groups(
             slots.push(member);
         }
         map.insert(
-            name.trim().to_string(),
+            name.to_string(),
             ImportedGroup {
                 slots,
                 non_empty_names,
@@ -1283,9 +1869,10 @@ fn scan_imported_non_group_slots<'a>(
             .filter(|s| !s.is_empty());
         if let (
             Some(name),
-            Some(ContractMaaOperatorEntry::Detailed {
-                skill: Some(skill), ..
-            }),
+            Some(ContractMaaOperatorEntry::Detailed(ContractMaaDetailedOperator {
+                skill: Some(skill),
+                ..
+            })),
         ) = (trimmed, opt.as_ref())
         {
             detailed_slots.push((idx, name, *skill));
@@ -1319,18 +1906,23 @@ fn trimmed_slot_slice_checked<'a>(
 }
 
 fn scan_occupied_slots(
-    raw_slots: &[Option<String>],
+    raw_slots: &[ContractShiftSlotAssignment],
     capacity: usize,
     room_id: &str,
     shift_index: usize,
     cancel: &CancelToken,
 ) -> Result<Vec<(usize, String)>> {
     let mut occupied_entries: Vec<(usize, String)> = Vec::with_capacity(capacity);
-    for (idx, opt) in raw_slots.iter().enumerate() {
+    for (idx, slot) in raw_slots.iter().enumerate() {
         if (idx & 255) == 0 {
             cancel.check()?;
         }
-        if let Some(trimmed) = opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(trimmed) = slot
+            .operator
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if occupied_entries.len() >= capacity {
                 return Err(Error::msg(format!(
                     "shift {} room {} capacity {} exceeded: got >= {}",
@@ -1381,11 +1973,13 @@ struct ImportedGroupMatch<'a> {
     has_unknown_group: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_imported_group<'a>(
     imp_operators: &[Option<ContractMaaOperatorEntry>],
     imported_groups: &'a HashMap<String, ImportedGroup>,
     baseline_operators: Option<&[Option<ContractMaaOperatorEntry>]>,
     baseline_uses_groups: Option<bool>,
+    baseline_room_ops: Option<&[Option<String>]>,
     occupied_entries: &[(usize, String)],
     capacity: usize,
     cancel: &CancelToken,
@@ -1423,6 +2017,33 @@ fn match_imported_group<'a>(
         return Ok(None);
     }
     let has_unknown_group = cand_groups.len() != group_names.len();
+    if let Some(base_room_ops) = baseline_room_ops {
+        let base_room_trimmed = trimmed_slot_slice_checked(
+            base_room_ops
+                .iter()
+                .take(capacity)
+                .map(|opt| opt.as_deref()),
+            cancel,
+        )?;
+        if !occupied_entries_equal_trimmed(occupied_entries, &base_room_trimmed, cancel)? {
+            return Ok(None);
+        }
+    }
+    let find_matching_candidate_slots = || -> Result<Option<Vec<Option<&'a str>>>> {
+        for (g_idx, group) in cand_groups.iter().enumerate() {
+            if (g_idx & 63) == 0 {
+                cancel.check()?;
+            }
+            let slots = trimmed_slot_slice_checked(
+                group.slots.iter().take(capacity).map(|opt| opt.as_deref()),
+                cancel,
+            )?;
+            if occupied_entries_equal_trimmed(occupied_entries, &slots, cancel)? {
+                return Ok(Some(slots));
+            }
+        }
+        Ok(None)
+    };
     let expected_slots: Vec<Option<&str>> = if let Some(base_ops) = baseline_operators {
         if baseline_uses_groups != Some(true) {
             let base_slots = trimmed_slot_slice_checked(
@@ -1451,30 +2072,16 @@ fn match_imported_group<'a>(
             }
             base_slots
         } else {
-            let Some(first_group) = cand_groups.first().copied() else {
+            let Some(matched) = find_matching_candidate_slots()? else {
                 return Ok(None);
             };
-            trimmed_slot_slice_checked(
-                first_group
-                    .slots
-                    .iter()
-                    .take(capacity)
-                    .map(|opt| opt.as_deref()),
-                cancel,
-            )?
+            matched
         }
     } else {
-        let Some(first_group) = cand_groups.first().copied() else {
+        let Some(matched) = find_matching_candidate_slots()? else {
             return Ok(None);
         };
-        trimmed_slot_slice_checked(
-            first_group
-                .slots
-                .iter()
-                .take(capacity)
-                .map(|opt| opt.as_deref()),
-            cancel,
-        )?
+        matched
     };
     if !occupied_entries_equal_trimmed(occupied_entries, &expected_slots, cancel)? {
         return Ok(None);
@@ -1504,17 +2111,22 @@ fn match_imported_group<'a>(
 #[allow(clippy::too_many_arguments)]
 fn build_manual_maa_rooms(
     blueprint: &BaseBlueprint,
-    shift: &crate::contracts::ManualShiftInput,
+    shift: &ContractScheduleExportShiftInput,
     shift_index: usize,
     locked_in_shift: &BTreeSet<String>,
     imported_plan: Option<&ImportedMaaPlan>,
     baseline_plan: Option<&ImportedMaaPlan>,
+    baseline_rooms: Option<&[ContractScheduleImportRoomBaseline]>,
+    source_kind: ScheduleExportSourceKind,
+    preserve_fresh_candidates: bool,
+    strict_operator_order: bool,
+    allow_replacement_sort: bool,
     lossy_notes: &mut Vec<String>,
     cancel: &CancelToken,
 ) -> Result<(ContractMaaRooms, bool)> {
     let mut rooms = ContractMaaRooms::default();
     let mut had_lock = false;
-    let imported_groups = extract_imported_groups(imported_plan, cancel)?;
+    let imported_groups = extract_shift_groups(shift.maa_groups.as_deref(), cancel)?;
     let mut locked_dorm_by_op: HashMap<String, String> = HashMap::new();
     if !locked_in_shift.is_empty() {
         let mut scan = 0usize;
@@ -1525,13 +2137,18 @@ fn build_manual_maa_rooms(
             if room.kind != FacilityKind::Dormitory {
                 continue;
             }
-            if let Some(assignment) = shift.rooms.get(&room.id.0) {
-                for opt in &assignment.operators {
+            if let Some(assignment) = find_shift_room(shift, &room.id.0) {
+                for slot in &assignment.slots {
                     if (scan & 255) == 0 {
                         cancel.check()?;
                     }
                     scan += 1;
-                    if let Some(name) = opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(name) = slot
+                        .operator
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         if locked_in_shift.contains(name) {
                             locked_dorm_by_op.insert(name.to_string(), room.id.0.clone());
                         }
@@ -1544,23 +2161,25 @@ fn build_manual_maa_rooms(
     let mut group_indices: BTreeMap<&'static str, usize> = BTreeMap::new();
 
     for room in &blueprint.rooms {
-        let assignment = shift.rooms.get(&room.id.0);
+        let assignment = find_shift_room(shift, &room.id.0);
+        let baseline_room =
+            baseline_rooms.and_then(|list| list.iter().find(|b| b.room_id == room.id.0));
         if room.kind == FacilityKind::Recycle {
             let recycle_idx = *group_indices.get("recycle").unwrap_or(&0);
             group_indices.insert("recycle", recycle_idx + 1);
             let capacity = room.operator_capacity();
             let occupied_entries = match assignment {
                 Some(a) => {
-                    scan_occupied_slots(&a.operators, capacity, &room.id.0, shift_index, cancel)?
+                    scan_occupied_slots(&a.slots, capacity, &room.id.0, shift_index, cancel)?
                 }
                 None => Vec::new(),
             };
             let has_ops = !occupied_entries.is_empty();
             let has_meta = assignment.is_some_and(|a| {
                 a.autofill == Some(true)
-                    || a.autofill_slots.as_ref().is_some_and(|s| !s.is_empty())
-                    || a.candidates.is_some()
-                    || a.skip.is_some()
+                    || !a.autofill_slots.is_empty()
+                    || !a.candidates.is_empty()
+                    || a.skip
                     || a.use_groups == Some(true)
             });
             let imported_slot = imported_plan
@@ -1579,6 +2198,10 @@ fn build_manual_maa_rooms(
                     locked_in_shift,
                     imported_slot,
                     baseline_slot,
+                    baseline_room,
+                    preserve_fresh_candidates,
+                    strict_operator_order,
+                    allow_replacement_sort,
                     &imported_groups,
                     lossy_notes,
                     cancel,
@@ -1607,7 +2230,7 @@ fn build_manual_maa_rooms(
                         ));
                     }
                 }
-                if shift.empty_recycle == Some(true) {
+                if shift.empty_recycle {
                     rooms.recycle = Some(Vec::new());
                 }
             }
@@ -1620,11 +2243,13 @@ fn build_manual_maa_rooms(
             let imported_training = imported_plan
                 .and_then(|p| p.rooms.training.as_ref())
                 .and_then(|v| v.first());
-            let explicit_skip = assignment.and_then(|a| a.skip);
-            let effective_skip = explicit_skip.or_else(|| imported_training.and_then(|t| t.skip));
+            let explicit_skip = assignment.map(|a| a.skip);
+            let effective_skip = explicit_skip
+                .filter(|&s| s)
+                .or_else(|| imported_training.and_then(|t| t.skip));
             if resolved.trainee.is_some()
                 || resolved.trainer.is_some()
-                || explicit_skip.is_some()
+                || explicit_skip == Some(true)
                 || imported_training.and_then(|t| t.skip) == Some(true)
             {
                 let mut filtered_training_locked: Vec<String> = Vec::new();
@@ -1740,6 +2365,11 @@ fn build_manual_maa_rooms(
             &locked_dorm_by_op,
             imported_slot,
             baseline_slot,
+            baseline_room,
+            source_kind,
+            preserve_fresh_candidates,
+            strict_operator_order,
+            allow_replacement_sort,
             &imported_groups,
             lossy_notes,
             cancel,
@@ -1848,7 +2478,7 @@ fn build_manual_maa_rooms(
         }
     }
 
-    if rooms.recycle.is_none() && shift.empty_recycle == Some(true) {
+    if rooms.recycle.is_none() && shift.empty_recycle {
         rooms.recycle = Some(Vec::new());
     }
 
@@ -1969,10 +2599,10 @@ fn collect_lost_detailed_slot_notes(
         if reused_imp_indices.contains(&imp_idx) {
             continue;
         }
-        if let Some(ContractMaaOperatorEntry::Detailed {
+        if let Some(ContractMaaOperatorEntry::Detailed(ContractMaaDetailedOperator {
             name,
             skill: Some(skill),
-        }) = opt_entry
+        })) = opt_entry
         {
             let trimmed = name.trim();
             if !trimmed.is_empty() {
@@ -2230,18 +2860,23 @@ fn resolve_non_group_entries(
 #[allow(clippy::too_many_arguments)]
 fn build_standard_room_slot(
     room: &crate::layout::RoomBlueprint,
-    assignment: Option<&ManualRoomAssignmentInput>,
+    assignment: Option<&ContractScheduleExportRoomInput>,
     shift_index: usize,
     locked_in_shift: &BTreeSet<String>,
     locked_dorm_by_op: &HashMap<String, String>,
     imported_slot: Option<&ImportedMaaRoomSlot>,
     baseline_slot: Option<&ImportedMaaRoomSlot>,
+    baseline_room: Option<&ContractScheduleImportRoomBaseline>,
+    source_kind: ScheduleExportSourceKind,
+    preserve_fresh_candidates: bool,
+    strict_operator_order: bool,
+    allow_replacement_sort: bool,
     imported_groups: &HashMap<String, ImportedGroup>,
     lossy_notes: &mut Vec<String>,
     cancel: &CancelToken,
 ) -> Result<(ContractMaaRoomSlot, bool)> {
     let capacity = manual_room_capacity(room);
-    let raw_slots = assignment.map(|a| a.operators.as_slice()).unwrap_or(&[]);
+    let raw_slots = assignment.map(|a| a.slots.as_slice()).unwrap_or(&[]);
     let occupied_entries =
         scan_occupied_slots(raw_slots, capacity, &room.id.0, shift_index, cancel)?;
     let primary_names: Vec<String> = occupied_entries
@@ -2272,6 +2907,7 @@ fn build_standard_room_slot(
             imported_groups,
             baseline_slot.map(|b| b.operators.as_slice()),
             baseline_slot.and_then(|b| b.use_operator_groups),
+            baseline_room.map(|b| b.operators.as_slice()),
             &occupied_entries,
             capacity,
             cancel,
@@ -2293,17 +2929,28 @@ fn build_standard_room_slot(
     };
 
     let raw_autofill_slots: Vec<usize> = {
-        let source_slots: Vec<usize> =
-            if let Some(slots) = assignment.and_then(|a| a.autofill_slots.as_ref()) {
-                slots.clone()
-            } else if assignment.is_none_or(|a| a.autofill != Some(false)) {
+        let source_slots: Vec<usize> = if let Some(a) = assignment {
+            if !a.autofill_slots.is_empty() {
+                a.autofill_slots.clone()
+            } else if baseline_room.is_none()
+                && a.autofill != Some(false)
+                && !preserve_fresh_candidates
+            {
                 imported_slot
                     .and_then(|s| s.autofill_slots.as_ref())
                     .cloned()
                     .unwrap_or_default()
             } else {
                 Vec::new()
-            };
+            }
+        } else if !preserve_fresh_candidates {
+            imported_slot
+                .and_then(|s| s.autofill_slots.as_ref())
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut valid: Vec<usize> = Vec::new();
         for (idx, raw_idx) in source_slots.into_iter().enumerate() {
             if (idx & 255) == 0 {
@@ -2312,7 +2959,7 @@ fn build_standard_room_slot(
             if raw_idx < capacity
                 && raw_slots
                     .get(raw_idx)
-                    .and_then(|o| o.as_deref())
+                    .and_then(|s| s.operator.as_deref())
                     .map(str::trim)
                     .is_none_or(str::is_empty)
             {
@@ -2371,13 +3018,29 @@ fn build_standard_room_slot(
             }
         }
     }
+    let group_skill_modified = raw_slots.iter().enumerate().any(|(idx, s)| {
+        let base_skill = baseline_room
+            .and_then(|b| b.skill_indexes.get(idx))
+            .copied()
+            .flatten();
+        s.skill_index.is_some() || s.skill_index != base_skill
+    });
+    let group_has_missing_ref = matched_group.as_ref().is_some_and(|m| m.has_unknown_group);
     let preserve_group_refs = want_groups
         && imp_uses_groups
         && imported_matches
+        && !group_has_missing_ref
         && !group_autofill_conflict
-        && !group_dorm_lock_conflict;
+        && !group_dorm_lock_conflict
+        && !group_skill_modified;
     if want_groups && !preserve_group_refs {
-        if group_dorm_lock_conflict {
+        if group_has_missing_ref {
+            lossy_notes.push(format!(
+                "班次 {} {} 引用的分组名称在当前 maa_groups 中已不存在，无法保留分组引用；已改为导出具体干员并关闭 use_operator_groups。",
+                shift_index + 1,
+                room.id.0
+            ));
+        } else if group_dorm_lock_conflict {
             lossy_notes.push(format!(
                 "班次 {} {} 的候选分组存在与宿舍锁约束冲突的备选组（未包含本宿舍锁定干员或占用了锁定在宿舍的干员），无法在保留分组引用的同时满足宿舍锁约束；已退回导出当前具体干员。",
                 shift_index + 1,
@@ -2386,6 +3049,12 @@ fn build_standard_room_slot(
         } else if group_autofill_conflict {
             lossy_notes.push(format!(
                 "班次 {} {} 的候选分组存在与 autofill_slots 重叠的成员位置，无法同时无损保留分组与槽位自动填充；已退回导出具体干员并保留 autofill_slots。",
+                shift_index + 1,
+                room.id.0
+            ));
+        } else if group_skill_modified {
+            lossy_notes.push(format!(
+                "班次 {} {} 已修改干员技能序号（skill_index），MAA 分组引用无法表达逐槽技能；已退回导出具体干员与 Detailed 技能。",
                 shift_index + 1,
                 room.id.0
             ));
@@ -2416,14 +3085,10 @@ fn build_standard_room_slot(
         let remap = (0..capacity).map(Some).collect();
         (ops_vec, phys_vec, remap)
     } else {
-        // Preserve positional coordinates whenever all occupied entries fit within `0..capacity`.
-        // Only compact leading empty slots when an occupied operator sits at index >= capacity
-        // (e.g., 1-bed dorm receiving `[null, "芬"]`), and remap requested `autofill_slots`
-        // before unrelated empty positions so explicit autofill targets are never dropped.
         let imported_ops = (!imp_uses_groups)
             .then(|| imported_slot.map(|imp| imp.operators.as_slice()))
             .flatten();
-        let positioned_entries = resolve_non_group_entries(
+        let mut positioned_entries = resolve_non_group_entries(
             &occupied_entries,
             imported_ops,
             scanned_imp.as_ref().map(|s| s.detailed_slots.as_slice()),
@@ -2432,6 +3097,20 @@ fn build_standard_room_slot(
             lossy_notes,
             cancel,
         )?;
+        // Apply explicit skill_index from input slots (overwriting or clearing imported Detailed skill when edited).
+        for (slot_idx, entry) in &mut positioned_entries {
+            let input_skill = raw_slots.get(*slot_idx).and_then(|s| s.skill_index);
+            if let Some(skill) = input_skill {
+                let name = entry_name(entry).to_string();
+                *entry = ContractMaaOperatorEntry::Detailed(ContractMaaDetailedOperator {
+                    name,
+                    skill: Some(skill),
+                });
+            } else if baseline_room.is_some() || preserve_fresh_candidates {
+                let name = entry_name(entry).to_string();
+                *entry = ContractMaaOperatorEntry::Name(name);
+            }
+        }
         let (ops_vec, fits_positionally) = normalize_occupied_slots(positioned_entries, capacity);
         if fits_positionally {
             let remap = (0..capacity).map(Some).collect();
@@ -2474,18 +3153,126 @@ fn build_standard_room_slot(
         valid
     };
 
-    let free_beds = capacity.saturating_sub(primary_names.len());
-    let base_autofill = assignment.is_some_and(|a| a.autofill == Some(true))
-        || !filtered_autofill_slots.is_empty()
-        || (is_dorm && assignment.is_none_or(|a| a.autofill != Some(false)));
-
-    let (autofill, autofill_slots) = if has_locked && free_beds == 0 {
-        (false, None)
+    let product = effective_maa_product(room, assignment.and_then(|a| a.product.as_ref()));
+    let use_operator_groups = preserve_group_refs.then_some(true);
+    let raw_candidates: Option<Vec<String>> = if let Some(a) = assignment {
+        if !a.candidates.is_empty() {
+            Some(a.candidates.clone())
+        } else if baseline_room.is_none() && !preserve_fresh_candidates {
+            imported_slot.and_then(|s| s.candidates.clone())
+        } else {
+            None
+        }
+    } else if !preserve_fresh_candidates {
+        imported_slot.and_then(|s| s.candidates.clone())
     } else {
-        (
-            base_autofill,
-            (!filtered_autofill_slots.is_empty()).then_some(filtered_autofill_slots),
-        )
+        None
+    };
+    let candidates = filter_non_group_candidates(
+        raw_candidates,
+        &room.id.0,
+        is_dorm,
+        shift_index,
+        locked_in_shift,
+        locked_dorm_by_op,
+        lossy_notes,
+    );
+
+    let room_unchanged = !preserve_fresh_candidates
+        && baseline_room.is_some_and(|b| {
+            let cur_pairs: Vec<(Option<String>, Option<u8>)> = raw_slots
+                .iter()
+                .map(|s| {
+                    let op = s
+                        .operator
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string);
+                    (op, s.skill_index)
+                })
+                .collect();
+            let mut base_pairs: Vec<(Option<String>, Option<u8>)> = b
+                .operators
+                .iter()
+                .enumerate()
+                .map(|(i, op)| (op.clone(), b.skill_indexes.get(i).copied().flatten()))
+                .collect();
+            let mut cur_trimmed = cur_pairs;
+            while cur_trimmed
+                .last()
+                .is_some_and(|(op, sk)| op.is_none() && sk.is_none())
+            {
+                cur_trimmed.pop();
+            }
+            while base_pairs
+                .last()
+                .is_some_and(|(op, sk)| op.is_none() && sk.is_none())
+            {
+                base_pairs.pop();
+            }
+            cur_trimmed == base_pairs
+                && raw_slots.iter().any(|s| s.is_locked) == b.locked
+                && assignment.and_then(|a| a.autofill) == b.autofill
+                && assignment
+                    .map(|a| a.autofill_slots.as_slice())
+                    .unwrap_or(&[])
+                    == b.autofill_slots.as_slice()
+                && assignment.map(|a| a.candidates.as_slice()).unwrap_or(&[])
+                    == b.candidates.as_slice()
+                && want_groups == (b.use_groups == Some(true))
+                && assignment.and_then(|a| a.maa_group_name.as_deref())
+                    == b.maa_group_name.as_deref()
+                && assignment.and_then(|a| a.product.as_ref()) == b.product.as_ref()
+                && assignment.is_some_and(|a| a.skip) == b.skip
+        });
+
+    let free_beds = capacity.saturating_sub(primary_names.len());
+    let has_non_empty_candidates = candidates.as_ref().is_some_and(|c| !c.is_empty());
+
+    // Bug #2 four-branch autofill policy (no contradiction between `autofill` and `autofill_slots`):
+    let (autofill, autofill_slots) = if has_locked && free_beds == 0 {
+        // 4) Full-locked dorm -> force `Some(false)` and clear `autofill_slots`.
+        (Some(false), None)
+    } else if assignment.is_some_and(|a| a.autofill == Some(false)) {
+        // 2) Explicit close -> `Some(false)` and clear `autofill_slots`.
+        (Some(false), None)
+    } else if !filtered_autofill_slots.is_empty() {
+        // 3) Enabled with `autofill_slots`: enforce `candidates` mutual exclusion (keep candidates & clear slots if both present).
+        if has_non_empty_candidates {
+            lossy_notes.push(format!(
+                "班次 {} {} 同时存在 candidates 与 autofill_slots；按互斥规则优先保留 candidates 并清空 autofill_slots（autofill=false）。",
+                shift_index + 1,
+                room.id.0
+            ));
+            (Some(false), None)
+        } else {
+            (Some(true), Some(filtered_autofill_slots))
+        }
+    } else if assignment.is_some_and(|a| a.autofill == Some(true)) {
+        (Some(true), None)
+    } else if imported_slot.is_some_and(|s| s.autofill.is_none()) && room_unchanged {
+        // 1) Imported room omitted `autofill` (`None`) and remains untouched -> keep `None` (omitted in JSON).
+        (None, None)
+    } else if let Some(orig_af) = imported_slot
+        .and_then(|s| s.autofill)
+        .filter(|_| room_unchanged)
+    {
+        (Some(orig_af), None)
+    } else if source_kind == ScheduleExportSourceKind::Calculator && imported_slot.is_none() {
+        // Calculator timed export preserves explicit solver intent (`autofill: false` unless explicitly enabled).
+        (Some(false), None)
+    } else if is_dorm
+        && assignment.is_none_or(|a| a.autofill != Some(false))
+        && imported_slot.is_none_or(|s| s.autofill.is_some())
+    {
+        (Some(true), None)
+    } else if imported_slot.is_some_and(|s| s.autofill.is_none())
+        && assignment.is_some_and(|a| a.autofill.is_none())
+    {
+        (None, None)
+    } else {
+        (Some(false), None)
     };
 
     // Final invariant check on exported MAA slot: locked operators and `autofill_slots`
@@ -2508,29 +3295,23 @@ fn build_standard_room_slot(
         }
     }
 
-    let product = effective_maa_product(room, assignment.and_then(|a| a.product.as_ref()));
-    let use_operator_groups = preserve_group_refs.then_some(true);
-    let raw_candidates = assignment
-        .and_then(|a| a.candidates.clone())
-        .or_else(|| imported_slot.and_then(|s| s.candidates.clone()));
-    let candidates = filter_non_group_candidates(
-        raw_candidates,
-        &room.id.0,
-        is_dorm,
-        shift_index,
-        locked_in_shift,
-        locked_dorm_by_op,
-        lossy_notes,
-    );
     let skip = assignment
-        .and_then(|a| a.skip)
+        .map(|a| a.skip)
         .or_else(|| imported_slot.and_then(|s| s.skip))
-        .unwrap_or(false);
+        .unwrap_or_else(|| {
+            source_kind == ScheduleExportSourceKind::Calculator
+                && is_dorm
+                && primary_names.is_empty()
+                && autofill != Some(true)
+        });
+    let default_sort = !strict_operator_order && allow_replacement_sort;
     let preserve_imported_sort = imported_matches && (!imp_uses_groups || preserve_group_refs);
-    let sort = if preserve_imported_sort {
-        imported_slot.and_then(|s| s.sort).unwrap_or(true)
+    let sort = if strict_operator_order || !allow_replacement_sort {
+        false
+    } else if preserve_imported_sort {
+        imported_slot.and_then(|s| s.sort).unwrap_or(default_sort)
     } else {
-        true
+        default_sort
     };
 
     Ok((
@@ -2553,11 +3334,15 @@ fn build_recycle_slot(
     room_id: &str,
     shift_index: usize,
     capacity: usize,
-    assignment: Option<&ManualRoomAssignmentInput>,
+    assignment: Option<&ContractScheduleExportRoomInput>,
     occupied_entries: Vec<(usize, String)>,
     locked_in_shift: &BTreeSet<String>,
     imported_slot: Option<&ImportedMaaRecycleSlot>,
     baseline_slot: Option<&ImportedMaaRecycleSlot>,
+    baseline_room: Option<&ContractScheduleImportRoomBaseline>,
+    preserve_fresh_candidates: bool,
+    strict_operator_order: bool,
+    allow_replacement_sort: bool,
     imported_groups: &HashMap<String, ImportedGroup>,
     lossy_notes: &mut Vec<String>,
     cancel: &CancelToken,
@@ -2573,6 +3358,7 @@ fn build_recycle_slot(
             imported_groups,
             baseline_slot.map(|b| b.operators.as_slice()),
             baseline_slot.and_then(|b| b.use_operator_groups),
+            baseline_room.map(|b| b.operators.as_slice()),
             &occupied_entries,
             capacity,
             cancel,
@@ -2619,12 +3405,37 @@ fn build_recycle_slot(
             }
         }
     }
-    let preserve_group_refs =
-        want_groups && imp_uses_groups && imported_matches && !group_dorm_lock_conflict;
+    let raw_slots = assignment.map(|a| a.slots.as_slice()).unwrap_or(&[]);
+    let group_skill_modified = raw_slots.iter().enumerate().any(|(idx, s)| {
+        let base_skill = baseline_room
+            .and_then(|b| b.skill_indexes.get(idx))
+            .copied()
+            .flatten();
+        s.skill_index.is_some() || s.skill_index != base_skill
+    });
+    let group_has_missing_ref = matched_group.as_ref().is_some_and(|m| m.has_unknown_group);
+    let preserve_group_refs = want_groups
+        && imp_uses_groups
+        && imported_matches
+        && !group_has_missing_ref
+        && !group_dorm_lock_conflict
+        && !group_skill_modified;
     if want_groups && !preserve_group_refs {
-        if group_dorm_lock_conflict {
+        if group_has_missing_ref {
+            lossy_notes.push(format!(
+                "班次 {} {} 引用的分组名称在当前 maa_groups 中已不存在，无法保留分组引用；已改为导出具体干员并关闭 use_operator_groups。",
+                shift_index + 1,
+                room_id
+            ));
+        } else if group_dorm_lock_conflict {
             lossy_notes.push(format!(
                 "班次 {} {} 的候选分组存在与宿舍锁约束冲突的备选组（占用了锁定在宿舍的干员），无法在保留分组引用的同时满足宿舍锁约束；已退回导出当前具体干员。",
+                shift_index + 1,
+                room_id
+            ));
+        } else if group_skill_modified {
+            lossy_notes.push(format!(
+                "班次 {} {} 已修改干员技能序号（skill_index），MAA 分组引用无法表达逐槽技能；已退回导出具体干员与 Detailed 技能。",
                 shift_index + 1,
                 room_id
             ));
@@ -2646,7 +3457,7 @@ fn build_recycle_slot(
         let imported_ops = (!imp_uses_groups)
             .then(|| imported_slot.map(|imp| imp.operators.as_slice()))
             .flatten();
-        let positioned_entries = resolve_non_group_entries(
+        let mut positioned_entries = resolve_non_group_entries(
             &occupied_entries,
             imported_ops,
             scanned_imp.as_ref().map(|s| s.detailed_slots.as_slice()),
@@ -2655,17 +3466,43 @@ fn build_recycle_slot(
             lossy_notes,
             cancel,
         )?;
+        for (slot_idx, entry) in &mut positioned_entries {
+            let input_skill = raw_slots.get(*slot_idx).and_then(|s| s.skill_index);
+            if let Some(skill) = input_skill {
+                let name = entry_name(entry).to_string();
+                *entry = ContractMaaOperatorEntry::Detailed(ContractMaaDetailedOperator {
+                    name,
+                    skill: Some(skill),
+                });
+            } else if baseline_room.is_some() || preserve_fresh_candidates {
+                let name = entry_name(entry).to_string();
+                *entry = ContractMaaOperatorEntry::Name(name);
+            }
+        }
         let (ops_vec, _) = normalize_occupied_slots(positioned_entries, capacity);
         ops_vec
     };
 
-    let autofill = assignment.is_some_and(|a| {
-        a.autofill == Some(true) || a.autofill_slots.as_ref().is_some_and(|s| !s.is_empty())
-    });
+    let autofill =
+        if assignment.is_some_and(|a| a.autofill == Some(true) || !a.autofill_slots.is_empty()) {
+            Some(true)
+        } else {
+            assignment.and_then(|a| a.autofill)
+        };
 
-    let raw_candidates = assignment
-        .and_then(|a| a.candidates.clone())
-        .or_else(|| imported_slot.and_then(|s| s.candidates.clone()));
+    let raw_candidates = if let Some(a) = assignment {
+        if !a.candidates.is_empty() {
+            Some(a.candidates.clone())
+        } else if baseline_room.is_none() && !preserve_fresh_candidates {
+            imported_slot.and_then(|s| s.candidates.clone())
+        } else {
+            None
+        }
+    } else if !preserve_fresh_candidates {
+        imported_slot.and_then(|s| s.candidates.clone())
+    } else {
+        None
+    };
     let empty_dorm_map = HashMap::new();
     let candidates = filter_non_group_candidates(
         raw_candidates,
@@ -2676,18 +3513,22 @@ fn build_recycle_slot(
         &empty_dorm_map,
         lossy_notes,
     );
+    let default_sort = !strict_operator_order && allow_replacement_sort;
     let preserve_imported_sort = imported_matches && (!imp_uses_groups || preserve_group_refs);
-    let sort = Some(if preserve_imported_sort {
-        imported_slot.and_then(|s| s.sort).unwrap_or(true)
+    let sort = Some(if strict_operator_order || !allow_replacement_sort {
+        false
+    } else if preserve_imported_sort {
+        imported_slot.and_then(|s| s.sort).unwrap_or(default_sort)
     } else {
-        true
+        default_sort
     });
 
     Ok(ContractMaaRecycleSlot {
         operators,
         autofill,
         skip: assignment
-            .and_then(|a| a.skip)
+            .map(|a| a.skip)
+            .filter(|&s| s)
             .or_else(|| imported_slot.and_then(|s| s.skip)),
         sort,
         candidates,
@@ -2742,7 +3583,7 @@ fn filter_non_group_candidates(
 fn entry_name(entry: &ContractMaaOperatorEntry) -> &str {
     match entry {
         ContractMaaOperatorEntry::Name(name) => name.as_str(),
-        ContractMaaOperatorEntry::Detailed { name, .. } => name.as_str(),
+        ContractMaaOperatorEntry::Detailed(d) => d.name.as_str(),
     }
 }
 
@@ -2864,13 +3705,13 @@ struct ImportedMaaPlan {
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     duration: Option<serde_json::Value>,
     #[serde(default)]
-    #[allow(dead_code)]
     period: Option<serde_json::Value>,
     #[serde(default)]
     groups: Option<serde_json::Value>,
+    #[serde(skip)]
+    contract_groups: Option<Vec<ContractMaaGroup>>,
     #[serde(rename = "Fiammetta", default)]
     fiammetta: Option<serde_json::Value>,
     #[serde(default)]
@@ -3079,10 +3920,7 @@ fn strip_jsonc_comments(raw: &str) -> String {
     out
 }
 
-fn parse_imported_maa_schedule(raw: &str) -> Result<ImportedMaaSchedule> {
-    let cleaned = strip_jsonc_comments(raw);
-    let value: serde_json::Value = serde_json::from_str(&cleaned)
-        .map_err(|e| Error::msg(format!("invalid maa_import raw_json: {e}")))?;
+fn parse_imported_maa_schedule_value(value: &serde_json::Value) -> Result<ImportedMaaSchedule> {
     let mut is_import_record = false;
     let mut baseline_plans: Option<Vec<ImportedMaaPlan>> = None;
     let mut source_indexes: Option<Vec<Option<usize>>> = None;
@@ -3114,13 +3952,13 @@ fn parse_imported_maa_schedule(raw: &str) -> Result<ImportedMaaSchedule> {
                 }
                 original.clone()
             } else {
-                value
+                value.clone()
             }
         } else {
-            value
+            value.clone()
         }
     } else {
-        value
+        value.clone()
     };
     let mut sched: ImportedMaaSchedule = serde_json::from_value(sched_value)
         .map_err(|e| Error::msg(format!("invalid maa_import raw_json: {e}")))?;
@@ -3148,4 +3986,1563 @@ fn parse_imported_maa_schedule(raw: &str) -> Result<ImportedMaaSchedule> {
         }
     }
     Ok(sched)
+}
+
+fn imported_schedule_from_context(ctx: &ContractScheduleImportContext) -> ImportedMaaSchedule {
+    let to_imp_slot = |s: &ContractMaaRoomSlot| ImportedMaaRoomSlot {
+        skip: Some(s.skip),
+        product: s
+            .product
+            .as_ref()
+            .map(|p| serde_json::Value::String(p.clone())),
+        operators: s.operators.clone(),
+        sort: Some(s.sort),
+        autofill: s.autofill,
+        candidates: s.candidates.clone(),
+        use_operator_groups: s.use_operator_groups,
+        autofill_slots: s.autofill_slots.clone(),
+        extra: BTreeMap::new(),
+    };
+    let to_imp_recycle = |s: &ContractMaaRecycleSlot| ImportedMaaRecycleSlot {
+        operators: s.operators.clone(),
+        autofill: s.autofill,
+        skip: s.skip,
+        sort: s.sort,
+        candidates: s.candidates.clone(),
+        use_operator_groups: s.use_operator_groups,
+        extra: BTreeMap::new(),
+    };
+    let to_imp_training = |s: &ContractMaaTrainingSlot| ImportedMaaTrainingSlot {
+        operators_a: s.operators_a.clone(),
+        operators_b: s.operators_b.clone(),
+        skip: s.skip,
+        extra: BTreeMap::new(),
+    };
+    let to_imp_plan = |p: &ContractMaaPlan| ImportedMaaPlan {
+        name: Some(p.name.clone()),
+        description: p.description.clone(),
+        duration: p.duration.map(serde_json::Value::from),
+        period: None,
+        groups: None,
+        contract_groups: p.groups.clone(),
+        fiammetta: None,
+        drones: None,
+        rooms: ImportedMaaRooms {
+            trading: p
+                .rooms
+                .trading
+                .as_ref()
+                .map(|v| v.iter().map(to_imp_slot).collect()),
+            manufacture: p
+                .rooms
+                .manufacture
+                .as_ref()
+                .map(|v| v.iter().map(to_imp_slot).collect()),
+            power: p
+                .rooms
+                .power
+                .as_ref()
+                .map(|v| v.iter().map(to_imp_slot).collect()),
+            dormitory: p
+                .rooms
+                .dormitory
+                .as_ref()
+                .map(|v| v.iter().map(to_imp_slot).collect()),
+            control: p
+                .rooms
+                .control
+                .as_ref()
+                .map(|v| v.iter().map(to_imp_slot).collect()),
+            meeting: p
+                .rooms
+                .meeting
+                .as_ref()
+                .map(|v| v.iter().map(to_imp_slot).collect()),
+            hire: p
+                .rooms
+                .hire
+                .as_ref()
+                .map(|v| v.iter().map(to_imp_slot).collect()),
+            processing: p
+                .rooms
+                .processing
+                .as_ref()
+                .map(|v| v.iter().map(to_imp_slot).collect()),
+            recycle: p
+                .rooms
+                .recycle
+                .as_ref()
+                .map(|v| v.iter().map(to_imp_recycle).collect()),
+            training: p
+                .rooms
+                .training
+                .as_ref()
+                .map(|v| v.iter().map(to_imp_training).collect()),
+            extra: BTreeMap::new(),
+        },
+        extra: BTreeMap::new(),
+    };
+
+    let plans: Vec<ImportedMaaPlan> = ctx.plans.iter().map(to_imp_plan).collect();
+    let baseline_plans: Vec<ImportedMaaPlan> = ctx
+        .source_indexes
+        .iter()
+        .map(|opt| {
+            opt.and_then(|si| plans.get(si))
+                .cloned()
+                .unwrap_or_else(|| plans[0].clone())
+        })
+        .collect();
+    let is_import_record = !ctx.source_indexes.is_empty();
+    ImportedMaaSchedule {
+        title: ctx.title.clone(),
+        author: ctx.author.clone(),
+        description: ctx.description.clone(),
+        id: ctx.id.map(ImportedMaaId::Unsigned),
+        building_type: ctx.building_type,
+        plan_times: ctx
+            .plan_times
+            .as_ref()
+            .map(|s| ImportedMaaPlanTimes::Text(s.clone())),
+        plans,
+        extra: BTreeMap::new(),
+        is_import_record,
+        baseline_plans: is_import_record.then_some(baseline_plans),
+        source_indexes: is_import_record.then(|| ctx.source_indexes.clone()),
+        invalid_import_record_mapping: false,
+    }
+}
+
+fn is_shift_unchanged_from_baseline(
+    shift: &ContractScheduleExportShiftInput,
+    blueprint: &BaseBlueprint,
+    shift_baseline: Option<&ContractScheduleImportShiftBaseline>,
+    orig_plan: &ContractMaaPlan,
+    baselines: &[ContractScheduleImportRoomBaseline],
+    locked_in_shift: &BTreeSet<String>,
+) -> bool {
+    if !locked_in_shift.is_empty() || baselines.is_empty() {
+        return false;
+    }
+    if let Some(sb) = shift_baseline {
+        if shift.name != sb.name
+            || (shift.duration_hours - sb.duration_hours).abs() > 1e-6
+            || shift.periods != sb.periods
+            || shift.fiammetta_target != sb.fiammetta_target
+            || shift.drone_target_room_id != sb.drone_target_room_id
+            || shift.training_assist != sb.training_assist
+            || shift.empty_recycle != sb.empty_recycle
+            || shift.maa_groups != sb.maa_groups
+        {
+            return false;
+        }
+    } else if shift.maa_groups != orig_plan.groups
+        || (shift.periods.is_some() && shift.periods != orig_plan.period)
+        || shift.empty_recycle
+            != orig_plan
+                .rooms
+                .recycle
+                .as_ref()
+                .is_some_and(|v| v.is_empty())
+    {
+        return false;
+    }
+    for room in &blueprint.rooms {
+        let cur = find_shift_room(shift, &room.id.0);
+        let base = baselines.iter().find(|b| b.room_id == room.id.0);
+        match (cur, base) {
+            (None, None) => {}
+            (Some(c), Some(b)) => {
+                let mut cur_pairs: Vec<(Option<String>, Option<u8>)> = c
+                    .slots
+                    .iter()
+                    .map(|s| {
+                        let op = s
+                            .operator
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_string);
+                        (op, s.skill_index)
+                    })
+                    .collect();
+                let mut base_pairs: Vec<(Option<String>, Option<u8>)> = b
+                    .operators
+                    .iter()
+                    .enumerate()
+                    .map(|(i, op)| (op.clone(), b.skill_indexes.get(i).copied().flatten()))
+                    .collect();
+                while cur_pairs
+                    .last()
+                    .is_some_and(|(op, sk)| op.is_none() && sk.is_none())
+                {
+                    cur_pairs.pop();
+                }
+                while base_pairs
+                    .last()
+                    .is_some_and(|(op, sk)| op.is_none() && sk.is_none())
+                {
+                    base_pairs.pop();
+                }
+                if cur_pairs != base_pairs
+                    || c.slots.iter().any(|s| s.is_locked) != b.locked
+                    || c.autofill != b.autofill
+                    || c.autofill_slots != b.autofill_slots
+                    || c.candidates != b.candidates
+                    || c.skip != b.skip
+                    || c.use_groups != b.use_groups
+                    || c.maa_group_name != b.maa_group_name
+                    || c.product != b.product
+                {
+                    return false;
+                }
+            }
+            (Some(c), None) => {
+                if c.slots.iter().any(|s| {
+                    s.operator.as_ref().is_some_and(|n| !n.trim().is_empty())
+                        || s.skill_index.is_some()
+                        || s.is_locked
+                }) || c.autofill.is_some()
+                    || !c.autofill_slots.is_empty()
+                    || !c.candidates.is_empty()
+                    || c.skip
+                    || c.use_groups.is_some()
+                    || c.maa_group_name.is_some()
+                    || c.product.is_some()
+                {
+                    return false;
+                }
+            }
+            (None, Some(b)) => {
+                if b.operators.iter().any(Option::is_some)
+                    || b.skill_indexes.iter().any(Option::is_some)
+                    || b.locked
+                    || b.autofill.is_some()
+                    || !b.autofill_slots.is_empty()
+                    || !b.candidates.is_empty()
+                    || b.skip
+                    || b.use_groups.is_some()
+                    || b.maa_group_name.is_some()
+                    || b.product.is_some()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn parse_groups_value(groups_val: Option<&serde_json::Value>) -> Option<Vec<ContractMaaGroup>> {
+    match groups_val? {
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let ops = obj
+                    .get("operators")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|v| {
+                                v.as_str()
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push(ContractMaaGroup {
+                    name: name.trim().to_string(),
+                    operators: ops,
+                });
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        serde_json::Value::Object(map) => {
+            let out: Vec<ContractMaaGroup> = map
+                .iter()
+                .filter_map(|(k, v)| {
+                    let arr = v.as_array()?;
+                    let ops = arr
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .collect();
+                    Some(ContractMaaGroup {
+                        name: k.trim().to_string(),
+                        operators: ops,
+                    })
+                })
+                .collect();
+            (!out.is_empty()).then_some(out)
+        }
+        _ => None,
+    }
+}
+
+fn imported_slot_to_contract(slot: &ImportedMaaRoomSlot) -> ContractMaaRoomSlot {
+    let product = slot.product.as_ref().and_then(|v| match v {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    });
+    ContractMaaRoomSlot {
+        skip: slot.skip.unwrap_or(false),
+        product,
+        operators: slot.operators.clone(),
+        sort: slot.sort.unwrap_or(true),
+        autofill: slot.autofill,
+        candidates: slot.candidates.clone(),
+        use_operator_groups: slot.use_operator_groups,
+        autofill_slots: slot.autofill_slots.clone(),
+    }
+}
+
+fn imported_plan_to_contract(
+    plan: &ImportedMaaPlan,
+    shift_index: usize,
+    notes: &mut Vec<String>,
+) -> ContractMaaPlan {
+    collect_imported_plan_lossy_notes(plan, shift_index, notes);
+    let duration = plan
+        .duration
+        .as_ref()
+        .and_then(|v| v.as_f64())
+        .filter(|d| d.is_finite() && *d > 0.0);
+    let period = plan.period.as_ref().and_then(|v| {
+        let arr = v.as_array()?;
+        let ranges: Vec<[String; 2]> = arr
+            .iter()
+            .filter_map(|item| {
+                let pair = item.as_array()?;
+                if pair.len() != 2 {
+                    return None;
+                }
+                let a = pair[0].as_str()?.trim().to_string();
+                let b = pair[1].as_str()?.trim().to_string();
+                Some([a, b])
+            })
+            .collect();
+        (!ranges.is_empty()).then_some(ranges)
+    });
+    let fiammetta = match plan.fiammetta.as_ref().and_then(|v| v.as_object()) {
+        Some(obj) => {
+            let enable = obj.get("enable").and_then(|v| v.as_bool()).unwrap_or(false);
+            let target = match obj.get("target") {
+                Some(serde_json::Value::String(s)) => s.trim().to_string(),
+                Some(serde_json::Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .next()
+                    .unwrap_or("")
+                    .to_string(),
+                _ => String::new(),
+            };
+            let order = obj
+                .get("order")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pre")
+                .to_string();
+            ContractMaaFiammetta {
+                enable,
+                target,
+                order,
+            }
+        }
+        None => ContractMaaFiammetta {
+            enable: false,
+            target: String::new(),
+            order: "pre".to_string(),
+        },
+    };
+    let drones = plan.drones.as_ref().and_then(|v| {
+        let obj = v.as_object()?;
+        let enable = obj.get("enable").and_then(|v| v.as_bool()).unwrap_or(false);
+        let room = obj.get("room").and_then(|v| v.as_str())?.to_string();
+        let index = obj.get("index").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+        let rule = obj.get("rule").and_then(|v| v.as_str()).map(str::to_string);
+        let order = obj
+            .get("order")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pre")
+            .to_string();
+        Some(ContractMaaDrones {
+            enable,
+            room,
+            index,
+            rule,
+            order,
+        })
+    });
+    let map_slots = |v: &Option<Vec<ImportedMaaRoomSlot>>| {
+        v.as_ref()
+            .map(|list| list.iter().map(imported_slot_to_contract).collect())
+    };
+    let rooms = ContractMaaRooms {
+        trading: map_slots(&plan.rooms.trading),
+        manufacture: map_slots(&plan.rooms.manufacture),
+        power: map_slots(&plan.rooms.power),
+        dormitory: map_slots(&plan.rooms.dormitory),
+        control: map_slots(&plan.rooms.control),
+        meeting: map_slots(&plan.rooms.meeting),
+        hire: map_slots(&plan.rooms.hire),
+        processing: map_slots(&plan.rooms.processing),
+        recycle: plan.rooms.recycle.as_ref().map(|list| {
+            list.iter()
+                .map(|r| ContractMaaRecycleSlot {
+                    operators: r.operators.clone(),
+                    autofill: r.autofill,
+                    skip: r.skip,
+                    sort: r.sort,
+                    candidates: r.candidates.clone(),
+                    use_operator_groups: r.use_operator_groups,
+                })
+                .collect()
+        }),
+        training: plan.rooms.training.as_ref().map(|list| {
+            list.iter()
+                .map(|t| ContractMaaTrainingSlot {
+                    operators_a: t.operators_a.clone(),
+                    operators_b: t.operators_b.clone(),
+                    skip: t.skip,
+                })
+                .collect()
+        }),
+    };
+
+    ContractMaaPlan {
+        name: plan
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&format!("班次 {}", shift_index + 1))
+            .to_string(),
+        description: plan.description.clone(),
+        duration,
+        period,
+        groups: parse_groups_value(plan.groups.as_ref()),
+        fiammetta,
+        drones,
+        rooms,
+    }
+}
+
+fn imported_schedule_to_contract_maa(
+    sched: &ImportedMaaSchedule,
+    cancel: &CancelToken,
+) -> Result<(ContractMaaSchedule, ParsedScheduleMetadata, Vec<String>)> {
+    let mut notes = Vec::new();
+    if !sched.extra.is_empty() {
+        let keys: Vec<&str> = sched.extra.keys().map(String::as_str).collect();
+        notes.push(format!(
+            "导入的 MAA 排班包含当前导出结构无法表达的顶层字段：{}。",
+            keys.join("、")
+        ));
+    }
+    let id = match sched.id.as_ref() {
+        Some(ImportedMaaId::Unsigned(n)) => Some(*n),
+        Some(ImportedMaaId::Signed(n)) if *n >= 0 => Some(*n as u64),
+        _ => None,
+    };
+    let plan_times = sched.plan_times.as_ref().and_then(|pt| match pt {
+        ImportedMaaPlanTimes::Text(s) => (!s.trim().is_empty()).then(|| s.trim().to_string()),
+        ImportedMaaPlanTimes::Unsigned(n) => Some(n.to_string()),
+        ImportedMaaPlanTimes::Signed(n) => Some(n.to_string()),
+        ImportedMaaPlanTimes::Float(v) => v.is_finite().then(|| v.to_string()),
+        ImportedMaaPlanTimes::Other(_) => None,
+    });
+    let plans: Vec<ContractMaaPlan> = sched
+        .plans
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if (i & 31) == 0 {
+                cancel.check()?;
+            }
+            Ok(imported_plan_to_contract(p, i, &mut notes))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let baseline_plans = sched
+        .baseline_plans
+        .as_ref()
+        .map(|bps| {
+            bps.iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    if (i & 31) == 0 {
+                        cancel.check()?;
+                    }
+                    Ok(imported_plan_to_contract(p, i, &mut Vec::new()))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
+    let meta = ParsedScheduleMetadata {
+        title: sched.title.clone(),
+        author: sched.author.clone(),
+        description: sched.description.clone(),
+        id,
+        building_type: sched.building_type,
+        plan_times: plan_times.clone(),
+        source_indexes: sched.source_indexes.clone(),
+        baseline_plans,
+    };
+    Ok((
+        ContractMaaSchedule {
+            author: sched.author.clone(),
+            title: sched.title.clone(),
+            description: sched.description.clone(),
+            id,
+            building_type: sched.building_type,
+            plan_times,
+            plans,
+        },
+        meta,
+        notes,
+    ))
+}
+
+fn normalize_maa_plans_for_import(
+    plans: &[ContractMaaPlan],
+    lossy_notes: &mut Vec<String>,
+    cancel: &CancelToken,
+) -> Result<(Vec<ContractMaaPlan>, Vec<Option<usize>>)> {
+    cancel.check()?;
+    let has_timed = plans
+        .iter()
+        .any(|p| p.period.as_ref().is_some_and(|arr| !arr.is_empty()));
+    if !has_timed {
+        if plans.len() > MAX_MANUAL_SHIFT_COUNT {
+            return Err(Error::msg(format!(
+                "手动排班最多支持 {MAX_MANUAL_SHIFT_COUNT} 班（当前 {} 班）",
+                plans.len()
+            )));
+        }
+        let indexes = (0..plans.len()).map(Some).collect();
+        return Ok((plans.to_vec(), indexes));
+    }
+
+    let mut coverage = [-1_i32; MINUTES_PER_DAY as usize];
+    for (plan_idx, plan) in plans.iter().enumerate() {
+        cancel.check()?;
+        for range in plan.period.as_deref().unwrap_or(&[]) {
+            let start = parse_hhmm(&range[0]).ok_or_else(|| {
+                Error::msg(format!(
+                    "第 {} 个班次包含无效时间区间 {:?}",
+                    plan_idx + 1,
+                    range
+                ))
+            })?;
+            let end = parse_hhmm(&range[1]).ok_or_else(|| {
+                Error::msg(format!(
+                    "第 {} 个班次包含无效时间区间 {:?}",
+                    plan_idx + 1,
+                    range
+                ))
+            })?;
+            let duration = ((end + MINUTES_PER_DAY - start) % MINUTES_PER_DAY) + 1;
+            for offset in 0..duration {
+                let minute = ((start + offset) % MINUTES_PER_DAY) as usize;
+                if coverage[minute] == -1 {
+                    coverage[minute] = plan_idx as i32;
+                }
+            }
+        }
+    }
+    let mut had_gap = false;
+    for cell in &mut coverage {
+        if *cell == -1 {
+            *cell = 0;
+            had_gap = true;
+        }
+    }
+    if had_gap {
+        lossy_notes.push(
+            "导入 MAA 的 period 时间段未覆盖完整 24 小时，空档时段已按第 1 个计划兜底展开。"
+                .to_string(),
+        );
+    }
+
+    let preferred_start = plans[0]
+        .period
+        .as_ref()
+        .and_then(|v| v.first())
+        .and_then(|r| parse_hhmm(&r[0]))
+        .unwrap_or(0) as usize;
+    let mut cycle_start = preferred_start;
+    let day = MINUTES_PER_DAY as usize;
+    if coverage[cycle_start] == coverage[(cycle_start + day - 1) % day] {
+        if let Some(boundary) = (0..day).find(|&m| coverage[m] != coverage[(m + day - 1) % day]) {
+            cycle_start = boundary;
+        }
+    }
+
+    let mut segments: Vec<(usize, u32, u32)> = Vec::new();
+    let mut elapsed = 0usize;
+    while elapsed < day {
+        let start = (cycle_start + elapsed) % day;
+        let plan_idx = coverage[start] as usize;
+        let mut duration = 1usize;
+        while elapsed + duration < day && coverage[(start + duration) % day] as usize == plan_idx {
+            duration += 1;
+        }
+        segments.push((plan_idx, start as u32, duration as u32));
+        elapsed += duration;
+    }
+    if segments.len() > MAX_MANUAL_SHIFT_COUNT {
+        return Err(Error::msg(format!(
+            "排班文件按 period 展开后共有 {} 个时间班次，超过支持上限 {MAX_MANUAL_SHIFT_COUNT} 班",
+            segments.len()
+        )));
+    }
+
+    let mut expanded = Vec::with_capacity(segments.len());
+    let mut source_indexes = Vec::with_capacity(segments.len());
+    for (idx, (plan_idx, start, duration)) in segments.into_iter().enumerate() {
+        cancel.check()?;
+        let mut p = plans[plan_idx].clone();
+        p.name = format!("班次 {}", idx + 1);
+        p.period = Some(period_for_segment(start, duration));
+        p.duration = Some(f64::from(duration));
+        expanded.push(p);
+        source_indexes.push(Some(plan_idx));
+    }
+    Ok((expanded, source_indexes))
+}
+
+fn default_243_contract_blueprint() -> ContractBaseBlueprint {
+    let mut rooms = vec![ContractRoomBlueprint {
+        id: "control".to_string(),
+        kind: ContractFacilityKind::ControlCenter,
+        level: 5,
+        product: None,
+        dorm_beds: None,
+        dorm_ambience_level: None,
+    }];
+    for i in 1..=2 {
+        rooms.push(ContractRoomBlueprint {
+            id: format!("trade_{i}"),
+            kind: ContractFacilityKind::TradePost,
+            level: 3,
+            product: Some(ContractRoomProduct::Trade(ContractTradeRoomProduct {
+                trade: ContractTradeProductSpec {
+                    order: ContractTradeOrderKind::Gold,
+                },
+            })),
+            dorm_beds: None,
+            dorm_ambience_level: None,
+        });
+    }
+    for i in 1..=4 {
+        rooms.push(ContractRoomBlueprint {
+            id: format!("manu_{i}"),
+            kind: ContractFacilityKind::Factory,
+            level: 3,
+            product: Some(ContractRoomProduct::Factory(ContractFactoryRoomProduct {
+                factory: ContractFactoryProductSpec {
+                    recipe: ContractFactoryRecipeKind::Gold,
+                },
+            })),
+            dorm_beds: None,
+            dorm_ambience_level: None,
+        });
+    }
+    for i in 1..=3 {
+        rooms.push(ContractRoomBlueprint {
+            id: format!("power_{i}"),
+            kind: ContractFacilityKind::PowerPlant,
+            level: 3,
+            product: None,
+            dorm_beds: None,
+            dorm_ambience_level: None,
+        });
+    }
+    for i in 1..=4 {
+        rooms.push(ContractRoomBlueprint {
+            id: format!("dorm_{i}"),
+            kind: ContractFacilityKind::Dormitory,
+            level: 5,
+            product: None,
+            dorm_beds: Some(5),
+            dorm_ambience_level: Some(5),
+        });
+    }
+    rooms.push(ContractRoomBlueprint {
+        id: "meeting".to_string(),
+        kind: ContractFacilityKind::MeetingRoom,
+        level: 3,
+        product: None,
+        dorm_beds: None,
+        dorm_ambience_level: None,
+    });
+    rooms.push(ContractRoomBlueprint {
+        id: "workshop".to_string(),
+        kind: ContractFacilityKind::Workshop,
+        level: 3,
+        product: None,
+        dorm_beds: None,
+        dorm_ambience_level: None,
+    });
+    rooms.push(ContractRoomBlueprint {
+        id: "office".to_string(),
+        kind: ContractFacilityKind::Office,
+        level: 3,
+        product: None,
+        dorm_beds: None,
+        dorm_ambience_level: None,
+    });
+    ContractBaseBlueprint {
+        template: Some("243".to_string()),
+        drone_cap: 135,
+        scenario: ContractBlueprintScenario::default(),
+        rooms,
+    }
+}
+
+fn parse_imported_room_product(
+    kind: ContractFacilityKind,
+    raw: Option<&str>,
+) -> Option<ContractRoomProduct> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_lowercase();
+    match kind {
+        ContractFacilityKind::TradePost => {
+            if matches!(
+                lower.as_str(),
+                "orundum" | "originium shard" | "originium" | "oru" | "开采协力"
+            ) || s == "Orundum"
+            {
+                Some(ContractRoomProduct::Trade(ContractTradeRoomProduct {
+                    trade: ContractTradeProductSpec {
+                        order: ContractTradeOrderKind::Originium,
+                    },
+                }))
+            } else if matches!(lower.as_str(), "lmd" | "gold" | "pure gold" | "龙门商法")
+                || s == "LMD"
+            {
+                Some(ContractRoomProduct::Trade(ContractTradeRoomProduct {
+                    trade: ContractTradeProductSpec {
+                        order: ContractTradeOrderKind::Gold,
+                    },
+                }))
+            } else {
+                None
+            }
+        }
+        ContractFacilityKind::Factory => {
+            let recipe = if lower == "all" || s == "通用生产" {
+                Some(ContractFactoryRecipeKind::All)
+            } else if matches!(
+                lower.as_str(),
+                "battle record" | "exp" | "exp3" | "作战记录"
+            ) {
+                Some(ContractFactoryRecipeKind::BattleRecord)
+            } else if matches!(
+                lower.as_str(),
+                "originium shard" | "originium" | "ori" | "orirock" | "源石碎片"
+            ) {
+                Some(ContractFactoryRecipeKind::Originium)
+            } else if matches!(lower.as_str(), "pure gold" | "gold" | "贵金属") {
+                Some(ContractFactoryRecipeKind::Gold)
+            } else {
+                None
+            }?;
+            Some(ContractRoomProduct::Factory(ContractFactoryRoomProduct {
+                factory: ContractFactoryProductSpec { recipe },
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn layout_from_contract_maa(
+    plans: &[ContractMaaPlan],
+    current_layout: Option<&ContractBaseBlueprint>,
+) -> ContractBaseBlueprint {
+    let has_current_layout = current_layout.is_some();
+    let base = current_layout
+        .cloned()
+        .unwrap_or_else(default_243_contract_blueprint);
+
+    fn group_slots(
+        plan: &ContractMaaPlan,
+        kind: ContractFacilityKind,
+    ) -> Option<&[ContractMaaRoomSlot]> {
+        match kind {
+            ContractFacilityKind::ControlCenter => plan.rooms.control.as_deref(),
+            ContractFacilityKind::TradePost => plan.rooms.trading.as_deref(),
+            ContractFacilityKind::Factory => plan.rooms.manufacture.as_deref(),
+            ContractFacilityKind::PowerPlant => plan.rooms.power.as_deref(),
+            ContractFacilityKind::Dormitory => plan.rooms.dormitory.as_deref(),
+            ContractFacilityKind::Office => plan.rooms.hire.as_deref(),
+            ContractFacilityKind::MeetingRoom => plan.rooms.meeting.as_deref(),
+            ContractFacilityKind::Workshop => plan.rooms.processing.as_deref(),
+            _ => None,
+        }
+    }
+
+    let kind_meta = [
+        (ContractFacilityKind::ControlCenter, "control", 5_u8),
+        (ContractFacilityKind::TradePost, "trade", 3_u8),
+        (ContractFacilityKind::Factory, "manu", 3_u8),
+        (ContractFacilityKind::PowerPlant, "power", 3_u8),
+        (ContractFacilityKind::Dormitory, "dorm", 5_u8),
+        (ContractFacilityKind::MeetingRoom, "meeting", 3_u8),
+        (ContractFacilityKind::Office, "office", 3_u8),
+        (ContractFacilityKind::Workshop, "workshop", 3_u8),
+    ];
+
+    let apply_product_override = |room: &mut ContractRoomBlueprint, kind_idx: usize| {
+        if let Some(imported_prod) = plans
+            .iter()
+            .filter_map(|p| group_slots(p, room.kind))
+            .filter_map(|s| s.get(kind_idx))
+            .find_map(|slot| parse_imported_room_product(room.kind, slot.product.as_deref()))
+        {
+            room.product = Some(match imported_prod {
+                ContractRoomProduct::Trade(mut t) if room.level < 3 => {
+                    t.trade.order = ContractTradeOrderKind::Gold;
+                    ContractRoomProduct::Trade(t)
+                }
+                other => other,
+            });
+        }
+    };
+
+    let make_extra_room =
+        |kind: ContractFacilityKind, prefix: &str, default_level: u8, idx: usize| {
+            let id = if matches!(
+                kind,
+                ContractFacilityKind::ControlCenter
+                    | ContractFacilityKind::MeetingRoom
+                    | ContractFacilityKind::Office
+                    | ContractFacilityKind::Workshop
+            ) && idx == 0
+            {
+                prefix.to_string()
+            } else {
+                format!("{prefix}_{}", idx + 1)
+            };
+            let mut room = ContractRoomBlueprint {
+                id,
+                kind,
+                level: default_level,
+                product: match kind {
+                    ContractFacilityKind::TradePost => {
+                        Some(ContractRoomProduct::Trade(ContractTradeRoomProduct {
+                            trade: ContractTradeProductSpec {
+                                order: ContractTradeOrderKind::Gold,
+                            },
+                        }))
+                    }
+                    ContractFacilityKind::Factory => {
+                        Some(ContractRoomProduct::Factory(ContractFactoryRoomProduct {
+                            factory: ContractFactoryProductSpec {
+                                recipe: ContractFactoryRecipeKind::Gold,
+                            },
+                        }))
+                    }
+                    _ => None,
+                },
+                dorm_beds: (kind == ContractFacilityKind::Dormitory).then_some(5),
+                dorm_ambience_level: (kind == ContractFacilityKind::Dormitory).then_some(5),
+            };
+            apply_product_override(&mut room, idx);
+            room
+        };
+
+    let mut rooms: Vec<ContractRoomBlueprint> = Vec::new();
+    if has_current_layout {
+        // Preserve caller/physical room order from `current_layout` verbatim while updating products and appending any missing rooms.
+        let mut seen_counts: HashMap<ContractFacilityKind, usize> = HashMap::new();
+        for existing_room in &base.rooms {
+            let mut room = existing_room.clone();
+            let idx = *seen_counts.get(&room.kind).unwrap_or(&0);
+            seen_counts.insert(room.kind, idx + 1);
+            if kind_meta.iter().any(|(k, _, _)| *k == room.kind) {
+                apply_product_override(&mut room, idx);
+            }
+            rooms.push(room);
+        }
+        for (kind, prefix, default_level) in kind_meta {
+            let existing_cnt = *seen_counts.get(&kind).unwrap_or(&0);
+            let spec_max = plans
+                .iter()
+                .filter_map(|p| group_slots(p, kind))
+                .map(|s| s.len())
+                .max()
+                .unwrap_or(0);
+            for idx in existing_cnt..spec_max {
+                rooms.push(make_extra_room(kind, prefix, default_level, idx));
+            }
+        }
+        if !seen_counts.contains_key(&ContractFacilityKind::Recycle)
+            && plans.iter().any(|p| p.rooms.recycle.is_some())
+        {
+            rooms.push(ContractRoomBlueprint {
+                id: "recycle".to_string(),
+                kind: ContractFacilityKind::Recycle,
+                level: 3,
+                product: None,
+                dorm_beds: None,
+                dorm_ambience_level: None,
+            });
+        }
+        if !seen_counts.contains_key(&ContractFacilityKind::TrainingRoom)
+            && plans
+                .iter()
+                .any(|p| p.rooms.training.as_ref().is_some_and(|v| !v.is_empty()))
+        {
+            rooms.push(ContractRoomBlueprint {
+                id: "training_room".to_string(),
+                kind: ContractFacilityKind::TrainingRoom,
+                level: 3,
+                product: None,
+                dorm_beds: None,
+                dorm_ambience_level: None,
+            });
+        }
+    } else {
+        for (kind, prefix, default_level) in kind_meta {
+            let existing: Vec<&ContractRoomBlueprint> =
+                base.rooms.iter().filter(|r| r.kind == kind).collect();
+            let specified: Vec<&[ContractMaaRoomSlot]> =
+                plans.iter().filter_map(|p| group_slots(p, kind)).collect();
+            if specified.is_empty() {
+                rooms.extend(existing.into_iter().cloned());
+                continue;
+            }
+            let max_len = specified
+                .iter()
+                .map(|s| s.len())
+                .max()
+                .unwrap_or(0)
+                .max(existing.len());
+            for idx in 0..max_len {
+                let mut room = existing
+                    .get(idx)
+                    .copied()
+                    .cloned()
+                    .unwrap_or_else(|| make_extra_room(kind, prefix, default_level, idx));
+                apply_product_override(&mut room, idx);
+                rooms.push(room);
+            }
+        }
+
+        if let Some(recycle_bp) = base
+            .rooms
+            .iter()
+            .find(|r| r.kind == ContractFacilityKind::Recycle)
+        {
+            rooms.push(recycle_bp.clone());
+        } else if plans.iter().any(|p| p.rooms.recycle.is_some()) {
+            rooms.push(ContractRoomBlueprint {
+                id: "recycle".to_string(),
+                kind: ContractFacilityKind::Recycle,
+                level: 3,
+                product: None,
+                dorm_beds: None,
+                dorm_ambience_level: None,
+            });
+        }
+
+        if let Some(training_bp) = base
+            .rooms
+            .iter()
+            .find(|r| r.kind == ContractFacilityKind::TrainingRoom)
+        {
+            rooms.push(training_bp.clone());
+        } else if plans
+            .iter()
+            .any(|p| p.rooms.training.as_ref().is_some_and(|v| !v.is_empty()))
+        {
+            rooms.push(ContractRoomBlueprint {
+                id: "training_room".to_string(),
+                kind: ContractFacilityKind::TrainingRoom,
+                level: 3,
+                product: None,
+                dorm_beds: None,
+                dorm_ambience_level: None,
+            });
+        }
+    }
+
+    let trading_cnt = rooms
+        .iter()
+        .filter(|r| r.kind == ContractFacilityKind::TradePost)
+        .count();
+    let manu_cnt = rooms
+        .iter()
+        .filter(|r| r.kind == ContractFacilityKind::Factory)
+        .count();
+    let power_cnt = rooms
+        .iter()
+        .filter(|r| r.kind == ContractFacilityKind::PowerPlant)
+        .count();
+    let template = if trading_cnt > 0 && manu_cnt > 0 && power_cnt > 0 {
+        Some(format!("{trading_cnt}{manu_cnt}{power_cnt}"))
+    } else {
+        base.template
+            .clone()
+            .or_else(|| Some("imported".to_string()))
+    };
+
+    ContractBaseBlueprint {
+        template,
+        drone_cap: base.drone_cap,
+        scenario: base.scenario,
+        rooms,
+    }
+}
+
+fn period_duration_minutes(period: Option<&[[String; 2]]>) -> Option<u32> {
+    let ranges = period?;
+    if ranges.is_empty() {
+        return None;
+    }
+    let mut total = 0_u32;
+    for [start_s, end_s] in ranges {
+        let start = parse_hhmm(start_s)?;
+        let end = parse_hhmm(end_s)?;
+        total = total.saturating_add(((end + MINUTES_PER_DAY - start) % MINUTES_PER_DAY) + 1);
+    }
+    (total > 0).then_some(total)
+}
+
+pub(crate) fn contract_maa_schedule_to_import_response(
+    orig_schedule: ContractMaaSchedule,
+    detected_format: ScheduleExternalFormat,
+    meta: ParsedScheduleMetadata,
+    current_layout: Option<&ContractBaseBlueprint>,
+    operbox: Option<&[ContractOperBoxEntry]>,
+    cancel: &CancelToken,
+) -> Result<ScheduleImportResponse> {
+    cancel.check()?;
+    let mut lossy_notes = Vec::new();
+
+    let (expanded_plans, source_indexes) = if let (Some(base_plans), Some(indexes)) =
+        (meta.baseline_plans.as_ref(), meta.source_indexes.as_ref())
+    {
+        if !base_plans.is_empty() && indexes.len() == base_plans.len() {
+            (base_plans.clone(), indexes.clone())
+        } else {
+            normalize_maa_plans_for_import(&orig_schedule.plans, &mut lossy_notes, cancel)?
+        }
+    } else {
+        normalize_maa_plans_for_import(&orig_schedule.plans, &mut lossy_notes, cancel)?
+    };
+
+    let layout = layout_from_contract_maa(&orig_schedule.plans, current_layout);
+    let owned_names: Option<HashSet<&str>> = operbox.map(|list| {
+        list.iter()
+            .filter(|e| e.own)
+            .map(|e| e.name.as_str())
+            .collect()
+    });
+
+    let schedule_mode = if orig_schedule
+        .plans
+        .iter()
+        .any(|p| p.period.as_ref().is_some_and(|v| !v.is_empty()))
+    {
+        ManualScheduleMode::Period
+    } else {
+        ManualScheduleMode::Sequential
+    };
+    let start_time = expanded_plans
+        .first()
+        .and_then(|p| p.period.as_ref())
+        .and_then(|v| v.first())
+        .map(|r| r[0].clone());
+
+    let shift_count = expanded_plans.len();
+    let mut shifts = Vec::with_capacity(shift_count);
+    let mut shift_baselines = Vec::with_capacity(shift_count);
+    let mut shift_room_baselines = Vec::with_capacity(shift_count);
+    let mut external_names_seen: HashSet<String> = HashSet::new();
+    let mut external_operator_names: Vec<String> = Vec::new();
+    let mut drone_targets: Vec<Option<String>> = vec![None; shift_count];
+
+    for (shift_idx, plan) in expanded_plans.iter().enumerate() {
+        if let Some(drones) = plan.drones.as_ref() {
+            if drones.enable && matches!(drones.room.as_str(), "trading" | "manufacture") {
+                let target_kind = if drones.room == "trading" {
+                    ContractFacilityKind::TradePost
+                } else {
+                    ContractFacilityKind::Factory
+                };
+                if let Some(room_bp) = layout
+                    .rooms
+                    .iter()
+                    .filter(|r| r.kind == target_kind)
+                    .nth(usize::from(drones.index.saturating_sub(1)))
+                {
+                    let target_shift = (shift_idx + shift_count - 1) % shift_count;
+                    drone_targets[target_shift] = Some(room_bp.id.clone());
+                }
+            }
+        }
+    }
+
+    let base_bp: BaseBlueprint = (&layout).into();
+    for (shift_idx, plan) in expanded_plans.iter().enumerate() {
+        cancel.check()?;
+        let period_min = period_duration_minutes(plan.period.as_deref());
+        let duration_hours = period_min
+            .map(|m| f64::from(m) / 60.0)
+            .or_else(|| {
+                plan.duration
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .map(|d| d / 60.0)
+            })
+            .unwrap_or(if shift_count == 1 { 24.0 } else { 12.0 });
+
+        let group_map: HashMap<&str, &[Option<String>]> = plan
+            .groups
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|g| (g.name.as_str(), g.operators.as_slice()))
+            .collect();
+
+        let mut group_indices: HashMap<ContractFacilityKind, usize> = HashMap::new();
+        let mut room_inputs = Vec::new();
+        let mut room_baselines = Vec::new();
+        let mut training_assist: Option<String> = None;
+
+        for (bp_room_idx, bp_room) in layout.rooms.iter().enumerate() {
+            let core_room = &base_bp.rooms[bp_room_idx];
+            let cap = manual_room_capacity(core_room);
+            let idx = *group_indices.get(&bp_room.kind).unwrap_or(&0);
+            group_indices.insert(bp_room.kind, idx + 1);
+
+            if bp_room.kind == ContractFacilityKind::TrainingRoom {
+                if let Some(t) = plan.rooms.training.as_deref().and_then(|v| v.get(idx)) {
+                    let trainee = t
+                        .operators_b
+                        .as_deref()
+                        .and_then(|v| v.first())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let trainer = t
+                        .operators_a
+                        .as_deref()
+                        .and_then(|v| v.first())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    if let Some(ref tr) = trainer {
+                        training_assist = Some(tr.clone());
+                    }
+                    let mut slots = Vec::new();
+                    if trainee.is_some() || trainer.is_some() {
+                        for name_opt in [trainee.clone(), trainer.clone()] {
+                            let is_ext = name_opt.as_deref().is_some_and(|n| {
+                                owned_names.as_ref().is_some_and(|o| !o.contains(n))
+                            });
+                            if let (true, Some(ref n)) = (is_ext, &name_opt) {
+                                if external_names_seen.insert(n.clone()) {
+                                    external_operator_names.push(n.clone());
+                                }
+                            }
+                            slots.push(ContractShiftSlotAssignment {
+                                operator: name_opt,
+                                skill_index: None,
+                                is_locked: false,
+                                is_autofill: false,
+                                is_external: is_ext,
+                            });
+                        }
+                    }
+                    let base_ops = slots.iter().map(|s| s.operator.clone()).collect();
+                    let base_skills = slots.iter().map(|s| s.skill_index).collect();
+                    room_inputs.push(ContractScheduleExportRoomInput {
+                        room_id: bp_room.id.clone(),
+                        facility: Some(bp_room.kind),
+                        level: Some(bp_room.level),
+                        slots,
+                        autofill: None,
+                        autofill_slots: Vec::new(),
+                        candidates: Vec::new(),
+                        skip: t.skip.unwrap_or(false),
+                        use_groups: None,
+                        maa_group_name: None,
+                        product: None,
+                        manual_skill_efficiency_pct: None,
+                    });
+                    room_baselines.push(ContractScheduleImportRoomBaseline {
+                        room_id: bp_room.id.clone(),
+                        operators: base_ops,
+                        skill_indexes: base_skills,
+                        locked: false,
+                        autofill: None,
+                        autofill_slots: Vec::new(),
+                        candidates: Vec::new(),
+                        skip: t.skip.unwrap_or(false),
+                        use_groups: None,
+                        maa_group_name: None,
+                        product: None,
+                    });
+                }
+                continue;
+            }
+
+            if bp_room.kind == ContractFacilityKind::Recycle {
+                if let Some(r) = plan.rooms.recycle.as_deref().and_then(|v| v.get(idx)) {
+                    let mut maa_group_name: Option<String> = None;
+                    let resolved_slots: Vec<(Option<String>, Option<u8>)> =
+                        if r.use_operator_groups == Some(true) {
+                            let candidate_group_names: Vec<&str> = r
+                                .operators
+                                .iter()
+                                .flatten()
+                                .map(|e| entry_name(e).trim())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            let picked = candidate_group_names
+                                .iter()
+                                .find_map(|gname| {
+                                    let ops = group_map.get(gname)?;
+                                    let all_owned = owned_names.as_ref().is_none_or(|owned| {
+                                        ops.iter().flatten().all(|n| owned.contains(n.as_str()))
+                                    });
+                                    all_owned.then_some((*gname, *ops))
+                                })
+                                .or_else(|| {
+                                    candidate_group_names.iter().find_map(|gname| {
+                                        group_map.get(gname).map(|ops| (*gname, *ops))
+                                    })
+                                });
+                            if let Some((gname, ops)) = picked {
+                                maa_group_name = Some(gname.to_string());
+                                ops.iter().take(cap).map(|o| (o.clone(), None)).collect()
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            r.operators
+                                .iter()
+                                .take(cap)
+                                .map(|entry_opt| match entry_opt {
+                                    Some(ContractMaaOperatorEntry::Name(n)) => {
+                                        let t = n.trim();
+                                        ((!t.is_empty()).then(|| t.to_string()), None)
+                                    }
+                                    Some(ContractMaaOperatorEntry::Detailed(
+                                        ContractMaaDetailedOperator { name, skill },
+                                    )) => {
+                                        let t = name.trim();
+                                        (
+                                            (!t.is_empty()).then(|| t.to_string()),
+                                            skill.as_ref().copied(),
+                                        )
+                                    }
+                                    None => (None, None),
+                                })
+                                .collect()
+                        };
+                    let slots: Vec<ContractShiftSlotAssignment> = resolved_slots
+                        .into_iter()
+                        .map(|(name, skill)| {
+                            let is_ext = name.as_deref().is_some_and(|n| {
+                                owned_names.as_ref().is_some_and(|o| !o.contains(n))
+                            });
+                            if let (true, Some(ref n)) = (is_ext, &name) {
+                                if external_names_seen.insert(n.clone()) {
+                                    external_operator_names.push(n.clone());
+                                }
+                            }
+                            ContractShiftSlotAssignment {
+                                operator: name,
+                                skill_index: skill,
+                                is_locked: false,
+                                is_autofill: false,
+                                is_external: is_ext,
+                            }
+                        })
+                        .collect();
+                    let base_ops: Vec<Option<String>> =
+                        slots.iter().map(|s| s.operator.clone()).collect();
+                    let base_skills: Vec<Option<u8>> =
+                        slots.iter().map(|s| s.skill_index).collect();
+                    room_inputs.push(ContractScheduleExportRoomInput {
+                        room_id: bp_room.id.clone(),
+                        facility: Some(bp_room.kind),
+                        level: Some(bp_room.level),
+                        slots,
+                        autofill: r.autofill,
+                        autofill_slots: Vec::new(),
+                        candidates: r.candidates.clone().unwrap_or_default(),
+                        skip: r.skip.unwrap_or(false),
+                        use_groups: r.use_operator_groups,
+                        maa_group_name: maa_group_name.clone(),
+                        product: None,
+                        manual_skill_efficiency_pct: None,
+                    });
+                    room_baselines.push(ContractScheduleImportRoomBaseline {
+                        room_id: bp_room.id.clone(),
+                        operators: base_ops,
+                        skill_indexes: base_skills,
+                        locked: false,
+                        autofill: r.autofill,
+                        autofill_slots: Vec::new(),
+                        candidates: r.candidates.clone().unwrap_or_default(),
+                        skip: r.skip.unwrap_or(false),
+                        use_groups: r.use_operator_groups,
+                        maa_group_name,
+                        product: None,
+                    });
+                }
+                continue;
+            }
+
+            let slot_opt = match bp_room.kind {
+                ContractFacilityKind::ControlCenter => {
+                    plan.rooms.control.as_deref().and_then(|v| v.get(idx))
+                }
+                ContractFacilityKind::TradePost => {
+                    plan.rooms.trading.as_deref().and_then(|v| v.get(idx))
+                }
+                ContractFacilityKind::Factory => {
+                    plan.rooms.manufacture.as_deref().and_then(|v| v.get(idx))
+                }
+                ContractFacilityKind::PowerPlant => {
+                    plan.rooms.power.as_deref().and_then(|v| v.get(idx))
+                }
+                ContractFacilityKind::Dormitory => {
+                    plan.rooms.dormitory.as_deref().and_then(|v| v.get(idx))
+                }
+                ContractFacilityKind::Office => plan.rooms.hire.as_deref().and_then(|v| v.get(idx)),
+                ContractFacilityKind::MeetingRoom => {
+                    plan.rooms.meeting.as_deref().and_then(|v| v.get(idx))
+                }
+                ContractFacilityKind::Workshop => {
+                    plan.rooms.processing.as_deref().and_then(|v| v.get(idx))
+                }
+                _ => None,
+            };
+
+            let Some(src) = slot_opt else {
+                continue;
+            };
+
+            let mut maa_group_name: Option<String> = None;
+            let resolved_slots: Vec<(Option<String>, Option<u8>)> =
+                if src.use_operator_groups == Some(true) {
+                    let candidate_group_names: Vec<&str> = src
+                        .operators
+                        .iter()
+                        .flatten()
+                        .map(|e| entry_name(e).trim())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let picked = candidate_group_names
+                        .iter()
+                        .find_map(|gname| {
+                            let ops = group_map.get(gname)?;
+                            let all_owned = owned_names.as_ref().is_none_or(|owned| {
+                                ops.iter().flatten().all(|n| owned.contains(n.as_str()))
+                            });
+                            all_owned.then_some((*gname, *ops))
+                        })
+                        .or_else(|| {
+                            candidate_group_names
+                                .iter()
+                                .find_map(|gname| group_map.get(gname).map(|ops| (*gname, *ops)))
+                        });
+                    if let Some((gname, ops)) = picked {
+                        maa_group_name = Some(gname.to_string());
+                        ops.iter().take(cap).map(|o| (o.clone(), None)).collect()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    src.operators
+                        .iter()
+                        .take(cap)
+                        .map(|entry_opt| match entry_opt {
+                            Some(ContractMaaOperatorEntry::Name(n)) => {
+                                let t = n.trim();
+                                ((!t.is_empty()).then(|| t.to_string()), None)
+                            }
+                            Some(ContractMaaOperatorEntry::Detailed(
+                                ContractMaaDetailedOperator { name, skill },
+                            )) => {
+                                let t = name.trim();
+                                (
+                                    (!t.is_empty()).then(|| t.to_string()),
+                                    skill.as_ref().copied(),
+                                )
+                            }
+                            None => (None, None),
+                        })
+                        .collect()
+                };
+
+            let slots: Vec<ContractShiftSlotAssignment> = resolved_slots
+                .into_iter()
+                .map(|(name, skill)| {
+                    let is_ext = name
+                        .as_deref()
+                        .is_some_and(|n| owned_names.as_ref().is_some_and(|o| !o.contains(n)));
+                    if let (true, Some(ref n)) = (is_ext, &name) {
+                        if external_names_seen.insert(n.clone()) {
+                            external_operator_names.push(n.clone());
+                        }
+                    }
+                    ContractShiftSlotAssignment {
+                        operator: name,
+                        skill_index: skill,
+                        is_locked: false,
+                        is_autofill: false,
+                        is_external: is_ext,
+                    }
+                })
+                .collect();
+
+            let mut af_slots: Vec<usize> = if src.autofill == Some(false) {
+                Vec::new()
+            } else {
+                src.autofill_slots
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        i < cap
+                            && slots
+                                .get(i)
+                                .and_then(|s| s.operator.as_deref())
+                                .is_none_or(|n| n.trim().is_empty())
+                    })
+                    .collect()
+            };
+            af_slots.sort_unstable();
+            af_slots.dedup();
+
+            let product = parse_imported_room_product(bp_room.kind, src.product.as_deref()).map(
+                |p| match p {
+                    ContractRoomProduct::Trade(mut t) if bp_room.level < 3 => {
+                        t.trade.order = ContractTradeOrderKind::Gold;
+                        ContractRoomProduct::Trade(t)
+                    }
+                    other => other,
+                },
+            );
+
+            let base_ops: Vec<Option<String>> = slots.iter().map(|s| s.operator.clone()).collect();
+            let base_skills: Vec<Option<u8>> = slots.iter().map(|s| s.skill_index).collect();
+            let candidates = src.candidates.clone().unwrap_or_default();
+
+            room_inputs.push(ContractScheduleExportRoomInput {
+                room_id: bp_room.id.clone(),
+                facility: Some(bp_room.kind),
+                level: Some(bp_room.level),
+                slots,
+                // Bug #2: preserve original `autofill: Option<bool>` verbatim (keep `None` when omitted!).
+                autofill: src.autofill,
+                autofill_slots: af_slots.clone(),
+                candidates: candidates.clone(),
+                skip: src.skip,
+                use_groups: src.use_operator_groups,
+                maa_group_name: maa_group_name.clone(),
+                product: product.clone(),
+                manual_skill_efficiency_pct: None,
+            });
+            room_baselines.push(ContractScheduleImportRoomBaseline {
+                room_id: bp_room.id.clone(),
+                operators: base_ops,
+                skill_indexes: base_skills,
+                locked: false,
+                autofill: src.autofill,
+                autofill_slots: af_slots,
+                candidates,
+                skip: src.skip,
+                use_groups: src.use_operator_groups,
+                maa_group_name,
+                product,
+            });
+        }
+
+        let fiammetta_target = if plan.fiammetta.enable && !plan.fiammetta.target.trim().is_empty()
+        {
+            let t = plan.fiammetta.target.trim().to_string();
+            if owned_names
+                .as_ref()
+                .is_some_and(|o| !o.contains(t.as_str()))
+                && external_names_seen.insert(t.clone())
+            {
+                external_operator_names.push(t.clone());
+            }
+            Some(t)
+        } else {
+            None
+        };
+
+        let shift_name = Some(plan.name.clone());
+        let shift_periods = plan.period.clone();
+        let shift_drone_target = drone_targets[shift_idx].clone();
+        let shift_empty_recycle = plan.rooms.recycle.as_ref().is_some_and(|v| v.is_empty());
+        let shift_maa_groups = plan.groups.clone();
+
+        shift_baselines.push(ContractScheduleImportShiftBaseline {
+            name: shift_name.clone(),
+            duration_hours,
+            periods: shift_periods.clone(),
+            fiammetta_target: fiammetta_target.clone(),
+            drone_target_room_id: shift_drone_target.clone(),
+            training_assist: training_assist.clone(),
+            empty_recycle: shift_empty_recycle,
+            maa_groups: shift_maa_groups.clone(),
+        });
+        shifts.push(ContractScheduleExportShiftInput {
+            name: shift_name,
+            duration_hours,
+            periods: shift_periods,
+            rooms: room_inputs,
+            fiammetta_target,
+            drone_target_room_id: shift_drone_target,
+            training_assist,
+            empty_recycle: shift_empty_recycle,
+            maa_groups: shift_maa_groups,
+        });
+        shift_room_baselines.push(room_baselines);
+    }
+
+    let import_context = Some(ContractScheduleImportContext {
+        title: meta.title,
+        author: meta.author,
+        description: meta.description,
+        id: meta.id,
+        building_type: meta.building_type,
+        plan_times: meta.plan_times,
+        plans: orig_schedule.plans,
+        source_indexes,
+        shift_baselines,
+        shift_room_baselines,
+    });
+
+    Ok(ScheduleImportResponse {
+        detected_format,
+        layout,
+        schedule: ContractScheduleDraft {
+            schedule_mode,
+            start_time,
+            external_operator_names,
+            shifts,
+        },
+        import_context,
+        lossy_notes,
+    })
 }

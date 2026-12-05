@@ -123,11 +123,11 @@ pub(super) fn main_backup_24_24_probe_report(
         } else {
             TeamLabel::Beta
         }],
-        resting_team: if index == 0 {
+        resting_team: Some(if index == 0 {
             TeamLabel::Beta
         } else {
             TeamLabel::Alpha
-        },
+        }),
         assignment: owner.assignment.clone(),
         fiammetta: actions[index].clone(),
         dorm_rest: None,

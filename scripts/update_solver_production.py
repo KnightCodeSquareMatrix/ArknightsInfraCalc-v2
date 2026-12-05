@@ -10,8 +10,8 @@ The script fixes the production target by default. It performs, in order:
 1. Build the current worktree with SOLVER_GIT_COMMIT / SOLVER_BUILT_AT
    injected, after verifying that crates/ has no uncommitted changes (the
    artifact must be uniquely identified by the tagged commit).
-2. Smoke-test the local ELF over `serve` (protocol 1, schema support,
-   executable fingerprint).
+2. Smoke-test the local ELF over `http-serve --bind 127.0.0.1:0`
+   (`/healthz` + `/v1/capabilities` contract_version=2, executable fingerprint).
 3. Package committed runtime data, excluding Bake tables and Box bundles,
    and update the GitHub Environment approval variable.
 4. Upload the ELF and data, replace shared/bin/infra-cli, its SHA-256 sidecar
@@ -44,11 +44,15 @@ import hashlib
 import io
 import json
 import os
+import re
+import selectors
 import shlex
 import subprocess
 import sys
 import tarfile
 import textwrap
+import time
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -189,41 +193,82 @@ def gh_environment_variable(gh_environment: str, value: str | None) -> str:
 
 
 def smoke_test(local_elf: Path, expected_sha256: str) -> None:
-    request = '{"id":"deploy-smoke","method":"ping","params":{}}\n'
-    probe = subprocess.run(
-        [str(local_elf), "serve", "--no-bake"],
-        input=request,
-        text=True,
-        capture_output=True,
-        timeout=60,
-        check=True,
+    proc = subprocess.Popen(
+        [str(local_elf), "http-serve", "--bind", "127.0.0.1:0", "--no-bake"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
-    for line in probe.stdout.splitlines():
-        if not line.strip():
-            continue
+    try:
+        base_url: str | None = None
+        deadline = time.monotonic() + 20.0
+        assert proc.stderr is not None
+        stderr_fd = proc.stderr.fileno()
+        os.set_blocking(stderr_fd, False)
+        selector = selectors.DefaultSelector()
+        selector.register(stderr_fd, selectors.EVENT_READ)
+        buf = b""
         try:
-            payload = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        result = payload.get("result")
-        if not isinstance(result, dict):
-            continue
-        schemas = result.get("supported_plan_schema_versions")
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                events = selector.select(timeout=remaining)
+                if not events:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                try:
+                    chunk = os.read(stderr_fd, 4096)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                buf += chunk
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    line = raw_line.decode("utf-8", errors="replace")
+                    match = re.search(r"listening on (http://127\.0\.0\.1:\d+)", line)
+                    if match:
+                        base_url = match.group(1)
+                        break
+                if base_url is not None:
+                    break
+        finally:
+            selector.close()
+        if base_url is None:
+            raise SystemExit("Local http-serve smoke test failed to bind listener.")
+
+        with urllib.request.urlopen(f"{base_url}/healthz", timeout=10) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+        with urllib.request.urlopen(f"{base_url}/v1/capabilities", timeout=10) as resp:
+            caps = json.loads(resp.read().decode("utf-8"))
+
+        features = caps.get("features")
         checks = {
-            "ok": payload.get("ok") is True,
-            "protocol_version": result.get("protocol_version") == 1,
-            "schema_support": isinstance(schemas, list) and 3 in schemas,
-            "fingerprint": result.get("solver_executable_sha256") == expected_sha256,
+            "health_ok": health.get("ok") is True,
+            "http_api_version": caps.get("http_api_version") == "v1",
+            "contract_version": caps.get("contract_version") == 2,
+            "schedule_model": caps.get("schedule_model") == "isomorphic_shifts_v1",
+            "schedule_import": isinstance(features, list) and "schedule_import" in features,
+            "schedule_export": isinstance(features, list) and "schedule_export" in features,
+            "fingerprint": caps.get("solver_executable_sha256") == expected_sha256,
         }
-        print(f"Smoke ping: {json.dumps({k: v for k, v in checks.items()}, indent=2)}")
+        print(f"Smoke capabilities: {json.dumps(checks, indent=2)}")
         print(
-            f"  git_commit={result.get('solver_git_commit')} "
-            f"built_at={result.get('solver_built_at')}"
+            f"  git_commit={caps.get('solver_git_commit')} "
+            f"built_at={caps.get('solver_built_at')}"
         )
         if not all(checks.values()):
-            raise SystemExit("Local smoke test failed; refusing to deploy.")
-        return
-    raise SystemExit("Local smoke test produced no protocol response.")
+            raise SystemExit("Local http-serve smoke test failed; refusing to deploy.")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def remote_deploy_script(
@@ -456,7 +501,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="optional public HTTPS health URL checked after activation",
     )
     parser.add_argument("--no-build", action="store_true", help="skip the cargo build step")
-    parser.add_argument("--skip-smoke", action="store_true", help="skip the local serve smoke test")
+    parser.add_argument("--skip-smoke", action="store_true", help="skip the local http-serve smoke test")
     parser.add_argument(
         "--skip-github",
         action="store_true",

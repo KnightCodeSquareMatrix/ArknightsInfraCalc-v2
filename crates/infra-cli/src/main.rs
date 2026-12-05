@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use commands::{
     advice_cmd, debug_cmd, export_contracts_cmd, http_serve_cmd, layout_cmd, plan_cmd, profile_cmd,
-    serve_cmd, verify_cmd,
+    verify_cmd,
 };
 use infra_core::instances::{default_instances_path, OperatorInstances};
 use infra_core::layout::LayoutContext;
@@ -69,7 +69,6 @@ fn run() -> Result<(), Error> {
         "trade" => trade_cmd(&command_args)?,
         "bench" => bench_cmd(&command_args)?,
         "debug" => debug_cmd(&command_args)?,
-        "serve" => serve_cmd(&command_args)?,
         "http-serve" => http_serve_cmd(&command_args)?,
         "export-contracts" => export_contracts_cmd(&command_args)?,
         "layout" => layout_cmd(&command_args)?,
@@ -98,7 +97,6 @@ fn print_usage() {
     eprintln!("  infra-cli bench --operbox <path> [--recipe gold|battle_record|originium] [--top <n>] [--runs <n>] [-o <file.csv>] [--text]");
     eprintln!("      (default manufacture: 4 lines = 2 gold + 2 battle_record; --recipe = single-line debug)");
     eprintln!("  infra-cli debug rerun --bundle <debug-bundle.json> [--top <n>] [--rotation <named|main-backup@H1/H2|abc@H1/H2/H3>] [--room <room_id> | --operator <name>] [--shift <1-based>] [--output-dir <new-dir>] [--pretty]");
-    eprintln!("  infra-cli serve");
     eprintln!("  infra-cli http-serve [--bind <addr:port>] [--slow-concurrency <n>] [--fast-concurrency <n>] [--perf]");
     eprintln!("  infra-cli export-contracts [--out-dir <dir>] [--ts-out <file>]");
     eprintln!("  infra-cli layout test --layout <path> --operbox <path> [--assignment <path>] [--top <n>] [-o <file.csv>] [--text]");

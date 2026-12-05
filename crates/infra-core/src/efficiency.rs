@@ -2,6 +2,7 @@ use std::fmt;
 use std::iter::Sum;
 use std::ops::{Add, AddAssign, Mul, Sub};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// 直接效率的唯一运行时表示。内部保存千分倍率；`1000` 表示 `1.000`。
@@ -247,5 +248,18 @@ impl<'de> Deserialize<'de> for Efficiency {
             return Err(serde::de::Error::custom("efficiency out of range"));
         }
         Ok(Self::from_decimal(value))
+    }
+}
+
+impl JsonSchema for Efficiency {
+    fn schema_name() -> String {
+        "Efficiency".to_string()
+    }
+
+    fn json_schema(_gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        schemars::schema::Schema::Object(schemars::schema::SchemaObject {
+            instance_type: Some(schemars::schema::InstanceType::Number.into()),
+            ..Default::default()
+        })
     }
 }

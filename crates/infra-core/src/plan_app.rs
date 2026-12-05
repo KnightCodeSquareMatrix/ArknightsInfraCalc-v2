@@ -1,4 +1,4 @@
-//! Shared application-layer entry points for `serve` (NDJSON) and `http-serve` (Tokio HTTP).
+//! Shared application-layer entry points for HTTP `http-serve` and CLI `plan` / `debug`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -11,20 +11,23 @@ use crate::box_profile::{
 };
 use crate::cancel::CancelToken;
 use crate::contracts::{
-    validate_contract_operbox, ContractAutoRoomSummary, ContractAutoRotationMetadata,
-    ContractAutoRotationTiming, ContractDailyProduction, ContractDailyTotals, ContractMaaDrones,
-    ContractMaaFiammetta, ContractMaaOperatorEntry, ContractMaaPlan, ContractMaaRecycleSlot,
-    ContractMaaRoomSlot, ContractMaaRooms, ContractMaaSchedule, ContractPlanComputeError,
-    ContractRoomEfficiencyLine, ContractRotationMode, ContractRotationShiftSummary,
-    ContractShiftEfficiencies, ContractSolveRotation, SolveRequest, SolveResponse,
+    validate_contract_operbox, ContractAutoDormSupport, ContractAutoFiammettaConfig,
+    ContractAutoFiammettaExchange, ContractAutoFiammettaTarget, ContractAutoRotationMeta,
+    ContractAutoRotationTiming, ContractDailyProduction, ContractDailyTotals, ContractFacilityKind,
+    ContractPlanComputeError, ContractRoomEfficiencyDetail, ContractRotationMode,
+    ContractScheduleModel, ContractScheduleShift, ContractScheduleWarning,
+    ContractShiftEfficiencies, ContractShiftEvents, ContractShiftRoom, ContractShiftSlotAssignment,
+    ManualDroneAccounting, ManualOutputKind, ManualShiftDroneSummary, SolveRequest, SolveResponse,
+    HTTP_CONTRACT_VERSION,
 };
 use crate::error::{Error, Result};
-use crate::export::maa::{MaaDrones, MaaFiammetta, MaaPlan, MaaRecycleSlot, MaaRoomSlot, MaaRooms};
 use crate::export::{
     build_from_auto_rotation, build_from_team_rotation, MaaExportOptions, MaaSchedule,
 };
 use crate::instances::OperatorInstances;
-use crate::layout::{AssignBaseOptions, BaseBlueprint};
+use crate::layout::{
+    AssignBaseOptions, BaseAssignment, BaseBlueprint, FacilityKind, RoomBlueprint, RoomProduct,
+};
 use crate::mood::MoodModel;
 use crate::operbox::{OperBox, OperBoxEntry};
 use crate::pool::{build_manufacture_pool, build_trade_pool};
@@ -34,22 +37,27 @@ use crate::schedule::{
     assert_final_rotation_invariants_for_request_with_model_and_cancel,
     average_assignment_production, evaluate_base_assignment_efficiencies_with_model_and_cancel,
     schedule_auto_rotation, schedule_timed_rotation_request, AutoRotationReport,
-    AutoRotationTiming, DailyTotals, RotationRequest, ShiftEfficiencies, TeamLabel,
-    TeamRotationReport, TimedRotationProfile, TimedRotationRequest,
+    AutoRotationTiming, DailyTotals, DroneAction, RoomEfficiencyLine, RotationRequest,
+    ShiftEfficiencies, TeamLabel, TeamRotationReport, TimedRotationProfile, TimedRotationRequest,
 };
 use crate::skill_table::SkillTable;
 use crate::tier::PromotionTier;
+use crate::trade::input::TradeOrderKind;
+use crate::trade::unit_output::regular_trade_unit_output_per_day;
 use crate::training_advice::{
     build_player_training_advice_from_room_lines, PlayerTrainingAdviceReport,
     TrainingAdviceKnowledge,
 };
+use crate::types::RecipeKind;
 
-pub const MIN_PLAN_SCHEMA_VERSION: u32 = 1;
-pub const MAX_PLAN_SCHEMA_VERSION: u32 = 8;
 pub const MAX_LAYOUT_ROOMS: usize = 64;
 pub const MAX_LABEL_BYTES: usize = 200;
 pub const MAX_TOP_K: usize = 100;
 pub const MAX_OPERBOX_ENTRIES: usize = 1000;
+const ORUNDUM_ORDER_BASE_DAILY: f64 = 240.0;
+const GOLD_VALUE_BASE_DAILY: f64 = 10_000.0;
+const EXPERIENCE_BASE_DAILY: f64 = 8_000.0;
+const SHARD_BASE_DAILY: f64 = 24.0;
 
 /// Read-only solver datasets borrowed for one orchestration pass.
 #[derive(Clone, Copy)]
@@ -125,9 +133,8 @@ impl<'a> From<&'a SolverCoreData> for PlanAppResources<'a> {
     }
 }
 
-/// Transport-neutral orchestration inputs shared across CLI, NDJSON `serve`, and HTTP `http-serve`.
+/// Transport-neutral orchestration inputs shared across CLI `plan` and HTTP `http-serve`.
 pub struct PlanAppInput<'a> {
-    pub schema_version: u32,
     pub blueprint: &'a BaseBlueprint,
     pub operbox: &'a OperBox,
     pub layout_label: &'a str,
@@ -149,7 +156,6 @@ pub struct PlanAppInput<'a> {
 /// Pre-validated HTTP solve inputs ready for worker execution.
 #[derive(Debug, Clone)]
 pub struct ValidatedSolveInput {
-    pub schema_version: u32,
     pub blueprint: BaseBlueprint,
     pub operbox: OperBox,
     pub layout_label: String,
@@ -164,6 +170,7 @@ pub struct ValidatedSolveInput {
 }
 
 pub struct TimedExecution {
+    pub blueprint: BaseBlueprint,
     pub current: LayoutProbe,
     pub profile: Option<BoxProfile>,
     pub maa: Option<MaaSchedule>,
@@ -171,6 +178,7 @@ pub struct TimedExecution {
 }
 
 pub struct TimedFailure {
+    pub blueprint: BaseBlueprint,
     pub current: Option<LayoutProbe>,
     pub rotation: Option<TeamRotationReport>,
     pub profile: Option<BoxProfile>,
@@ -180,13 +188,14 @@ pub struct TimedFailure {
 }
 
 pub struct AutoExecution {
+    pub blueprint: BaseBlueprint,
     pub report: AutoRotationReport,
     pub display_profile: TimedRotationProfile,
     pub daily: DailyTotals,
     pub scores: Vec<ShiftEfficiencies>,
     pub shift_hours: [f64; 2],
     pub profile: BoxProfile,
-    pub maa: MaaSchedule,
+    pub maa: Option<MaaSchedule>,
     pub training_advice: PlayerTrainingAdviceReport,
 }
 
@@ -255,10 +264,10 @@ pub fn validated_label(value: Option<&str>, fallback: &str, field: &str) -> Resu
 
 /// Validate an HTTP `SolveRequest` before acquiring slow-lane execution capacity.
 pub fn validate_solve_request(request: &SolveRequest) -> Result<ValidatedSolveInput> {
-    if !(MIN_PLAN_SCHEMA_VERSION..=MAX_PLAN_SCHEMA_VERSION).contains(&request.schema_version) {
+    if request.contract_version != HTTP_CONTRACT_VERSION {
         return Err(Error::msg(format!(
-            "unsupported plan schema version {}; expected {} through {}",
-            request.schema_version, MIN_PLAN_SCHEMA_VERSION, MAX_PLAN_SCHEMA_VERSION
+            "unsupported contract_version {}; expected {HTTP_CONTRACT_VERSION}",
+            request.contract_version
         )));
     }
     if request.options.top == 0 || request.options.top > MAX_TOP_K {
@@ -291,12 +300,6 @@ pub fn validate_solve_request(request: &SolveRequest) -> Result<ValidatedSolveIn
         "operbox label",
     )?;
     let rotation_request = request.options.rotation.to_core()?;
-    if matches!(rotation_request, RotationRequest::Auto(_)) && request.schema_version != 8 {
-        return Err(Error::msg(format!(
-            "auto rotation requires schema_version 8 (got {})",
-            request.schema_version
-        )));
-    }
     if matches!(
         rotation_request,
         RotationRequest::Timed(TimedRotationRequest::Named(
@@ -316,7 +319,6 @@ pub fn validate_solve_request(request: &SolveRequest) -> Result<ValidatedSolveIn
         .collect();
 
     Ok(ValidatedSolveInput {
-        schema_version: request.schema_version,
         blueprint,
         operbox,
         layout_label,
@@ -355,7 +357,6 @@ pub fn execute_validated_solve(
     let outcome = execute_plan_with_resources(
         resources,
         PlanAppInput {
-            schema_version: validated.schema_version,
             blueprint: &validated.blueprint,
             operbox: &validated.operbox,
             layout_label: &validated.layout_label,
@@ -370,12 +371,12 @@ pub fn execute_validated_solve(
             support_combinations_enable: validated.support_combinations_enable,
             assert_invariants: validated.assert_invariants,
             requested_profile: true,
-            requested_maa: true,
+            requested_maa: false,
             requested_training_advice: true,
         },
         cancel,
     )?;
-    project_solve_response(validated.schema_version, outcome)
+    project_solve_response(outcome)
 }
 
 /// Shared orchestration entrypoint used by both HTTP `http-serve` and NDJSON/CLI `serve`/`plan`.
@@ -483,6 +484,7 @@ fn execute_timed_inner(
                 return Err(error);
             }
             return Ok(AppSolveOutcome::TimedPartialFailure(TimedFailure {
+                blueprint: input.blueprint.clone(),
                 current: None,
                 rotation: error.partial_rotation_report(),
                 profile: None,
@@ -588,6 +590,7 @@ fn execute_timed_inner(
                     )
                 });
             return Ok(AppSolveOutcome::TimedPartialFailure(TimedFailure {
+                blueprint: input.blueprint.clone(),
                 current: Some(current),
                 rotation: None,
                 profile: None,
@@ -642,6 +645,7 @@ fn execute_timed_inner(
                     )
                 });
             return Ok(AppSolveOutcome::TimedPartialFailure(TimedFailure {
+                blueprint: input.blueprint.clone(),
                 current: Some(current),
                 rotation: None,
                 profile,
@@ -666,6 +670,7 @@ fn execute_timed_inner(
         });
 
     Ok(AppSolveOutcome::TimedComplete(TimedExecution {
+        blueprint: input.blueprint.clone(),
         current,
         profile,
         maa,
@@ -874,11 +879,16 @@ fn execute_auto_with_resources(
         },
     )?;
     cancel.check()?;
-    let mut maa_options = MaaExportOptions::for_blueprint(input.blueprint);
-    if let Some(title) = input.maa_title {
-        maa_options.title = title.to_string();
-    }
-    let maa = build_from_auto_rotation(input.blueprint, &report, &maa_options)?;
+    let maa = input
+        .requested_maa
+        .then(|| {
+            let mut maa_options = MaaExportOptions::for_blueprint(input.blueprint);
+            if let Some(title) = input.maa_title {
+                maa_options.title = title.to_string();
+            }
+            build_from_auto_rotation(input.blueprint, &report, &maa_options)
+        })
+        .transpose()?;
     let knowledge = resources.training_advice_knowledge.ok_or_else(|| {
         Error::msg("training_advice_knowledge is required for auto rotation execution")
     })?;
@@ -889,6 +899,7 @@ fn execute_auto_with_resources(
         scores.iter().flat_map(|score| score.room_lines.iter()),
     );
     Ok(AppSolveOutcome::AutoComplete(AutoExecution {
+        blueprint: input.blueprint.clone(),
         report,
         display_profile,
         daily,
@@ -917,29 +928,17 @@ pub fn build_timed_training_advice(
     )
 }
 
-/// Project an `AppSolveOutcome` to the unified HTTP v1 `SolveResponse` DTO.
-pub fn project_solve_response(
-    schema_version: u32,
-    outcome: AppSolveOutcome,
-) -> Result<SolveResponse> {
+/// Project an `AppSolveOutcome` to the unified HTTP v1 (contract v2) `SolveResponse` DTO.
+pub fn project_solve_response(outcome: AppSolveOutcome) -> Result<SolveResponse> {
     match outcome {
         AppSolveOutcome::TimedComplete(timed) => Ok(SolveResponse {
-            schema_version,
-            rotation_mode: ContractRotationMode::Timed,
-            daily_is_estimate: false,
-            maa_execution_complete: true,
-            profile: timed
-                .profile
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()?,
-            rotation: Some(project_timed_rotation(&timed.current.rotation)?),
-            maa: timed.maa.as_ref().map(project_maa_schedule),
-            training_advice: timed
-                .training_advice
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()?,
+            contract_version: HTTP_CONTRACT_VERSION,
+            schedule: Some(project_timed_schedule(
+                &timed.blueprint,
+                &timed.current.rotation,
+            )?),
+            profile: timed.profile,
+            training_advice: timed.training_advice,
             error: None,
         }),
         AppSolveOutcome::TimedPartialFailure(failure) => {
@@ -949,38 +948,24 @@ pub fn project_solve_response(
                 .map(|current| &current.rotation)
                 .or(failure.rotation.as_ref());
             Ok(SolveResponse {
-                schema_version,
-                rotation_mode: ContractRotationMode::Timed,
-                daily_is_estimate: false,
-                maa_execution_complete: true,
-                profile: failure
-                    .profile
-                    .as_ref()
-                    .map(serde_json::to_value)
+                contract_version: HTTP_CONTRACT_VERSION,
+                schedule: rotation_report
+                    .map(|report| project_timed_schedule(&failure.blueprint, report))
                     .transpose()?,
-                rotation: rotation_report.map(project_timed_rotation).transpose()?,
-                maa: failure.maa.as_ref().map(project_maa_schedule),
-                training_advice: failure
-                    .training_advice
-                    .as_ref()
-                    .map(serde_json::to_value)
-                    .transpose()?,
+                profile: failure.profile,
+                training_advice: failure.training_advice,
                 error: Some(ContractPlanComputeError {
                     code: "PLAN_FAILED".to_string(),
-                    stage: "plan.compute".to_string(),
+                    stage: "solve".to_string(),
                     message: failure.error.to_string(),
                 }),
             })
         }
         AppSolveOutcome::AutoComplete(auto) => Ok(SolveResponse {
-            schema_version,
-            rotation_mode: ContractRotationMode::AutoRotation,
-            daily_is_estimate: true,
-            maa_execution_complete: false,
-            profile: Some(serde_json::to_value(&auto.profile)?),
-            rotation: Some(project_auto_rotation(&auto)?),
-            maa: Some(project_maa_schedule(&auto.maa)),
-            training_advice: Some(serde_json::to_value(&auto.training_advice)?),
+            contract_version: HTTP_CONTRACT_VERSION,
+            schedule: Some(project_auto_schedule(&auto)?),
+            profile: Some(auto.profile),
+            training_advice: Some(auto.training_advice),
             error: None,
         }),
     }
@@ -988,6 +973,8 @@ pub fn project_solve_response(
 
 fn timed_profile_wire_name(profile: TimedRotationProfile) -> &'static str {
     match profile {
+        TimedRotationProfile::Single24 => "single_24",
+        TimedRotationProfile::GenericSingle => "generic_single",
         TimedRotationProfile::Abc12_6_6 => "abc_12_6_6",
         TimedRotationProfile::Abc12_12_12 => "abc_12_12_12",
         TimedRotationProfile::MainBackup12_12 => "main_backup_12_12",
@@ -1008,126 +995,608 @@ fn team_label_wire_name(label: TeamLabel) -> &'static str {
     }
 }
 
-fn project_timed_rotation(rotation: &TeamRotationReport) -> Result<ContractSolveRotation> {
-    let shifts = rotation
-        .shifts
-        .iter()
-        .map(|shift| {
-            Ok(ContractRotationShiftSummary {
-                index: shift.index,
-                duration_hours: shift.duration_hours,
-                active_teams: shift
-                    .active_teams
-                    .iter()
-                    .map(|team| team_label_wire_name(*team).to_string())
-                    .collect(),
-                resting_team: Some(team_label_wire_name(shift.resting_team).to_string()),
-                assignment: serde_json::to_value(&shift.assignment)?,
-                efficiencies: project_shift_efficiencies(&shift.efficiencies),
-                weighted_trade: shift.weighted_trade.as_f64(),
-                weighted_manufacture: shift.weighted_manufacture.as_f64(),
-                weighted_power: shift.weighted_power.as_f64(),
+fn room_efficiency_detail(
+    bp_room: &RoomBlueprint,
+    line: Option<&RoomEfficiencyLine>,
+    member_count: usize,
+) -> Option<ContractRoomEfficiencyDetail> {
+    match bp_room.kind {
+        FacilityKind::TradePost => {
+            let order = match bp_room.product.as_ref() {
+                Some(RoomProduct::Trade { order }) => *order,
+                _ => TradeOrderKind::Gold,
+            };
+            let output_kind = Some(match order {
+                TradeOrderKind::Gold => ManualOutputKind::Lmd,
+                TradeOrderKind::Originium => ManualOutputKind::Orundum,
+            });
+            if let Some(line) = line.filter(|_| member_count > 0) {
+                let total_eff = line.total_efficiency.as_f64();
+                let gold_eq = line.gold_equivalent_efficiency.as_f64();
+                let gold_mult = if gold_eq > 0.0 && total_eff > 0.0 {
+                    (gold_eq / total_eff * 1000.0).round() / 1000.0
+                } else {
+                    0.0
+                };
+                let daily_output = match order {
+                    TradeOrderKind::Gold => line.trade_output_per_day,
+                    TradeOrderKind::Originium => {
+                        ORUNDUM_ORDER_BASE_DAILY * line.final_efficiency.as_f64()
+                    }
+                };
+                Some(ContractRoomEfficiencyDetail {
+                    base_efficiency: line.base_efficiency.as_f64(),
+                    skill_efficiency: line.trade_skill_efficiency.as_f64(),
+                    global_efficiency: line.global_efficiency.as_f64(),
+                    total_efficiency: total_eff,
+                    order_multiplier: line.order_multiplier.as_f64(),
+                    final_efficiency: line.final_efficiency.as_f64(),
+                    gold_equivalent_efficiency: gold_eq,
+                    gold_output_multiplier: Some(gold_mult),
+                    trade_equivalent_efficiency: Some(line.trade_equivalent_efficiency.as_f64()),
+                    daily_output: Some(daily_output),
+                    output_kind,
+                    rule_id: line.trade_rule_id.clone(),
+                    used_manual_skill_override: None,
+                })
+            } else {
+                Some(ContractRoomEfficiencyDetail {
+                    order_multiplier: 1.0,
+                    gold_output_multiplier: Some(0.0),
+                    trade_equivalent_efficiency: Some(0.0),
+                    daily_output: Some(0.0),
+                    output_kind,
+                    ..Default::default()
+                })
+            }
+        }
+        FacilityKind::Factory => {
+            let recipe = match bp_room.product.as_ref() {
+                Some(RoomProduct::Factory { recipe }) => *recipe,
+                _ => RecipeKind::Gold,
+            };
+            let output_kind = match recipe {
+                RecipeKind::Gold => Some(ManualOutputKind::PureGold),
+                RecipeKind::BattleRecord => Some(ManualOutputKind::BattleRecords),
+                RecipeKind::Originium => Some(ManualOutputKind::OriginiumShards),
+                RecipeKind::All => None,
+            };
+            if let Some(line) = line.filter(|_| member_count > 0) {
+                Some(ContractRoomEfficiencyDetail {
+                    base_efficiency: line.base_efficiency.as_f64(),
+                    skill_efficiency: line.manufacture_skill_efficiency.as_f64(),
+                    global_efficiency: line.global_efficiency.as_f64(),
+                    total_efficiency: line.total_efficiency.as_f64(),
+                    order_multiplier: 1.0,
+                    final_efficiency: line.final_efficiency.as_f64(),
+                    gold_equivalent_efficiency: 0.0,
+                    gold_output_multiplier: None,
+                    trade_equivalent_efficiency: None,
+                    daily_output: Some(line.manufacture_output_per_day),
+                    output_kind,
+                    rule_id: None,
+                    used_manual_skill_override: None,
+                })
+            } else {
+                Some(ContractRoomEfficiencyDetail {
+                    order_multiplier: 1.0,
+                    daily_output: Some(0.0),
+                    output_kind,
+                    ..Default::default()
+                })
+            }
+        }
+        FacilityKind::PowerPlant => {
+            let skill_eff = line
+                .filter(|_| member_count > 0)
+                .map(|l| l.operator_efficiency.as_f64())
+                .unwrap_or(0.0);
+            let total_eff = ((1.0 + skill_eff) * 1000.0).round() / 1000.0;
+            Some(ContractRoomEfficiencyDetail {
+                base_efficiency: 1.0,
+                skill_efficiency: skill_eff,
+                global_efficiency: 0.0,
+                total_efficiency: total_eff,
+                order_multiplier: 1.0,
+                final_efficiency: total_eff,
+                gold_equivalent_efficiency: 0.0,
+                gold_output_multiplier: None,
+                trade_equivalent_efficiency: None,
+                daily_output: None,
+                output_kind: Some(ManualOutputKind::Power),
+                rule_id: None,
+                used_manual_skill_override: None,
             })
-        })
-        .collect::<Result<Vec<_>>>()?;
+        }
+        FacilityKind::Recycle => line.map(|line| ContractRoomEfficiencyDetail {
+            base_efficiency: line.base_efficiency.as_f64(),
+            skill_efficiency: line.operator_efficiency.as_f64(),
+            global_efficiency: 0.0,
+            total_efficiency: line.total_efficiency.as_f64(),
+            order_multiplier: 1.0,
+            final_efficiency: line.total_efficiency.as_f64(),
+            gold_equivalent_efficiency: 0.0,
+            gold_output_multiplier: None,
+            trade_equivalent_efficiency: None,
+            daily_output: None,
+            output_kind: None,
+            rule_id: None,
+            used_manual_skill_override: None,
+        }),
+        _ => None,
+    }
+}
 
-    Ok(ContractSolveRotation {
-        profile: timed_profile_wire_name(rotation.profile).to_string(),
+fn shift_drone_summary(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    efficiencies: &ShiftEfficiencies,
+    drone: Option<&DroneAction>,
+    shift_index: usize,
+    duration_hours: f64,
+    total_hours: f64,
+) -> ManualShiftDroneSummary {
+    let scale = if total_hours > 0.0 {
+        24.0 / total_hours
+    } else {
+        1.0
+    };
+    let lines_by_id: HashMap<&str, &RoomEfficiencyLine> = efficiencies
+        .room_lines
+        .iter()
+        .map(|l| (l.room_id.as_str(), l))
+        .collect();
+    let power_charge = 1.0
+        + blueprint
+            .rooms
+            .iter()
+            .filter(|r| r.kind == FacilityKind::PowerPlant)
+            .map(|r| {
+                let members = assignment.operators_in(&r.id);
+                let equiv = lines_by_id
+                    .get(r.id.0.as_str())
+                    .filter(|_| !members.is_empty())
+                    .map(|l| l.operator_efficiency.as_f64().max(0.0))
+                    .unwrap_or(0.0);
+                let working_bonus = if !members.is_empty() && equiv > 0.0 {
+                    0.05
+                } else {
+                    0.0
+                };
+                working_bonus + equiv
+            })
+            .sum::<f64>();
+    let drones = power_charge / 6.0 * duration_hours * 60.0;
+    let equiv_eff = drones / 480.0;
+
+    let mut target_facility: Option<ContractFacilityKind> = None;
+    let mut lmd = 0.0;
+    let mut pure_gold = 0.0;
+    let mut battle_records = 0.0;
+
+    if let Some(drone) = drone {
+        if let Some(room) = blueprint.room(&drone.room_id) {
+            match room.kind {
+                FacilityKind::TradePost => {
+                    target_facility = Some(ContractFacilityKind::TradePost);
+                    let is_gold_order = matches!(
+                        room.product,
+                        Some(RoomProduct::Trade {
+                            order: TradeOrderKind::Gold
+                        }) | None
+                    );
+                    if is_gold_order {
+                        let line = lines_by_id.get(room.id.0.as_str()).copied();
+                        let detail = room_efficiency_detail(
+                            room,
+                            line,
+                            assignment.operators_in(&room.id).len(),
+                        );
+                        let order_mult = detail.as_ref().map(|d| d.order_multiplier).unwrap_or(1.0);
+                        let gold_mult = detail
+                            .as_ref()
+                            .and_then(|d| d.gold_output_multiplier)
+                            .unwrap_or(0.0);
+                        lmd = equiv_eff
+                            * regular_trade_unit_output_per_day(room.level)
+                            * order_mult
+                            * scale;
+                        pure_gold = equiv_eff * (gold_mult * GOLD_VALUE_BASE_DAILY) * scale;
+                    }
+                }
+                FacilityKind::Factory => {
+                    target_facility = Some(ContractFacilityKind::Factory);
+                    match room.product {
+                        Some(RoomProduct::Factory {
+                            recipe: RecipeKind::Gold,
+                        }) => {
+                            pure_gold = equiv_eff * GOLD_VALUE_BASE_DAILY * scale;
+                        }
+                        Some(RoomProduct::Factory {
+                            recipe: RecipeKind::BattleRecord,
+                        }) => {
+                            battle_records = equiv_eff * EXPERIENCE_BASE_DAILY * scale;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    ManualShiftDroneSummary {
+        shift_index,
+        target_room_id: drone.map(|d| d.room_id.0.clone()),
+        target_facility,
+        lmd_per_day: lmd,
+        pure_gold_per_day: pure_gold,
+        battle_records_per_day: battle_records,
+    }
+}
+
+fn project_timed_schedule(
+    blueprint: &BaseBlueprint,
+    rotation: &TeamRotationReport,
+) -> Result<ContractScheduleModel> {
+    let total_hours: f64 = rotation.shifts.iter().map(|s| s.duration_hours).sum();
+    let mut drone_per_shift = Vec::with_capacity(rotation.shifts.len());
+    let mut shifts = Vec::with_capacity(rotation.shifts.len());
+    let mut total_lmd = 0.0;
+    let mut total_gold = 0.0;
+    let mut total_br = 0.0;
+
+    for shift in &rotation.shifts {
+        let lines_by_id: HashMap<&str, &RoomEfficiencyLine> = shift
+            .efficiencies
+            .room_lines
+            .iter()
+            .map(|l| (l.room_id.as_str(), l))
+            .collect();
+        let drone_summary = shift_drone_summary(
+            blueprint,
+            &shift.assignment,
+            &shift.efficiencies,
+            shift.drone.as_ref(),
+            shift.index,
+            shift.duration_hours,
+            total_hours,
+        );
+        total_lmd += drone_summary.lmd_per_day;
+        total_gold += drone_summary.pure_gold_per_day;
+        total_br += drone_summary.battle_records_per_day;
+        drone_per_shift.push(drone_summary.clone());
+
+        let mut rooms = Vec::with_capacity(blueprint.rooms.len());
+        for bp_room in &blueprint.rooms {
+            let ops = shift.assignment.operators_in(&bp_room.id);
+            let line = lines_by_id.get(bp_room.id.0.as_str()).copied();
+            let slots = ops
+                .iter()
+                .map(|op| ContractShiftSlotAssignment {
+                    operator: Some(op.name.clone()),
+                    skill_index: None,
+                    is_locked: false,
+                    is_autofill: false,
+                    is_external: false,
+                })
+                .collect();
+            let dorm_autofill = rotation.profile.maa_uses_rest_team_dorm_autofill()
+                || shift.assignment.dorm_autofill;
+            let (autofill, skip) = if bp_room.kind == FacilityKind::Dormitory {
+                if dorm_autofill {
+                    (Some(true), false)
+                } else {
+                    (Some(false), ops.is_empty())
+                }
+            } else {
+                (None, false)
+            };
+            rooms.push(ContractShiftRoom {
+                room_id: bp_room.id.0.clone(),
+                facility: bp_room.kind.into(),
+                level: bp_room.level,
+                product: bp_room.product.clone().map(Into::into),
+                slots,
+                efficiency: room_efficiency_detail(bp_room, line, ops.len()),
+                autofill,
+                autofill_slots: Vec::new(),
+                skip,
+                candidates: Vec::new(),
+                use_groups: None,
+                maa_group_name: None,
+                missing_seats: None,
+                seat_complete: None,
+            });
+        }
+
+        let events = ContractShiftEvents {
+            fiammetta_target: shift.fiammetta.as_ref().map(|a| a.target.clone()),
+            fiammetta_applied: shift.fiammetta.is_some(),
+            drone_target_room_id: drone_summary.target_room_id.clone(),
+            drone_target_facility: drone_summary.target_facility,
+            drone_summary: Some(drone_summary),
+            training_assist: shift
+                .assignment
+                .training_assist
+                .as_ref()
+                .map(|op| op.name.clone()),
+            empty_recycle: false,
+        };
+
+        shifts.push(ContractScheduleShift {
+            index: shift.index,
+            name: Some(format!("Shift {}", shift.index + 1)),
+            duration_hours: shift.duration_hours,
+            periods: None,
+            active_teams: shift
+                .active_teams
+                .iter()
+                .map(|team| team_label_wire_name(*team).to_string())
+                .collect(),
+            resting_team: shift
+                .resting_team
+                .map(|team| team_label_wire_name(team).to_string()),
+            efficiencies: project_shift_efficiencies(
+                &shift.efficiencies,
+                shift.weighted_trade.as_f64(),
+                shift.weighted_manufacture.as_f64(),
+                shift.weighted_power.as_f64(),
+            ),
+            rooms,
+            events,
+            maa_groups: None,
+            warnings: Vec::new(),
+        });
+    }
+
+    let drone_accounting = ManualDroneAccounting {
+        total_lmd_per_day: total_lmd,
+        total_pure_gold_per_day: total_gold,
+        total_battle_records_per_day: total_br,
+        per_shift: drone_per_shift,
+    };
+
+    Ok(ContractScheduleModel {
         rotation_mode: ContractRotationMode::Timed,
-        daily: project_daily_totals(&rotation.daily),
+        profile_key: timed_profile_wire_name(rotation.profile).to_string(),
+        schedule_mode: None,
+        start_time: None,
         daily_is_estimate: false,
+        execution_complete: true,
+        daily: project_daily_totals(&rotation.daily),
+        drone_accounting,
+        dorm_locks: Vec::new(),
         shifts,
-        warnings: rotation.warnings.clone(),
-        auto_rotation: None,
+        auto_metadata: None,
+        warnings: rotation
+            .warnings
+            .iter()
+            .map(|msg| ContractScheduleWarning {
+                code: "rotation_warning".to_string(),
+                message: msg.clone(),
+                shift_index: None,
+                room_id: None,
+                operator: None,
+                operators: Vec::new(),
+            })
+            .collect(),
     })
 }
 
-fn project_auto_rotation(auto: &AutoExecution) -> Result<ContractSolveRotation> {
+fn project_auto_schedule(auto: &AutoExecution) -> Result<ContractScheduleModel> {
+    let total_hours: f64 = auto.shift_hours.iter().sum();
     let assignments = [&auto.report.main_assignment, &auto.report.backup_assignment];
-    let shifts = assignments
+    let room_summaries: HashMap<&str, &crate::schedule::AutoRoomRotation> = auto
+        .report
+        .rooms
+        .iter()
+        .map(|r| (r.room_id.0.as_str(), r))
+        .collect();
+    let mut shifts = Vec::with_capacity(2);
+    let mut drone_per_shift = Vec::with_capacity(2);
+
+    for (index, ((assignment, efficiencies), duration_hours)) in assignments
         .iter()
         .zip(&auto.scores)
         .zip(auto.shift_hours)
         .enumerate()
-        .map(|(index, ((assignment, efficiencies), duration_hours))| {
-            Ok(ContractRotationShiftSummary {
-                index,
-                duration_hours,
-                active_teams: Vec::new(),
-                resting_team: None,
-                assignment: serde_json::to_value(assignment)?,
-                efficiencies: project_shift_efficiencies(efficiencies),
-                weighted_trade: efficiencies
-                    .try_weighted_trade_for_shifts(duration_hours, &auto.shift_hours)?
-                    .as_f64(),
-                weighted_manufacture: efficiencies
-                    .try_weighted_manufacture_for_shifts(duration_hours, &auto.shift_hours)?
-                    .as_f64(),
-                weighted_power: efficiencies
-                    .try_weighted_power_for_shifts(duration_hours, &auto.shift_hours)?
-                    .as_f64(),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    {
+        let lines_by_id: HashMap<&str, &RoomEfficiencyLine> = efficiencies
+            .room_lines
+            .iter()
+            .map(|l| (l.room_id.as_str(), l))
+            .collect();
+        let drone_summary = shift_drone_summary(
+            &auto.blueprint,
+            assignment,
+            efficiencies,
+            None,
+            index,
+            duration_hours,
+            total_hours,
+        );
+        drone_per_shift.push(drone_summary.clone());
 
-    let rooms = auto
-        .report
-        .rooms
-        .iter()
-        .map(|room| {
-            Ok(ContractAutoRoomSummary {
-                room_id: room.room_id.0.clone(),
-                facility: room.facility.into(),
-                main_missing_seats: room.main.missing_seats,
-                backup_missing_seats: room.backup.missing_seats,
-                main_complete: room.main.complete,
-                backup_complete: room.backup.complete,
-                main: serde_json::to_value(&room.main)?,
-                backup: serde_json::to_value(&room.backup)?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+        let mut rooms = Vec::with_capacity(auto.blueprint.rooms.len());
+        for bp_room in &auto.blueprint.rooms {
+            let ops = assignment.operators_in(&bp_room.id);
+            let line = lines_by_id.get(bp_room.id.0.as_str()).copied();
+            let state = room_summaries.get(bp_room.id.0.as_str()).map(|r| {
+                if index == 0 {
+                    &r.main
+                } else {
+                    &r.backup
+                }
+            });
+            let slots = ops
+                .iter()
+                .map(|op| ContractShiftSlotAssignment {
+                    operator: Some(op.name.clone()),
+                    skill_index: None,
+                    is_locked: false,
+                    is_autofill: false,
+                    is_external: false,
+                })
+                .collect();
+            rooms.push(ContractShiftRoom {
+                room_id: bp_room.id.0.clone(),
+                facility: bp_room.kind.into(),
+                level: bp_room.level,
+                product: bp_room.product.clone().map(Into::into),
+                slots,
+                efficiency: room_efficiency_detail(bp_room, line, ops.len()),
+                autofill: None,
+                autofill_slots: Vec::new(),
+                skip: false,
+                candidates: Vec::new(),
+                use_groups: None,
+                maa_group_name: None,
+                missing_seats: state.map(|s| s.missing_seats),
+                seat_complete: state.map(|s| s.complete),
+            });
+        }
+
+        let weighted_trade = efficiencies
+            .try_weighted_trade_for_shifts(duration_hours, &auto.shift_hours)?
+            .as_f64();
+        let weighted_manufacture = efficiencies
+            .try_weighted_manufacture_for_shifts(duration_hours, &auto.shift_hours)?
+            .as_f64();
+        let weighted_power = efficiencies
+            .try_weighted_power_for_shifts(duration_hours, &auto.shift_hours)?
+            .as_f64();
+        let events = ContractShiftEvents {
+            fiammetta_target: None,
+            fiammetta_applied: false,
+            drone_target_room_id: None,
+            drone_target_facility: None,
+            drone_summary: Some(drone_summary),
+            training_assist: assignment
+                .training_assist
+                .as_ref()
+                .map(|op| op.name.clone()),
+            empty_recycle: false,
+        };
+
+        shifts.push(ContractScheduleShift {
+            index,
+            name: Some(if index == 0 {
+                "主力".to_string()
+            } else {
+                "替补".to_string()
+            }),
+            duration_hours,
+            periods: None,
+            active_teams: vec![if index == 0 {
+                "alpha".to_string()
+            } else {
+                "beta".to_string()
+            }],
+            resting_team: None,
+            efficiencies: project_shift_efficiencies(
+                efficiencies,
+                weighted_trade,
+                weighted_manufacture,
+                weighted_power,
+            ),
+            rooms,
+            events,
+            maa_groups: None,
+            warnings: Vec::new(),
+        });
+    }
 
     let constant_dorm_support = auto
         .report
         .constant_dorm_support
         .iter()
-        .map(|(id, operators)| {
-            (
-                id.0.clone(),
-                operators.iter().map(|op| op.name.clone()).collect(),
-            )
+        .map(|(id, operators)| ContractAutoDormSupport {
+            room_id: id.0.clone(),
+            operators: operators.iter().map(|op| op.name.clone()).collect(),
         })
         .collect();
 
-    let assignment_plans = auto
-        .report
-        .assignment_plans
-        .iter()
-        .map(serde_json::to_value)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-
-    let metadata = ContractAutoRotationMetadata {
-        mode: auto.report.mode.to_string(),
-        timing: ContractAutoRotationTiming {
-            shift_hours: auto.shift_hours,
-        },
-        complete: auto.report.complete,
-        rooms,
-        constant_dorm_support,
-        assignment_plans,
-        fiammetta: serde_json::to_value(&auto.report.fiammetta)?,
-        maa_execution_complete: false,
+    let fiammetta = ContractAutoFiammettaConfig {
+        enabled: auto.report.fiammetta.enabled,
+        available: auto.report.fiammetta.available,
+        priority: auto.report.fiammetta.priority.clone(),
+        targets: auto
+            .report
+            .fiammetta
+            .targets
+            .iter()
+            .map(|t| ContractAutoFiammettaTarget {
+                target: t.target.clone(),
+                room_id: t.room_id.0.clone(),
+                state: t.state.to_string(),
+            })
+            .collect(),
+        dorm_room_id: auto
+            .report
+            .fiammetta
+            .dorm_room_id
+            .as_ref()
+            .map(|id| id.0.clone()),
+        service_period_hours: auto.report.fiammetta.service_period_hours,
+        recovery_per_hour: auto.report.fiammetta.recovery_per_hour,
+        exchanges: auto
+            .report
+            .fiammetta
+            .exchanges
+            .iter()
+            .map(|ex| ContractAutoFiammettaExchange {
+                target: ex.target.clone(),
+                at_hours: ex.at_hours,
+                target_mood_before: ex.target_mood_before,
+                target_mood_after: ex.target_mood_after,
+                fiammetta_mood_before: ex.fiammetta_mood_before,
+                fiammetta_mood_after: ex.fiammetta_mood_after,
+                ready_after_hours: ex.ready_after_hours,
+            })
+            .collect(),
     };
 
-    Ok(ContractSolveRotation {
-        profile: timed_profile_wire_name(auto.display_profile).to_string(),
+    let auto_metadata = ContractAutoRotationMeta {
+        mode: auto.report.mode.to_string(),
+        timing: ContractAutoRotationTiming {
+            shift_hours: auto.report.timing.shift_hours,
+        },
+        complete: auto.report.complete,
+        constant_dorm_support,
+        fiammetta,
+    };
+
+    Ok(ContractScheduleModel {
         rotation_mode: ContractRotationMode::AutoRotation,
-        daily: project_daily_totals(&auto.daily),
+        profile_key: timed_profile_wire_name(auto.display_profile).to_string(),
+        schedule_mode: None,
+        start_time: None,
         daily_is_estimate: true,
+        execution_complete: false,
+        daily: project_daily_totals(&auto.daily),
+        drone_accounting: ManualDroneAccounting {
+            total_lmd_per_day: 0.0,
+            total_pure_gold_per_day: 0.0,
+            total_battle_records_per_day: 0.0,
+            per_shift: drone_per_shift,
+        },
+        dorm_locks: Vec::new(),
         shifts,
-        warnings: auto.report.warnings.clone(),
-        auto_rotation: Some(metadata),
+        auto_metadata: Some(auto_metadata),
+        warnings: auto
+            .report
+            .warnings
+            .iter()
+            .map(|msg| ContractScheduleWarning {
+                code: "auto_rotation_warning".to_string(),
+                message: msg.clone(),
+                shift_index: None,
+                room_id: None,
+                operator: None,
+                operators: Vec::new(),
+            })
+            .collect(),
     })
 }
 
@@ -1148,137 +1617,18 @@ fn project_daily_totals(daily: &DailyTotals) -> ContractDailyTotals {
     }
 }
 
-fn project_shift_efficiencies(efficiencies: &ShiftEfficiencies) -> ContractShiftEfficiencies {
+fn project_shift_efficiencies(
+    efficiencies: &ShiftEfficiencies,
+    weighted_trade: f64,
+    weighted_manufacture: f64,
+    weighted_power: f64,
+) -> ContractShiftEfficiencies {
     ContractShiftEfficiencies {
         trade_efficiency: efficiencies.trade_efficiency.as_f64(),
         manufacture_efficiency: efficiencies.manufacture_efficiency.as_f64(),
         power_efficiency: efficiencies.power_efficiency.as_f64(),
-        room_lines: efficiencies
-            .room_lines
-            .iter()
-            .map(|line| ContractRoomEfficiencyLine {
-                room_id: line.room_id.clone(),
-                operator_count: line.operator_count,
-                operator_efficiency: line.operator_efficiency.as_f64(),
-                base_efficiency: line.base_efficiency.as_f64(),
-                station_efficiency: line.station_efficiency.as_f64(),
-                global_efficiency: line.global_efficiency.as_f64(),
-                total_efficiency: line.total_efficiency.as_f64(),
-                order_multiplier: line.order_multiplier.as_f64(),
-                equivalent_efficiency: line.equivalent_efficiency.as_f64(),
-                trade_output_per_day: line.trade_output_per_day,
-                unit_trade_per_day: line.unit_trade_per_day,
-                unit_gold_per_day: line.unit_gold_per_day,
-                unit_originium_per_day: line.unit_originium_per_day,
-                trade_rule_id: line.trade_rule_id.clone(),
-                manufacture_unit_output_per_day: line.manufacture_unit_output_per_day,
-                manufacture_output_per_day: line.manufacture_output_per_day,
-                trade_equivalent_efficiency: line.trade_equivalent_efficiency.as_f64(),
-                gold_equivalent_efficiency: line.gold_equivalent_efficiency.as_f64(),
-                combined_output_value: line.combined_output_value.as_f64(),
-                trade_efficiency: line.trade_efficiency.as_f64(),
-                trade_skill_efficiency: line.trade_skill_efficiency.as_f64(),
-                manufacture_efficiency: line.manufacture_efficiency.as_f64(),
-                manufacture_skill_efficiency: line.manufacture_skill_efficiency.as_f64(),
-                power_efficiency: line.power_efficiency.as_f64(),
-                power_skill_efficiency: line.power_skill_efficiency.as_f64(),
-            })
-            .collect(),
-    }
-}
-
-fn project_maa_schedule(maa: &MaaSchedule) -> ContractMaaSchedule {
-    ContractMaaSchedule {
-        author: maa.author.clone(),
-        title: maa.title.clone(),
-        description: maa.description.clone(),
-        id: maa.id,
-        building_type: maa.building_type,
-        plan_times: maa.plan_times.clone(),
-        plans: maa.plans.iter().map(project_maa_plan).collect(),
-    }
-}
-
-fn project_maa_plan(plan: &MaaPlan) -> ContractMaaPlan {
-    ContractMaaPlan {
-        name: plan.name.clone(),
-        description: Some(plan.description.clone()),
-        duration: None,
-        period: None,
-        groups: None,
-        fiammetta: project_maa_fiammetta(&plan.fiammetta),
-        drones: Some(project_maa_drones(&plan.drones)),
-        rooms: project_maa_rooms(&plan.rooms),
-    }
-}
-
-fn project_maa_fiammetta(fiammetta: &MaaFiammetta) -> ContractMaaFiammetta {
-    ContractMaaFiammetta {
-        enable: fiammetta.enable,
-        target: fiammetta.target.clone(),
-        order: fiammetta.order.to_string(),
-    }
-}
-
-fn project_maa_drones(drones: &MaaDrones) -> ContractMaaDrones {
-    ContractMaaDrones {
-        enable: drones.enable,
-        room: drones.room.to_string(),
-        index: drones.index,
-        rule: None,
-        order: drones.order.to_string(),
-    }
-}
-
-fn project_maa_rooms(rooms: &MaaRooms) -> ContractMaaRooms {
-    let map_slots = |slots: &[MaaRoomSlot]| -> Option<Vec<ContractMaaRoomSlot>> {
-        (!slots.is_empty()).then(|| slots.iter().map(project_maa_room_slot).collect())
-    };
-    let map_recycle = |slots: &[MaaRecycleSlot]| -> Option<Vec<ContractMaaRecycleSlot>> {
-        (!slots.is_empty()).then(|| slots.iter().map(project_maa_recycle_slot).collect())
-    };
-    ContractMaaRooms {
-        trading: map_slots(&rooms.trading),
-        manufacture: map_slots(&rooms.manufacture),
-        power: map_slots(&rooms.power),
-        dormitory: map_slots(&rooms.dormitory),
-        control: map_slots(&rooms.control),
-        meeting: map_slots(&rooms.meeting),
-        hire: map_slots(&rooms.hire),
-        processing: map_slots(&rooms.processing),
-        recycle: map_recycle(&rooms.recycle),
-        training: None,
-    }
-}
-
-fn project_maa_room_slot(slot: &MaaRoomSlot) -> ContractMaaRoomSlot {
-    ContractMaaRoomSlot {
-        skip: slot.skip,
-        product: slot.product.map(str::to_string),
-        operators: slot
-            .operators
-            .iter()
-            .map(|name| Some(ContractMaaOperatorEntry::Name(name.clone())))
-            .collect(),
-        sort: slot.sort,
-        autofill: slot.autofill,
-        candidates: None,
-        use_operator_groups: None,
-        autofill_slots: None,
-    }
-}
-
-fn project_maa_recycle_slot(slot: &MaaRecycleSlot) -> ContractMaaRecycleSlot {
-    ContractMaaRecycleSlot {
-        operators: slot
-            .operators
-            .iter()
-            .map(|name| Some(ContractMaaOperatorEntry::Name(name.clone())))
-            .collect(),
-        autofill: false,
-        skip: None,
-        sort: None,
-        candidates: None,
-        use_operator_groups: None,
+        weighted_trade,
+        weighted_manufacture,
+        weighted_power,
     }
 }

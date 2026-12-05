@@ -10,9 +10,9 @@
 | 路径 | 职责 | 说明 |
 |---|---|---|
 | `crates/infra-core/` | 机制解释、搜索、编排、排班、导出、练卡建议 | 37 个 `pub mod`；M2 已移除 `candidate.rs`、`bake*`、`layout/system.rs`，新增契约（`contracts`）、取消（`cancel`）、运行态（`runtime`）、手排评估（`manual_eval`）、心情模拟（`mood_sim`）模块 |
-| `crates/infra-cli/` | CLI 分发、Worker `serve`/`http-serve`、契约导出、格式化输出、验证回归 | 13 个顶层命令，`crates/infra-cli/src/` 下 28 个 `.rs` 源码文件（含 `crates/infra-cli/build.rs` 共 29 个 `.rs`） |
+| `crates/infra-cli/` | CLI 分发、HTTP 服务 `http-serve`、契约导出、格式化输出、验证回归 | 12 个顶层命令，`crates/infra-cli/src/` 下 23 个 `.rs` 源码文件（含 `crates/infra-cli/build.rs` 共 24 个 `.rs`） |
 | `data/` | 技能、干员实例、声明式编排规则、shortcut、心情模拟模型、夹具 | 不裁决业务语义；`orchestration_rules.json`（14 条）是唯一体系编排真源 |
-| `contracts/` | `plan.compute` v1–v8 JSON Schema、`http-v1` JSON Schema / OpenAPI 3.0.3 / TS 契约、`training_advice.narrative` v1 | 协议字段以机器 schema 为准；`plan-compute-v1..v8.schema.json` 保持历史兼容冻结 |
+| `contracts/` | `http-v1` JSON Schema / OpenAPI 3.0.3 / TS 契约（`contract_version = 2`）、`training_advice.narrative` v1 | 协议字段以强类型机器 schema 为准（禁止 `SolverJsonValue` / `Any`）；旧 `plan-compute-v1..v8` 已退役删除 |
 | `scripts/` | 批量不变量验证、发布部署、反馈同步、`scripts/codex/` 门禁 | 禁止源码测试文件 |
 | `docs/` | 10 篇精简核心文档 + `agent-index/` + `生成索引/` + `ARCHIVE/` | 历史全量快照冻结在 `docs/ARCHIVE/legacy-v2-docs/` |
 
@@ -30,7 +30,7 @@
 | `eff_ramp` | `crates/infra-core/src/eff_ramp.rs` | 随时间暖机效率曲线积分与均值结算 |
 | `efficiency` | `crates/infra-core/src/efficiency.rs` | `Efficiency` 千分整数与时间加权平均 |
 | `error` | `crates/infra-core/src/error.rs` | 统一 `Error` / `Result` 定义 |
-| `export` | `crates/infra-core/src/export/mod.rs` | MAA 排班 JSON（`maa.rs`）只读投影导出 |
+| `export` | `crates/infra-core/src/export/mod.rs` | MAA（`maa.rs`）与 Mower（`mower.rs`）导入解析、规范化与只读投影导出 |
 | `global_resource` | `crates/infra-core/src/global_resource/mod.rs` | 全局资源注册表 `REGISTRY`、转化边与注入族常量 |
 | `instances` | `crates/infra-core/src/instances.rs` | `OperatorInstances` 加载、干员技能绑定与回收站真实精英检查 |
 | `layout` | `crates/infra-core/src/layout/mod.rs` | 布局上下文、`resolve_layout_snapshot`/`resolve_base`、`orchestrate/`（含 `rules.rs` + 7 子模块）、`assign/pipeline.rs`（+ 6 子模块） |
@@ -42,7 +42,7 @@
 | `notes` | `crates/infra-core/src/notes.rs` | 解释说明与提示文本载体 |
 | `office` | `crates/infra-core/src/office/mod.rs` | 办公室（人力）静态求值与候选排序 |
 | `operbox` | `crates/infra-core/src/operbox/mod.rs` | `OperBox` JSON/CSV/一图流 xlsx 解析与练度合法性校验 |
-| `plan_app` | `crates/infra-core/src/plan_app.rs` | `serve` 与 `http-serve` 共用的应用层求解入口 |
+| `plan_app` | `crates/infra-core/src/plan_app.rs` | `http-serve` 使用的应用层强类型求解入口（输出同构 `shifts[]` 模型） |
 | `pool` | `crates/infra-core/src/pool/mod.rs` | 各设施合法候选池构建与过滤（`trade`/`manufacture`/`power`/`control`/`standalone`） |
 | `power` | `crates/infra-core/src/power/mod.rs` | 发电站 L1/L2 效率、暖机与无人机充能结算 |
 | `profile` | `crates/infra-core/src/profile.rs` | 门面（19 行）+ `profile/` 3 子模块（`counters`, `json`, `trace`）：热点计数器与性能埋点 |
@@ -60,7 +60,7 @@
 | `trade` | `crates/infra-core/src/trade/mod.rs` | 贸易站 L1/L2 结算、`trade/shortcut.rs`（+ 3 子模块）与单位产出倍率 |
 | `types` | `crates/infra-core/src/types.rs` | 设施枚举、配方/订单枚举及核心公共类型 |
 
-### M2 拆分的 11 门面 + 54 子模块分布
+### M2 拆分的 10 门面 + 51 子模块分布
 
 - `schedule/team_rotation.rs` + `team_rotation/`（19）：`abc`, `abc_candidates`, `abc_shifts`, `abc_teams`, `abyssal`, `abyssal_profile`, `control_teams`, `fiammetta_24`, `fiammetta_core`, `finalize`, `halves`, `invariants`, `invariants_profile`, `invariants_rules`, `invariants_trade_pair`, `originium_pair`, `profiles`, `support_fill`, `support_mood`
 - `layout/assign/pipeline.rs` + `pipeline/`（6）：`cache`, `meeting_fill`, `monster_deferred`, `peak_control`, `peak_prefix`, `shadow_branch`
@@ -72,11 +72,10 @@
 - `schedule/auto_rotation.rs` + `auto_rotation/`（1）：`invariants`
 - `infra-cli/src/output.rs` + `output/`（3）：`bench`, `rotation`, `search`
 - `infra-cli/src/commands/debug.rs` + `debug/`（4）：`bundle`, `fingerprint`, `projection`, `types`
-- `infra-cli/src/commands/serve.rs` + `serve/`（3）：`handlers`, `protocol`, `schema`
 
 ## `infra-cli` 命令
 
-以下表格覆盖 `crates/infra-cli/src/main.rs` 全部 13 个顶层命令、`layout.rs` 4 个子命令与 `profile.rs` 2 个子命令（由 `check_cli_help_map` 与 `check_project_map_owner_contract` 强制核对）：
+以下表格覆盖 `crates/infra-cli/src/main.rs` 全部 12 个顶层命令、`layout.rs` 4 个子命令与 `profile.rs` 2 个子命令（由 `check_cli_help_map` 与 `check_project_map_owner_contract` 强制核对）：
 
 | 命令 | 源码入口 | 职责说明 |
 |---|---|---|
@@ -87,9 +86,8 @@
 | `search` (`search trade`) | `crates/infra-cli/src/main.rs` | 单站贸易组合 Top-K 枚举与输出 |
 | `trade` (`trade yield`) | `crates/infra-cli/src/main.rs` | 贸易站单房组合单位产出与等效效率测算 |
 | `bench` | `crates/infra-cli/src/main.rs` | 单站贸易/制造搜索性能基准测试 |
-| `debug` (`debug rerun`) | `crates/infra-cli/src/commands/debug.rs` | 安全重放线上/反馈 `debug-bundle.json`（只读 `bundle`/`fingerprint`/`projection`） |
-| `serve` | `crates/infra-cli/src/commands/serve.rs` | stdin/stdout NDJSON 常驻 Worker（`ping`, `plan`, `plan.compute` v1–v8） |
-| `http-serve` | `crates/infra-cli/src/main.rs` | Tokio HTTP 常驻服务后端入口（由 `commands/http_serve.rs` 承接，快慢车道隔离、`/v1/solve`、`/v1/jobs`、`/v1/manual/evaluate` 与 `/v1/mood/simulate`） |
+| `debug` (`debug rerun`) | `crates/infra-cli/src/commands/debug.rs` | 安全重放线上/反馈 `debug-bundle.json`（只读 `bundle`/`fingerprint`/`projection`，历史 `plan.compute` 返回退役错误） |
+| `http-serve` | `crates/infra-cli/src/main.rs` | Tokio HTTP 常驻服务后端入口（由 `commands/http_serve.rs` 承接，快慢车道隔离、`contract_version=2`、`/v1/solve`、`/v1/jobs`、`/v1/manual/evaluate`、`/v1/mood/simulate`、`/v1/schedule/import` 与 `/v1/schedule/export`） |
 | `export-contracts` | `crates/infra-cli/src/main.rs` | 确定性导出 `http-v1.schema.json`、`http-v1.openapi.json` 与 `solver-http.ts`（由 `commands/export_contracts.rs` 实现） |
 | `layout test` | `crates/infra-cli/src/commands/layout.rs` | 单班布局分配、候选 Top-K 与 `--explain-systems` |
 | `layout analyze` | `crates/infra-cli/src/commands/layout.rs` | 单布局账号画像对比 |
@@ -100,8 +98,7 @@
 
 ### 关键 `infra-cli` 编排文件
 
-- `crates/infra-cli/src/commands/plan_compute.rs`：`plan` 与 `serve` 共用的单次 `compute_plan` 编排入口。
-- `crates/infra-cli/src/commands/auto_protocol.rs`：`plan.compute` v8 自动轮换的只读公共协议转换层。
+- `crates/infra-cli/src/commands/plan_compute.rs`：`plan` 与 `debug` 共用的单次 `compute_plan` 编排入口。
 - `crates/infra-cli/src/commands/prefix_shadow.rs`：prefix shadow 调试与输出。
 - `crates/infra-cli/src/output.rs` + `output/{bench,rotation,search}.rs`：统一文本、CSV、JSON 输出格式化。
 - `crates/infra-cli/src/verify/{mod,cases,fixtures}.rs`：机制回归夹具与执行。
@@ -129,4 +126,4 @@
 | 干员未进池、精英档位或技能未触发 | `instances.rs`、`skill_table.rs`、`pool/` | [机制防错与知识库引用](机制防错与知识库引用.md) |
 | 体系未激活、中枢冲突或三段编排异常 | `layout/orchestrate/select.rs`、`rules/compile.rs`、`search/control/` | [架构与核心调用链](架构与核心调用链.md) |
 | 班次互斥、菲亚动作、泡泡火神或终态不变量报错 | `schedule/team_rotation.rs`、`team_rotation/invariants.rs`、`schedule/auto_rotation.rs` | [排班与轮换实现](排班与轮换实现.md) |
-| CLI 参数、Worker schema、`serve` 报错或 MAA 不一致 | `crates/infra-cli/src/commands/serve/`、`export/maa.rs` | [接口与导出契约](接口与导出契约.md) |
+| CLI 参数、HTTP 契约、`http-serve` 报错或导入导出不一致 | `crates/infra-cli/src/commands/http_serve.rs`、`export/maa.rs`、`export/mower.rs` | [接口与导出契约](接口与导出契约.md) |

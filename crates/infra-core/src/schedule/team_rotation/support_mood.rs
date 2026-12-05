@@ -541,10 +541,11 @@ pub(super) fn rotation_vacancy_commit_with_model(
                 .iter()
                 .filter(|team| {
                     active.contains(&team.label)
-                        && report
-                            .shifts
-                            .iter()
-                            .any(|shift| !shift.active_teams.contains(&team.label))
+                        && (report.profile.is_single_shift()
+                            || report
+                                .shifts
+                                .iter()
+                                .any(|shift| !shift.active_teams.contains(&team.label)))
                 })
                 .min_by_key(|team| team.operators.len())
                 .map(|team| team.label),

@@ -1,3 +1,4 @@
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::roster::OperatorProgress;
@@ -100,7 +101,7 @@ impl TrainingTarget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OperatorTrainingState {
     pub elite: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]

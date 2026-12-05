@@ -275,7 +275,7 @@
 
 **判别**：只有 training_advice 输出或组合说明与当前 rotation 不一致时选择。
 
-**入口**：`crates/infra-cli/src/commands/serve/handlers.rs::build_plan_compute_training_advice`；`crates/infra-cli/src/commands/plan_compute.rs::compute_plan_for_plan_compute`
+**入口**：`crates/infra-core/src/training_advice/player.rs::build_player_training_advice_from_room_lines`；`crates/infra-core/src/plan_app.rs::execute_validated_solve`
 
 **完整调用链**：[docs/练卡与体系清单.md](../练卡与体系清单.md)
 
@@ -285,7 +285,7 @@
 
 **知识库原文（RIIC-knowledge @ 99048696e8a8abc249c8fc3d858962383ddb5c77）**：`docs/2-干员技能/README.md`；`docs/3-组合库/组合总览.md`
 
-**验证**：`infra-cli advice --operbox <path> --player --pretty`；`infra-cli serve`
+**验证**：`infra-cli advice --operbox <path> --player --pretty`；`infra-cli http-serve --bind 127.0.0.1:0`
 
 ## `WORKFLOW.FAILURE_EVIDENCE`：失败台账与反馈复现
 
