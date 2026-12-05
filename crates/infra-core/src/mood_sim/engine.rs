@@ -431,6 +431,20 @@ fn normalize_sim_dorm_locks(
 #[inline]
 fn moods_ops_cost(ops: &[SimOp]) -> (u64, u64) {
     let entry_overhead = (std::mem::size_of::<String>() + std::mem::size_of::<f64>() + 24) as u64;
+    let mut items = 0u64;
+    let mut bytes = 0u64;
+    for o in ops {
+        if o.mood_acc.cmp_u64(24) != Ordering::Equal {
+            items += 1;
+            bytes = bytes.saturating_add(entry_overhead.saturating_add(o.name.len() as u64));
+        }
+    }
+    (items, bytes)
+}
+
+#[inline]
+fn all_moods_ops_cost(ops: &[SimOp]) -> (u64, u64) {
+    let entry_overhead = (std::mem::size_of::<String>() + std::mem::size_of::<f64>() + 24) as u64;
     let items = ops.len() as u64;
     let bytes = ops
         .iter()
@@ -452,6 +466,19 @@ fn moods_map_cost(moods: &BTreeMap<String, f64>) -> (u64, u64) {
 
 fn snapshot_moods_checked(ops: &[SimOp], budget: &mut SimBudget) -> Result<BTreeMap<String, f64>> {
     let (items, bytes) = moods_ops_cost(ops);
+    budget.consume_output_with_bytes(items, bytes)?;
+    Ok(ops
+        .iter()
+        .filter(|o| o.mood_acc.cmp_u64(24) != Ordering::Equal)
+        .map(|o| (o.name.clone(), o.mood))
+        .collect())
+}
+
+fn snapshot_all_moods_checked(
+    ops: &[SimOp],
+    budget: &mut SimBudget,
+) -> Result<BTreeMap<String, f64>> {
+    let (items, bytes) = all_moods_ops_cost(ops);
     budget.consume_output_with_bytes(items, bytes)?;
     Ok(ops.iter().map(|o| (o.name.clone(), o.mood)).collect())
 }
@@ -729,21 +756,20 @@ fn evaluate_all_ledgers_with_mode(
         if (idx & 63) == 0 {
             cancel.check()?;
         }
-        let exact = if present.contains(&op.id) {
-            compute_ledger_with_mode_exact(
-                catalog,
-                world,
-                ops,
-                op.id,
-                &vars,
-                mode,
-                locks.as_ref(),
-                cancel,
-                budget,
-            )?
-        } else {
-            ExactRateLedger::default()
-        };
+        if !present.contains(&op.id) {
+            continue;
+        }
+        let exact = compute_ledger_with_mode_exact(
+            catalog,
+            world,
+            ops,
+            op.id,
+            &vars,
+            mode,
+            locks.as_ref(),
+            cancel,
+            budget,
+        )?;
         validate_ledger_finite(&op.name, &exact)?;
         let (op_items, op_bytes) = exact_ledger_cost(op.name.len(), &exact);
         total_items = total_items.saturating_add(op_items);
@@ -2444,7 +2470,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
             last_world = Some(world);
         }
         budget.consume_output_with_bytes(1, std::mem::size_of::<BTreeMap<String, f64>>() as u64)?;
-        cycle_ends.push(snapshot_moods_checked(&ops, &mut budget)?);
+        cycle_ends.push(snapshot_all_moods_checked(&ops, &mut budget)?);
     }
 
     cancel.check()?;
