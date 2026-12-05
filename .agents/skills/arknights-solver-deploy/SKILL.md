@@ -23,8 +23,8 @@ release 归档本身不得携带求解器。
 - 部署 helper：`/usr/local/sbin/arknights-infra-deploy`（root:root 0755，契约 v7）。
 - 网站仓库：`Closure-RIIC/RIIC-Web`；部署源标识与 GitHub Environment 均以此仓库为准。
 - release manifest 的 `kind` 决定运行时目录：`riic-web-tanstack-start` 使用
-  `.output`，`riic-web-standalone` 使用 `.next/standalone`。归档须排除对应目录
-  下的 `bin`、`.env*` 与运行时 cache；TanStack 还须排除旧 `.next` 根目录。
+  `.output`（含 `public` 与 Standalone server）。归档须排除对应目录
+  下的 `bin`、`.env*` 与运行时 cache；同时排除历史遗留 `.next` 目录。
 - 共享求解器：`<app_root>/shared/bin/infra-cli`（root:root 0755），
   同行 `infra-cli.sha256`（root:root 0644，单行小写 SHA-256）。
 - 外置运行时数据：`<app_root>/shared/bin-data`，由 helper 注入 release 的
@@ -54,7 +54,7 @@ release 归档本身不得携带求解器。
    脚本自动依次执行：
 
    - 注入 `SOLVER_GIT_COMMIT` / `SOLVER_BUILT_AT` 执行 `cargo build --release`；
-   - 本地 `serve` 冒烟（protocol 1、schema 支持、ELF 指纹）；
+   - 本地 `http-serve --bind 127.0.0.1:0` 冒烟（`/healthz` + `/v1/capabilities` `contract_version=2`、ELF 指纹）；
    - 从当前提交打包运行时数据，更新 GitHub Environment 批准摘要；
    - scp 上传并在远端替换 shared 制品、sidecar
      与 `bin-data`（旧品自动备份到
@@ -62,8 +62,7 @@ release 归档本身不得携带求解器。
    - 从当前 release 派生归档并调用部署 helper 激活（网站与 plan worker
      重启、内部健康与生产 5 分钟观测、失败自动回滚）。
 
-   当前 Core 与 CLI 的运行时 Bake 均已关闭，普通 `serve` 不加载、预热或查询
-   Bake；本地部署冒烟显式使用 `serve --no-bake`。部署不生成或投递 Bake 表。
+   当前 Core 与 CLI 通过 `http-serve` 提供无 Bake 运行时 HTTP v1 服务，部署不生成或投递 Bake 表。
 
 3. 生产公网健康入口需要显式给出：
 
