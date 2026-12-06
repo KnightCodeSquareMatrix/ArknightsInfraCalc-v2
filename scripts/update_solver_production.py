@@ -8,12 +8,14 @@ This is the single deployment entry for the shared-solver architecture:
 The script fixes the production target by default. It performs, in order:
 
 1. Build the current worktree with SOLVER_GIT_COMMIT / SOLVER_BUILT_AT
-   injected, after verifying that crates/ has no uncommitted changes (the
-   artifact must be uniquely identified by the tagged commit).
+   injected, after verifying that the entire repository worktree is clean (no
+   modified, staged, or untracked files) and emitting a verifiable provenance
+   manifest alongside the ELF.
 2. Smoke-test the local ELF over `http-serve --bind 127.0.0.1:0`
    (`/healthz` + `/v1/capabilities` contract_version=2, executable fingerprint).
-3. Package committed runtime data, excluding Bake tables and Box bundles,
-   and update the GitHub Environment approval variable.
+   `--skip-smoke` is forbidden for production deployments.
+3. Package committed runtime data deterministically, excluding Bake tables and
+   Box bundles, and update the GitHub Environment approval variable.
 4. Upload the ELF and data, replace shared/bin/infra-cli, its SHA-256 sidecar
    and shared/bin-data on the server (the previous artifacts are backed up).
 5. Derive a release archive from the active release (helper-owned paths
@@ -28,8 +30,7 @@ Optional overrides:
     python3 scripts/update_solver_production.py --local-elf /some/path/infra-cli
     python3 scripts/update_solver_production.py --ssh-target root@1.2.3.4
     python3 scripts/update_solver_production.py --public-health-url https://...
-    python3 scripts/update_solver_production.py --no-build
-    python3 scripts/update_solver_production.py --skip-smoke
+    python3 scripts/update_solver_production.py --no-build --provenance /path/to/infra-cli.provenance.json
     python3 scripts/update_solver_production.py --skip-github
 
 On helper failure the script restores the previous shared solver pair on the
@@ -40,6 +41,7 @@ in the exact pre-deployment state.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import io
 import json
@@ -53,9 +55,14 @@ import tarfile
 import textwrap
 import time
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
+COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+PROVENANCE_SCHEMA_VERSION = 1
 
 SSH_TARGET = "root@114.66.55.78"
 REPOSITORY = "Closure-RIIC/RIIC-Web"
@@ -91,10 +98,46 @@ def sha256(path: Path) -> str:
 
 
 def run(
-    cmd: list[str], *, stdin: str | None = None, check: bool = True, env: dict[str, str] | None = None
+    cmd: list[str],
+    *,
+    stdin: str | None = None,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess:
     print(f"\n$ {shlex.join(cmd)}")
-    return subprocess.run(cmd, input=stdin, text=True, check=check, env=env)
+    return subprocess.run(cmd, input=stdin, text=True, check=check, env=env, cwd=cwd)
+
+
+def resolve_cargo_elf_path(
+    repo_root: Path = ROOT,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    effective_env = os.environ if env is None else env
+    cargo_target = effective_env.get("CARGO_TARGET_DIR", "").strip()
+    target_dir = Path(cargo_target).expanduser() if cargo_target else (repo_root / "target")
+    return (target_dir / "release" / "infra-cli").resolve()
+
+
+def resolve_deploy_elf_path(
+    *,
+    no_build: bool,
+    requested_local_elf: Path | None,
+    repo_root: Path = ROOT,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    built_elf = resolve_cargo_elf_path(repo_root=repo_root, env=env)
+    if no_build:
+        return (requested_local_elf.expanduser().resolve() if requested_local_elf is not None else built_elf)
+    if requested_local_elf is not None:
+        requested = requested_local_elf.expanduser().resolve()
+        if requested != built_elf:
+            raise SystemExit(
+                f"Refusing --local-elf={requested} during build mode: provenance can only be minted "
+                f"for this build's fixed cargo output ({built_elf}). Pass --no-build with a verified "
+                "provenance manifest to deploy a prebuilt ELF."
+            )
+    return built_elf
 
 
 def ensure_elf(path: Path) -> None:
@@ -104,53 +147,206 @@ def ensure_elf(path: Path) -> None:
         raise SystemExit(f"{path} is not a Linux ELF. Do not upload infra-cli.exe.")
 
 
-def package_runtime_data(output: Path) -> str:
-    """Ship the committed data that external runtime paths would otherwise override."""
+def ensure_clean_worktree(repo_root: Path = ROOT) -> str:
+    """Refuse to build or deploy from a dirty repository worktree (full repo check)."""
+    status = subprocess.run(
+        ["git", "status", "--porcelain=v1", "--untracked-files=normal"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    dirty_lines = [line for line in status.stdout.splitlines() if line.strip()]
+    if dirty_lines:
+        preview = "; ".join(dirty_lines[:5])
+        suffix = f" (+{len(dirty_lines) - 5} more)" if len(dirty_lines) > 5 else ""
+        raise SystemExit(
+            f"Repository worktree is dirty ({preview}{suffix}); commit or remove all uncommitted "
+            "changes before building or deploying a solver artifact."
+        )
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_root,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+    if not COMMIT_SHA_RE.fullmatch(commit):
+        raise SystemExit(f"Invalid Git HEAD commit SHA: {commit!r}")
+    return commit
+
+
+def default_provenance_path(local_elf: Path) -> Path:
+    return local_elf.with_name(f"{local_elf.name}.provenance.json")
+
+
+def write_artifact_provenance(
+    *,
+    provenance_path: Path,
+    git_commit: str,
+    git_tree_sha: str,
+    executable_sha256: str,
+    runtime_data_sha256: str,
+    runtime_data_manifest_sha256: str,
+    built_at: str,
+) -> dict[str, object]:
+    record: dict[str, object] = {
+        "schema_version": PROVENANCE_SCHEMA_VERSION,
+        "provenance": "verified-git",
+        "worktree_clean": True,
+        "git_commit": git_commit,
+        "git_tree_sha": git_tree_sha,
+        "executable_sha256": executable_sha256,
+        "runtime_data_sha256": runtime_data_sha256,
+        "runtime_data_manifest_sha256": runtime_data_manifest_sha256,
+        "built_at": built_at,
+    }
+    provenance_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return record
+
+
+def verify_artifact_provenance(
+    *,
+    local_elf: Path,
+    provenance_path: Path,
+    expected_executable_sha256: str,
+    expected_runtime_data_sha256: str,
+    expected_runtime_data_manifest_sha256: str,
+    expected_git_commit: str | None = None,
+) -> dict[str, object]:
+    """Fail-closed provenance check required for --no-build deployments."""
+    if not provenance_path.is_file():
+        raise SystemExit(
+            f"--no-build refuses bare ELF without verifiable provenance manifest: {provenance_path}"
+        )
+    try:
+        payload = json.loads(provenance_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"Invalid provenance manifest {provenance_path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise SystemExit(f"Provenance manifest must be a JSON object: {provenance_path}")
+    if payload.get("schema_version") != PROVENANCE_SCHEMA_VERSION:
+        raise SystemExit(
+            f"Unsupported provenance schema_version in {provenance_path}: {payload.get('schema_version')!r}"
+        )
+    if payload.get("provenance") != "verified-git" or payload.get("worktree_clean") is not True:
+        raise SystemExit(
+            f"Refusing non-verified or dirty artifact provenance in {provenance_path}: "
+            f"provenance={payload.get('provenance')!r}, worktree_clean={payload.get('worktree_clean')!r}"
+        )
+    git_commit = payload.get("git_commit")
+    if not isinstance(git_commit, str) or not COMMIT_SHA_RE.fullmatch(git_commit):
+        raise SystemExit(f"Provenance manifest missing valid 40-char git_commit: {provenance_path}")
+    if expected_git_commit is not None and git_commit != expected_git_commit:
+        raise SystemExit(
+            f"Provenance git_commit ({git_commit}) does not match repository HEAD ({expected_git_commit})."
+        )
+    recorded_elf_sha = payload.get("executable_sha256")
+    if not isinstance(recorded_elf_sha, str) or not SHA256_RE.fullmatch(recorded_elf_sha):
+        raise SystemExit(f"Provenance manifest missing valid executable_sha256: {provenance_path}")
+    if recorded_elf_sha != expected_executable_sha256:
+        raise SystemExit(
+            f"Provenance executable_sha256 ({recorded_elf_sha}) does not match ELF {local_elf} "
+            f"({expected_executable_sha256})."
+        )
+    recorded_data_sha = payload.get("runtime_data_sha256")
+    recorded_manifest_sha = payload.get("runtime_data_manifest_sha256")
+    if not isinstance(recorded_data_sha, str) or not SHA256_RE.fullmatch(recorded_data_sha):
+        raise SystemExit(f"Provenance manifest missing valid runtime_data_sha256: {provenance_path}")
+    if not isinstance(recorded_manifest_sha, str) or not SHA256_RE.fullmatch(recorded_manifest_sha):
+        raise SystemExit(
+            f"Provenance manifest missing valid runtime_data_manifest_sha256: {provenance_path}"
+        )
+    if recorded_data_sha != expected_runtime_data_sha256:
+        raise SystemExit(
+            f"Provenance runtime_data_sha256 ({recorded_data_sha}) does not match current runtime data "
+            f"archive ({expected_runtime_data_sha256})."
+        )
+    if recorded_manifest_sha != expected_runtime_data_manifest_sha256:
+        raise SystemExit(
+            f"Provenance runtime_data_manifest_sha256 ({recorded_manifest_sha}) does not match current "
+            f"runtime data manifest ({expected_runtime_data_manifest_sha256})."
+        )
+    return payload
+
+
+def validate_smoke_policy(
+    *,
+    environment: str,
+    skip_smoke: bool,
+    skip_smoke_reason: str,
+    confirm_skip_smoke: bool,
+) -> None:
+    if not skip_smoke:
+        return
+    if environment == "production":
+        raise SystemExit(
+            "--skip-smoke is forbidden for production deployments; remove --skip-smoke."
+        )
+    if not confirm_skip_smoke or len(skip_smoke_reason.strip()) < 10:
+        raise SystemExit(
+            f"--skip-smoke in {environment} requires both --confirm-skip-smoke and "
+            "--skip-smoke-reason (at least 10 characters)."
+        )
+
+
+def package_runtime_data(output: Path, *, repo_root: Path = ROOT) -> tuple[str, str]:
+    """Ship the committed data deterministically and return (archive_sha256, manifest_sha256)."""
     source = subprocess.run(
         ["git", "archive", "--format=tar", "HEAD:data"],
-        cwd=ROOT, capture_output=True, check=True,
+        cwd=repo_root, capture_output=True, check=True,
     ).stdout
     commit = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=ROOT,
+        ["git", "rev-parse", "HEAD"], cwd=repo_root,
         capture_output=True, text=True, check=True,
     ).stdout.strip()
-    checksums = []
+    checksums: list[str] = []
     with tarfile.open(fileobj=io.BytesIO(source), mode="r:") as archive:
-        with tarfile.open(output, mode="w:gz") as bundle:
-            for member in archive:
-                if member.name == "baked" or member.name.startswith("baked/"):
-                    continue
-                if member.name == "fixtures/box-bundles" or member.name.startswith("fixtures/box-bundles/"):
-                    continue
-                # Only the engine's standard fixture is a runtime dependency.
-                # Collected accounts also exist under legacy fixture paths.
-                if member.name.startswith("fixtures/") and not member.name.startswith("fixtures/243/"):
-                    continue
-                if member.name == "feedback_regression_seeds" or member.name.startswith("feedback_regression_seeds/"):
-                    continue
-                if member.isdir():
-                    continue
-                if not member.isfile():
-                    raise SystemExit(f"Runtime data must be regular files: {member.name}")
-                content = archive.extractfile(member).read()
-                entry = tarfile.TarInfo(member.name)
+        members = sorted(archive.getmembers(), key=lambda item: item.name)
+        with output.open("wb") as raw_out, gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode="w:") as bundle:
+                for member in members:
+                    if member.name == "baked" or member.name.startswith("baked/"):
+                        continue
+                    if member.name == "fixtures/box-bundles" or member.name.startswith("fixtures/box-bundles/"):
+                        continue
+                    # Only the engine's standard fixture is a runtime dependency.
+                    # Collected accounts also exist under legacy fixture paths.
+                    if member.name.startswith("fixtures/") and not member.name.startswith("fixtures/243/"):
+                        continue
+                    if member.name == "feedback_regression_seeds" or member.name.startswith("feedback_regression_seeds/"):
+                        continue
+                    if member.isdir():
+                        continue
+                    if not member.isfile():
+                        raise SystemExit(f"Runtime data must be regular files: {member.name}")
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        raise SystemExit(f"Unable to extract runtime data member: {member.name}")
+                    content = extracted.read()
+                    entry = tarfile.TarInfo(member.name)
+                    entry.mode = 0o644
+                    entry.mtime = 0
+                    entry.size = len(content)
+                    bundle.addfile(entry, io.BytesIO(content))
+                    checksums.append(f"{hashlib.sha256(content).hexdigest()}  {member.name}\n")
+                commit_bytes = (commit + "\n").encode()
+                entry = tarfile.TarInfo(".solver-data-commit")
                 entry.mode = 0o644
-                entry.size = len(content)
-                bundle.addfile(entry, io.BytesIO(content))
-                checksums.append(f"{hashlib.sha256(content).hexdigest()}  {member.name}\n")
-            content = (commit + "\n").encode()
-            entry = tarfile.TarInfo(".solver-data-commit")
-            entry.mode = 0o644
-            entry.size = len(content)
-            bundle.addfile(entry, io.BytesIO(content))
-            checksums.append(f"{hashlib.sha256(content).hexdigest()}  .solver-data-commit\n")
-            content = "".join(checksums).encode()
-            entry = tarfile.TarInfo(".solver-data.sha256")
-            entry.mode = 0o644
-            entry.size = len(content)
-            bundle.addfile(entry, io.BytesIO(content))
+                entry.mtime = 0
+                entry.size = len(commit_bytes)
+                bundle.addfile(entry, io.BytesIO(commit_bytes))
+                checksums.append(f"{hashlib.sha256(commit_bytes).hexdigest()}  .solver-data-commit\n")
+                manifest_bytes = "".join(checksums).encode()
+                entry = tarfile.TarInfo(".solver-data.sha256")
+                entry.mode = 0o644
+                entry.mtime = 0
+                entry.size = len(manifest_bytes)
+                bundle.addfile(entry, io.BytesIO(manifest_bytes))
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+    archive_sha256 = sha256(output)
     print(f"Runtime data: commit={commit} files={len(checksums) - 1} archive={output}")
-    return sha256(output)
+    return archive_sha256, manifest_sha256
 
 
 def confirmed_remote_solver_sha256(ssh_target: str, environment: str) -> str:
@@ -192,7 +388,39 @@ def gh_environment_variable(gh_environment: str, value: str | None) -> str:
     return value
 
 
-def smoke_test(local_elf: Path, expected_sha256: str) -> None:
+def verify_smoke_capabilities(
+    health: dict[str, object],
+    caps: dict[str, object],
+    *,
+    expected_sha256: str,
+    expected_git_commit: str,
+) -> dict[str, bool]:
+    features = caps.get("features")
+    checks = {
+        "health_ok": health.get("ok") is True,
+        "http_api_version": caps.get("http_api_version") == "v1",
+        "contract_version": caps.get("contract_version") == 2,
+        "schedule_model": caps.get("schedule_model") == "isomorphic_shifts_v1",
+        "schedule_import": isinstance(features, list) and "schedule_import" in features,
+        "schedule_export": isinstance(features, list) and "schedule_export" in features,
+        "fingerprint": caps.get("solver_executable_sha256") == expected_sha256,
+        "git_commit": caps.get("solver_git_commit") == expected_git_commit,
+    }
+    print(f"Smoke capabilities: {json.dumps(checks, indent=2)}")
+    print(
+        f"  git_commit={caps.get('solver_git_commit')} "
+        f"expected_git_commit={expected_git_commit} "
+        f"built_at={caps.get('solver_built_at')}"
+    )
+    if not all(checks.values()):
+        failed = [name for name, passed in checks.items() if not passed]
+        raise SystemExit(
+            f"Local http-serve smoke test failed checks ({', '.join(failed)}); refusing to deploy."
+        )
+    return checks
+
+
+def smoke_test(local_elf: Path, expected_sha256: str, expected_git_commit: str) -> None:
     proc = subprocess.Popen(
         [str(local_elf), "http-serve", "--bind", "127.0.0.1:0", "--no-bake"],
         stdout=subprocess.PIPE,
@@ -245,23 +473,12 @@ def smoke_test(local_elf: Path, expected_sha256: str) -> None:
         with urllib.request.urlopen(f"{base_url}/v1/capabilities", timeout=10) as resp:
             caps = json.loads(resp.read().decode("utf-8"))
 
-        features = caps.get("features")
-        checks = {
-            "health_ok": health.get("ok") is True,
-            "http_api_version": caps.get("http_api_version") == "v1",
-            "contract_version": caps.get("contract_version") == 2,
-            "schedule_model": caps.get("schedule_model") == "isomorphic_shifts_v1",
-            "schedule_import": isinstance(features, list) and "schedule_import" in features,
-            "schedule_export": isinstance(features, list) and "schedule_export" in features,
-            "fingerprint": caps.get("solver_executable_sha256") == expected_sha256,
-        }
-        print(f"Smoke capabilities: {json.dumps(checks, indent=2)}")
-        print(
-            f"  git_commit={caps.get('solver_git_commit')} "
-            f"built_at={caps.get('solver_built_at')}"
+        verify_smoke_capabilities(
+            health,
+            caps,
+            expected_sha256=expected_sha256,
+            expected_git_commit=expected_git_commit,
         )
-        if not all(checks.values()):
-            raise SystemExit("Local http-serve smoke test failed; refusing to deploy.")
     finally:
         proc.terminate()
         try:
@@ -492,16 +709,40 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--local-elf",
         type=Path,
-        default=LOCAL_ELF,
-        help="local Linux infra-cli ELF to deploy",
+        default=None,
+        help="local Linux infra-cli ELF to deploy (custom path allowed only with --no-build and verified provenance)",
     )
     parser.add_argument(
         "--public-health-url",
         default="",
         help="optional public HTTPS health URL checked after activation",
     )
-    parser.add_argument("--no-build", action="store_true", help="skip the cargo build step")
-    parser.add_argument("--skip-smoke", action="store_true", help="skip the local http-serve smoke test")
+    parser.add_argument(
+        "--provenance",
+        type=Path,
+        default=None,
+        help="path to provenance manifest JSON (defaults to <local-elf>.provenance.json; required with --no-build)",
+    )
+    parser.add_argument(
+        "--no-build",
+        action="store_true",
+        help="skip cargo build and deploy an existing ELF only when its provenance manifest verifies",
+    )
+    parser.add_argument(
+        "--skip-smoke",
+        action="store_true",
+        help="non-production only emergency override (forbidden in production; requires --confirm-skip-smoke and --skip-smoke-reason)",
+    )
+    parser.add_argument(
+        "--confirm-skip-smoke",
+        action="store_true",
+        help="explicit confirmation required alongside --skip-smoke in non-production environments",
+    )
+    parser.add_argument(
+        "--skip-smoke-reason",
+        default="",
+        help="audit reason (min 10 chars) required alongside --skip-smoke in non-production environments",
+    )
     parser.add_argument(
         "--skip-github",
         action="store_true",
@@ -510,52 +751,105 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def build(local_elf: Path) -> None:
-    dirty = subprocess.run(
-        ["git", "diff", "HEAD", "--quiet", "--", "crates/", "data/", "Cargo.toml", "Cargo.lock", "build.rs"],
-        cwd=ROOT,
-    ).returncode
-    if dirty != 0:
-        raise SystemExit(
-            "Solver sources or data have uncommitted changes; commit them first so the "
-            "artifact is uniquely identified by its Git commit."
-        )
-    commit = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, capture_output=True, check=True
+def build(
+    *,
+    repo_root: Path = ROOT,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, str, str, str]:
+    commit = ensure_clean_worktree(repo_root)
+    tree_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"], cwd=repo_root, text=True, capture_output=True, check=True
     ).stdout.strip()
-    built_at = subprocess.run(
-        ["date", "-u", "+%Y-%m-%dT%H:%M:%SZ"], text=True, capture_output=True, check=True
-    ).stdout.strip()
-    print(f"[BUILD] git_commit={commit} built_at={built_at}")
+    built_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    built_elf = resolve_cargo_elf_path(repo_root=repo_root, env=env)
+    target_dir = built_elf.parent.parent
+    build_env = {
+        **(dict(os.environ) if env is None else dict(env)),
+        "CARGO_TARGET_DIR": str(target_dir),
+        "SOLVER_GIT_COMMIT": commit,
+        "SOLVER_BUILT_AT": built_at,
+    }
+    print(f"[BUILD] cwd={repo_root} target_dir={target_dir} git_commit={commit} tree={tree_sha} built_at={built_at}")
     run(
         ["cargo", "build", "--locked", "--release", "-p", "infra-cli"],
-        env={**os.environ, "SOLVER_GIT_COMMIT": commit, "SOLVER_BUILT_AT": built_at},
+        env=build_env,
+        cwd=repo_root,
     )
-    if not local_elf.is_file():
-        raise SystemExit(f"build did not produce {local_elf}")
+    if not built_elf.is_file():
+        raise SystemExit(f"build did not produce {built_elf}")
+    return built_elf, commit, tree_sha, built_at
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     cfg = ENVIRONMENTS[args.environment]
+    validate_smoke_policy(
+        environment=args.environment,
+        skip_smoke=args.skip_smoke,
+        skip_smoke_reason=args.skip_smoke_reason,
+        confirm_skip_smoke=args.confirm_skip_smoke,
+    )
 
-    local_elf = args.local_elf.expanduser().resolve()
+    head_commit = ensure_clean_worktree(ROOT)
+
+    local_elf = resolve_deploy_elf_path(
+        no_build=args.no_build,
+        requested_local_elf=args.local_elf,
+        repo_root=ROOT,
+    )
+    provenance_path = (
+        args.provenance.expanduser().resolve()
+        if args.provenance is not None
+        else default_provenance_path(local_elf)
+    )
+    build_meta: tuple[str, str, str] | None = None
     if not args.no_build:
-        build(local_elf)
+        built_elf, commit, tree_sha, built_at = build(repo_root=ROOT)
+        local_elf = built_elf
+        build_meta = (commit, tree_sha, built_at)
     elif not local_elf.is_file():
         raise SystemExit(f"local ELF does not exist: {local_elf}")
     ensure_elf(local_elf)
 
     expected_sha256 = sha256(local_elf)
+    local_data = local_elf.with_name("infra-cli-data.tar.gz")
+    expected_data_sha256, expected_data_manifest_sha256 = package_runtime_data(local_data, repo_root=ROOT)
+
+    if build_meta is not None:
+        commit, tree_sha, built_at = build_meta
+        expected_git_commit = commit
+        write_artifact_provenance(
+            provenance_path=provenance_path,
+            git_commit=commit,
+            git_tree_sha=tree_sha,
+            executable_sha256=expected_sha256,
+            runtime_data_sha256=expected_data_sha256,
+            runtime_data_manifest_sha256=expected_data_manifest_sha256,
+            built_at=built_at,
+        )
+    else:
+        verified = verify_artifact_provenance(
+            local_elf=local_elf,
+            provenance_path=provenance_path,
+            expected_executable_sha256=expected_sha256,
+            expected_runtime_data_sha256=expected_data_sha256,
+            expected_runtime_data_manifest_sha256=expected_data_manifest_sha256,
+            expected_git_commit=head_commit,
+        )
+        expected_git_commit = str(verified["git_commit"])
+        print(
+            f"Verified provenance: manifest={provenance_path} "
+            f"git_commit={expected_git_commit} built_at={verified.get('built_at')}"
+        )
+
     print(f"Environment: {args.environment}")
     print(f"Local ELF: {local_elf}")
     print(f"Local sha256: {expected_sha256}")
 
     if not args.skip_smoke:
-        smoke_test(local_elf, expected_sha256)
-
-    local_data = local_elf.with_name("infra-cli-data.tar.gz")
-    expected_data_sha256 = package_runtime_data(local_data)
+        smoke_test(local_elf, expected_sha256, expected_git_commit)
+    else:
+        print(f"[WARN] Smoke test skipped in {args.environment}: {args.skip_smoke_reason.strip()}")
 
     previous_sha256 = ""
     if not args.skip_github:

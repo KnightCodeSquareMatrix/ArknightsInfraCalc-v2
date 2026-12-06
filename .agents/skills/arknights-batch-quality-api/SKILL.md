@@ -15,7 +15,7 @@ Use the remote Check service as the only source of batch inputs and results. Thi
 4. Do not print full plan, profile, MAA, training advice, stdout, or response JSON into chat.
 5. Use the compact summary endpoint for polling and error diagnosis.
 6. There is no authentication. Do not invent or request a token.
-7. Do not invoke `infra-cli serve`, `ping`, or any `bake` command. The Check runner executes one `infra-cli plan` process per Box.
+7. Do not invoke `infra-cli serve`, `infra-cli http-serve`, `ping`, or any `bake` command directly from this workflow. The Check runner auto-detects each bundle's protocol (`http-v1` via `infra-cli http-serve` for modern bundles, with `stdio-serve` via `infra-cli serve` fallback for legacy bundles) and manages worker lifecycles internally.
 
 ## API Base
 
@@ -68,7 +68,7 @@ Parameters:
 - `BOX_SOURCE`: normally `representative` or `high_owned`; `production` is also supported when configured.
 - `ROTATION`: exact advertised profile.
 - `TOP`: integer 1 through 100.
-- `ASSERT_INVARIANTS`: boolean. Use `true` for solver/search, Plan, Team/Shift, rotation, MAA/export, cross-facility, or invariant debugging; the runner forwards it as CLI `plan --assert-invariants`. Otherwise use the user's choice, defaulting to `false`.
+- `ASSERT_INVARIANTS`: boolean. Use `true` for solver/search, Plan, Team/Shift, rotation, MAA/export, cross-facility, or invariant debugging; the runner forwards it as `assert_invariants: true` in the solver request (for both `http-v1` `/v1/solve` and legacy `stdio-serve` `plan.compute`). Otherwise use the user's choice, defaulting to `false`.
 
 Store `data.jobId`, `data.summaryUrl`, and `data.downloadUrl`. Resolve returned relative URLs against `API_BASE`.
 
