@@ -22,7 +22,7 @@ use crate::runtime::SolverCoreData;
 use crate::skill_table::SkillTable;
 use crate::support_facility::{SupportEffect, SupportFacility, SupportRegistry};
 use crate::tier::PromotionTier;
-use crate::types::{Action, Condition, MoodDrainScope, RecipeKind};
+use crate::types::{Action, Condition, MoodDrainScope, RecipeKind, Selector};
 
 pub(crate) const FIAMMETTA_SKILL_TEMPLATE: &str = "M15a";
 pub(crate) const FIAMMETTA_OPERATOR: &str = "菲亚梅塔";
@@ -340,6 +340,8 @@ impl ResolvedCatalog {
     }
 
     fn enrich_simulation_catalog(catalog: &mut Self, core: &SolverCoreData) {
+        catalog.sync_control_global_recovery(&core.mood_model);
+
         for op in WANDERMEDIC_OPERATORS {
             let entry = catalog.factions.entry(op.to_string()).or_default();
             if !entry.iter().any(|f| f == "行医") {
@@ -355,6 +357,30 @@ impl ResolvedCatalog {
                     &core.table,
                     &core.instances,
                 );
+            }
+            let Some(buff_id) = producer_id_to_buff_id(&producer.id)
+                .or_else(|| core.table.get(&producer.id).map(|_| producer.id.clone()))
+            else {
+                continue;
+            };
+            let Some(skill_def) = core.table.get(&buff_id) else {
+                continue;
+            };
+            for atom in &skill_def.atoms {
+                let Action::StateProduce { key, amount } = &atom.action else {
+                    continue;
+                };
+                if producer_var(&buff_id, key) == producer.var_name
+                    && atom_condition_to_producer_str(atom.condition.as_ref()) == producer.condition
+                {
+                    producer.value = *amount;
+                    producer.count = producer_basis(
+                        &buff_id,
+                        mm_facility_to_sim(&skill_def.facility),
+                        atom.selector.as_ref(),
+                    );
+                    break;
+                }
             }
         }
 
@@ -388,7 +414,7 @@ impl ResolvedCatalog {
                         id: buff_id.to_string(),
                         var_name,
                         value: *amount,
-                        count: "flat".to_string(),
+                        count: producer_basis(buff_id, &fac_sim, atom.selector.as_ref()),
                         condition: cond_str,
                         skill: skill_def.skill_name.clone(),
                         facility_types: vec![fac_sim.clone()],
@@ -881,101 +907,6 @@ impl ResolvedCatalog {
                     replaces: None,
                 },
             );
-        }
-
-        // Map `control_global_recovery`
-        for (idx, g) in model.control_global_recovery.iter().enumerate() {
-            known_operators.insert(g.name.clone());
-            let covers: Vec<String> = g
-                .covers
-                .iter()
-                .map(|c| mm_facility_to_sim(c).to_string())
-                .collect();
-            let sid = format!("mm_cc_global_{idx}#1");
-            skills.insert(
-                sid.clone(),
-                MoodSimSkill {
-                    id: sid.clone(),
-                    name: g.name.clone(),
-                    kind: "cc_recover".to_string(),
-                    value: g.value,
-                    facility_types: covers.clone(),
-                    target_faction: None,
-                    condition: None,
-                    exclusive: false,
-                    pool: false,
-                    untranslated: false,
-                    count_faction: None,
-                    template_id: String::new(),
-                    max_group: Some("room2_recover".to_string()),
-                    spread_whitelist: g.spread_smiley,
-                    var_name: None,
-                    var_per: None,
-                    var_min: None,
-                    basis: None,
-                    self_only: false,
-                    boost_provider: None,
-                    boost_group: None,
-                },
-            );
-            operators
-                .entry(g.name.clone())
-                .or_default()
-                .push(sid.clone());
-            equips.entry(g.name.clone()).or_default().insert(
-                sid,
-                MoodSimEquip {
-                    unlock_elite: g.elite,
-                    unlock_level: 1,
-                    replaces: None,
-                },
-            );
-            if let Some(partner) = &g.bonus_when_control_contains {
-                if g.bonus_value != 0.0 {
-                    let bsid = format!("mm_cc_global_{idx}#2");
-                    skills.insert(
-                        bsid.clone(),
-                        MoodSimSkill {
-                            id: bsid.clone(),
-                            name: g.name.clone(),
-                            kind: "cc_recover".to_string(),
-                            value: g.bonus_value,
-                            facility_types: covers,
-                            target_faction: None,
-                            condition: Some(MoodSimCondition {
-                                name: "_cond_with_cc_operator".to_string(),
-                                args: vec![MoodSimCondArg::Text(partner.clone())],
-                            }),
-                            exclusive: false,
-                            pool: false,
-                            untranslated: false,
-                            count_faction: None,
-                            template_id: String::new(),
-                            max_group: Some("room2_recover".to_string()),
-                            spread_whitelist: false,
-                            var_name: None,
-                            var_per: None,
-                            var_min: None,
-                            basis: None,
-                            self_only: false,
-                            boost_provider: None,
-                            boost_group: None,
-                        },
-                    );
-                    operators
-                        .entry(g.name.clone())
-                        .or_default()
-                        .push(bsid.clone());
-                    equips.entry(g.name.clone()).or_default().insert(
-                        bsid,
-                        MoodSimEquip {
-                            unlock_elite: g.elite,
-                            unlock_level: 1,
-                            replaces: None,
-                        },
-                    );
-                }
-            }
         }
 
         // Map `control_smiley_recovery`
@@ -1726,56 +1657,17 @@ impl ResolvedCatalog {
                                     )) {
                                         continue;
                                     }
-                                    let (var_name, prod_value, count) = if buff_id
-                                        == "dorm_bd_num[000]"
-                                    {
-                                        (
-                                            "无声共鸣".to_string(),
-                                            1.0,
-                                            "dorm_room_operator".to_string(),
-                                        )
-                                    } else if buff_id == "trade_ord_spd_bd_n1[000]" {
-                                        ("无声共鸣".to_string(), 1.0, "dorm_operator".to_string())
-                                    } else {
-                                        let count = match atom.selector.as_ref() {
-                                            Some(crate::types::Selector::DormOccupantCount) => {
-                                                "dorm_operator".to_string()
-                                            }
-                                            Some(crate::types::Selector::FacilityLevel)
-                                                if fac_sim == "dormitory" =>
-                                            {
-                                                "dorm_level".to_string()
-                                            }
-                                            Some(crate::types::Selector::FacilityLevelMinusOne) => {
-                                                "recruit_slot".to_string()
-                                            }
-                                            Some(crate::types::Selector::SuiFacilityCount) => {
-                                                "sui_facility_count".to_string()
-                                            }
-                                            Some(crate::types::Selector::CappedSuiFacilityCount {
-                                                max,
-                                            }) => format!("sui_facility_cap_{max}"),
-                                            Some(
-                                                crate::types::Selector::CappedSuiNonDormOperatorCount { max },
-                                            ) => format!("sui_non_dorm_cap_{max}"),
-                                            Some(crate::types::Selector::SuiNonDormOperatorCount) => {
-                                                "sui_non_dorm_raw".to_string()
-                                            }
-                                            _ => "flat".to_string(),
-                                        };
-                                        (
-                                            state_key_to_sim_var(state_key).to_string(),
-                                            *amount,
-                                            count,
-                                        )
-                                    };
                                     let condition =
                                         atom_condition_to_producer_str(atom.condition.as_ref());
                                     producers.push(MoodSimProducer {
                                         id: buff_id.clone(),
-                                        var_name,
-                                        value: prod_value,
-                                        count,
+                                        var_name: producer_var(buff_id, state_key).to_string(),
+                                        value: *amount,
+                                        count: producer_basis(
+                                            buff_id,
+                                            &fac_sim,
+                                            atom.selector.as_ref(),
+                                        ),
                                         condition,
                                         skill: skill_def.skill_name.clone(),
                                         facility_types: vec![fac_sim.clone()],
@@ -1794,7 +1686,7 @@ impl ResolvedCatalog {
             }
         }
 
-        Ok(Self {
+        let mut catalog = Self {
             known_operators,
             factions,
             spread,
@@ -1803,7 +1695,106 @@ impl ResolvedCatalog {
             operators,
             equips,
             tier_up_gated_skills,
-        })
+        };
+        catalog.sync_control_global_recovery(model);
+        Ok(catalog)
+    }
+
+    fn sync_control_global_recovery(&mut self, model: &MoodModel) {
+        const GROUP: &str = "room2_recover";
+        const FIREWORKS: &str = "人间烟火";
+
+        // Keep the embedded catalog's ledger IDs and labels for the corresponding terms.
+        let mut previous = BTreeMap::new();
+        let mut replaced_ids = HashSet::new();
+        for (name, ids) in &mut self.operators {
+            ids.retain(|id| {
+                let Some(skill) = self.skills.get(id) else {
+                    return true;
+                };
+                if skill.kind != "cc_recover" || skill.max_group.as_deref() != Some(GROUP) {
+                    return true;
+                }
+                let part = if skill.var_name.as_deref() == Some(FIREWORKS) {
+                    3
+                } else if skill.condition.is_some() {
+                    2
+                } else {
+                    1
+                };
+                previous
+                    .entry((name.clone(), part))
+                    .or_insert_with(|| skill.clone());
+                if let Some(equips) = self.equips.get_mut(name) {
+                    equips.remove(id);
+                }
+                replaced_ids.insert(id.clone());
+                false
+            });
+        }
+        for id in replaced_ids {
+            self.skills.remove(&id);
+        }
+
+        for (idx, g) in model.control_global_recovery.iter().enumerate() {
+            self.known_operators.insert(g.name.clone());
+            let mut base = make_sim_skill(&g.name, "cc_recover", g.value);
+            base.facility_types = g
+                .covers
+                .iter()
+                .map(|cover| mm_facility_to_sim(cover).to_string())
+                .collect();
+            // All terms from one provider are added before the group takes the maximum.
+            base.max_group = Some(GROUP.to_string());
+            let mut parts = Vec::new();
+            if let Some(partner) = &g.bonus_when_control_contains {
+                if g.bonus_value != 0.0 {
+                    let mut bonus = base.clone();
+                    bonus.value = g.bonus_value;
+                    bonus.condition = Some(MoodSimCondition {
+                        name: "_cond_with_cc_operator".to_string(),
+                        args: vec![MoodSimCondArg::Text(partner.clone())],
+                    });
+                    parts.push((2, bonus));
+                }
+            }
+            if let Some(step) = g.human_fireworks_step {
+                if g.human_fireworks_bonus_per_step != 0.0 {
+                    let mut bonus = base.clone();
+                    bonus.value = g.human_fireworks_bonus_per_step;
+                    bonus.var_name = Some(FIREWORKS.to_string());
+                    bonus.var_per = Some(f64::from(step));
+                    parts.push((3, bonus));
+                }
+            }
+            base.spread_whitelist = g.spread_smiley;
+            parts.insert(0, (1, base));
+
+            for (part, mut skill) in parts {
+                if let Some(old) = previous.remove(&(g.name.clone(), part)) {
+                    skill.name = old.name;
+                    skill.template_id = old.template_id;
+                    skill.id = old.id;
+                }
+                if skill.id.is_empty() || self.skills.contains_key(&skill.id) {
+                    skill.id = format!("mm_cc_global_{idx}#{part}");
+                }
+                let id = skill.id.clone();
+                self.skills.insert(id.clone(), skill);
+                self.operators
+                    .entry(g.name.clone())
+                    .or_default()
+                    .push(id.clone());
+                self.equips.entry(g.name.clone()).or_default().insert(
+                    id,
+                    MoodSimEquip {
+                        unlock_elite: g.elite,
+                        unlock_level: 1,
+                        replaces: None,
+                    },
+                );
+            }
+        }
     }
 
     pub(crate) fn factions_of(&self, op_name: &str) -> &[String] {
@@ -2109,17 +2100,6 @@ fn synthesize_buff_id_special_skills(buff_id: &str) -> Vec<MoodSimSkill> {
             });
             vec![s1, s2, s3]
         }
-        "control_mp_bd_cost_expand[000]" => {
-            let mut s = make_sim_skill("孤光共照", "cc_recover", 0.05);
-            s.facility_types = vec!["power", "manufacturing", "trading", "office", "reception"]
-                .into_iter()
-                .map(str::to_string)
-                .collect();
-            s.max_group = Some("room2_recover".to_string());
-            s.var_name = Some("人间烟火".to_string());
-            s.var_per = Some(20.0);
-            vec![s]
-        }
         "control_allCost_condChar[000]" => {
             let mut s = make_sim_skill("浮生得闲", "cc_recover", 0.25);
             s.facility_types = vec!["control_center".to_string()];
@@ -2211,6 +2191,31 @@ fn synthesize_buff_id_special_skills(buff_id: &str) -> Vec<MoodSimSkill> {
             vec![s]
         }
         _ => Vec::new(),
+    }
+}
+
+fn producer_var<'a>(buff_id: &str, key: &'a str) -> &'a str {
+    match buff_id {
+        "dorm_bd_num[000]" | "trade_ord_spd_bd_n1[000]" => "无声共鸣",
+        _ => state_key_to_sim_var(key),
+    }
+}
+
+fn producer_basis(buff_id: &str, facility: &str, selector: Option<&Selector>) -> String {
+    match (buff_id, selector) {
+        ("dorm_bd_num[000]", _) => "dorm_room_operator".to_string(),
+        ("trade_ord_spd_bd_n1[000]", _) | (_, Some(Selector::DormOccupantCount)) => {
+            "dorm_operator".to_string()
+        }
+        (_, Some(Selector::FacilityLevel)) if facility == "dormitory" => "dorm_level".to_string(),
+        (_, Some(Selector::FacilityLevelMinusOne)) => "recruit_slot".to_string(),
+        (_, Some(Selector::SuiFacilityCount)) => "sui_facility_count".to_string(),
+        (_, Some(Selector::CappedSuiFacilityCount { max })) => format!("sui_facility_cap_{max}"),
+        (_, Some(Selector::CappedSuiNonDormOperatorCount { max })) => {
+            format!("sui_non_dorm_cap_{max}")
+        }
+        (_, Some(Selector::SuiNonDormOperatorCount)) => "sui_non_dorm_raw".to_string(),
+        _ => "flat".to_string(),
     }
 }
 
@@ -2512,7 +2517,8 @@ pub(crate) fn compute_variables_with_mode(
                 world,
                 ops,
                 (!producer.count.is_empty()).then_some(producer.count.as_str()),
-                (producer.count == "dorm_room_operator").then_some(room),
+                matches!(producer.count.as_str(), "dorm_room_operator" | "dorm_level")
+                    .then_some(room),
                 None,
                 mode,
             );
@@ -3207,7 +3213,8 @@ fn compute_ledger_inner_exact(
             for &owner_id in &cc.op_ids {
                 let owner = &ops[owner_id];
                 for s in active_skills_of_kind(owner, "cc_recover", mode) {
-                    let reaches = s.facility_types.is_empty()
+                    let reaches = (s.facility_types.is_empty()
+                        && s.max_group.as_deref() != Some("room2_recover"))
                         || s.facility_types.iter().any(|ft| ft == &room.room_type)
                         || (spread
                             && crate::mood::is_control_smiley_spread_eligible(&owner.name)

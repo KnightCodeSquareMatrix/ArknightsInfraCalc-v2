@@ -723,6 +723,8 @@
       "elite": 2,
       "skill": "孤光共照",
       "value": 0.05,
+      "human_fireworks_step": 20,
+      "human_fireworks_bonus_per_step": 0.05,
       "covers": [
         "power",
         "factory",
@@ -730,7 +732,7 @@
         "office",
         "reception"
       ],
-      "note": "取最高不叠加；每20人间烟火额外+0.05，见 todo"
+      "note": "取最高不叠加；每满20人间烟火额外+0.05，无叠加上限"
     }
   ],
   "control_pair_recovery": [

@@ -410,6 +410,7 @@ fn schedule_single_shift(
         profile,
         blueprint,
         instances,
+        table,
         vec![main],
         teams,
         states,

@@ -378,6 +378,7 @@ pub(super) fn apply_profile_fiammetta_rotation(
                 &mood_model,
                 blueprint,
                 instances,
+                table,
                 initial_mood,
             )? {
                 continue;
@@ -514,6 +515,7 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
             &mood_model,
             blueprint,
             instances,
+            table,
             initial_mood,
         )? {
             return Ok(false);

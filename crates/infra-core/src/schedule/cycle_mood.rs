@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{BaseBlueprint, FacilityKind};
-use crate::mood::{resolve_mood_model, try_shift_eta_with_instances, MoodModel};
+use crate::mood::{resolve_mood_model, try_shift_eta_with_runtime, MoodModel};
+use crate::skill_table::SkillTable;
 
 use super::rotation_types::TeamRotationReport;
 
@@ -17,22 +18,29 @@ struct WorkCost {
 pub(crate) fn validate_cycle_mood(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     report: &TeamRotationReport,
     initial_mood: f64,
 ) -> Result<()> {
-    validate_cycle_mood_with_model(blueprint, instances, report, initial_mood, None)
+    validate_cycle_mood_with_model(blueprint, instances, table, report, initial_mood, None)
 }
 
 pub(crate) fn validate_cycle_mood_with_model(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     report: &TeamRotationReport,
     initial_mood: f64,
     mood_model: Option<&MoodModel>,
 ) -> Result<()> {
-    if let Some(message) =
-        collect_cycle_mood_issue_with_model(blueprint, instances, report, initial_mood, mood_model)?
-    {
+    if let Some(message) = collect_cycle_mood_issue_with_model(
+        blueprint,
+        instances,
+        table,
+        report,
+        initial_mood,
+        mood_model,
+    )? {
         return Err(Error::msg(message));
     }
     Ok(())
@@ -41,6 +49,7 @@ pub(crate) fn validate_cycle_mood_with_model(
 pub(crate) fn collect_cycle_mood_issue_with_model(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     report: &TeamRotationReport,
     initial_mood: f64,
     mood_model: Option<&MoodModel>,
@@ -66,7 +75,8 @@ pub(crate) fn collect_cycle_mood_issue_with_model(
                 index + 1, assistant.name
             )));
         }
-        let eta = try_shift_eta_with_instances(&model, blueprint, &shift.assignment, instances)?;
+        let eta =
+            try_shift_eta_with_runtime(&model, blueprint, &shift.assignment, instances, table)?;
         for room in shift.assignment.iter_rooms() {
             let spec = blueprint.room(&room.room_id).ok_or_else(|| {
                 Error::msg(format!(

@@ -494,6 +494,7 @@ pub(super) fn collect_final_rotation_issues_with_model(
     if let Some(message) = collect_cycle_mood_issue_with_model(
         blueprint,
         instances,
+        table,
         report,
         initial_mood,
         Some(mood_model),
@@ -534,6 +535,7 @@ pub(super) fn collect_final_rotation_issues_with_model(
         mood_model,
         blueprint,
         instances,
+        table,
         initial_mood,
     ) {
         Ok(()) => {}
@@ -556,8 +558,9 @@ pub(super) fn collect_final_rotation_issues_with_model(
         )?,
     );
     if report.profile == TimedRotationProfile::MainBackup24_24 {
-        match assert_main_backup_24_24_final_state(blueprint, instances, report, &facts, mood_model)
-        {
+        match assert_main_backup_24_24_final_state(
+            blueprint, instances, table, report, &facts, mood_model,
+        ) {
             Ok(()) => {}
             Err(Error::ScheduleQuality(message)) => issues.push(RotationIssue {
                 rule: "main_24",
@@ -589,7 +592,7 @@ pub(super) fn collect_final_rotation_issues_with_model(
         blueprint, operbox, instances, table, report,
     )?);
     if let Some(issue) = collect_auxiliary_shift_budget_issue(
-        blueprint, operbox, instances, report, &facts, mood_model,
+        blueprint, operbox, instances, table, report, &facts, mood_model,
     )? {
         issues.push(issue);
     }

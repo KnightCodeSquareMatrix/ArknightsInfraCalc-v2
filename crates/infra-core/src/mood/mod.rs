@@ -12,9 +12,13 @@ mod recovery;
 pub use drain::{
     operator_net_drain, try_operator_net_drain, try_workable_hours, workable_hours, DrainInputs,
 };
-pub(crate) use drain::{try_operator_net_drain_refs, DrainInputsRef};
+pub(crate) use drain::{
+    try_operator_net_drain_refs, try_operator_net_drain_with_context, DrainInputsRef,
+};
 pub(crate) use eta::{
-    control_context_for_eta, try_fits_work_budget, try_room_operators_drain_per_hour_with_context,
+    control_context_for_eta, try_fits_work_budget, try_resolve_mood_fireworks,
+    try_room_operators_drain_per_hour_with_context, try_shift_eta_with_runtime,
+    uses_dynamic_mood_fireworks,
 };
 pub use eta::{
     fits_work_budget, room_operator_drains_with_instances, shift_eta, shift_eta_in_context,
@@ -167,6 +171,22 @@ pub struct ControlGlobalRecovery {
     pub bonus_when_control_contains: Option<String>,
     #[serde(default)]
     pub bonus_value: f64,
+    #[serde(default)]
+    pub human_fireworks_step: Option<u32>,
+    #[serde(default)]
+    pub human_fireworks_bonus_per_step: f64,
+}
+
+impl ControlGlobalRecovery {
+    fn human_fireworks_bonus(&self, human_fireworks: u32) -> f64 {
+        self.human_fireworks_step.map_or(0.0, |step| {
+            f64::from(human_fireworks / step) * self.human_fireworks_bonus_per_step
+        })
+    }
+
+    fn max_value(&self) -> f64 {
+        self.value + self.bonus_value + self.human_fireworks_bonus(u32::MAX)
+    }
 }
 
 /// Recovery limited to a source and partner actually sharing a control room.
@@ -542,18 +562,20 @@ impl MoodModel {
         &self,
         facility: FacilityKind,
         control_operators: &[(String, u8)],
+        human_fireworks: u32,
     ) -> f64 {
         let refs: smallvec::SmallVec<[(&str, u8); 5]> = control_operators
             .iter()
             .map(|(name, elite)| (name.as_str(), *elite))
             .collect();
-        self.control_uniform_recovery_for_facility_refs(facility, &refs)
+        self.control_uniform_recovery_for_facility_refs(facility, &refs, human_fireworks)
     }
 
     pub(crate) fn try_control_uniform_recovery_terms_for_facility_refs(
         &self,
         facility: FacilityKind,
         control_operators: &[(&str, u8)],
+        human_fireworks: u32,
     ) -> Result<[f64; 3]> {
         let global = match facility_key(facility) {
             None => 0.0,
@@ -569,7 +591,11 @@ impl MoodModel {
                             .any(|&(name, elite)| name == entry.name && elite >= entry.elite)
                     })
                 {
-                    let value = control_global_recovery_value_refs(entry, control_operators);
+                    let value = control_global_recovery_value_refs(
+                        entry,
+                        control_operators,
+                        human_fireworks,
+                    );
                     if !value.is_finite() || value < 0.0 {
                         return Err(Error::msg(format!(
                             "non-finite control global recovery for {}",
@@ -597,9 +623,13 @@ impl MoodModel {
         &self,
         facility: FacilityKind,
         control_operators: &[(&str, u8)],
+        human_fireworks: u32,
     ) -> f64 {
-        match self.try_control_uniform_recovery_terms_for_facility_refs(facility, control_operators)
-        {
+        match self.try_control_uniform_recovery_terms_for_facility_refs(
+            facility,
+            control_operators,
+            human_fireworks,
+        ) {
             Ok(terms) => conservative_nonneg_sum(terms.into_iter()),
             Err(_) => f64::NAN,
         }
@@ -773,7 +803,14 @@ impl MoodModel {
             }
         }
         let mut max_global = 0.0_f64;
+        let mut global_recovery_names = HashSet::<&str>::new();
         for entry in &self.control_global_recovery {
+            if !global_recovery_names.insert(entry.name.as_str()) {
+                return Err(Error::msg(format!(
+                    "mood_model.control_global_recovery: duplicate entry for {}",
+                    entry.name
+                )));
+            }
             if entry.name.trim().is_empty()
                 || entry.elite > 2
                 || entry
@@ -788,13 +825,18 @@ impl MoodModel {
                 || entry.value < 0.0
                 || !entry.bonus_value.is_finite()
                 || entry.bonus_value < 0.0
+                || entry.human_fireworks_step == Some(0)
+                || !entry.human_fireworks_bonus_per_step.is_finite()
+                || entry.human_fireworks_bonus_per_step < 0.0
+                || (entry.human_fireworks_step.is_none()
+                    && entry.human_fireworks_bonus_per_step != 0.0)
             {
                 return Err(Error::msg(format!(
                     "mood_model.control_global_recovery: invalid entry for {}",
                     entry.name
                 )));
             }
-            let combined = entry.value + entry.bonus_value;
+            let combined = entry.max_value();
             if !combined.is_finite() {
                 return Err(Error::msg(format!(
                     "mood_model.control_global_recovery: combined recovery overflow for {}",
@@ -1026,7 +1068,7 @@ impl MoodModel {
                 self.control_global_recovery
                     .iter()
                     .filter(|entry| entry.covers.iter().any(|cover| cover == facility))
-                    .map(|entry| entry.value + entry.bonus_value),
+                    .map(ControlGlobalRecovery::max_value),
             );
             let max_smiley_fac = if facility == "control"
                 || (facility != "recycle"
@@ -1305,6 +1347,14 @@ impl MoodModel {
         &self,
         control_operators: &[(String, u8)],
     ) -> ControlGlobalRecoverySummary {
+        self.control_global_recovery_summary_with_fireworks(control_operators, 0)
+    }
+
+    pub(crate) fn control_global_recovery_summary_with_fireworks(
+        &self,
+        control_operators: &[(String, u8)],
+        human_fireworks: u32,
+    ) -> ControlGlobalRecoverySummary {
         let active: Vec<_> = self
             .control_global_recovery
             .iter()
@@ -1314,15 +1364,16 @@ impl MoodModel {
                     .any(|(name, elite)| name == &entry.name && *elite >= entry.elite)
             })
             .collect();
-        let effective_value = max_finite_or_nan(
-            active
-                .iter()
-                .map(|entry| control_global_recovery_value(entry, control_operators)),
-        );
+        let effective_value =
+            max_finite_or_nan(active.iter().map(|entry| {
+                control_global_recovery_value(entry, control_operators, human_fireworks)
+            }));
         let effective_owner_count = active
             .iter()
             .filter(|entry| {
-                (control_global_recovery_value(entry, control_operators) - effective_value).abs()
+                (control_global_recovery_value(entry, control_operators, human_fireworks)
+                    - effective_value)
+                    .abs()
                     < f64::EPSILON
             })
             .count();
@@ -1565,9 +1616,10 @@ impl MoodModel {
     }
 }
 
-pub(crate) fn control_global_recovery_value(
+fn control_global_recovery_value(
     entry: &ControlGlobalRecovery,
     control_operators: &[(String, u8)],
+    human_fireworks: u32,
 ) -> f64 {
     let bonus_active = entry
         .bonus_when_control_contains
@@ -1577,12 +1629,15 @@ pub(crate) fn control_global_recovery_value(
                 .iter()
                 .any(|(operator, _)| operator == name)
         });
-    entry.value + if bonus_active { entry.bonus_value } else { 0.0 }
+    entry.value
+        + if bonus_active { entry.bonus_value } else { 0.0 }
+        + entry.human_fireworks_bonus(human_fireworks)
 }
 
-pub(crate) fn control_global_recovery_value_refs(
+fn control_global_recovery_value_refs(
     entry: &ControlGlobalRecovery,
     control_operators: &[(&str, u8)],
+    human_fireworks: u32,
 ) -> f64 {
     let bonus_active = entry
         .bonus_when_control_contains
@@ -1592,7 +1647,9 @@ pub(crate) fn control_global_recovery_value_refs(
                 .iter()
                 .any(|&(operator, _)| operator == name)
         });
-    entry.value + if bonus_active { entry.bonus_value } else { 0.0 }
+    entry.value
+        + if bonus_active { entry.bonus_value } else { 0.0 }
+        + entry.human_fireworks_bonus(human_fireworks)
 }
 
 static DEFAULT_MOOD_MODEL: OnceLock<MoodModel> = OnceLock::new();

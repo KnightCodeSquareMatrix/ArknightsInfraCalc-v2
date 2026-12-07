@@ -9,7 +9,7 @@ use crate::layout::{
     AssignBaseOptions, AssignShiftMode, AssignedOperator, AssignmentPlan, BaseAssignment,
     BaseBlueprint, BranchDisableScope, FacilityKind, LayoutContext, OccupancyState, RoomId,
 };
-use crate::mood::{default_mood_model, try_shift_eta_with_instances, MoodModel, ShiftEta};
+use crate::mood::{default_mood_model, try_shift_eta_with_runtime, MoodModel, ShiftEta};
 use crate::operbox::OperBox;
 use crate::pool::{
     build_control_pool_with_fillers, build_manufacture_pool, build_power_pool_with_fillers,
@@ -265,11 +265,12 @@ fn solve_abc_peak_scaffold(
         Some(model) => Arc::clone(model),
         None => Arc::new(default_mood_model()?.clone()),
     };
-    let peak_mood_eta = Some(try_shift_eta_with_instances(
+    let peak_mood_eta = Some(try_shift_eta_with_runtime(
         &mood_model,
         blueprint,
         &peak,
         instances,
+        table,
     )?);
     let mut shared = pinned_assignment_excluding(&peak, blueprint, &excluded_shared_names);
     pin_active_dependency_required(

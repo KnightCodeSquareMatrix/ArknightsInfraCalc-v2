@@ -565,7 +565,12 @@ fn auto_room_baseline_and_gain(
                 .collect();
             let mut after_pairs = before_pairs.clone();
             after_pairs.push((candidate.name.as_str(), candidate.elite));
-            let mood_total = |pairs: &[(&str, u8)]| -> Result<f64> {
+            let mood_total = |pairs: &[(&str, u8)],
+                              result: &crate::control::ControlCenterResult|
+             -> Result<f64> {
+                let human_fireworks = result
+                    .global
+                    .get_u32(crate::global_resource::GlobalResourceKey::HumanFireworks);
                 let mut terms = smallvec::SmallVec::<[f64; 18]>::new();
                 for fac in [
                     FacilityKind::ControlCenter,
@@ -575,8 +580,11 @@ fn auto_room_baseline_and_gain(
                     FacilityKind::Office,
                     FacilityKind::MeetingRoom,
                 ] {
-                    let fac_terms =
-                        model.try_control_uniform_recovery_terms_for_facility_refs(fac, pairs)?;
+                    let fac_terms = model.try_control_uniform_recovery_terms_for_facility_refs(
+                        fac,
+                        pairs,
+                        human_fireworks,
+                    )?;
                     let fac_sum = crate::mood::conservative_nonneg_sum(fac_terms.into_iter());
                     if !fac_sum.is_finite() {
                         return Err(Error::msg(
@@ -593,8 +601,8 @@ fn auto_room_baseline_and_gain(
                 }
                 Ok(total)
             };
-            let after_mood = mood_total(&after_pairs)?;
-            let before_mood = mood_total(&before_pairs)?;
+            let after_mood = mood_total(&after_pairs, &after)?;
+            let before_mood = mood_total(&before_pairs, &before)?;
             let mood_delta = after_mood - before_mood;
             if !mood_delta.is_finite() {
                 return Err(Error::msg("non-finite control mood delta in vacancy fill"));

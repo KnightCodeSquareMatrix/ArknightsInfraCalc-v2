@@ -682,7 +682,7 @@ pub(crate) fn collect_control_mood_mapping_issues(
             }
         }
     }
-    match assert_control_pair_recovery_report(blueprint, instances, report, model) {
+    match assert_control_pair_recovery_report(blueprint, instances, table, report, model) {
         Ok(()) => {}
         Err(Error::ScheduleQuality(message)) => issues.push(super::RotationIssue {
             rule: "control_pair_mapping",
@@ -698,11 +698,22 @@ pub(crate) fn collect_control_mood_mapping_issues(
                 .iter()
                 .map(|op| (op.name.clone(), op.elite))
                 .collect();
+            let human_fireworks = crate::mood::try_resolve_mood_fireworks(
+                model,
+                blueprint,
+                &shift.assignment,
+                instances,
+                table,
+            )?;
             for room in &blueprint.rooms {
                 if crate::mood::facility_key(room.kind).is_none() {
                     continue;
                 }
-                let projection = model.control_uniform_recovery_for_facility(room.kind, &actual);
+                let projection = model.control_uniform_recovery_for_facility(
+                    room.kind,
+                    &actual,
+                    human_fireworks,
+                );
                 if !projection.is_finite() || projection < 0.0 {
                     return Err(Error::msg(format!(
                         "assert-invariants control_mood_projection: invalid shift {} target {}",
@@ -807,23 +818,26 @@ fn validate_control_pair_recovery_config(
 fn assert_control_pair_recovery_report(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     report: &TeamRotationReport,
     model: &crate::mood::MoodModel,
 ) -> Result<()> {
     let mut disabled = model.clone();
     disabled.control_pair_recovery.clear();
     for shift in &report.shifts {
-        let enabled_eta = crate::mood::try_shift_eta_with_instances(
+        let enabled_eta = crate::mood::try_shift_eta_with_runtime(
             model,
             blueprint,
             &shift.assignment,
             instances,
+            table,
         )?;
-        let disabled_eta = crate::mood::try_shift_eta_with_instances(
+        let disabled_eta = crate::mood::try_shift_eta_with_runtime(
             &disabled,
             blueprint,
             &shift.assignment,
             instances,
+            table,
         )?;
         if enabled_eta.per_op.len() != disabled_eta.per_op.len() {
             return Err(Error::ScheduleQuality(

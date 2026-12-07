@@ -499,6 +499,7 @@ pub(super) fn assemble_abc_shifts(
         blueprint,
         operbox,
         instances,
+        table,
         &[],
         0,
         initial_mood,
@@ -531,6 +532,7 @@ pub(super) fn assemble_abc_shifts(
         let auxiliary_budget = AuxiliaryShiftBudget {
             blueprint,
             instances,
+            table,
             model: &scaffold.mood_model,
             mood: &rotation_mood,
             hours,
@@ -584,6 +586,7 @@ pub(super) fn assemble_abc_shifts(
             blueprint,
             operbox,
             instances,
+            table,
             &shifts,
             shifts.len(),
             initial_mood,

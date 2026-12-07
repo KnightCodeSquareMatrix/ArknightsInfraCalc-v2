@@ -248,6 +248,7 @@ pub(super) fn validate_main_backup_24_24_fiammetta_candidate(
         model,
         blueprint,
         instances,
+        table,
         report.report.auxiliary_initial_mood,
     )
     .map_err(|error| match error {

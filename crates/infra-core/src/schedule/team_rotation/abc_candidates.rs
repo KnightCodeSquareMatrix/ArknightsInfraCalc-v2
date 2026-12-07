@@ -327,6 +327,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
                 blueprint,
                 operbox,
                 instances,
+                table,
                 profile,
                 &a_targets,
                 &mut candidate.shifts,
@@ -418,6 +419,7 @@ pub(super) fn schedule_abc_rotation_candidates_with_timing(
                 blueprint,
                 operbox,
                 instances,
+                table,
                 profile,
                 &relaxed,
                 &mut candidate.shifts,
@@ -554,6 +556,7 @@ pub(super) fn attach_fiammetta_target_actions(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     instances: &OperatorInstances,
+    table: &SkillTable,
     profile: TimedRotationProfile,
     targets: &[&str],
     shifts: &mut [TeamShiftResult],
@@ -619,6 +622,7 @@ pub(super) fn attach_fiammetta_target_actions(
             &mood_model,
             blueprint,
             instances,
+            table,
             initial_mood,
         )? {
             continue;

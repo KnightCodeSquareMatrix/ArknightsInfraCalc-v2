@@ -165,6 +165,7 @@ pub(crate) fn assert_auto_rotation_invariants_with_model_and_cancel(
     let drains = continuous_target_drains_with_model(
         blueprint,
         instances,
+        table,
         [&report.main_assignment, &report.backup_assignment],
         &targets,
         Some(model),
@@ -315,8 +316,9 @@ pub(crate) fn assert_auto_rotation_invariants_with_model_and_cancel(
                 return Err(Error::msg("assert-invariants auto_plan_placement failed"));
             }
         }
-        let eta =
-            crate::mood::try_shift_eta_with_instances(model, blueprint, assignment, instances)?;
+        let eta = crate::mood::try_shift_eta_with_runtime(
+            model, blueprint, assignment, instances, table,
+        )?;
         let options = AssignBaseOptions {
             auto_rotation: true,
             mood: Some(model.mood_cap),
@@ -477,6 +479,7 @@ pub(crate) fn assert_auto_rotation_invariants_with_model_and_cancel(
     expected_warnings.extend(auto_work_duration_issues_with_model(
         blueprint,
         instances,
+        table,
         report,
         Some(model),
         cancel,
@@ -502,15 +505,17 @@ pub(crate) fn assert_auto_rotation_invariants_with_model_and_cancel(
 pub(super) fn auto_work_duration_issues(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     report: &AutoRotationReport,
     cancel: &CancelToken,
 ) -> Result<Vec<String>> {
-    auto_work_duration_issues_with_model(blueprint, instances, report, None, cancel)
+    auto_work_duration_issues_with_model(blueprint, instances, table, report, None, cancel)
 }
 
 pub(super) fn auto_work_duration_issues_with_model(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     report: &AutoRotationReport,
     mood_model: Option<&crate::mood::MoodModel>,
     cancel: &CancelToken,
@@ -563,8 +568,9 @@ pub(super) fn auto_work_duration_issues_with_model(
             {
                 trial.set_room(room.id.clone(), control.operators_in(&room.id).to_vec());
             }
-            let eta =
-                crate::mood::try_shift_eta_with_instances(model, blueprint, &trial, instances)?;
+            let eta = crate::mood::try_shift_eta_with_runtime(
+                model, blueprint, &trial, instances, table,
+            )?;
             for member in &eta.per_op {
                 if report
                     .fiammetta
@@ -601,7 +607,8 @@ pub(super) fn auto_work_duration_issues_with_model(
         {
             trial.set_room(room.id.clone(), assignment.operators_in(&room.id).to_vec());
         }
-        let eta = crate::mood::try_shift_eta_with_instances(model, blueprint, &trial, instances)?;
+        let eta =
+            crate::mood::try_shift_eta_with_runtime(model, blueprint, &trial, instances, table)?;
         for member in &eta.per_op {
             if blueprint
                 .room(&RoomId::from(member.room_id.as_str()))
@@ -638,6 +645,7 @@ fn assert_auto_cross_station_disabled(resolved: &crate::layout::ResolvedBase) ->
         || layout.global_inject.active_source_buffs().next().is_some()
         || layout.elite_facility_count != 0
         || layout.sui_facility_count != 0
+        || layout.sui_non_dorm_operator_count != 0
         || layout.dorm_occupant_count != 0
         || layout.rhine_life_in_base != 0
         || layout.durin_in_base != 0

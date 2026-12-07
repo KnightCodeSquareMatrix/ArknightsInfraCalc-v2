@@ -43,6 +43,8 @@ pub(crate) struct DrainInputsRef<'a> {
     pub room_ops: &'a [(&'a str, u8)],
     pub full_control: bool,
     pub control_ops: &'a [(String, u8)],
+    /// 已解析的当班人间烟火。无全局上下文时只结算恢复的基础值。
+    pub human_fireworks: Option<u32>,
     pub recipe: Option<&'a str>,
 }
 
@@ -157,6 +159,15 @@ pub(crate) fn try_operator_net_drain_with_sui(
     inputs: &DrainInputs<'_>,
     sui_member: bool,
 ) -> crate::error::Result<f64> {
+    try_operator_net_drain_with_context(model, inputs, sui_member, None)
+}
+
+pub(crate) fn try_operator_net_drain_with_context(
+    model: &MoodModel,
+    inputs: &DrainInputs<'_>,
+    sui_member: bool,
+    human_fireworks: Option<u32>,
+) -> crate::error::Result<f64> {
     let room_ops: SmallVec<[(&str, u8); 5]> = inputs
         .room_ops
         .iter()
@@ -169,6 +180,7 @@ pub(crate) fn try_operator_net_drain_with_sui(
         room_ops: &room_ops,
         full_control: inputs.full_control,
         control_ops: inputs.control_ops,
+        human_fireworks,
         recipe: inputs.recipe,
     };
     try_operator_net_drain_refs_with_sui(model, &refs, sui_member)
@@ -211,8 +223,11 @@ fn try_operator_net_drain_refs_with_sui(
         .iter()
         .map(|(name, elite)| (name.as_str(), *elite))
         .collect();
-    let uniform_terms = model
-        .try_control_uniform_recovery_terms_for_facility_refs(inputs.facility, &control_ops)?;
+    let uniform_terms = model.try_control_uniform_recovery_terms_for_facility_refs(
+        inputs.facility,
+        &control_ops,
+        inputs.human_fireworks.unwrap_or_default(),
+    )?;
     neg_terms.extend_from_slice(&uniform_terms);
     collect_self_skill_deltas(model, inputs, sui_member, &mut pos_terms, &mut neg_terms)?;
     collect_room_skill_deltas(model, inputs, &mut pos_terms, &mut neg_terms)?;

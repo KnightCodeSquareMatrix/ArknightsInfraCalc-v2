@@ -1,3 +1,4 @@
+use crate::global_resource::GlobalResourceKey;
 use std::cell::Cell;
 use std::collections::HashSet;
 
@@ -554,14 +555,14 @@ fn select_global_recovery(
         trial.truncate(base_len);
         trial.push(entry.to_control_operator());
         let trial_names = ctx.prefix_names(&trial);
-        if ctx.evaluate_legal(&trial).is_none() {
+        let Some(result) = ctx.evaluate_legal(&trial) else {
             observe_control_log!(
                 ctx.observe_control,
                 "control_try stage=global_recovery prefix={prefix:?} candidate={} result=rejected_legal_constraint trial={trial_names:?}",
                 entry.name
             );
             continue;
-        }
+        };
         if !ctx.groups_can_fit(&trial) {
             observe_control_log!(
                 ctx.observe_control,
@@ -582,6 +583,7 @@ fn select_global_recovery(
             .iter()
             .map(|op| (op.name.as_str(), op.elite))
             .collect();
+        let human_fireworks = result.global.get_u32(GlobalResourceKey::HumanFireworks);
         let values = [
             crate::layout::FacilityKind::Factory,
             crate::layout::FacilityKind::TradePost,
@@ -590,8 +592,11 @@ fn select_global_recovery(
             crate::layout::FacilityKind::MeetingRoom,
         ]
         .map(|facility| {
-            ctx.model
-                .control_uniform_recovery_for_facility_refs(facility, &control)
+            ctx.model.control_uniform_recovery_for_facility_refs(
+                facility,
+                &control,
+                human_fireworks,
+            )
         });
         // Only a facility-by-facility dominance relation is meaningful:
         // trade/factory recovery cannot be traded against office recovery.
@@ -657,6 +662,7 @@ fn fill_mood_and_ordinary(
         let base_control_recovery = ctx.model.control_uniform_recovery_for_facility_refs(
             crate::layout::FacilityKind::ControlCenter,
             &control,
+            0, // The internal control-room projection excludes global recovery.
         );
         let mut selected_is_legal: Option<bool> = None;
         let base_len = selected.len();
@@ -710,6 +716,7 @@ fn fill_mood_and_ordinary(
             let internal = ctx.model.control_uniform_recovery_for_facility_refs(
                 crate::layout::FacilityKind::ControlCenter,
                 &after,
+                0,
             ) - base_control_recovery;
             // Named canonical preference consumes data, not a hard-coded score
             // or an individual net-drain objective.
@@ -886,11 +893,12 @@ pub(super) fn search_control_in_order(
         "control_result selected={names:?} accepted=true"
     );
     let result = ctx.evaluate(&selected);
-    let summary = model.control_global_recovery_summary(
+    let summary = model.control_global_recovery_summary_with_fireworks(
         &selected
             .iter()
             .map(|op| (op.name.clone(), op.elite))
             .collect::<Vec<_>>(),
+        result.global.get_u32(GlobalResourceKey::HumanFireworks),
     );
     let breakdown = evaluate_control_policy(&result, &selected, table, model, options, summary);
     observe_control_log!(

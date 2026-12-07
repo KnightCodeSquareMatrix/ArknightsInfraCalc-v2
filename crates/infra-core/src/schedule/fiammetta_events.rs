@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{BaseBlueprint, RoomId};
-use crate::mood::{try_shift_eta_with_instances, MoodModel, ShiftEta};
+use crate::mood::{try_shift_eta_with_runtime, MoodModel, ShiftEta};
+use crate::skill_table::SkillTable;
 
 use super::rotation_types::{FiammettaShiftAction, TeamShiftResult};
 
@@ -355,6 +356,7 @@ pub(super) fn validate_actions(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     initial_mood: f64,
 ) -> Result<()> {
     if shifts.iter().all(|shift| shift.fiammetta.is_none()) {
@@ -365,7 +367,8 @@ pub(super) fn validate_actions(
         if shifts[index..].iter().all(|s| s.fiammetta.is_none()) {
             break;
         }
-        let eta = try_shift_eta_with_instances(model, blueprint, &shift.assignment, instances)?;
+        let eta =
+            try_shift_eta_with_runtime(model, blueprint, &shift.assignment, instances, table)?;
         if let Some(action) = &shift.fiammetta {
             timeline.swap(&action.target, &eta, index)?;
         }
@@ -382,6 +385,7 @@ pub(super) fn retain_ready_actions(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     initial_mood: f64,
 ) -> Result<Vec<String>> {
     if shifts.iter().all(|shift| shift.fiammetta.is_none()) {
@@ -393,8 +397,13 @@ pub(super) fn retain_ready_actions(
         if shifts[index..].iter().all(|s| s.fiammetta.is_none()) {
             break;
         }
-        let eta =
-            try_shift_eta_with_instances(model, blueprint, &shifts[index].assignment, instances)?;
+        let eta = try_shift_eta_with_runtime(
+            model,
+            blueprint,
+            &shifts[index].assignment,
+            instances,
+            table,
+        )?;
         if let Some(action) = &shifts[index].fiammetta {
             match timeline.swap(&action.target, &eta, index) {
                 Ok(()) => {}
@@ -420,6 +429,7 @@ fn try_accept(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     initial_mood: f64,
 ) -> Result<bool> {
     if index >= shifts.len() || shifts[index].fiammetta.is_some() {
@@ -427,7 +437,7 @@ fn try_accept(
     }
     let mut trial = shifts.to_vec();
     trial[index].fiammetta = Some(action.clone());
-    match validate_actions(&trial, model, blueprint, instances, initial_mood) {
+    match validate_actions(&trial, model, blueprint, instances, table, initial_mood) {
         Ok(()) => {}
         Err(Error::ScheduleQuality(_)) => return Ok(false),
         Err(error) => return Err(error),
@@ -445,6 +455,7 @@ pub(super) fn try_accept_action(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     initial_mood: f64,
 ) -> Result<bool> {
     try_accept(
@@ -458,6 +469,7 @@ pub(super) fn try_accept_action(
         model,
         blueprint,
         instances,
+        table,
         initial_mood,
     )
 }

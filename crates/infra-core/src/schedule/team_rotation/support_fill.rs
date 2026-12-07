@@ -596,7 +596,9 @@ pub(super) fn assign_meetings_for_shift(
                 .entry(op.name.as_str())
                 .or_insert_with(|| budget.is_rested(&op.name));
         }
-        let use_frozen_control = room.id.0 != "control" && room.kind != FacilityKind::ControlCenter;
+        let use_frozen_control = room.id.0 != "control"
+            && room.kind != FacilityKind::ControlCenter
+            && !crate::mood::uses_dynamic_mood_fireworks(budget.model, assignment);
         let mut best = fixed.clone();
         let mut best_score = meeting_pair_score_with_registry(
             &fixed,
@@ -620,6 +622,9 @@ pub(super) fn assign_meetings_for_shift(
                     &members,
                     full_control,
                     &control_ops,
+                    layout
+                        .global
+                        .get_u32(crate::global_resource::GlobalResourceKey::HumanFireworks),
                     |name| {
                         rested_by_name
                             .get(name)

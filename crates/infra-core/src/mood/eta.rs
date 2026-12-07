@@ -7,10 +7,13 @@
 use serde::Serialize;
 
 use crate::error::{Error, Result};
+use crate::global_resource::GlobalResourceKey;
+use crate::instances::OperatorInstances;
 use crate::layout::{BaseAssignment, BaseBlueprint, FacilityKind, RoomProduct};
+use crate::skill_table::SkillTable;
 use crate::types::RecipeKind;
 
-use super::drain::{try_control_tag_drain, try_operator_net_drain_with_sui, DrainInputs};
+use super::drain::{try_control_tag_drain, try_operator_net_drain_with_context, DrainInputs};
 use super::{facility_key, MoodModel};
 
 const ABYSSAL_CONTROL_RECOVERY_BUFF: &str = "control_mp_aegir1[000]";
@@ -60,7 +63,7 @@ pub fn try_shift_eta(
     blueprint: &BaseBlueprint,
     assignment: &BaseAssignment,
 ) -> Result<ShiftEta> {
-    try_shift_eta_inner(model, blueprint, assignment, None)
+    try_shift_eta_inner(model, blueprint, assignment, None, None)
 }
 
 /// Contextual ETA used by scheduling. Operator capabilities and actual
@@ -81,11 +84,30 @@ pub fn try_shift_eta_with_instances(
     assignment: &BaseAssignment,
     instances: &crate::instances::OperatorInstances,
 ) -> Result<ShiftEta> {
-    try_shift_eta_inner(model, blueprint, assignment, Some(instances))
+    try_shift_eta_in_context(model, blueprint, assignment, Some(instances))
+}
+
+pub(crate) fn try_shift_eta_with_runtime(
+    model: &MoodModel,
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+) -> Result<ShiftEta> {
+    let human_fireworks =
+        try_resolve_mood_fireworks(model, blueprint, assignment, instances, table)?;
+    try_shift_eta_inner(
+        model,
+        blueprint,
+        assignment,
+        Some(instances),
+        Some(human_fireworks),
+    )
 }
 
 /// ETA with optional operator-instance context. `None` skips instance-driven
-/// rules (sui / abyssal) and otherwise matches [`shift_eta_with_instances`].
+/// rules (sui / abyssal). These compatibility APIs use only scenario fireworks,
+/// since they do not have a skill table to settle the active producers.
 pub fn shift_eta_in_context(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
@@ -102,7 +124,7 @@ pub fn try_shift_eta_in_context(
     assignment: &BaseAssignment,
     instances: Option<&crate::instances::OperatorInstances>,
 ) -> Result<ShiftEta> {
-    try_shift_eta_inner(model, blueprint, assignment, instances)
+    try_shift_eta_inner(model, blueprint, assignment, instances, None)
 }
 
 impl ShiftEta {
@@ -175,6 +197,48 @@ pub(crate) fn control_context_for_eta(
     (full_control, control_ops)
 }
 
+pub(crate) fn try_resolve_mood_fireworks(
+    model: &MoodModel,
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+) -> Result<u32> {
+    if !uses_dynamic_mood_fireworks(model, assignment) {
+        return Ok(0);
+    }
+    let layout = crate::layout::resolve_layout_snapshot(
+        blueprint,
+        assignment,
+        Some(instances),
+        Some(table),
+        model.mood_cap,
+        None,
+    )?;
+    Ok(layout.global.get_u32(GlobalResourceKey::HumanFireworks))
+}
+
+pub(crate) fn uses_dynamic_mood_fireworks(model: &MoodModel, assignment: &BaseAssignment) -> bool {
+    !assignment.auto_rotation
+        && model.control_global_recovery.iter().any(|entry| {
+            entry.human_fireworks_step.is_some()
+                && assignment
+                    .control_operators()
+                    .iter()
+                    .any(|op| op.name == entry.name && op.elite >= entry.elite)
+        })
+}
+
+fn scenario_fireworks(blueprint: &BaseBlueprint, assignment: &BaseAssignment) -> u32 {
+    if assignment.auto_rotation {
+        0
+    } else {
+        blueprint
+            .initial_global_pool()
+            .get_u32(GlobalResourceKey::HumanFireworks)
+    }
+}
+
 /// 仅计算单个非中枢工作房（如会客室/办公室）内指定干员列表的每小时净心情消耗。
 /// 严格复刻 `shift_eta_with_instances` 的公式与浮点顺序；遇到 `ControlCenter` 或
 /// 非工作设施时返回 `None`，由调用方回退整班 ETA。
@@ -196,6 +260,7 @@ pub(crate) fn room_operators_drain_per_hour_with_context(
         operators,
         full_control,
         control_ops,
+        None,
     )
     .expect("room operator drain arithmetic must be finite")
 }
@@ -208,6 +273,7 @@ pub(crate) fn try_room_operators_drain_per_hour_with_context(
     operators: &[crate::layout::AssignedOperator],
     full_control: bool,
     control_ops: &[(String, u8)],
+    human_fireworks: Option<u32>,
 ) -> Result<Option<Vec<f64>>> {
     let Some(bp) = blueprint.room(room_id) else {
         return Ok(None);
@@ -241,7 +307,12 @@ pub(crate) fn try_room_operators_drain_per_hour_with_context(
             .tags_for(&op.name, op.tier())
             .iter()
             .any(|tag| tag == "cc.g.sui");
-        drains.push(try_operator_net_drain_with_sui(model, &inputs, sui_member)?);
+        drains.push(try_operator_net_drain_with_context(
+            model,
+            &inputs,
+            sui_member,
+            human_fireworks,
+        )?);
     }
     Ok(Some(drains))
 }
@@ -293,6 +364,7 @@ pub fn try_room_operator_drains_with_instances(
         assignment.operators_in(room_id),
         full_control,
         &control_ops,
+        Some(scenario_fireworks(blueprint, assignment)),
     )
 }
 
@@ -301,22 +373,11 @@ fn try_shift_eta_inner(
     blueprint: &BaseBlueprint,
     assignment: &BaseAssignment,
     instances: Option<&crate::instances::OperatorInstances>,
+    human_fireworks: Option<u32>,
 ) -> Result<ShiftEta> {
-    // 中枢是否满 5 人 → 全局 −0.25。
-    let full_control = assignment
-        .iter_rooms()
-        .find(|r| {
-            blueprint
-                .room(&r.room_id)
-                .is_some_and(|bp| bp.kind == FacilityKind::ControlCenter)
-        })
-        .is_some_and(|r| r.operators.len() >= 5);
-
-    let control_ops: Vec<(String, u8)> = assignment
-        .control_operators()
-        .iter()
-        .map(|o| (o.name.clone(), o.elite))
-        .collect();
+    let (full_control, control_ops) = control_context_for_eta(blueprint, assignment);
+    let human_fireworks =
+        human_fireworks.or_else(|| Some(scenario_fireworks(blueprint, assignment)));
 
     let abyssal_outside_dorm = instances.map_or(0, |instances| {
         assignment
@@ -380,7 +441,8 @@ fn try_shift_eta_inner(
                     .iter()
                     .any(|tag| tag == "cc.g.sui")
             });
-            let mut x = try_operator_net_drain_with_sui(model, &inputs, sui_member)?;
+            let mut x =
+                try_operator_net_drain_with_context(model, &inputs, sui_member, human_fireworks)?;
             if bp.kind == FacilityKind::ControlCenter {
                 let buffs = instances
                     .map(|instances| instances.resolve_control_buff_ids(&op.name, op.tier()))

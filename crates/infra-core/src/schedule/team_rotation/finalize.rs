@@ -8,7 +8,7 @@ use crate::instances::OperatorInstances;
 use crate::layout::{
     AssignedOperator, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
 };
-use crate::mood::{resolve_mood_model, try_shift_eta_with_instances, MoodModel};
+use crate::mood::{resolve_mood_model, try_shift_eta_with_runtime, MoodModel};
 use crate::notes::annotate_assignment;
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
@@ -257,6 +257,7 @@ pub(super) fn prepare_rotation_state(
             model,
             blueprint,
             instances,
+            table,
             report.auxiliary_initial_mood,
         )
         .map_err(|error| match error {
@@ -270,6 +271,7 @@ pub(super) fn prepare_rotation_state(
                 model,
                 blueprint,
                 instances,
+                table,
                 report.auxiliary_initial_mood,
             )?
             .into_iter()
@@ -327,6 +329,7 @@ pub(super) fn prepare_rotation_state(
             model,
             blueprint,
             instances,
+            table,
             report.auxiliary_initial_mood,
         )
         .map_err(|error| match error {
@@ -711,13 +714,14 @@ pub(super) fn build_rotation_report_shell(
     profile: TimedRotationProfile,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     owners: Vec<OwnedRotationAssignment>,
     teams: Vec<TeamAssignment>,
     states: Vec<RotationStateSpec>,
     started: Instant,
 ) -> Result<RotationDraft> {
     build_rotation_report_shell_with_model(
-        profile, blueprint, instances, owners, teams, states, None, started,
+        profile, blueprint, instances, table, owners, teams, states, None, started,
     )
 }
 
@@ -726,6 +730,7 @@ pub(super) fn build_rotation_report_shell_with_model(
     profile: TimedRotationProfile,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     owners: Vec<OwnedRotationAssignment>,
     teams: Vec<TeamAssignment>,
     states: Vec<RotationStateSpec>,
@@ -769,11 +774,12 @@ pub(super) fn build_rotation_report_shell_with_model(
     let peak_plan = assignment_plans[0].clone();
     let resolved_model = resolve_mood_model(mood_model.as_deref())?;
     let initial_mood = resolved_model.mood_cap;
-    let peak_mood_eta = Some(try_shift_eta_with_instances(
+    let peak_mood_eta = Some(try_shift_eta_with_runtime(
         resolved_model,
         blueprint,
         &owners[0].assignment,
         instances,
+        table,
     )?);
     let report = RotationDraft {
         prepared: false,

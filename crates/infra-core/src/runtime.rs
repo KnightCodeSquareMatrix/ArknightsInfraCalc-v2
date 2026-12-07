@@ -1062,6 +1062,8 @@ fn canonical_mood_bytes(mood_model: &MoodModel) -> Vec<u8> {
         spread_smiley: bool,
         bonus_when_control_contains: Option<&'a str>,
         bonus_value: CanonicalF64,
+        human_fireworks_step: Option<u32>,
+        human_fireworks_bonus_per_step: CanonicalF64,
     }
 
     #[derive(serde::Serialize)]
@@ -1182,6 +1184,8 @@ fn canonical_mood_bytes(mood_model: &MoodModel) -> Vec<u8> {
                 spread_smiley: entry.spread_smiley,
                 bonus_when_control_contains: entry.bonus_when_control_contains.as_deref(),
                 bonus_value: CanonicalF64(entry.bonus_value),
+                human_fireworks_step: entry.human_fireworks_step,
+                human_fireworks_bonus_per_step: CanonicalF64(entry.human_fireworks_bonus_per_step),
             })
             .collect(),
         control_pair_recovery: mood_model

@@ -180,6 +180,7 @@ struct DeterministicMoodModelKey<'a> {
     dorm_recovery_by_level: BTreeMap<&'a str, f64>,
     mood_clear_self: &'a [MoodClearEntry],
     operator_mood_skills: &'a [OperatorMoodSkill],
+    // Serialize the full recovery records, including fireworks step and increment.
     control_global_recovery: &'a [ControlGlobalRecovery],
     control_pair_recovery: &'a [ControlPairRecovery],
     control_smiley_recovery: Option<&'a ControlSmileyRecovery>,

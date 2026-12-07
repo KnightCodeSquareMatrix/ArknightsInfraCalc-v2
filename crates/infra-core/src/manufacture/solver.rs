@@ -196,6 +196,10 @@ fn solve_manufacture_without_ramp_with_shift<const FULL: bool>(
         .map(|operator| (operator.name, operator.elite))
         .collect();
     let control_ops = &input.layout.control_operators;
+    let human_fireworks = input
+        .layout
+        .global
+        .get_u32(crate::global_resource::GlobalResourceKey::HumanFireworks);
     let full_control = control_ops.len().max(input.layout.control_workforce.len()) >= 5;
     let recipe = match input.active_recipe {
         RecipeKind::Gold => Some("gold"),
@@ -216,6 +220,7 @@ fn solve_manufacture_without_ramp_with_shift<const FULL: bool>(
                     room_ops: &room_ops,
                     full_control,
                     control_ops,
+                    human_fireworks: Some(human_fireworks),
                     recipe,
                 },
             )?;
@@ -755,6 +760,10 @@ fn warm_mood_timeline<'a>(
         .map(|operator| (operator.name, operator.elite))
         .collect();
     let control_ops = &input.layout.control_operators;
+    let human_fireworks = input
+        .layout
+        .global
+        .get_u32(crate::global_resource::GlobalResourceKey::HumanFireworks);
     let full_control = control_ops.len().max(input.layout.control_workforce.len()) >= 5;
     let recipe = match input.active_recipe {
         RecipeKind::Gold => Some("gold"),
@@ -773,6 +782,7 @@ fn warm_mood_timeline<'a>(
                 room_ops: &room_ops,
                 full_control,
                 control_ops,
+                human_fireworks: Some(human_fireworks),
                 recipe,
             },
         )?;

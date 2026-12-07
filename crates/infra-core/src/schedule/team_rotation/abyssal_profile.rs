@@ -10,7 +10,7 @@ use crate::layout::{
     RoomProduct, SelectedRuleAlternative, ShiftBind, SystemAnchor,
 };
 use crate::mood::{
-    resolve_mood_model, try_dorm_recovery_rates, try_shift_eta_with_instances, DormOccupant,
+    resolve_mood_model, try_dorm_recovery_rates, try_shift_eta_with_runtime, DormOccupant,
     MoodModel,
 };
 use crate::operbox::OperBox;
@@ -334,6 +334,7 @@ pub(super) fn plan_abyssal_dorm_rest(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     instances: &OperatorInstances,
+    table: &SkillTable,
     main: &BaseAssignment,
     backup: &BaseAssignment,
     mood_model: Option<&MoodModel>,
@@ -351,7 +352,7 @@ pub(super) fn plan_abyssal_dorm_rest(
                 .any(|buff_id| buff_id == ABYSSAL_CONTROL_BETA_BUFF)
         })
         .ok_or_else(|| Error::msg("abyssal dorm plan lost its control producer"))?;
-    let producer_eta = try_shift_eta_with_instances(&model, blueprint, main, instances)?
+    let producer_eta = try_shift_eta_with_runtime(&model, blueprint, main, instances, table)?
         .per_op
         .into_iter()
         .find(|operator| operator.name == producer.name)
@@ -540,6 +541,7 @@ pub(super) fn schedule_abyssal_7_5_7_5(
         blueprint,
         operbox,
         instances,
+        table,
         &main.assignment,
         &backup.assignment,
         options.mood_model.as_deref(),
@@ -551,6 +553,7 @@ pub(super) fn schedule_abyssal_7_5_7_5(
         TimedRotationProfile::Abyssal7_5_7_5,
         blueprint,
         instances,
+        table,
         vec![main, backup],
         teams,
         states,

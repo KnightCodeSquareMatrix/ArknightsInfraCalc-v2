@@ -117,6 +117,7 @@ fn configure_auto_fiammetta(
     period: f64,
     assignments: [&BaseAssignment; 2],
     instances: &OperatorInstances,
+    table: &SkillTable,
     model: &crate::mood::MoodModel,
 ) -> Result<AutoFiammettaConfig> {
     let priority = super::fiammetta_return_priority(blueprint);
@@ -142,6 +143,7 @@ fn configure_auto_fiammetta(
     let drains = continuous_target_drains_with_model(
         blueprint,
         instances,
+        table,
         assignments,
         targets,
         Some(model),
@@ -172,15 +174,17 @@ fn configure_auto_fiammetta(
 pub(super) fn continuous_target_drains(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     assignments: [&BaseAssignment; 2],
     targets: &[(String, RoomId)],
 ) -> Result<Vec<(String, f64)>> {
-    continuous_target_drains_with_model(blueprint, instances, assignments, targets, None)
+    continuous_target_drains_with_model(blueprint, instances, table, assignments, targets, None)
 }
 
 pub(super) fn continuous_target_drains_with_model(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     assignments: [&BaseAssignment; 2],
     targets: &[(String, RoomId)],
     mood_model: Option<&crate::mood::MoodModel>,
@@ -197,8 +201,9 @@ pub(super) fn continuous_target_drains_with_model(
             {
                 trial.set_room(room.id.clone(), control.operators_in(&room.id).to_vec());
             }
-            let eta =
-                crate::mood::try_shift_eta_with_instances(model, blueprint, &trial, instances)?;
+            let eta = crate::mood::try_shift_eta_with_runtime(
+                model, blueprint, &trial, instances, table,
+            )?;
             for (index, (target, room)) in targets.iter().enumerate() {
                 let entry = eta
                     .per_op
@@ -394,6 +399,7 @@ pub fn schedule_auto_rotation(
                     period,
                     [&candidate_main.assignment, &candidate_main.assignment],
                     instances,
+                    table,
                     model,
                 ) {
                     Ok(_) => {}
@@ -420,6 +426,7 @@ pub fn schedule_auto_rotation(
                     period,
                     [&candidate_main.assignment, &backup.assignment],
                     instances,
+                    table,
                     model,
                 ) {
                     Ok(_) => {}
@@ -515,10 +522,20 @@ pub fn schedule_auto_rotation(
         instances,
         table,
     )?;
-    let main_eta =
-        crate::mood::try_shift_eta_with_instances(model, blueprint, &main.assignment, instances)?;
-    let backup_eta =
-        crate::mood::try_shift_eta_with_instances(model, blueprint, &backup.assignment, instances)?;
+    let main_eta = crate::mood::try_shift_eta_with_runtime(
+        model,
+        blueprint,
+        &main.assignment,
+        instances,
+        table,
+    )?;
+    let backup_eta = crate::mood::try_shift_eta_with_runtime(
+        model,
+        blueprint,
+        &backup.assignment,
+        instances,
+        table,
+    )?;
     let effective_mood = options.effective_mood()?;
     let main_resolved = crate::layout::resolve_base(
         blueprint,
@@ -641,6 +658,7 @@ pub fn schedule_auto_rotation(
             period,
             [&main.assignment, &backup.assignment],
             instances,
+            table,
             model,
         )?,
         main_assignment: main.assignment,
@@ -653,6 +671,7 @@ pub fn schedule_auto_rotation(
         .extend(invariants::auto_work_duration_issues_with_model(
             blueprint,
             instances,
+            table,
             &report,
             Some(model),
             &options.cancel,

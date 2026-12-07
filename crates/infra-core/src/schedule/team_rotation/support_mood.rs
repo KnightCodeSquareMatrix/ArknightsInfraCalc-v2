@@ -7,7 +7,7 @@ use crate::layout::{
     AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
 };
 use crate::mood::{
-    resolve_mood_model, try_dorm_recovery_rates, try_shift_eta_with_instances, DormOccupant,
+    resolve_mood_model, try_dorm_recovery_rates, try_shift_eta_with_runtime, DormOccupant,
     MoodModel,
 };
 use crate::operbox::OperBox;
@@ -26,6 +26,7 @@ pub(super) fn advance_rotation_mood(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     assignment: &BaseAssignment,
     hours: f64,
     mood: &mut HashMap<String, f64>,
@@ -35,7 +36,7 @@ pub(super) fn advance_rotation_mood(
             "rotation mood advance requires finite non-negative hours, got {hours}"
         )));
     }
-    let eta = try_shift_eta_with_instances(model, blueprint, assignment, instances)?;
+    let eta = try_shift_eta_with_runtime(model, blueprint, assignment, instances, table)?;
     for op in eta.per_op {
         if !op.drain_per_hour.is_finite() {
             return Err(Error::msg(format!(
@@ -107,6 +108,7 @@ pub(super) fn preview_auxiliary_mood_at_with_model(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     instances: &OperatorInstances,
+    table: &SkillTable,
     shifts: &[TeamShiftResult],
     index: usize,
     initial_mood: f64,
@@ -122,6 +124,7 @@ pub(super) fn preview_auxiliary_mood_at_with_model(
             &model,
             blueprint,
             instances,
+            table,
             &shift.assignment,
             shift.duration_hours,
             &mut mood,
@@ -133,6 +136,7 @@ pub(super) fn preview_auxiliary_mood_at_with_model(
 pub(super) struct AuxiliaryShiftBudget<'a> {
     pub(super) blueprint: &'a BaseBlueprint,
     pub(super) instances: &'a OperatorInstances,
+    pub(super) table: &'a SkillTable,
     pub(super) model: &'a MoodModel,
     pub(super) mood: &'a HashMap<String, f64>,
     pub(super) hours: f64,
@@ -161,6 +165,7 @@ impl AuxiliaryShiftBudget<'_> {
         operators: &[AssignedOperator],
         full_control: bool,
         control_ops: &[(String, u8)],
+        human_fireworks: u32,
         mut rested_for: impl FnMut(&str) -> bool,
     ) -> Result<bool> {
         let Some(drains) = crate::mood::try_room_operators_drain_per_hour_with_context(
@@ -171,6 +176,7 @@ impl AuxiliaryShiftBudget<'_> {
             operators,
             full_control,
             control_ops,
+            Some(human_fireworks),
         )?
         else {
             return Ok(operators.iter().all(|op| self.bound.contains(&op.name)));
@@ -203,8 +209,13 @@ impl AuxiliaryShiftBudget<'_> {
                 .room(room)
                 .is_some_and(|bp| bp.kind == FacilityKind::ControlCenter)
         {
-            let eta =
-                try_shift_eta_with_instances(self.model, self.blueprint, trial, self.instances)?;
+            let eta = try_shift_eta_with_runtime(
+                self.model,
+                self.blueprint,
+                trial,
+                self.instances,
+                self.table,
+            )?;
             for operator in trial.operators_in(room) {
                 if self.bound.contains(&operator.name) {
                     continue;
@@ -231,11 +242,19 @@ impl AuxiliaryShiftBudget<'_> {
         }
         let (full_control, control_ops) =
             crate::mood::control_context_for_eta(self.blueprint, trial);
+        let human_fireworks = crate::mood::try_resolve_mood_fireworks(
+            self.model,
+            self.blueprint,
+            trial,
+            self.instances,
+            self.table,
+        )?;
         self.try_fits_room_members_with_control_and_rested(
             room,
             trial.operators_in(room),
             full_control,
             &control_ops,
+            human_fireworks,
             |name| self.is_rested(name),
         )
     }
@@ -568,6 +587,7 @@ pub(super) fn rotation_vacancy_commit_with_model(
             blueprint,
             operbox,
             instances,
+            table,
             &report.shifts,
             index,
             report.auxiliary_initial_mood,
@@ -580,6 +600,7 @@ pub(super) fn rotation_vacancy_commit_with_model(
     let budget = mood.as_ref().map(|mood| AuxiliaryShiftBudget {
         blueprint,
         instances,
+        table,
         model,
         mood,
         hours: report.shifts[index].duration_hours,
@@ -664,6 +685,7 @@ pub(super) fn rotation_vacancy_commit_with_model(
                         model,
                         blueprint,
                         instances,
+                        table,
                         &trial_report.shifts[index].assignment,
                         trial_report.shifts[index].duration_hours,
                         &mut cont_mood,
@@ -672,6 +694,7 @@ pub(super) fn rotation_vacancy_commit_with_model(
                         let cont_budget = AuxiliaryShiftBudget {
                             blueprint,
                             instances,
+                            table,
                             model,
                             mood: &cont_mood,
                             hours: trial_report.shifts[next].duration_hours,
@@ -688,6 +711,7 @@ pub(super) fn rotation_vacancy_commit_with_model(
                             model,
                             blueprint,
                             instances,
+                            table,
                             &trial_report.shifts[next].assignment,
                             trial_report.shifts[next].duration_hours,
                             &mut cont_mood,

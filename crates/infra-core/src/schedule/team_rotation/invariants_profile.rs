@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{BaseBlueprint, FacilityKind};
-use crate::mood::{try_shift_eta_with_instances, MoodModel};
+use crate::mood::{try_shift_eta_with_runtime, MoodModel};
 use crate::operbox::OperBox;
+use crate::skill_table::SkillTable;
 
 use super::super::fiammetta_events;
 use super::super::rotation_types::{
@@ -50,6 +51,7 @@ pub(super) fn collect_auxiliary_shift_budget_issue(
     blueprint: &BaseBlueprint,
     operbox: &OperBox,
     instances: &OperatorInstances,
+    table: &SkillTable,
     report: &TeamRotationReport,
     facts: &FinalInvariantFacts<'_>,
     model: &MoodModel,
@@ -71,7 +73,8 @@ pub(super) fn collect_auxiliary_shift_budget_issue(
     for (index, shift) in report.shifts.iter().enumerate() {
         // Validate the committed timeline independently of candidate admission.
         // In particular, never assign a missing dorm occupant during replay.
-        let eta = try_shift_eta_with_instances(model, blueprint, &shift.assignment, instances)?;
+        let eta =
+            try_shift_eta_with_runtime(model, blueprint, &shift.assignment, instances, table)?;
         for room in blueprint
             .rooms
             .iter()
@@ -119,6 +122,7 @@ pub(super) fn collect_auxiliary_shift_budget_issue(
             model,
             blueprint,
             instances,
+            table,
             &shift.assignment,
             shift.duration_hours,
             &mut mood,
@@ -130,6 +134,7 @@ pub(super) fn collect_auxiliary_shift_budget_issue(
 pub(super) fn assert_main_backup_24_24_final_state(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
+    table: &SkillTable,
     report: &TeamRotationReport,
     facts: &FinalInvariantFacts<'_>,
     model: &MoodModel,
@@ -221,6 +226,7 @@ pub(super) fn assert_main_backup_24_24_final_state(
             model,
             blueprint,
             instances,
+            table,
             report.auxiliary_initial_mood,
         )
         .map_err(|error| match error {
