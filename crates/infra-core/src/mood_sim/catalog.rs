@@ -1729,30 +1729,45 @@ impl ResolvedCatalog {
                                     let (var_name, prod_value, count) = if buff_id
                                         == "dorm_bd_num[000]"
                                     {
-                                        ("无声共鸣".to_string(), 1.0, "dorm_operator")
+                                        (
+                                            "无声共鸣".to_string(),
+                                            1.0,
+                                            "dorm_room_operator".to_string(),
+                                        )
                                     } else if buff_id == "trade_ord_spd_bd_n1[000]" {
-                                        ("无声共鸣".to_string(), 1.0, "dorm_operator")
+                                        ("无声共鸣".to_string(), 1.0, "dorm_operator".to_string())
                                     } else {
-                                        let c = match atom.selector.as_ref() {
+                                        let count = match atom.selector.as_ref() {
                                             Some(crate::types::Selector::DormOccupantCount) => {
-                                                "dorm_operator"
+                                                "dorm_operator".to_string()
                                             }
                                             Some(crate::types::Selector::FacilityLevel)
                                                 if fac_sim == "dormitory" =>
                                             {
-                                                "dorm_level"
+                                                "dorm_level".to_string()
                                             }
                                             Some(crate::types::Selector::FacilityLevelMinusOne) => {
-                                                "recruit_slot"
+                                                "recruit_slot".to_string()
                                             }
+                                            Some(crate::types::Selector::SuiFacilityCount) => {
+                                                "sui_facility_count".to_string()
+                                            }
+                                            Some(crate::types::Selector::CappedSuiFacilityCount {
+                                                max,
+                                            }) => format!("sui_facility_cap_{max}"),
                                             Some(
-                                                crate::types::Selector::CappedSuiFacilityCount {
-                                                    ..
-                                                },
-                                            ) => "sui_non_dorm",
-                                            _ => "flat",
+                                                crate::types::Selector::CappedSuiNonDormOperatorCount { max },
+                                            ) => format!("sui_non_dorm_cap_{max}"),
+                                            Some(crate::types::Selector::SuiNonDormOperatorCount) => {
+                                                "sui_non_dorm_raw".to_string()
+                                            }
+                                            _ => "flat".to_string(),
                                         };
-                                        (state_key_to_sim_var(state_key).to_string(), *amount, c)
+                                        (
+                                            state_key_to_sim_var(state_key).to_string(),
+                                            *amount,
+                                            count,
+                                        )
                                     };
                                     let condition =
                                         atom_condition_to_producer_str(atom.condition.as_ref());
@@ -1760,7 +1775,7 @@ impl ResolvedCatalog {
                                         id: buff_id.clone(),
                                         var_name,
                                         value: prod_value,
-                                        count: count.to_string(),
+                                        count,
                                         condition,
                                         skill: skill_def.skill_name.clone(),
                                         facility_types: vec![fac_sim.clone()],
@@ -2363,21 +2378,13 @@ pub(crate) fn compute_basis(
             .filter(|r| r.room_type == "dormitory")
             .map(|r| r.op_ids.len())
             .sum::<usize>() as f64,
+        Some("dorm_room_operator") => room.map(|r| r.op_ids.len() as f64).unwrap_or(0.0),
         Some("recruit_slot") => world
             .rooms
             .iter()
             .find(|r| r.room_type == "office")
             .map(|r| f64::from(r.level.saturating_sub(1)))
             .unwrap_or(0.0),
-        Some("sui_non_dorm") => {
-            let mut count = 0usize;
-            for r in &world.rooms {
-                if r.room_type != "dormitory" {
-                    count += count_faction_in_ops(catalog, ops, &r.op_ids, "岁");
-                }
-            }
-            (count.min(5)) as f64
-        }
         Some("sui_in_base_cap4") => {
             count_faction_in_base_capped(catalog, world, ops, "岁", 4) as f64
         }
@@ -2410,7 +2417,32 @@ pub(crate) fn compute_basis(
         Some("dorm_others") => room
             .map(|r| r.op_ids.iter().filter(|&&oid| Some(oid) != op_id).count() as f64)
             .unwrap_or(0.0),
-        _ => 1.0,
+        Some(key) => {
+            let cap = match key {
+                "sui_non_dorm" => Some(5),
+                "sui_non_dorm_raw" | "sui_facility_count" => Some(usize::MAX),
+                _ => key
+                    .strip_prefix("sui_non_dorm_cap_")
+                    .or_else(|| key.strip_prefix("sui_facility_cap_"))
+                    .and_then(|cap| cap.parse::<u8>().ok())
+                    .map(usize::from),
+            };
+            let Some(cap) = cap else {
+                return 1.0;
+            };
+            let sui_per_room = world
+                .rooms
+                .iter()
+                .filter(|room| room.room_type != "dormitory")
+                .map(|room| count_faction_in_ops(catalog, ops, &room.op_ids, "岁"));
+            let count = if key.starts_with("sui_facility_") {
+                sui_per_room.filter(|&count| count > 0).count()
+            } else {
+                sui_per_room.sum()
+            };
+            count.min(cap) as f64
+        }
+        None => 1.0,
     }
 }
 
@@ -2445,10 +2477,10 @@ pub(crate) fn compute_variables_with_mode(
         budget.check_rational(&r)?;
         out.insert(k.clone(), r);
     }
-    let mut by_name: HashMap<&str, (usize, &str)> = HashMap::new();
+    let mut by_name: HashMap<&str, (usize, &SimRoom)> = HashMap::new();
     for r in &world.rooms {
         for &oid in &r.op_ids {
-            by_name.insert(ops[oid].name.as_str(), (oid, r.room_type.as_str()));
+            by_name.insert(ops[oid].name.as_str(), (oid, r));
         }
     }
     for (p_idx, producer) in catalog.producers.iter().enumerate() {
@@ -2456,11 +2488,11 @@ pub(crate) fn compute_variables_with_mode(
             cancel.check()?;
         }
         for holder in &producer.holders {
-            let Some(&(oid, room_type)) = by_name.get(holder.name.as_str()) else {
+            let Some(&(oid, room)) = by_name.get(holder.name.as_str()) else {
                 continue;
             };
             if !producer.facility_types.is_empty()
-                && !producer.facility_types.iter().any(|ft| ft == room_type)
+                && !producer.facility_types.contains(&room.room_type)
             {
                 continue;
             }
@@ -2480,7 +2512,7 @@ pub(crate) fn compute_variables_with_mode(
                 world,
                 ops,
                 (!producer.count.is_empty()).then_some(producer.count.as_str()),
-                None,
+                (producer.count == "dorm_room_operator").then_some(room),
                 None,
                 mode,
             );

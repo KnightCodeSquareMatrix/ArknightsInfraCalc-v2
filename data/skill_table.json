@@ -5272,7 +5272,7 @@
         {
           "id": "control_mp_cost&bd_up[000]:human_fireworks",
           "selector": {
-            "capped_sui_facility_count": {
+            "capped_sui_non_dorm_operator_count": {
               "max": 5
             }
           },
@@ -7121,12 +7121,13 @@
       "tier": "tier_0",
       "atoms": [
         {
+          "selector": "room_operator_count",
           "scope": "global",
           "action": {
             "kind": "state_produce",
             "params": {
               "key": "SilentEcho",
-              "amount": 5.0
+              "amount": 1.0
             }
           },
           "phase": "state_write",

@@ -31,6 +31,7 @@ pub const TAG_ELITE_OPERATOR: &str = "cc.g.elite_op";
 pub const TAG_PLATFORM_OPERATOR: &str = "cc.g.platform";
 
 const TAG_LATERANO: &str = "cc.g.laterano";
+const TAG_SUI: &str = "cc.g.sui";
 pub const TAG_RHINE: &str = "cc.g.rhine";
 pub const TAG_DURIN: &str = "cc.g.durin";
 pub const TAG_KARLAN: &str = "cc.g.karlan";
@@ -72,6 +73,8 @@ pub struct WorkforceIndex {
     pub rhine_life_in_base: u8,
     /// 基建内杜林族干员数（际崖居民；不含副手，至多 4）。
     pub durin_in_base: u8,
+    pub sui_facility_count: u8,
+    pub sui_non_dorm_operator_count: u8,
     pub training_assist: Vec<String>,
     pub trade_workforce: Vec<String>,
     pub manu_workforce: Vec<String>,
@@ -91,11 +94,34 @@ impl WorkforceIndex {
         let mut platform_rooms = Vec::new();
         let mut trade_workforce = Vec::new();
         let mut manu_workforce = Vec::new();
+        let mut sui_facility_count = 0u8;
+        let mut sui_non_dorm_operator_count = 0u8;
+        let sui_training_room = assignment
+            .training_assist
+            .as_ref()
+            .filter(|assist| name_has_tag(instances, &assist.name, TAG_SUI))
+            .and_then(|_| {
+                blueprint
+                    .rooms
+                    .iter()
+                    .find(|room| room.kind == FacilityKind::TrainingRoom)
+            })
+            .map(|room| &room.id);
 
         for room in &blueprint.rooms {
             let ops = assignment.operators_in(&room.id);
             if !ops.is_empty() {
                 by_room.insert(room.id.0.clone(), ops.to_vec());
+            }
+            if room.kind != FacilityKind::Dormitory {
+                let sui_in_room = ops
+                    .iter()
+                    .filter(|op| name_has_tag(instances, &op.name, TAG_SUI))
+                    .count()
+                    + usize::from(sui_training_room == Some(&room.id));
+                sui_facility_count = sui_facility_count.saturating_add(u8::from(sui_in_room > 0));
+                sui_non_dorm_operator_count = sui_non_dorm_operator_count
+                    .saturating_add(u8::try_from(sui_in_room).unwrap_or(u8::MAX));
             }
             if room.kind == FacilityKind::TradePost {
                 for op in ops {
@@ -223,6 +249,8 @@ impl WorkforceIndex {
             base_tagged_members,
             rhine_life_in_base,
             durin_in_base,
+            sui_facility_count,
+            sui_non_dorm_operator_count,
             training_assist,
             trade_workforce,
             manu_workforce,

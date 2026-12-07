@@ -191,6 +191,7 @@ fn resolve_base_core(
         layout.global = crate::global_resource::GlobalResourcePool::default();
         layout.elite_facility_count = 0;
         layout.sui_facility_count = 0;
+        layout.sui_non_dorm_operator_count = 0;
         layout.dorm_occupant_count = 0;
         layout.rhine_life_in_base = 0;
         layout.durin_in_base = 0;
@@ -236,6 +237,10 @@ fn resolve_base_core(
     }
     layout.elite_facility_count =
         effective_elite_facility_count(blueprint, assignment, &workforce, instances);
+    if assignment.has_room_staffing() || assignment.training_assist.is_some() {
+        layout.sui_facility_count = workforce.sui_facility_count;
+        layout.sui_non_dorm_operator_count = workforce.sui_non_dorm_operator_count;
+    }
     workforce.apply_to_layout(&mut layout);
     if let Some(instances) = instances {
         workforce.apply_cross_facility_stats(&mut layout, blueprint, Some(instances));

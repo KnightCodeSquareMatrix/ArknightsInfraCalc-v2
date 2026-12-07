@@ -21,7 +21,10 @@ pub struct LayoutContext {
     pub manu_recipe_kinds: u8,
     /// 进驻游戏术语「精英干员」的设施间数（迷迭香/煌/逻各斯/烛煌/电弧/真言；真言「精英小队」）。
     pub elite_facility_count: u8,
+    /// 至少有一名岁干员进驻的非宿舍设施间数。
     pub sui_facility_count: u8,
+    /// 进驻非宿舍设施的岁干员人数。
+    pub sui_non_dorm_operator_count: u8,
     /// 全基建宿舍进驻人数合计（黑键/乌有状态链）.
     pub dorm_occupant_count: u8,
     /// 基建内贸易站数量（制造站清流/引星棘刺等跨设施加成）.
@@ -104,6 +107,7 @@ impl Default for LayoutContext {
             manu_recipe_kinds: 0,
             elite_facility_count: 0,
             sui_facility_count: 0,
+            sui_non_dorm_operator_count: 0,
             dorm_occupant_count: DEFAULT_DORM_OCCUPANT_COUNT,
             trade_station_count: 0,
             power_station_count: 0,
@@ -236,7 +240,6 @@ impl LayoutContext {
             meeting_max_level: 3,
             dorm_level_sum: 20,
             manu_recipe_kinds: 2,
-            sui_facility_count: 2,
             dorm_occupant_count: DEFAULT_DORM_OCCUPANT_COUNT,
             trade_station_count: 2,
             power_station_count: 3,

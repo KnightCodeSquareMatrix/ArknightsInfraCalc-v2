@@ -78,8 +78,15 @@ pub enum Selector {
     ManuRecipeKinds,
     EliteFacilityCount,
     SuiFacilityCount,
-    /// 岁干员进驻设施数，带上限（重岳·知我为我，最多 5）。
+    /// 岁干员进驻设施数，带上限。
     CappedSuiFacilityCount {
+        max: u8,
+    },
+    #[serde(rename = "sui_non_dorm_operator_count")]
+    SuiNonDormOperatorCount,
+    /// 非宿舍进驻的岁干员人数，带上限（重岳·知我为我）。
+    #[serde(rename = "capped_sui_non_dorm_operator_count")]
+    CappedSuiNonDormOperatorCount {
         max: u8,
     },
     DormOccupantCount,

@@ -2981,7 +2981,7 @@
         "id": "dorm_bd_num_000",
         "var_name": "无声共鸣",
         "value": 1.0,
-        "count": "dorm_operator",
+        "count": "dorm_room_operator",
         "condition": "",
         "skill": "无声共鸣",
         "holders": [

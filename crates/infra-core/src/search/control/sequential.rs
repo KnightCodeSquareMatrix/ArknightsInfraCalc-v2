@@ -82,6 +82,8 @@ impl<'a> ControlInertClassifier<'a> {
                     | Some(
                         Selector::SuiFacilityCount
                         | Selector::CappedSuiFacilityCount { .. }
+                        | Selector::SuiNonDormOperatorCount
+                        | Selector::CappedSuiNonDormOperatorCount { .. }
                         | Selector::DormOccupantCount
                         | Selector::Mood
                         | Selector::PlatformCountInPower

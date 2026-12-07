@@ -861,6 +861,12 @@ fn resolve_selector_value(
         Some(Selector::CappedSuiFacilityCount { max }) => {
             f64::from(ctx.layout.sui_facility_count.min(*max))
         }
+        Some(Selector::SuiNonDormOperatorCount) => {
+            f64::from(ctx.layout.sui_non_dorm_operator_count)
+        }
+        Some(Selector::CappedSuiNonDormOperatorCount { max }) => {
+            f64::from(ctx.layout.sui_non_dorm_operator_count.min(*max))
+        }
         Some(Selector::DormOccupantCount) => f64::from(ctx.layout.dorm_occupant_count),
         Some(Selector::TradeStationCount) => f64::from(ctx.layout.trade_station_count),
         Some(Selector::PowerStationCount) => f64::from(ctx.layout.effective_power_station_count()),

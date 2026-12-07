@@ -117,12 +117,17 @@ fn resolve_selector_value(
         Selector::DormOccupantCount => f64::from(layout.dorm_occupant_count),
         Selector::FacilityLevel => f64::from(entry.room_level),
         Selector::FacilityLevelMinusOne => f64::from(entry.room_level.saturating_sub(1)),
-        Selector::RoomOperatorCount => 1.0, // scope=Global 时取 1（自身分子已包含在 amount）
+        Selector::RoomOperatorCount => f64::from(entry.room_operator_count),
         Selector::TradeStationCount => f64::from(layout.trade_station_count),
         Selector::PowerStationCount => f64::from(layout.power_station_count),
         Selector::DormLevelSum => f64::from(layout.dorm_level_sum),
         Selector::MeetingMaxLevel => f64::from(layout.meeting_max_level),
         Selector::SuiFacilityCount => f64::from(layout.sui_facility_count),
+        Selector::CappedSuiFacilityCount { max } => f64::from(layout.sui_facility_count.min(*max)),
+        Selector::SuiNonDormOperatorCount => f64::from(layout.sui_non_dorm_operator_count),
+        Selector::CappedSuiNonDormOperatorCount { max } => {
+            f64::from(layout.sui_non_dorm_operator_count.min(*max))
+        }
         Selector::EliteFacilityCount => f64::from(layout.elite_facility_count),
         Selector::TaggedCountInRoom { tag }
             // scope=Global 时，取该干员自身的 tag 匹配

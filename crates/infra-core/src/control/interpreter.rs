@@ -847,6 +847,12 @@ fn resolve_selector_value(ctx: &ControlContext<'_>, selector: Option<&Selector>)
         Some(Selector::CappedSuiFacilityCount { max }) => {
             f64::from(ctx.layout.sui_facility_count.min(*max))
         }
+        Some(Selector::SuiNonDormOperatorCount) => {
+            f64::from(ctx.layout.sui_non_dorm_operator_count)
+        }
+        Some(Selector::CappedSuiNonDormOperatorCount { max }) => {
+            f64::from(ctx.layout.sui_non_dorm_operator_count.min(*max))
+        }
         Some(Selector::DormOccupantCount) => f64::from(ctx.layout.dorm_occupant_count),
         Some(Selector::Mood) => ctx.mood,
         Some(Selector::PlatformCountInPower) => f64::from(ctx.layout.platform_count_in_power),

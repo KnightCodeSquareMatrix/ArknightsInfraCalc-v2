@@ -2,7 +2,6 @@
   "template": "243_2gold_trade",
   "drone_cap": 235,
   "scenario": {
-    "sui_facility_count": 2,
     "dorm_occupant_count": 20,
     "initial_global": {
       "monster_cuisine": 0.0

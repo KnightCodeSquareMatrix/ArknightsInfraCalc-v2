@@ -2,7 +2,6 @@
   "template": "153",
   "drone_cap": 135,
   "scenario": {
-    "sui_facility_count": 2,
     "dorm_occupant_count": 20
   },
   "rooms": [

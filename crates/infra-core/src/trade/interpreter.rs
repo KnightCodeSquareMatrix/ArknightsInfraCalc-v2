@@ -671,6 +671,12 @@ fn resolve_selector_value(
         Some(Selector::CappedSuiFacilityCount { max }) => {
             f64::from(layout.base.sui_facility_count.min(*max))
         }
+        Some(Selector::SuiNonDormOperatorCount) => {
+            f64::from(layout.base.sui_non_dorm_operator_count)
+        }
+        Some(Selector::CappedSuiNonDormOperatorCount { max }) => {
+            f64::from(layout.base.sui_non_dorm_operator_count.min(*max))
+        }
         Some(Selector::DormOccupantCount) => f64::from(layout.base.dorm_occupant_count),
         Some(Selector::OrderGap) => ctx.order_gap() as f64,
         // 市井之道读取实际订单数；与摊贩经济共存时，两者分别覆盖

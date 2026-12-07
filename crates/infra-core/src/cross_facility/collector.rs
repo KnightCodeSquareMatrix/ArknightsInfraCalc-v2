@@ -20,6 +20,7 @@ pub struct GlobalAtomEntry {
     pub owner_tags: Vec<String>,
     pub room_kind: FacilityKind,
     pub room_level: u8,
+    pub room_operator_count: u8,
     pub room_id: RoomId,
 }
 
@@ -37,6 +38,7 @@ pub fn collect_global_atoms(
         if ops.is_empty() {
             continue;
         }
+        let room_operator_count = u8::try_from(ops.len()).unwrap_or(u8::MAX);
         for op in ops {
             let tier = PromotionTier::from_elite(op.elite);
             let tags = instances
@@ -73,6 +75,7 @@ pub fn collect_global_atoms(
                         } else {
                             room.level
                         },
+                        room_operator_count,
                         room_id: room.id.clone(),
                     });
                 }
