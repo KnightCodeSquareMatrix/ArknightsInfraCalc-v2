@@ -419,7 +419,6 @@ fn finalize_pipeline_rooms(
         instances,
         table,
         options,
-        Some(run.durin_plan),
     )?;
     run.state.assignment.sort_room_operators_stably();
     refresh_trade_efficiency_snapshots(
@@ -428,7 +427,6 @@ fn finalize_pipeline_rooms(
         instances,
         table,
         options,
-        Some(run.durin_plan),
     )?;
     run.state.production_dirty = false;
     timer.mark("final_snapshot_refresh");

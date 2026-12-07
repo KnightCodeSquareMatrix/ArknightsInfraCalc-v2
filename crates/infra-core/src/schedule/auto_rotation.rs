@@ -504,7 +504,6 @@ pub fn schedule_auto_rotation(
     }
     crate::layout::assign::refresh_standalone_efficiency(
         blueprint,
-        &operbox,
         instances,
         table,
         &options,
@@ -543,7 +542,6 @@ pub fn schedule_auto_rotation(
         Some(instances),
         Some(table),
         effective_mood,
-        None,
     )?;
     let backup_resolved = crate::layout::resolve_base(
         blueprint,
@@ -551,7 +549,6 @@ pub fn schedule_auto_rotation(
         Some(instances),
         Some(table),
         effective_mood,
-        None,
     )?;
     let mut warnings = Vec::new();
     let rooms: Vec<_> = blueprint

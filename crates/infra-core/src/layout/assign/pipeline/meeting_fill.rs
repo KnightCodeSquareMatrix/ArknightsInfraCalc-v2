@@ -43,7 +43,6 @@ pub(super) fn assign_meeting_rooms(
         Some(instances),
         Some(table),
         effective_mood,
-        Some(operbox.durin_dorm_planning_count(instances)),
     )?;
 
     let roster = operbox.roster_for_facility(crate::layout::FacilityKind::MeetingRoom);

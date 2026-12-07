@@ -163,16 +163,8 @@ fn run_layout_full(
         elapsed: t0.elapsed(),
     });
 
-    let durin_plan = operbox.durin_dorm_planning_count(instances);
     let t1 = Instant::now();
-    let resolved = resolve_base(
-        blueprint,
-        &assignment,
-        Some(instances),
-        Some(table),
-        24.0,
-        Some(durin_plan),
-    )?;
+    let resolved = resolve_base(blueprint, &assignment, Some(instances), Some(table), 24.0)?;
     phases.push(PhaseTiming {
         name: "resolve_base",
         elapsed: t1.elapsed(),

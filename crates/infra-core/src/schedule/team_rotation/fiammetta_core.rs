@@ -223,7 +223,6 @@ pub(super) fn apply_profile_fiammetta_rotation(
     let trade_pool = build_trade_pool(&operbox.trade_roster(instances), instances, table)?;
     let manu_pool =
         build_manufacture_pool(&operbox.manufacture_roster(instances), instances, table)?;
-    let durin_plan = operbox.durin_dorm_planning_count(instances);
     let mut candidate_shifts = shifts.to_vec();
     let mut used_targets = HashSet::new();
     let mut applied = false;
@@ -327,7 +326,6 @@ pub(super) fn apply_profile_fiammetta_rotation(
                         table,
                         instances,
                         &shift_options,
-                        Some(durin_plan),
                         &forbidden_names,
                         &mut shift.assignment,
                     ),
@@ -339,7 +337,6 @@ pub(super) fn apply_profile_fiammetta_rotation(
                         table,
                         instances,
                         &shift_options,
-                        Some(durin_plan),
                         &forbidden_names,
                         &mut shift.assignment,
                     ),
@@ -449,7 +446,6 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
     if tailors.len() < 2 {
         return Ok(false);
     }
-    let durin_plan = operbox.durin_dorm_planning_count(instances);
     let mood_model = resolve_mood_model(options.mood_model.as_deref())?;
     let mut ranked_tailors = Vec::new();
     for tailor in tailors {
@@ -465,7 +461,6 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
             table,
             instances,
             &shift_options,
-            Some(durin_plan),
             &mut assignment,
         ) {
             Ok(score) => ranked_tailors.push((tailor, score)),
@@ -497,7 +492,6 @@ pub(super) fn apply_witch_group_fiammetta_rotation(
             table,
             instances,
             &shift_options,
-            Some(durin_plan),
             &mut shift.assignment,
         )?;
     }

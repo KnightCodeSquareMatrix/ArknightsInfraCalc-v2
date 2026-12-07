@@ -72,7 +72,6 @@ fn assign_shift_control_and_aux(
         instances,
         table,
         control_options.resolved_mood(&scaffold.mood_model)?,
-        Some(scaffold.durin_plan),
     )?;
     let selection_exclusions =
         crate::layout::assign::office_control::control_exclusions(blueprint, a, peak_plan);
@@ -147,14 +146,8 @@ fn assign_shift_control_and_aux(
     if let Err(error) = control_admission.validate(a) {
         a.construction_warnings.push(error.to_string());
     }
-    let current_layout = crate::layout::resolve_control_input_layout(
-        blueprint,
-        a,
-        instances,
-        table,
-        initial_mood,
-        Some(scaffold.durin_plan),
-    )?;
+    let current_layout =
+        crate::layout::resolve_control_input_layout(blueprint, a, instances, table, initial_mood)?;
     assign_meetings_for_shift(
         a,
         blueprint,
@@ -239,7 +232,6 @@ fn assemble_abc_s2_abyssal_shift(
         instances,
         table,
         hours,
-        Some(scaffold.durin_plan),
         options.mood_model.as_deref(),
         &options.cancel,
     )?;
@@ -316,7 +308,6 @@ fn assemble_abc_s2_abyssal_shift(
             instances,
             table,
             hours,
-            Some(scaffold.durin_plan),
             options.mood_model.as_deref(),
             &options.cancel,
         )?;

@@ -43,7 +43,6 @@ pub(super) fn control_prefix_is_legal(
         ctx.instances,
         ctx.table,
         ctx.mood,
-        None,
     )?;
     let operators: Vec<_> = assigned
         .iter()
@@ -125,7 +124,6 @@ pub(super) fn dynamic_gates_match(
         Some(ctx.instances),
         Some(ctx.table),
         ctx.mood,
-        None,
     )?;
     let mut reserves = Vec::new();
     for gate in gates {

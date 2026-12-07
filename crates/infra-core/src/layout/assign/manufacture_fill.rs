@@ -10,7 +10,6 @@ use crate::layout::context::LayoutContext;
 use crate::layout::{BlockedNameLookup, OccupancyState};
 use crate::manufacture::input::ManuRoomInput;
 use crate::manufacture::input::ManuSearchRecipeMode;
-use crate::operbox::OperBox;
 use crate::pool::{filter_general_manufacture_search_pool, ManuPool, ManuPoolEntry};
 use crate::search::{search_manufacture_triples, ManuSearchHit, ManuSearchOptions};
 use crate::skill_table::SkillTable;
@@ -34,7 +33,6 @@ fn manu_recipe_fill_priority(recipe: RecipeKind) -> u8 {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn assign_manufacture_lines_with_occupancy(
     blueprint: &BaseBlueprint,
-    operbox: &OperBox,
     instances: &crate::instances::OperatorInstances,
     pool: &ManuPool,
     table: &SkillTable,
@@ -45,7 +43,6 @@ pub(super) fn assign_manufacture_lines_with_occupancy(
 ) -> Result<()> {
     assign_manufacture_lines_skipping_with_occupancy(
         blueprint,
-        operbox,
         instances,
         pool,
         table,
@@ -60,7 +57,6 @@ pub(super) fn assign_manufacture_lines_with_occupancy(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
     blueprint: &BaseBlueprint,
-    operbox: &OperBox,
     instances: &crate::instances::OperatorInstances,
     pool: &ManuPool,
     table: &SkillTable,
@@ -104,7 +100,6 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
             Some(instances),
             Some(table),
             effective_mood,
-            Some(operbox.durin_dorm_planning_count(instances)),
         )?;
         let opts = manu_options(&current_layout, options, recipe, room.level)?;
         let existing = assignment.operators_in(&room.id);
@@ -310,7 +305,6 @@ pub(super) fn refresh_manufacture_efficiency_snapshots(
     instances: &crate::instances::OperatorInstances,
     table: &SkillTable,
     options: &AssignBaseOptions,
-    durin_dorm_planning: Option<u8>,
 ) -> Result<()> {
     let effective_mood = options.effective_mood()?;
     let final_resolved = crate::layout::resolve_base(
@@ -319,15 +313,8 @@ pub(super) fn refresh_manufacture_efficiency_snapshots(
         Some(instances),
         Some(table),
         effective_mood,
-        durin_dorm_planning,
     )?;
-    refresh_resolved_manufacture_efficiencies(
-        assignment,
-        final_resolved.manu_rooms,
-        table,
-        options,
-        durin_dorm_planning,
-    )
+    refresh_resolved_manufacture_efficiencies(assignment, final_resolved.manu_rooms, table, options)
 }
 
 /// Refresh only efficiency snapshots; room membership and mechanism inputs stay unchanged.
@@ -336,7 +323,6 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
     rooms: Vec<crate::layout::resolve::ResolvedManuRoom>,
     table: &SkillTable,
     options: &AssignBaseOptions,
-    durin_plan: Option<u8>,
 ) -> Result<()> {
     let model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;
     let mood_model_key: Arc<[u8]> =
@@ -389,7 +375,6 @@ pub(super) fn refresh_resolved_manufacture_efficiencies(
             effective_hours: hours,
             mood: effective_mood,
             auto_rotation: options.auto_rotation,
-            durin_plan,
         };
         assignment.set_room_with_efficiency(
             room.id,
@@ -503,7 +488,6 @@ pub(crate) fn refill_manu_room_with_core(
     table: &SkillTable,
     instances: &crate::instances::OperatorInstances,
     options: &AssignBaseOptions,
-    durin_dorm_planning: Option<u8>,
     forbidden_names: &[String],
     assignment: &mut BaseAssignment,
 ) -> Result<()> {
@@ -530,7 +514,6 @@ pub(crate) fn refill_manu_room_with_core(
         Some(instances),
         Some(table),
         effective_mood,
-        durin_dorm_planning,
     )?;
     let hit = pick_manu_hit_with_anchor(
         pool,

@@ -432,7 +432,6 @@ pub(crate) fn complete_standalone_assignment(
         Some(instances),
         Some(table),
         effective_mood,
-        Some(operbox.durin_dorm_planning_count(instances)),
     )?;
     excluded.extend(result.assignment.occupied_operator_names());
     let office_operbox = operbox.keeping_only(
@@ -507,35 +506,20 @@ pub(crate) fn complete_standalone_assignment(
             ))
         },
     )?;
-    refresh_standalone_efficiency(
-        blueprint,
-        operbox,
-        instances,
-        table,
-        options,
-        &mut result.assignment,
-    )?;
+    refresh_standalone_efficiency(blueprint, instances, table, options, &mut result.assignment)?;
     annotate_assignment(blueprint, &mut result.assignment);
     Ok(())
 }
 
 pub(crate) fn refresh_standalone_efficiency(
     blueprint: &BaseBlueprint,
-    operbox: &OperBox,
     instances: &OperatorInstances,
     table: &SkillTable,
     options: &AssignBaseOptions,
     assignment: &mut BaseAssignment,
 ) -> Result<()> {
     options.cancel.check()?;
-    refresh_production_efficiency_snapshots(
-        blueprint,
-        assignment,
-        instances,
-        table,
-        options,
-        Some(operbox.durin_dorm_planning_count(instances)),
-    )?;
+    refresh_production_efficiency_snapshots(blueprint, assignment, instances, table, options)?;
     if options.auto_rotation {
         options.cancel.check()?;
         let effective_mood = options.effective_mood()?;
@@ -548,7 +532,6 @@ pub(crate) fn refresh_standalone_efficiency(
             Some(instances),
             Some(table),
             effective_mood,
-            None,
         )?;
         for room in resolved.power_rooms {
             options.cancel.check()?;
@@ -581,7 +564,6 @@ pub(crate) fn refresh_standalone_efficiency(
                 effective_hours: hours,
                 mood: effective_mood,
                 auto_rotation: options.auto_rotation,
-                durin_plan: None,
             };
             assignment.set_room_with_efficiency(
                 room.id,
@@ -604,7 +586,6 @@ fn refresh_production_efficiency_snapshots(
     instances: &OperatorInstances,
     table: &SkillTable,
     options: &AssignBaseOptions,
-    durin_dorm_planning: Option<u8>,
 ) -> Result<()> {
     options.cancel.check()?;
     for room in &blueprint.rooms {
@@ -621,7 +602,6 @@ fn refresh_production_efficiency_snapshots(
         Some(instances),
         Some(table),
         effective_mood,
-        durin_dorm_planning,
     )?;
     let gold_lines = resolved.gold_manu_line_count();
     manufacture_fill::refresh_resolved_manufacture_efficiencies(
@@ -629,7 +609,6 @@ fn refresh_production_efficiency_snapshots(
         resolved.manu_rooms,
         table,
         options,
-        durin_dorm_planning,
     )?;
     trade_fill::refresh_resolved_trade_efficiencies(
         assignment,
@@ -637,7 +616,6 @@ fn refresh_production_efficiency_snapshots(
         gold_lines,
         table,
         options,
-        durin_dorm_planning,
     )
 }
 

@@ -166,7 +166,6 @@ pub(super) fn assign_gamma_half(
     blueprint: &BaseBlueprint,
     instances: &OperatorInstances,
     coexist_assignment: &BaseAssignment,
-    durin_dorm_planning: Option<u8>,
     pools: &ProductionPools,
     table: &SkillTable,
     options: &AssignBaseOptions,
@@ -183,14 +182,12 @@ pub(super) fn assign_gamma_half(
         Some(instances),
         Some(table),
         effective_mood,
-        durin_dorm_planning,
     )?;
     let trade_pool = pools.trade.clone();
     crate::layout::assign::assign_team_gamma_half_with_occupancy(
         blueprint,
         instances,
         coexist_assignment,
-        durin_dorm_planning,
         &trade_pool,
         &pools.manu,
         &pools.power,

@@ -70,7 +70,6 @@ pub(super) fn prepare_peak_control_groups<'a>(
             instances,
             table,
             effective_mood,
-            Some(run.durin_plan),
         )?
     } else {
         run.resolve_snapshot(false)?

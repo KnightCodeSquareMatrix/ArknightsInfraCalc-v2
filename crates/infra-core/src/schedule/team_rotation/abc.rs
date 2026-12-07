@@ -44,7 +44,6 @@ impl AbyssalShortShiftPolicy {
 
 pub(super) struct AbcPeakScaffold {
     pub(super) admitted: OperBox,
-    pub(super) durin_plan: u8,
     pub(super) originium_pair: OriginiumPairContext,
     pub(super) mood_model: Arc<MoodModel>,
     pub(super) peak: BaseAssignment,
@@ -178,7 +177,6 @@ fn solve_abc_peak_scaffold(
     )?;
     let operbox = &admitted;
 
-    let durin_plan = operbox.durin_dorm_planning_count(instances);
     let mut originium_pair = if enable_originium_pair {
         OriginiumPairContext::for_ordinary_rotation(blueprint, operbox)?
     } else {
@@ -292,7 +290,6 @@ fn solve_abc_peak_scaffold(
     let m1 = crate::profile::solver_perf_snapshot();
     Ok(AbcPeakScaffold {
         admitted,
-        durin_plan,
         originium_pair,
         mood_model,
         peak,
@@ -337,7 +334,6 @@ fn split_and_build_gamma_halves(
         Some(instances),
         Some(table),
         initial_mood,
-        Some(scaffold.durin_plan),
     )?;
 
     let pools = ProductionPools {
@@ -480,7 +476,6 @@ fn split_and_build_gamma_halves(
         blueprint,
         instances,
         &gamma_h1_context.assignment,
-        Some(scaffold.durin_plan),
         &pools,
         table,
         &gamma_h1_options,
@@ -499,7 +494,6 @@ fn split_and_build_gamma_halves(
         Some(instances),
         Some(table),
         initial_mood,
-        Some(scaffold.durin_plan),
     )?;
 
     gamma_h1_perf.finish();
@@ -516,7 +510,6 @@ fn split_and_build_gamma_halves(
         blueprint,
         instances,
         &gamma_h2_context.assignment,
-        Some(scaffold.durin_plan),
         &pools,
         table,
         &gamma_h2_options,

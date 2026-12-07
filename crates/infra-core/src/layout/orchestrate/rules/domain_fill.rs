@@ -167,7 +167,6 @@ fn complete_manufacture_role(
         Some(ctx.instances),
         Some(ctx.table),
         ctx.mood,
-        None,
     )?;
     let candidate_options = crate::search::ManuSearchOptions {
         level: room.level,
@@ -254,7 +253,6 @@ fn select_power_role(
         Some(ctx.instances),
         Some(ctx.table),
         ctx.mood,
-        None,
     )?;
     let report = crate::search::search_power_assignment(
         &pool,
@@ -311,7 +309,6 @@ fn complete_trade_role(
         Some(ctx.instances),
         Some(ctx.table),
         ctx.mood,
-        None,
     )?;
     let options = crate::search::TradeMetaPickOptions {
         trade_level: room.level,

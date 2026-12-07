@@ -223,14 +223,12 @@ pub fn run_layout_probe(
             ..AssignBaseOptions::default()
         },
     )?;
-    let durin_plan = operbox.durin_dorm_planning_count(instances);
     let layout = Arc::new(resolve_layout_snapshot(
         blueprint,
         &assignment,
         Some(instances),
         Some(table),
         initial_mood,
-        Some(durin_plan),
     )?);
 
     let trade_scenario = blueprint.trade_station_scenario();

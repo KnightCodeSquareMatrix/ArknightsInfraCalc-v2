@@ -47,7 +47,6 @@ pub(super) fn assign_trade_remainder_with_occupancy(
     instances: &OperatorInstances,
     gold_lines: u32,
     options: &AssignBaseOptions,
-    durin_dorm_planning: Option<u8>,
     plan_anchors: &[crate::layout::orchestrate::SystemAnchor],
     assignment: &mut BaseAssignment,
     occupancy: &mut OccupancyState,
@@ -59,7 +58,6 @@ pub(super) fn assign_trade_remainder_with_occupancy(
         instances,
         gold_lines,
         options,
-        durin_dorm_planning,
         plan_anchors,
         None,
         assignment,
@@ -75,7 +73,6 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
     instances: &OperatorInstances,
     gold_lines: u32,
     options: &AssignBaseOptions,
-    durin_dorm_planning: Option<u8>,
     plan_anchors: &[crate::layout::orchestrate::SystemAnchor],
     skip_room: Option<&RoomId>,
     assignment: &mut BaseAssignment,
@@ -101,7 +98,6 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
             Some(instances),
             Some(table),
             effective_mood,
-            durin_dorm_planning,
         )?;
         let order = trade_order_from_room(room)?;
         let existing = assignment.operators_in(&room.id);
@@ -306,7 +302,6 @@ pub(crate) fn refill_trade_room_with_core(
     table: &SkillTable,
     instances: &OperatorInstances,
     options: &AssignBaseOptions,
-    durin_dorm_planning: Option<u8>,
     forbidden_names: &[String],
     assignment: &mut BaseAssignment,
 ) -> Result<()> {
@@ -331,7 +326,6 @@ pub(crate) fn refill_trade_room_with_core(
         Some(instances),
         Some(table),
         effective_mood,
-        durin_dorm_planning,
     )?;
     let role_id = match core {
         DOCUS_TRADE_NAME => "docus",
@@ -404,7 +398,6 @@ pub(crate) fn refill_witch_room_with_tailor(
     table: &SkillTable,
     instances: &OperatorInstances,
     options: &AssignBaseOptions,
-    durin_dorm_planning: Option<u8>,
     assignment: &mut BaseAssignment,
 ) -> Result<crate::Efficiency> {
     let room = blueprint
@@ -430,7 +423,6 @@ pub(crate) fn refill_witch_room_with_tailor(
         Some(instances),
         Some(table),
         effective_mood,
-        durin_dorm_planning,
     )?;
     let required = vec![
         WITCH_TRADE_NAME.to_string(),
@@ -528,7 +520,6 @@ pub(super) fn refresh_trade_efficiency_snapshots(
     instances: &OperatorInstances,
     table: &SkillTable,
     options: &AssignBaseOptions,
-    durin_dorm_planning: Option<u8>,
 ) -> Result<()> {
     let effective_mood = options.effective_mood()?;
     let resolved = crate::layout::resolve_base(
@@ -537,7 +528,6 @@ pub(super) fn refresh_trade_efficiency_snapshots(
         Some(instances),
         Some(table),
         effective_mood,
-        durin_dorm_planning,
     )?;
     let gold_lines = resolved.gold_manu_line_count();
     refresh_resolved_trade_efficiencies(
@@ -546,7 +536,6 @@ pub(super) fn refresh_trade_efficiency_snapshots(
         gold_lines,
         table,
         options,
-        durin_dorm_planning,
     )
 }
 
@@ -556,7 +545,6 @@ pub(super) fn refresh_resolved_trade_efficiencies(
     gold_lines: u32,
     table: &SkillTable,
     options: &AssignBaseOptions,
-    durin_plan: Option<u8>,
 ) -> Result<()> {
     let effective_mood = options.effective_mood()?;
     for room in rooms {
@@ -598,7 +586,6 @@ pub(super) fn refresh_resolved_trade_efficiencies(
             effective_hours: hours,
             mood: effective_mood,
             auto_rotation: options.auto_rotation,
-            durin_plan,
         };
         assignment.set_room_with_efficiency(
             room.id,

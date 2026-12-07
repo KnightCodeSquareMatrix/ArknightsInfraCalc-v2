@@ -170,7 +170,6 @@ pub(crate) struct SnapshotEvalContext {
     pub(crate) effective_hours: f64,
     pub(crate) mood: f64,
     pub(crate) auto_rotation: bool,
-    pub(crate) durin_plan: Option<u8>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -425,7 +424,6 @@ impl RoomEfficiencySnapshot {
         auto_rotation: bool,
         mood: f64,
         effective_hours: f64,
-        durin_plan: Option<u8>,
         assigned_operators: &[AssignedOperator],
     ) -> bool {
         let Some(ctx) = &self.eval_context else {
@@ -436,7 +434,6 @@ impl RoomEfficiencySnapshot {
             || ctx.auto_rotation != auto_rotation
             || ctx.mood != mood
             || ctx.effective_hours != effective_hours
-            || ctx.durin_plan != durin_plan
             || ctx.assigned_operators.as_slice() != assigned_operators
             || *ctx.layout != room.layout
         {
@@ -469,7 +466,6 @@ impl RoomEfficiencySnapshot {
         auto_rotation: bool,
         mood: f64,
         effective_hours: f64,
-        durin_plan: Option<u8>,
         mood_model_key: &[u8],
         assigned_operators: &[AssignedOperator],
     ) -> bool {
@@ -481,7 +477,6 @@ impl RoomEfficiencySnapshot {
             || ctx.auto_rotation != auto_rotation
             || ctx.mood != mood
             || ctx.effective_hours != effective_hours
-            || ctx.durin_plan != durin_plan
             || ctx.assigned_operators.as_slice() != assigned_operators
             || *ctx.layout != room.layout
         {

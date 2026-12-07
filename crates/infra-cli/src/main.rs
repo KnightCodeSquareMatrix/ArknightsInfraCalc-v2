@@ -286,11 +286,7 @@ fn bench_once(args: &[String]) -> Result<(), Error> {
     let operbox = OperBox::load(&operbox_path)?;
     let instances = OperatorInstances::load(&default_instances_path()?)?;
     let table = SkillTable::load(&default_skill_table_path()?)?;
-    let layout = Arc::new({
-        let mut l = LayoutContext::search_baseline();
-        l.apply_durin_dorm_planning(operbox.durin_dorm_planning_count(&instances));
-        l
-    });
+    let layout = Arc::new(LayoutContext::search_baseline());
     let ob_str = operbox_path.to_string_lossy();
 
     let manu_scenario_label = match recipe_mode {

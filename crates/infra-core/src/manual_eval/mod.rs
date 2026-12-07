@@ -153,7 +153,6 @@ pub fn evaluate_manual_schedule(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    let durin_plan = durin_planning_count(&owned_progress, &core.instances);
 
     let mut warnings = Vec::new();
     let (_effective_locks, effective_dorm_locks) = normalize_dorm_locks(
@@ -283,7 +282,6 @@ pub fn evaluate_manual_schedule(
             &core.instances,
             &core.table,
             shift.duration_hours,
-            Some(durin_plan),
         )?;
 
         let eval_rooms = build_shift_room_evaluations(
@@ -532,28 +530,6 @@ fn build_owned_progress_map(
             .or_insert_with(|| OperatorProgress::new(2, 1, 6));
     }
     Ok(map)
-}
-
-fn durin_planning_count(
-    owned: &HashMap<String, OperatorProgress>,
-    instances: &crate::instances::OperatorInstances,
-) -> u8 {
-    let count = owned
-        .keys()
-        .filter(|name| {
-            [
-                crate::tier::PromotionTier::Tier0,
-                crate::tier::PromotionTier::TierUp,
-            ]
-            .into_iter()
-            .any(|tier| {
-                instances
-                    .get(name, tier)
-                    .is_some_and(|inst| inst.tags.iter().any(|t| t == crate::layout::TAG_DURIN))
-            })
-        })
-        .count();
-    (count.min(4)) as u8
 }
 
 pub(crate) fn validate_training_assist_presence(

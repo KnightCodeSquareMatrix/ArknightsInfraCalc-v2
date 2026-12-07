@@ -163,7 +163,6 @@ pub(crate) fn run_schedule_eval_probe_from_schedule_with_model_and_cancel(
     if schedule.plans.is_empty() {
         return Err(Error::msg("schedule_export: no plans"));
     }
-    let durin_plan = operbox.durin_dorm_planning_count(instances);
     let ref_index = if schedule.plans.len() > 1 { 1 } else { 0 };
 
     let mut shift_scores = Vec::with_capacity(schedule.plans.len());
@@ -177,7 +176,6 @@ pub(crate) fn run_schedule_eval_probe_from_schedule_with_model_and_cancel(
             instances,
             table,
             hours,
-            Some(durin_plan),
             mood_model,
             cancel,
         )?;
@@ -286,7 +284,6 @@ pub fn trade_report_from_assignment(
     assignment: &BaseAssignment,
     instances: &OperatorInstances,
     table: &SkillTable,
-    durin_plan: u8,
 ) -> Result<TradeSearchReport> {
     let shift_hours = assignment.work_hours.unwrap_or(24.0);
     let efficiencies = evaluate_base_assignment_efficiencies(
@@ -295,7 +292,6 @@ pub fn trade_report_from_assignment(
         instances,
         table,
         shift_hours,
-        Some(durin_plan),
     )?;
     trade_report_from_shift_efficiencies(blueprint, assignment, &efficiencies)
 }
@@ -420,7 +416,6 @@ pub fn manu_report_from_assignment(
     assignment: &BaseAssignment,
     instances: &OperatorInstances,
     table: &SkillTable,
-    durin_plan: u8,
 ) -> Result<ManuSearchReport> {
     let shift_hours = assignment.work_hours.unwrap_or(24.0);
     let efficiencies = evaluate_base_assignment_efficiencies(
@@ -429,7 +424,6 @@ pub fn manu_report_from_assignment(
         instances,
         table,
         shift_hours,
-        Some(durin_plan),
     )?;
     manu_report_from_shift_efficiencies(blueprint, assignment, &efficiencies)
 }

@@ -383,7 +383,6 @@ fn fill_trade_remainder(
         run.instances,
         gold_lines,
         run.options,
-        Some(run.durin_plan),
         &plan.anchors,
         skip_room,
         &mut run.state.assignment,
@@ -399,7 +398,6 @@ fn fill_manufacture_remainder(
 ) -> Result<()> {
     assign_manufacture_lines_skipping_with_occupancy(
         run.blueprint,
-        run.operbox,
         run.instances,
         manu_pool,
         run.table,

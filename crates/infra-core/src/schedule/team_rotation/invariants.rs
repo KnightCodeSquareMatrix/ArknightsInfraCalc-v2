@@ -571,7 +571,6 @@ pub(super) fn collect_final_rotation_issues_with_model(
     }
     let trade_final_facts = prepare_rotation_trade_final_facts(
         blueprint,
-        operbox,
         instances,
         table,
         report,

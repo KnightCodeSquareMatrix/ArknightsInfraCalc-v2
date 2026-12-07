@@ -336,7 +336,6 @@ pub(super) fn finish_peak_trade_prefix(
         run.table,
         run.instances,
         run.options,
-        Some(run.durin_plan),
         Some(plan),
         None,
         &mut run.state.assignment,
@@ -350,7 +349,6 @@ pub(super) fn finish_peak_trade_prefix(
             run.instances,
             gold_lines,
             run.options,
-            Some(run.durin_plan),
             &plan.anchors,
             &mut run.state.assignment,
             &mut run.state.occupancy,
@@ -430,7 +428,6 @@ pub(super) fn reconcile_peak_nomination(
         run.instances,
         run.table,
         effective_mood,
-        Some(run.durin_plan),
     )?;
     if let Some(choice) = super::super::office_control::choose_with_occupancy(
         run.blueprint,
@@ -512,7 +509,6 @@ pub(super) fn fill_peak_manufacture(
 ) -> Result<()> {
     assign_manufacture_lines_with_occupancy(
         run.blueprint,
-        run.operbox,
         run.instances,
         manu_pool,
         run.table,

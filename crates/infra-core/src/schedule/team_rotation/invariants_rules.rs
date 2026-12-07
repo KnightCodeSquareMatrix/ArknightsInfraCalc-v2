@@ -432,7 +432,6 @@ pub(super) fn collect_mechanism_issues(
             instances,
             table,
             mood.mood_cap,
-            Some(operbox.durin_dorm_planning_count(instances)),
         )?;
         let control_result = solve_control(
             &ControlRoomInput {
@@ -459,7 +458,6 @@ pub(super) fn collect_mechanism_issues(
             Some(instances),
             Some(table),
             mood.mood_cap,
-            Some(operbox.durin_dorm_planning_count(instances)),
         )?;
         check!("cuisine", {
             let cuisine_sources = crate::cross_facility::collect_global_atoms(

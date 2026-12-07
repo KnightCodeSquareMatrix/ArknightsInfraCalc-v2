@@ -792,7 +792,6 @@ fn execute_auto_with_resources(
         )?;
     }
     cancel.check()?;
-    let durin = input.operbox.durin_dorm_planning_count(resources.instances);
     let assignments = [&report.main_assignment, &report.backup_assignment];
     let scores = assignments
         .iter()
@@ -804,7 +803,6 @@ fn execute_auto_with_resources(
                 resources.instances,
                 resources.table,
                 hours,
-                Some(durin),
                 resources.mood_model,
                 cancel,
             )

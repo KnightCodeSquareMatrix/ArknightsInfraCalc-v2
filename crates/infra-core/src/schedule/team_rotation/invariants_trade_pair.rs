@@ -29,7 +29,6 @@ pub(super) enum TradeFinalFactOutcome {
 
 pub(super) fn prepare_rotation_trade_final_facts(
     blueprint: &BaseBlueprint,
-    operbox: &OperBox,
     instances: &OperatorInstances,
     table: &SkillTable,
     report: &TeamRotationReport,
@@ -45,7 +44,6 @@ pub(super) fn prepare_rotation_trade_final_facts(
             match (
                 direct_trade_final_facts(
                     blueprint,
-                    operbox,
                     instances,
                     table,
                     &shift.assignment,
@@ -54,7 +52,6 @@ pub(super) fn prepare_rotation_trade_final_facts(
                 )?,
                 direct_trade_final_facts(
                     blueprint,
-                    operbox,
                     instances,
                     table,
                     &shift.assignment,
@@ -99,7 +96,6 @@ pub(super) fn prepare_rotation_trade_final_facts(
         } else {
             direct_trade_final_facts(
                 blueprint,
-                operbox,
                 instances,
                 table,
                 &shift.assignment,
@@ -187,9 +183,8 @@ pub(super) fn assert_rotation_trade_final_efficiency_from_facts(
     Ok(())
 }
 
-pub(super) fn direct_trade_final_facts(
+fn direct_trade_final_facts(
     blueprint: &BaseBlueprint,
-    operbox: &OperBox,
     instances: &OperatorInstances,
     table: &SkillTable,
     assignment: &BaseAssignment,
@@ -198,15 +193,7 @@ pub(super) fn direct_trade_final_facts(
 ) -> Result<TradeFinalFactOutcome> {
     let mut clean = assignment.clone();
     clear_production_efficiencies(blueprint, &mut clean);
-    let durin_plan = operbox.durin_dorm_planning_count(instances);
-    let resolved = resolve_base(
-        blueprint,
-        &clean,
-        Some(instances),
-        Some(table),
-        full_mood,
-        Some(durin_plan),
-    )?;
+    let resolved = resolve_base(blueprint, &clean, Some(instances), Some(table), full_mood)?;
     let mut facts = HashMap::new();
     let gold_production_lines = resolved.gold_manu_line_count();
     for room in &resolved.trade_rooms {
@@ -731,7 +718,6 @@ pub(super) fn prepare_gold_flow_final_state(
         Some(instances),
         Some(table),
         full_mood,
-        None,
     )?;
     let mut solved_trade_rooms = HashMap::new();
     for room in resolved

@@ -7,7 +7,6 @@ use serde::Deserialize;
 
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
-use crate::layout::TAG_DURIN;
 use crate::roster::{OperatorProgress, Roster};
 use crate::tier::PromotionTier;
 
@@ -317,19 +316,6 @@ impl OperBox {
             .filter(|(k, _)| !excluded.contains(*k))
             .map(|(k, v)| (k.clone(), *v))
             .collect()
-    }
-
-    /// 规划假设：box 内杜林族干员视同进驻宿舍计入基建，供鸿雪「际崖居民」等消费（cap 4）。
-    ///
-    /// 与编制落位无关；`resolve_base(..., durin_dorm_planning: Some(...))` 与编制内计数取较大值。
-    pub fn durin_dorm_planning_count(&self, instances: &OperatorInstances) -> u8 {
-        const CAP: u8 = 4;
-        let n = self
-            .owned
-            .keys()
-            .filter(|name| owned_operator_has_tag(self, instances, name, TAG_DURIN))
-            .count();
-        (n as u8).min(CAP)
     }
 }
 

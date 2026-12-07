@@ -433,7 +433,6 @@ pub(super) fn fill_owner_office_seats(
         Some(instances),
         Some(table),
         effective_mood,
-        Some(operbox.durin_dorm_planning_count(instances)),
     )?;
     let owner_used: HashSet<String> = owner.assignment.operator_names();
     let plan = &owner.plan;

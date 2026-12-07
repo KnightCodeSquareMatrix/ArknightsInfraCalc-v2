@@ -96,20 +96,11 @@ pub fn resolve_base(
     instances: Option<&OperatorInstances>,
     table: Option<&SkillTable>,
     mood: f64,
-    durin_dorm_planning: Option<u8>,
 ) -> Result<ResolvedBase> {
     let started = Instant::now();
     let _resolve_perf = crate::profile::begin_resolve_perf();
-    let result = resolve_base_inner(
-        blueprint,
-        assignment,
-        instances,
-        table,
-        mood,
-        durin_dorm_planning,
-        false,
-    )
-    .map(|resolved| resolved.0);
+    let result = resolve_base_inner(blueprint, assignment, instances, table, mood, false)
+        .map(|resolved| resolved.0);
     crate::profile::record_resolve(started.elapsed());
     result
 }
@@ -120,19 +111,10 @@ pub fn resolve_base_with_trace(
     instances: Option<&OperatorInstances>,
     table: Option<&SkillTable>,
     mood: f64,
-    durin_dorm_planning: Option<u8>,
 ) -> Result<(ResolvedBase, ResolveTrace)> {
     let started = Instant::now();
     let _resolve_perf = crate::profile::begin_resolve_perf();
-    let result = resolve_base_inner(
-        blueprint,
-        assignment,
-        instances,
-        table,
-        mood,
-        durin_dorm_planning,
-        true,
-    );
+    let result = resolve_base_inner(blueprint, assignment, instances, table, mood, true);
     crate::profile::record_resolve(started.elapsed());
     result
 }
@@ -166,7 +148,6 @@ fn resolve_base_core(
     instances: Option<&OperatorInstances>,
     table: Option<&SkillTable>,
     mood: f64,
-    _durin_dorm_planning: Option<u8>,
     trace_enabled: bool,
     stop_before_control: bool,
 ) -> Result<ResolvedBaseCore> {
@@ -407,7 +388,6 @@ fn resolve_base_inner(
     instances: Option<&OperatorInstances>,
     table: Option<&SkillTable>,
     mood: f64,
-    durin_dorm_planning: Option<u8>,
     trace_enabled: bool,
 ) -> Result<(ResolvedBase, ResolveTrace)> {
     let core = resolve_base_core(
@@ -416,7 +396,6 @@ fn resolve_base_inner(
         instances,
         table,
         mood,
-        durin_dorm_planning,
         trace_enabled,
         false,
     )?;
@@ -467,29 +446,19 @@ pub(crate) fn resolve_layout_snapshot(
     instances: Option<&OperatorInstances>,
     table: Option<&SkillTable>,
     mood: f64,
-    durin_dorm_planning: Option<u8>,
 ) -> Result<LayoutContext> {
     let started = Instant::now();
     let _resolve_perf = crate::profile::begin_resolve_perf();
-    let result = resolve_base_core(
-        blueprint,
-        assignment,
-        instances,
-        table,
-        mood,
-        durin_dorm_planning,
-        false,
-        false,
-    )
-    .and_then(|core| {
-        validate_support_room_constraints(
-            blueprint,
-            assignment,
-            core.layout.work_hours,
-            instances.is_none() || table.is_none(),
-        )?;
-        Ok(core.layout)
-    });
+    let result = resolve_base_core(blueprint, assignment, instances, table, mood, false, false)
+        .and_then(|core| {
+            validate_support_room_constraints(
+                blueprint,
+                assignment,
+                core.layout.work_hours,
+                instances.is_none() || table.is_none(),
+            )?;
+            Ok(core.layout)
+        });
     crate::profile::record_resolve(started.elapsed());
     result
 }
@@ -577,7 +546,6 @@ pub(crate) fn resolve_control_input_layout(
     instances: &OperatorInstances,
     table: &SkillTable,
     mood: f64,
-    durin_dorm_planning: Option<u8>,
 ) -> Result<LayoutContext> {
     resolve_base_core(
         blueprint,
@@ -585,7 +553,6 @@ pub(crate) fn resolve_control_input_layout(
         Some(instances),
         Some(table),
         mood,
-        durin_dorm_planning,
         false,
         true,
     )
@@ -753,7 +720,7 @@ fn support_operators(
 pub fn resolve_search_baseline_layout() -> Result<LayoutContext> {
     let blueprint = BaseBlueprint::template_243_use_this()?;
     let assignment = BaseAssignment::default();
-    resolve_layout_snapshot(&blueprint, &assignment, None, None, 24.0, None)
+    resolve_layout_snapshot(&blueprint, &assignment, None, None, 24.0)
 }
 
 /// 怪猎联动搜索/评估基准：243c 物理布局 + 中枢怪猎双人 → 木天蓼 12。
@@ -785,7 +752,6 @@ pub fn resolve_snhunt_elite2_baseline_layout() -> Result<LayoutContext> {
         Some(&instances),
         Some(&table),
         24.0,
-        None,
     )
 }
 
@@ -800,7 +766,6 @@ pub fn resolve_snhunt_baseline_layout() -> Result<LayoutContext> {
         Some(&instances),
         Some(&table),
         24.0,
-        None,
     )
 }
 
@@ -812,14 +777,7 @@ pub fn resolve_automation_group_1_layout(
     let mut assignment = BaseAssignment::default();
     assignment.set_power_operator("power_1", AssignedOperator::new("Lancet-2", 0));
     assignment.set_room("control", vec![AssignedOperator::new("森蚺", 2)]);
-    resolve_layout_snapshot(
-        &blueprint,
-        &assignment,
-        Some(instances),
-        Some(table),
-        24.0,
-        None,
-    )
+    resolve_layout_snapshot(&blueprint, &assignment, Some(instances), Some(table), 24.0)
 }
 
 fn effective_elite_facility_count(

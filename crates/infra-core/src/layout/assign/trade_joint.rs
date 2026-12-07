@@ -30,7 +30,6 @@ pub(super) fn assign_trade_joint_with_occupancy(
     table: &SkillTable,
     instances: &OperatorInstances,
     options: &AssignBaseOptions,
-    durin_plan: Option<u8>,
     plan: Option<&crate::layout::orchestrate::AssignmentPlan>,
     room_ids: Option<&[RoomId]>,
     assignment: &mut BaseAssignment,
@@ -74,7 +73,6 @@ pub(super) fn assign_trade_joint_with_occupancy(
         Some(instances),
         Some(table),
         effective_mood,
-        durin_plan,
     )?;
     if layout.global_inject.trade_tagged().iter().any(|rule| {
         matches!(
@@ -224,7 +222,6 @@ pub(super) fn assign_trade_joint_with_occupancy(
             Some(instances),
             Some(table),
             effective_mood,
-            durin_plan,
         )?;
         let mut allowed = vec![true; pool.entries.len()];
         for &index in &sources {

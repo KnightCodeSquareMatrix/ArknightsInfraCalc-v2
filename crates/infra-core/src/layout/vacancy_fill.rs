@@ -687,7 +687,6 @@ pub(crate) fn fill_workplace_vacancies_with_model(
                     Some(instances),
                     Some(table),
                     mood,
-                    None,
                 )?;
                 let mut best: Option<(f64, f64, &AssignedOperator, BaseAssignment)> = None;
                 for candidate in candidates {

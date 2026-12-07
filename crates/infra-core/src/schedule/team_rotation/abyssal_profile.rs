@@ -301,7 +301,6 @@ pub(super) fn solve_abyssal_profile_main(
                 instances,
                 table,
                 7.0,
-                operbox.durin_dorm_planning_count(instances).into(),
                 options.mood_model.as_deref(),
                 &options.cancel,
             )?;

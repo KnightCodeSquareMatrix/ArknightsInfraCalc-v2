@@ -359,14 +359,12 @@ fn layout_test_cmd(args: &[String]) -> Result<(), Error> {
         assign_base_greedy(&blueprint, &operbox, &instances, &table, &options)?
     };
 
-    let durin_plan = operbox.durin_dorm_planning_count(&instances);
     let resolved = resolve_base(
         &blueprint,
         &assignment,
         Some(&instances),
         Some(&table),
         24.0,
-        Some(durin_plan),
     )?;
     let layout = Arc::new(resolved.layout_snapshot());
 
@@ -522,7 +520,6 @@ fn layout_eval_cmd(args: &[String]) -> Result<(), Error> {
     let assignment = BaseAssignment::load(&assignment_path)?;
     let instances = OperatorInstances::load(&default_instances_path()?)?;
     let table = SkillTable::load(&default_skill_table_path()?)?;
-    let durin_plan = operbox.durin_dorm_planning_count(&instances);
 
     let (resolved, settlement_trace) = if explain_json {
         let (resolved, trace) = resolve_base_with_trace(
@@ -531,7 +528,6 @@ fn layout_eval_cmd(args: &[String]) -> Result<(), Error> {
             Some(&instances),
             Some(&table),
             24.0,
-            Some(durin_plan),
         )?;
         (resolved, Some(trace))
     } else {
@@ -542,7 +538,6 @@ fn layout_eval_cmd(args: &[String]) -> Result<(), Error> {
                 Some(&instances),
                 Some(&table),
                 24.0,
-                Some(durin_plan),
             )?,
             None,
         )

@@ -227,7 +227,6 @@ fn try_commit_deferred_control_claim(
         run.instances,
         run.table,
         effective_mood,
-        Some(run.durin_plan),
     )?;
     let saileach_required = required.contains("琴柳")
         || trial

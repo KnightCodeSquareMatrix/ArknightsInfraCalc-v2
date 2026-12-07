@@ -213,7 +213,6 @@ pub(crate) fn try_resolve_mood_fireworks(
         Some(instances),
         Some(table),
         model.mood_cap,
-        None,
     )?;
     Ok(layout.global.get_u32(GlobalResourceKey::HumanFireworks))
 }

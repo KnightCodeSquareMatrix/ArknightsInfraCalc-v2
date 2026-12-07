@@ -476,7 +476,6 @@ fn manufacture_objective_candidates<'a>(
         Some(ctx.instances),
         Some(ctx.table),
         ctx.mood,
-        None,
     )?;
     let layout = Arc::new(layout);
     let eligible: Vec<_> = available

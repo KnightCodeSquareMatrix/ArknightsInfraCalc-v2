@@ -167,14 +167,6 @@ impl LayoutContext {
         (self.durin_in_base as u32).min(4)
     }
 
-    /// operbox 规划：宿舍杜林上界与编制内计数取较大值（至多 4）。
-    pub fn apply_durin_dorm_planning(&mut self, owned_durin_in_box: u8) {
-        if self.auto_rotation {
-            return;
-        }
-        self.durin_in_base = self.durin_in_base.max(owned_durin_in_box.min(4));
-    }
-
     /// 物理 + 全局虚拟发电站资源（自动化·α/β、仿生海龙等按此结算）。
     pub fn effective_power_station_count(&self) -> u8 {
         self.global

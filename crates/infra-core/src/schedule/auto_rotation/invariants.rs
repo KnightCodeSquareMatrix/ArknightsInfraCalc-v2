@@ -331,7 +331,6 @@ pub(crate) fn assert_auto_rotation_invariants_with_model_and_cancel(
         recalculated.clear_all_room_efficiencies();
         crate::layout::assign::refresh_standalone_efficiency(
             blueprint,
-            operbox,
             instances,
             table,
             &options,
@@ -344,7 +343,6 @@ pub(crate) fn assert_auto_rotation_invariants_with_model_and_cancel(
             Some(instances),
             Some(table),
             model.mood_cap,
-            None,
         )?;
         assert_auto_cross_station_disabled(&resolved)?;
         for room_rotation in &report.rooms {

@@ -26,7 +26,6 @@ pub fn evaluate_base_assignment_efficiencies(
     instances: &OperatorInstances,
     table: &SkillTable,
     shift_hours: f64,
-    durin_plan: Option<u8>,
 ) -> Result<ShiftEfficiencies> {
     evaluate_base_assignment_efficiencies_with_model(
         blueprint,
@@ -34,7 +33,6 @@ pub fn evaluate_base_assignment_efficiencies(
         instances,
         table,
         shift_hours,
-        durin_plan,
         None,
     )
 }
@@ -45,7 +43,6 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
     instances: &OperatorInstances,
     table: &SkillTable,
     shift_hours: f64,
-    durin_plan: Option<u8>,
     mood_model: Option<&MoodModel>,
 ) -> Result<ShiftEfficiencies> {
     evaluate_base_assignment_efficiencies_with_model_and_cancel(
@@ -54,7 +51,6 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model(
         instances,
         table,
         shift_hours,
-        durin_plan,
         mood_model,
         &CancelToken::none(),
     )
@@ -67,7 +63,6 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model_and_cancel(
     instances: &OperatorInstances,
     table: &SkillTable,
     shift_hours: f64,
-    durin_plan: Option<u8>,
     mood_model: Option<&MoodModel>,
     cancel: &CancelToken,
 ) -> Result<ShiftEfficiencies> {
@@ -86,7 +81,6 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model_and_cancel(
         Some(instances),
         Some(table),
         full_mood,
-        durin_plan,
     )?;
 
     let mut trade_efficiency = Efficiency::ZERO;
@@ -110,7 +104,6 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model_and_cancel(
                 evaluation_assignment.auto_rotation,
                 full_mood,
                 shift_hours,
-                durin_plan,
                 assignment.operators_in(&room.id),
             )
         }) {
@@ -218,7 +211,6 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model_and_cancel(
                 evaluation_assignment.auto_rotation,
                 full_mood,
                 shift_hours,
-                durin_plan,
                 &mood_model_key,
                 assignment.operators_in(&room.id),
             )

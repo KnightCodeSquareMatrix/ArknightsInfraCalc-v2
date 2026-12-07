@@ -49,7 +49,6 @@ pub(super) struct AssignmentRun<'a> {
     pub instances: &'a OperatorInstances,
     pub table: &'a SkillTable,
     pub options: &'a AssignBaseOptions,
-    pub durin_plan: u8,
     /// Plan/seed members precede the temporary deferred provider and ordinary fill.
     pub control_prefix_names: HashSet<String>,
     pub state: CandidateState,
@@ -65,7 +64,6 @@ impl<'a> AssignmentRun<'a> {
         assignment: BaseAssignment,
         occupancy: OccupancyState,
     ) -> Self {
-        let durin_plan = operbox.durin_dorm_planning_count(instances);
         let control_prefix_names = assignment
             .control_operators()
             .into_iter()
@@ -77,7 +75,6 @@ impl<'a> AssignmentRun<'a> {
             instances,
             table,
             options,
-            durin_plan,
             control_prefix_names,
             state: CandidateState {
                 assignment,
@@ -112,7 +109,6 @@ impl<'a> AssignmentRun<'a> {
                 self.instances,
                 self.table,
                 self.options,
-                Some(self.durin_plan),
             )?;
             self.state.production_dirty = false;
         }
@@ -132,7 +128,6 @@ impl<'a> AssignmentRun<'a> {
             Some(self.instances),
             table,
             mood,
-            Some(self.durin_plan),
         )
     }
 

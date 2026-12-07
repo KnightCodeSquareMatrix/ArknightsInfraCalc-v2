@@ -403,7 +403,6 @@ pub(super) fn finalize_timed_rotation(
                 &shift.assignment,
                 instances,
                 table,
-                operbox.durin_dorm_planning_count(instances),
                 target_room,
                 draft_mood_model.as_deref(),
                 cancel,
@@ -418,7 +417,6 @@ pub(super) fn finalize_timed_rotation(
                 instances,
                 table,
                 shift.duration_hours,
-                Some(operbox.durin_dorm_planning_count(instances)),
                 draft_mood_model.as_deref(),
                 cancel,
             ) {
@@ -648,31 +646,16 @@ pub(super) fn score_fiammetta_continuation(
     assignment: &BaseAssignment,
     instances: &OperatorInstances,
     table: &SkillTable,
-    durin_plan: u8,
     target_room: Option<&RoomId>,
     mood_model: Option<&MoodModel>,
     cancel: &crate::cancel::CancelToken,
 ) -> Result<ShiftEfficiencies> {
     cancel.check()?;
     let first = evaluate_base_assignment_efficiencies_with_model_and_cancel(
-        blueprint,
-        assignment,
-        instances,
-        table,
-        8.0,
-        Some(durin_plan),
-        mood_model,
-        cancel,
+        blueprint, assignment, instances, table, 8.0, mood_model, cancel,
     )?;
     let total = evaluate_base_assignment_efficiencies_with_model_and_cancel(
-        blueprint,
-        assignment,
-        instances,
-        table,
-        16.0,
-        Some(durin_plan),
-        mood_model,
-        cancel,
+        blueprint, assignment, instances, table, 16.0, mood_model, cancel,
     )?;
     let first_by_room: HashMap<_, _> = first
         .room_lines
