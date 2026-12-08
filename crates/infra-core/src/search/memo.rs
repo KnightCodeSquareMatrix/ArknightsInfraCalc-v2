@@ -1,4 +1,4 @@
-//! 请求内叶搜索结果 memo：完整输入精确相等才复用成功报告。
+//! 请求内叶搜索结果 memo：搜索可观察输入精确相等才复用成功报告。
 //!
 //! 仅当前线程的最外层 scope 拥有状态；独立于 perf 开关，也不向 Rayon 工作线程传播。
 //! 键和 intern ID 只在产生它们的 scope 内有效。编码错误由调用方退回原搜索，
@@ -13,16 +13,17 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::layout::{LayoutContext, SharedLayout};
+use crate::global_resource::{GlobalInjectManifest, GlobalResourcePool};
+use crate::layout::{LayoutContext, SharedLayout, TAG_DURIN};
 use crate::mood::{
     ControlFactionRecovery, ControlGlobalRecovery, ControlPairRecovery, ControlSmileyRecovery,
     DormRecoverySkill, MoodClearEntry, MoodModel, OperatorMoodSkill,
 };
 use crate::pool::{ManuPool, TradePool};
 use crate::skill_table::SkillTable;
-use crate::trade::input::{TradeOrderKind, TradeSearchOrderMode};
+use crate::trade::input::{TradeOperatorRef, TradeOrderKind, TradeSearchOrderMode};
 use crate::trade::TradeOperator;
-use crate::types::{CompiledAtom, RecipeKind};
+use crate::types::{CompiledAtom, Condition, RecipeKind, Selector};
 
 use super::exact_key::encode;
 use super::trade_allocation::{TradeAllocationRequest, TradeAllocationResult};
@@ -392,6 +393,200 @@ impl<'a> DeterministicLayoutKey<'a> {
     }
 }
 
+struct TradeGlobalInjectKey<'a>(&'a GlobalInjectManifest);
+
+impl Serialize for TradeGlobalInjectKey<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let inject = self.0;
+        (
+            inject.trade_by_family(),
+            inject.trade_tagged(),
+            inject.karlan_precision(),
+            // Segment producer gates may reference any source buff from the registry.
+            inject.active_source_buff_set(),
+        )
+            .serialize(serializer)
+    }
+}
+
+#[derive(Default)]
+struct TradeLayoutReads {
+    base_names: BTreeSet<String>,
+    power_names: BTreeSet<String>,
+    manu_names: BTreeSet<String>,
+    training_names: BTreeSet<String>,
+    base_tags: BTreeSet<String>,
+    manu_tags: BTreeSet<String>,
+    durin_names: BTreeSet<String>,
+}
+
+impl TradeLayoutReads {
+    fn new(pool: &TradePool, table: &SkillTable, override_op: Option<&TradeOperator>) -> Self {
+        let mut reads = Self::default();
+        let operators = pool
+            .entries
+            .iter()
+            .map(|entry| entry.as_trade_operator_ref_with_mask(None))
+            .chain(override_op.map(TradeOperator::as_ref));
+        for TradeOperatorRef {
+            name,
+            buff_ids,
+            tags,
+            compiled_atoms,
+            ..
+        } in operators
+        {
+            if tags.iter().any(|tag| tag == TAG_DURIN) {
+                reads.durin_names.insert(name.to_owned());
+            }
+            // Match the interpreter's fallback for operators without prepared atoms.
+            let fallback = (compiled_atoms.is_empty() && !buff_ids.is_empty())
+                .then(|| table.compile_operator_atoms(buff_ids));
+            for compiled in fallback.as_deref().unwrap_or(compiled_atoms) {
+                match &compiled.atom.condition {
+                    Some(Condition::OperatorInBase { name }) => {
+                        reads.base_names.insert(name.clone());
+                    }
+                    Some(Condition::OperatorInPower { name }) => {
+                        reads.power_names.insert(name.clone());
+                    }
+                    Some(Condition::OperatorInManufacture { name }) => {
+                        reads.manu_names.insert(name.clone());
+                    }
+                    Some(Condition::OperatorInTraining { name }) => {
+                        reads.training_names.insert(name.clone());
+                    }
+                    _ => {}
+                }
+                match &compiled.atom.selector {
+                    Some(Selector::TaggedCountInBase { tag }) => {
+                        reads.base_tags.insert(tag.clone());
+                    }
+                    Some(Selector::TaggedCountInManuSum { tag }) => {
+                        reads.manu_tags.insert(tag.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        reads
+    }
+}
+
+/// safe_reduction：保留贸易评分可观察的布局状态。
+#[derive(Serialize)]
+struct TradeLayoutKey<'a> {
+    auto_rotation: bool,
+    work_hours: Option<f64>,
+    meeting_max_level: u8,
+    dorm_level_sum: u16,
+    manu_recipe_kinds: u8,
+    elite_facility_count: u8,
+    sui_facility_count: u8,
+    sui_non_dorm_operator_count: u8,
+    dorm_occupant_count: u8,
+    trade_station_count: u8,
+    power_station_count: u8,
+    manufacture_station_count: u8,
+    global: &'a GlobalResourcePool,
+    global_inject: TradeGlobalInjectKey<'a>,
+    drone_cap: u32,
+    platform_count_in_power: u8,
+    rhine_life_in_base: u8,
+    durin_in_base: u8,
+    gold_manu_line_count: u32,
+    trade_gold_line_sources: &'a [(String, u32, bool)],
+    facility_level_sum_excl_meeting: u16,
+    other_power_has_platform: bool,
+    other_platform_in_power: bool,
+    other_laterano_in_power: bool,
+    trade_workforce: Vec<&'a str>,
+    trade_tagged_count_sum: BTreeMap<&'a str, u8>,
+    trade_stations_tagged_gte: BTreeMap<&'a str, u8>,
+    training_room_level: u8,
+    base_workforce: BTreeSet<&'a str>,
+    power_workforce: BTreeSet<&'a str>,
+    manu_workforce: BTreeSet<&'a str>,
+    training_assist: BTreeSet<&'a str>,
+    base_tagged_members: BTreeMap<&'a str, usize>,
+    manu_tagged_count_sum: BTreeMap<&'a str, u8>,
+}
+
+impl<'a> TradeLayoutKey<'a> {
+    fn new(layout: &'a LayoutContext, reads: &TradeLayoutReads) -> Self {
+        let project_workforce = |workforce: &'a [String], names: &BTreeSet<String>| {
+            workforce
+                .iter()
+                .filter(|name| names.contains(*name))
+                .map(String::as_str)
+                .collect()
+        };
+        let sorted_counts = |counts: &'a HashMap<String, u8>| {
+            counts.iter().map(|(tag, &n)| (tag.as_str(), n)).collect()
+        };
+        // Candidate projection checks whether a Durin is already seated before
+        // adding virtual gold lines, even without an OperatorInBase condition.
+        let count_candidate_durin = !layout.auto_rotation && layout.durin_in_base < 4;
+        Self {
+            auto_rotation: layout.auto_rotation,
+            work_hours: layout.work_hours,
+            meeting_max_level: layout.meeting_max_level,
+            dorm_level_sum: layout.dorm_level_sum,
+            manu_recipe_kinds: layout.manu_recipe_kinds,
+            elite_facility_count: layout.elite_facility_count,
+            sui_facility_count: layout.sui_facility_count,
+            sui_non_dorm_operator_count: layout.sui_non_dorm_operator_count,
+            dorm_occupant_count: layout.dorm_occupant_count,
+            trade_station_count: layout.trade_station_count,
+            power_station_count: layout.power_station_count,
+            manufacture_station_count: layout.manufacture_station_count,
+            global: &layout.global,
+            global_inject: TradeGlobalInjectKey(&layout.global_inject),
+            drone_cap: layout.drone_cap,
+            platform_count_in_power: layout.platform_count_in_power,
+            rhine_life_in_base: layout.rhine_life_in_base,
+            durin_in_base: layout.durin_in_base,
+            gold_manu_line_count: layout.gold_manu_line_count,
+            trade_gold_line_sources: &layout.trade_gold_line_sources,
+            facility_level_sum_excl_meeting: layout.facility_level_sum_excl_meeting,
+            other_power_has_platform: layout.other_power_has_platform,
+            other_platform_in_power: layout.other_platform_in_power,
+            other_laterano_in_power: layout.other_laterano_in_power,
+            trade_workforce: DeterministicLayoutKey::sorted_strs(&layout.trade_workforce),
+            trade_tagged_count_sum: sorted_counts(&layout.trade_tagged_count_sum),
+            trade_stations_tagged_gte: sorted_counts(&layout.trade_stations_tagged_gte),
+            training_room_level: layout.training_room_level,
+            base_workforce: layout
+                .base_workforce
+                .iter()
+                .filter(|name| {
+                    reads.base_names.contains(*name)
+                        || (count_candidate_durin && reads.durin_names.contains(*name))
+                })
+                .map(String::as_str)
+                .collect(),
+            power_workforce: project_workforce(&layout.power_workforce, &reads.power_names),
+            manu_workforce: project_workforce(&layout.manu_workforce, &reads.manu_names),
+            training_assist: project_workforce(&layout.training_assist, &reads.training_names),
+            base_tagged_members: layout
+                .base_tagged_members
+                .iter()
+                .filter(|(tag, members)| reads.base_tags.contains(*tag) && !members.is_empty())
+                .map(|(tag, members)| (tag.as_str(), members.len()))
+                .collect(),
+            manu_tagged_count_sum: layout
+                .manu_tagged_count_sum
+                .iter()
+                .filter(|(tag, count)| reads.manu_tags.contains(*tag) && **count != 0)
+                .map(|(tag, &count)| (tag.as_str(), count))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct ProgressKey {
     elite: u8,
@@ -444,13 +639,13 @@ impl<'a> TradeOperatorKey<'a> {
 }
 
 #[derive(Serialize)]
-struct TradeOptionsKey {
+struct TradeOptionsKey<'a> {
     trade_level: u8,
     operator_capacity: usize,
     mood: f64,
     top_k: usize,
     gold_production_lines: u32,
-    layout: usize,
+    layout: TradeLayoutKey<'a>,
     shift_hours: f64,
     order_mode: TradeSearchOrderMode,
     full_pool: bool,
@@ -468,7 +663,7 @@ struct TradeFilterKey<'a> {
 struct TradeKey<'a> {
     table_identity: u64,
     pool: Vec<TradeEntryKey<'a>>,
-    options: TradeOptionsKey,
+    options: TradeOptionsKey<'a>,
     order_kind: TradeOrderKind,
     filter: TradeFilterKey<'a>,
 }
@@ -489,6 +684,7 @@ pub(crate) fn trade_key(
         let Some(memo) = memo.as_mut() else {
             return Ok(None);
         };
+        let reads = TradeLayoutReads::new(pool, table, filter.must_operator_override.as_ref());
         let pool = pool
             .entries
             .iter()
@@ -521,7 +717,7 @@ pub(crate) fn trade_key(
                 mood: options.mood,
                 top_k: options.top_k,
                 gold_production_lines: options.gold_production_lines,
-                layout: memo.layout_id(&options.layout)?,
+                layout: TradeLayoutKey::new(&options.layout, &reads),
                 shift_hours: options.shift_hours,
                 order_mode: options.order_mode,
                 full_pool: options.full_pool,
@@ -662,7 +858,7 @@ pub(crate) fn manu_insert(key: Vec<u8>, report: &ManuSearchReport) {
 
 #[derive(Serialize)]
 struct TradeAllocationRoomKey<'a> {
-    options: TradeOptionsKey,
+    options: TradeOptionsKey<'a>,
     order: TradeOrderKind,
     allowed: &'a [bool],
     required: &'a [usize],
@@ -670,7 +866,7 @@ struct TradeAllocationRoomKey<'a> {
 
 #[derive(Serialize)]
 struct TradeAllocationStateKey<'a> {
-    layout: usize,
+    layout: TradeLayoutKey<'a>,
     allowed: &'a [bool],
     required: &'a [usize],
 }
@@ -695,6 +891,7 @@ pub(crate) fn trade_allocation_key(
         let Some(memo) = memo.as_mut() else {
             return Ok(None);
         };
+        let reads = TradeLayoutReads::new(pool, table, None);
         let pool = pool
             .entries
             .iter()
@@ -715,36 +912,32 @@ pub(crate) fn trade_allocation_key(
         let rooms = request
             .rooms
             .iter()
-            .map(|room| {
-                Ok(TradeAllocationRoomKey {
-                    options: TradeOptionsKey {
-                        trade_level: room.options.trade_level,
-                        operator_capacity: room.options.operator_capacity,
-                        mood: room.options.mood,
-                        top_k: room.options.top_k,
-                        gold_production_lines: room.options.gold_production_lines,
-                        layout: memo.layout_id(&room.options.layout)?,
-                        shift_hours: room.options.shift_hours,
-                        order_mode: room.options.order_mode,
-                        full_pool: room.options.full_pool,
-                    },
-                    order: room.order,
-                    allowed: &room.allowed,
-                    required: &room.required,
-                })
+            .map(|room| TradeAllocationRoomKey {
+                options: TradeOptionsKey {
+                    trade_level: room.options.trade_level,
+                    operator_capacity: room.options.operator_capacity,
+                    mood: room.options.mood,
+                    top_k: room.options.top_k,
+                    gold_production_lines: room.options.gold_production_lines,
+                    layout: TradeLayoutKey::new(&room.options.layout, &reads),
+                    shift_hours: room.options.shift_hours,
+                    order_mode: room.options.order_mode,
+                    full_pool: room.options.full_pool,
+                },
+                order: room.order,
+                allowed: &room.allowed,
+                required: &room.required,
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
         let states = request
             .states
             .iter()
-            .map(|state| {
-                Ok(TradeAllocationStateKey {
-                    layout: memo.layout_id(&state.layout)?,
-                    allowed: &state.allowed,
-                    required: &state.required,
-                })
+            .map(|state| TradeAllocationStateKey {
+                layout: TradeLayoutKey::new(&state.layout, &reads),
+                allowed: &state.allowed,
+                required: &state.required,
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
         encode(&TradeAllocationKey {
             table_identity: table.identity(),
             pool,

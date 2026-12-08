@@ -297,34 +297,19 @@ pub(super) fn finish_peak_trade_prefix(
         run.instances,
     )?;
     run.mark_production_dirty();
-    let joint = super::super::trade_joint::allocate_trade_rooms(
+    // heuristic：与制造站一样，逐房填充并立即提交占用。
+    assign_trade_remainder_with_occupancy(
         run.blueprint,
         &trade_pool,
         run.table,
         run.instances,
+        gold_lines,
         run.options,
-        Some(plan),
-        None,
+        &plan.anchors,
+        run.operbox,
         &mut run.state.assignment,
         &mut run.state.occupancy,
-        Some(run.operbox),
-        false,
-    )?
-    .is_some();
-    if !joint {
-        assign_trade_remainder_with_occupancy(
-            run.blueprint,
-            &trade_pool,
-            run.table,
-            run.instances,
-            gold_lines,
-            run.options,
-            &plan.anchors,
-            run.operbox,
-            &mut run.state.assignment,
-            &mut run.state.occupancy,
-        )?;
-    }
+    )?;
     run.mark_production_dirty();
     finalize_deferred_monster_claim(run, plan, control_pool, control_exclusions)?;
     Ok(())

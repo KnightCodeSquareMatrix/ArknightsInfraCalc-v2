@@ -89,7 +89,6 @@ pub(super) fn assign_team_producer_rooms_with_occupancy(
             trade_rooms,
             assignment,
             occupancy,
-            None,
         )?;
         assign_team_manu_rooms(
             blueprint,
@@ -114,8 +113,7 @@ pub(super) fn assign_team_producer_rooms_with_occupancy(
 /// γ 替补半区：贸易沿用 meta 核心优先级，制造/发电仍站绑定搜索。
 ///
 /// `plan` 是当前排班尝试已编译的统一 Plan（peak 班同一份）。γ 不重新选型，
-/// 也不重新执行 anchor；只消费其中的 `ForbidSameStation` / `ForbidSameRoom`
-/// 约束，与主流水线共用同一提取函数。
+/// 也不重新执行 anchor；制造填充与主流水线共用同房互斥提取函数。
 #[allow(clippy::too_many_arguments)]
 pub fn assign_team_gamma_half(
     blueprint: &BaseBlueprint,
@@ -195,7 +193,6 @@ pub(crate) fn assign_team_gamma_half_with_occupancy(
             trade_rooms,
             assignment,
             occupancy,
-            Some(plan),
         )?;
         assign_team_manu_rooms(
             blueprint,
@@ -239,34 +236,7 @@ fn assign_team_trade_meta_rooms(
     trade_rooms: &[RoomId],
     assignment: &mut BaseAssignment,
     occupancy: &mut OccupancyState,
-    plan: Option<&AssignmentPlan>,
 ) -> Result<()> {
-    if !options.auto_rotation {
-        let mut current = coexist_assignment.clone();
-        for room in assignment.iter_rooms() {
-            current.set_room_assignment(room.clone());
-        }
-        let mut joint_occupancy = occupancy.clone();
-        if super::trade_joint::assign_trade_joint_with_occupancy(
-            blueprint,
-            trade_pool,
-            table,
-            instances,
-            options,
-            plan,
-            Some(trade_rooms),
-            &mut current,
-            &mut joint_occupancy,
-        )? {
-            for room in trade_rooms {
-                if let Some(result) = current.room_assignment(room) {
-                    assignment.set_room_assignment(result.clone());
-                }
-            }
-            *occupancy = joint_occupancy;
-            return Ok(());
-        }
-    }
     let gold_lines = blueprint.gold_manu_line_count();
     let mut rooms = trade_rooms
         .iter()
@@ -286,6 +256,7 @@ fn assign_team_trade_meta_rooms(
         sorted_names(&initial_used),
         sorted_names(&coexist_assignment.operator_names()),
     );
+    // heuristic：每间房在已经提交的占用下选人。
     while let Some(room) =
         take_next_trade_room_with_occupancy(&mut rooms, trade_pool, assignment, occupancy)
     {

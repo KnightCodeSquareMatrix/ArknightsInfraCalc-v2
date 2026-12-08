@@ -1,4 +1,4 @@
-//! Shared-state construction for the trade domain. Other facilities stay fixed;
+//! Shared-state construction for 4gold. Other facilities stay fixed;
 //! existing room members are Plan/seed requirements, rather than greedy winners.
 
 use std::collections::HashSet;
@@ -26,26 +26,7 @@ use super::trade_fill::{
 use super::AssignBaseOptions;
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn assign_trade_joint_with_occupancy(
-    blueprint: &BaseBlueprint,
-    pool: &TradePool,
-    table: &SkillTable,
-    instances: &OperatorInstances,
-    options: &AssignBaseOptions,
-    plan: Option<&crate::layout::orchestrate::AssignmentPlan>,
-    room_ids: Option<&[RoomId]>,
-    assignment: &mut BaseAssignment,
-    occupancy: &mut OccupancyState,
-) -> Result<bool> {
-    allocate_trade_rooms(
-        blueprint, pool, table, instances, options, plan, room_ids, assignment, occupancy, None,
-        false,
-    )
-    .map(|result| result.is_some())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn allocate_trade_rooms(
+fn allocate_trade_rooms(
     blueprint: &BaseBlueprint,
     pool: &TradePool,
     table: &SkillTable,

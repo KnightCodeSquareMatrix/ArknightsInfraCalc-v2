@@ -138,6 +138,14 @@ enum ManuInjectSlot {
 }
 
 impl GlobalInjectManifest {
+    pub(crate) fn trade_by_family(&self) -> &BTreeMap<String, f64> {
+        &self.trade_by_family
+    }
+
+    pub(crate) fn active_source_buff_set(&self) -> &BTreeSet<String> {
+        &self.active_source_buffs
+    }
+
     pub fn trade_eff_pct(&self) -> f64 {
         self.trade_eff_pct_by(|rule| rule.resolved_count)
     }
