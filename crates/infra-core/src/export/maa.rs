@@ -2177,7 +2177,7 @@ fn build_manual_maa_rooms(
             let has_ops = !occupied_entries.is_empty();
             let has_meta = assignment.is_some_and(|a| {
                 a.autofill == Some(true)
-                    || !a.autofill_slots.is_empty()
+                    || (a.autofill != Some(false) && !a.autofill_slots.is_empty())
                     || !a.candidates.is_empty()
                     || a.skip
                     || a.use_groups == Some(true)
@@ -3483,12 +3483,15 @@ fn build_recycle_slot(
         ops_vec
     };
 
-    let autofill =
-        if assignment.is_some_and(|a| a.autofill == Some(true) || !a.autofill_slots.is_empty()) {
-            Some(true)
-        } else {
-            assignment.and_then(|a| a.autofill)
-        };
+    let autofill = if assignment.is_some_and(|a| a.autofill == Some(false)) {
+        Some(false)
+    } else if assignment.is_some_and(|a| a.autofill == Some(true) || !a.autofill_slots.is_empty()) {
+        Some(true)
+    } else if imported_matches {
+        imported_slot.and_then(|s| s.autofill)
+    } else {
+        None
+    };
 
     let raw_candidates = if let Some(a) = assignment {
         if !a.candidates.is_empty() {
@@ -4619,6 +4622,17 @@ fn normalize_maa_plans_for_import(
     Ok((expanded, source_indexes))
 }
 
+fn recycle_room_blueprint(id: String) -> ContractRoomBlueprint {
+    ContractRoomBlueprint {
+        id,
+        kind: ContractFacilityKind::Recycle,
+        level: 3,
+        product: None,
+        dorm_beds: None,
+        dorm_ambience_level: None,
+    }
+}
+
 fn default_243_contract_blueprint() -> ContractBaseBlueprint {
     let mut rooms = vec![ContractRoomBlueprint {
         id: "control".to_string(),
@@ -4700,6 +4714,7 @@ fn default_243_contract_blueprint() -> ContractBaseBlueprint {
         dorm_beds: None,
         dorm_ambience_level: None,
     });
+    rooms.push(recycle_room_blueprint("recycle".to_string()));
     ContractBaseBlueprint {
         template: Some("243".to_string()),
         drone_cap: 135,
@@ -4865,10 +4880,18 @@ fn layout_from_contract_maa(
 
     let mut rooms: Vec<ContractRoomBlueprint> = Vec::new();
     if has_current_layout {
-        // Preserve caller/physical room order from `current_layout` verbatim while updating products and appending any missing rooms.
+        // Preserve room order while updating products and normalizing the legacy recycle ID.
+        let mut recycle_id_available = !base.rooms.iter().any(|r| r.id == "recycle");
         let mut seen_counts: HashMap<ContractFacilityKind, usize> = HashMap::new();
         for existing_room in &base.rooms {
             let mut room = existing_room.clone();
+            if room.kind == ContractFacilityKind::Recycle
+                && room.id == "recycling_station"
+                && recycle_id_available
+            {
+                room.id = "recycle".to_string();
+                recycle_id_available = false;
+            }
             let idx = *seen_counts.get(&room.kind).unwrap_or(&0);
             seen_counts.insert(room.kind, idx + 1);
             if kind_meta.iter().any(|(k, _, _)| *k == room.kind) {
@@ -4888,17 +4911,14 @@ fn layout_from_contract_maa(
                 rooms.push(make_extra_room(kind, prefix, default_level, idx));
             }
         }
-        if !seen_counts.contains_key(&ContractFacilityKind::Recycle)
-            && plans.iter().any(|p| p.rooms.recycle.is_some())
-        {
-            rooms.push(ContractRoomBlueprint {
-                id: "recycle".to_string(),
-                kind: ContractFacilityKind::Recycle,
-                level: 3,
-                product: None,
-                dorm_beds: None,
-                dorm_ambience_level: None,
-            });
+        if !seen_counts.contains_key(&ContractFacilityKind::Recycle) {
+            let mut id = "recycle".to_string();
+            let mut suffix = 2;
+            while rooms.iter().any(|r| r.id == id) {
+                id = format!("recycle_{suffix}");
+                suffix += 1;
+            }
+            rooms.push(recycle_room_blueprint(id));
         }
         if !seen_counts.contains_key(&ContractFacilityKind::TrainingRoom)
             && plans
@@ -4947,15 +4967,8 @@ fn layout_from_contract_maa(
             .find(|r| r.kind == ContractFacilityKind::Recycle)
         {
             rooms.push(recycle_bp.clone());
-        } else if plans.iter().any(|p| p.rooms.recycle.is_some()) {
-            rooms.push(ContractRoomBlueprint {
-                id: "recycle".to_string(),
-                kind: ContractFacilityKind::Recycle,
-                level: 3,
-                product: None,
-                dorm_beds: None,
-                dorm_ambience_level: None,
-            });
+        } else {
+            rooms.push(recycle_room_blueprint("recycle".to_string()));
         }
 
         if let Some(training_bp) = base
