@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::time::Instant;
 
 mod commit;
 mod control_fill;
@@ -349,7 +348,7 @@ pub fn assign_shift_with_plan(
         options.mood_model.as_deref(),
     )?;
     let operbox = &admitted;
-    let enabled = assign_shift_with_preclaimed_plan(
+    let mut result = assign_shift_with_preclaimed_plan(
         blueprint,
         operbox,
         instances,
@@ -361,38 +360,8 @@ pub fn assign_shift_with_plan(
         &HashSet::new(),
         |_| Ok(()),
     )?;
-    if !four_gold_selected(&enabled.plan) {
-        let mut enabled = enabled;
-        complete_standalone_assignment(
-            blueprint,
-            operbox,
-            instances,
-            table,
-            options,
-            &mut enabled,
-        )?;
-        return Ok(enabled);
-    }
-
-    let mut disabled_skip = HashSet::new();
-    disabled_skip.insert("pozyomka_durin".to_string());
-    let disabled = assign_shift_with_preclaimed_plan(
-        blueprint,
-        operbox,
-        instances,
-        table,
-        options,
-        mode,
-        seed,
-        seed,
-        &disabled_skip,
-        |_| Ok(()),
-    )?;
-    let mut enabled = enabled;
-    let mut disabled = disabled;
-    complete_standalone_assignment(blueprint, operbox, instances, table, options, &mut enabled)?;
-    complete_standalone_assignment(blueprint, operbox, instances, table, options, &mut disabled)?;
-    Ok(select_four_gold_trade_winner(blueprint, enabled, disabled))
+    complete_standalone_assignment(blueprint, operbox, instances, table, options, &mut result)?;
+    Ok(result)
 }
 
 pub(crate) fn complete_standalone_assignment(
@@ -474,6 +443,19 @@ pub(crate) fn complete_standalone_assignment(
             ))
         },
     )?;
+    let support_operbox = operbox.excluding(&excluded);
+    crate::layout::deferred_support::materialize_linear_supports(
+        blueprint,
+        &mut result.assignment,
+        &support_operbox,
+        instances,
+        table,
+        options.support_combinations_enable,
+        options.auto_rotation,
+        &[],
+        Some(&|name, kind| !excluded.contains(name) && operbox.admits_facility(name, kind)),
+    );
+    excluded.extend(result.assignment.occupied_operator_names());
     let roster = operbox.roster_excluding(&excluded);
     let mut candidates: Vec<_> = roster
         .names()
@@ -507,6 +489,12 @@ pub(crate) fn complete_standalone_assignment(
         },
     )?;
     refresh_standalone_efficiency(blueprint, instances, table, options, &mut result.assignment)?;
+    result.plan.resolve_actual_producer_dependencies(
+        blueprint,
+        &result.assignment,
+        instances,
+        table,
+    )?;
     annotate_assignment(blueprint, &mut result.assignment);
     Ok(())
 }
@@ -519,62 +507,72 @@ pub(crate) fn refresh_standalone_efficiency(
     assignment: &mut BaseAssignment,
 ) -> Result<()> {
     options.cancel.check()?;
-    refresh_production_efficiency_snapshots(blueprint, assignment, instances, table, options)?;
-    if options.auto_rotation {
+    let effective_mood = options.effective_mood()?;
+    let resolved = crate::layout::resolve_base(
+        blueprint,
+        assignment,
+        Some(instances),
+        Some(table),
+        effective_mood,
+    )?;
+    let gold_lines = resolved.gold_manu_line_count();
+    manufacture_fill::refresh_resolved_manufacture_efficiencies(
+        assignment,
+        resolved.manu_rooms,
+        table,
+        options,
+    )?;
+    trade_fill::refresh_resolved_trade_efficiencies(
+        assignment,
+        resolved.trade_rooms,
+        gold_lines,
+        table,
+        options,
+    )?;
+    for room in blueprint.rooms_of(FacilityKind::PowerPlant) {
+        assignment.clear_room_efficiency(&room.id);
+    }
+    for room in resolved.power_rooms {
         options.cancel.check()?;
-        let effective_mood = options.effective_mood()?;
-        for room in blueprint.rooms_of(FacilityKind::PowerPlant) {
+        if assignment.operators_in(&room.id).is_empty() {
             assignment.clear_room_efficiency(&room.id);
+            continue;
         }
-        let resolved = crate::layout::resolve_base(
-            blueprint,
-            assignment,
-            Some(instances),
-            Some(table),
-            effective_mood,
-        )?;
-        for room in resolved.power_rooms {
-            options.cancel.check()?;
-            if assignment.operators_in(&room.id).is_empty() {
-                assignment.clear_room_efficiency(&room.id);
-                continue;
-            }
-            let hours = room.layout.evaluation_hours(options.shift_hours)?;
-            let resolved_operator =
-                crate::layout::assignment::ResolvedOperatorKey::from_power(&room.operator);
-            let eval_layout = std::sync::Arc::new(room.layout.clone());
-            let solved = crate::power::solve_power(
-                &crate::power::PowerRoomInput {
-                    operator: room.operator,
-                    mood: effective_mood,
-                    shift_hours: hours,
-                    layout: room.layout,
-                },
-                table,
-            )?;
-            let operators = assignment.operators_in(&room.id).to_vec();
-            let eval_context = crate::layout::assignment::SnapshotEvalContext {
-                table_identity: table.identity(),
-                room_id: room.id.clone(),
-                assigned_operators: operators.clone(),
-                domain: crate::layout::assignment::SnapshotEvalDomain::Power {
-                    operator: resolved_operator,
-                },
-                layout: eval_layout,
-                effective_hours: hours,
+        let hours = room.layout.evaluation_hours(options.shift_hours)?;
+        let resolved_operator =
+            crate::layout::assignment::ResolvedOperatorKey::from_power(&room.operator);
+        let eval_layout = std::sync::Arc::new(room.layout.clone());
+        let solved = crate::power::solve_power(
+            &crate::power::PowerRoomInput {
+                operator: room.operator,
                 mood: effective_mood,
-                auto_rotation: options.auto_rotation,
-            };
-            assignment.set_room_with_efficiency(
-                room.id,
-                operators,
-                Some(crate::layout::RoomEfficiencySnapshot {
-                    power_final_efficiency: solved.final_efficiency,
-                    eval_context: Some(eval_context),
-                    ..Default::default()
-                }),
-            );
-        }
+                shift_hours: hours,
+                layout: room.layout,
+            },
+            table,
+        )?;
+        let operators = assignment.operators_in(&room.id).to_vec();
+        let eval_context = crate::layout::assignment::SnapshotEvalContext {
+            table_identity: table.identity(),
+            room_id: room.id.clone(),
+            assigned_operators: operators.clone(),
+            domain: crate::layout::assignment::SnapshotEvalDomain::Power {
+                operator: resolved_operator,
+            },
+            layout: eval_layout,
+            effective_hours: hours,
+            mood: effective_mood,
+            auto_rotation: options.auto_rotation,
+        };
+        assignment.set_room_with_efficiency(
+            room.id,
+            operators,
+            Some(crate::layout::RoomEfficiencySnapshot {
+                power_final_efficiency: solved.final_efficiency,
+                eval_context: Some(eval_context),
+                ..Default::default()
+            }),
+        );
     }
     Ok(())
 }
@@ -619,145 +617,6 @@ fn refresh_production_efficiency_snapshots(
     )
 }
 
-fn four_gold_selected(plan: &AssignmentPlan) -> bool {
-    plan.selected_rules
-        .iter()
-        .any(|rule| rule.rule_id == "pozyomka_durin")
-}
-
-fn trade_assignment_score(
-    blueprint: &BaseBlueprint,
-    assignment: &BaseAssignment,
-) -> crate::search::trade_allocation::TradeAllocationScore {
-    let mut score = crate::search::trade_allocation::TradeAllocationScore::default();
-    for room in blueprint.rooms_of(FacilityKind::TradePost) {
-        if let (Ok(order), Some(snapshot)) = (
-            trade_fill::trade_order_from_room(room),
-            assignment.efficiency_in(&room.id),
-        ) {
-            score = score.add_room(order, snapshot.trade_final_efficiency);
-        }
-    }
-    score
-}
-
-#[allow(clippy::type_complexity)]
-fn trade_variant_symmetry_key(
-    blueprint: &BaseBlueprint,
-    seed: &BaseAssignment,
-    variant: &AssignmentPlan,
-) -> Vec<(
-    (u8, usize, Option<u8>),
-    Vec<(String, u8, Option<u8>)>,
-    Vec<(
-        String,
-        String,
-        bool,
-        Option<String>,
-        u8,
-        Option<u8>,
-        Option<u8>,
-    )>,
-    Vec<(String, bool)>,
-    Vec<(String, String)>,
-)> {
-    let order_key = |order: crate::trade::input::TradeOrderKind| match order {
-        crate::trade::input::TradeOrderKind::Gold => 0u8,
-        crate::trade::input::TradeOrderKind::Originium => 1u8,
-    };
-    let mut rooms: Vec<_> = blueprint
-        .rooms_of(FacilityKind::TradePost)
-        .into_iter()
-        .map(|room| {
-            let order = trade_fill::trade_order_from_room(room).ok().map(order_key);
-            let mut seed_ops: Vec<_> = seed
-                .operators_in(&room.id)
-                .iter()
-                .map(|op| (op.name.clone(), op.elite, op.work_mood))
-                .collect();
-            seed_ops.sort();
-            let mut anchors: Vec<_> = variant
-                .anchors
-                .iter()
-                .filter(|anchor| {
-                    anchor.facility == FacilityKind::TradePost
-                        && anchor.room_id.as_ref() == Some(&room.id)
-                })
-                .map(|anchor| {
-                    (
-                        anchor.operator.clone(),
-                        anchor.system_id.clone(),
-                        anchor.proactive_support,
-                        anchor.optional_trade_role.clone(),
-                        anchor.elite,
-                        anchor.trade_order.map(order_key),
-                        anchor.work_mood,
-                    )
-                })
-                .collect();
-            anchors.sort();
-            let mut roles: Vec<_> = variant
-                .continuous_roles
-                .iter()
-                .filter(|role| role.room_id == room.id)
-                .map(|role| {
-                    (
-                        role.operator.clone(),
-                        role.facility == FacilityKind::TradePost,
-                    )
-                })
-                .collect();
-            roles.sort();
-            let mut fixed: Vec<_> = variant
-                .activated
-                .iter()
-                .flat_map(|system| system.slots.iter().map(move |slot| (system, slot)))
-                .filter_map(|(system, slot)| match slot {
-                    crate::layout::SlotFill::Fixed {
-                        operator,
-                        room_id: Some(rid),
-                        facility: FacilityKind::TradePost,
-                        ..
-                    } if rid == &room.id => Some((operator.clone(), system.system_id.clone())),
-                    _ => None,
-                })
-                .collect();
-            fixed.sort();
-            (
-                (room.level, room.operator_capacity(), order),
-                seed_ops,
-                anchors,
-                roles,
-                fixed,
-            )
-        })
-        .collect();
-    rooms.sort();
-    rooms
-}
-
-fn select_four_gold_trade_winner(
-    blueprint: &BaseBlueprint,
-    enabled: AssignShiftResult,
-    disabled: AssignShiftResult,
-) -> AssignShiftResult {
-    let enabled_score = trade_assignment_score(blueprint, &enabled.assignment);
-    let disabled_score = trade_assignment_score(blueprint, &disabled.assignment);
-    if enabled_score > disabled_score {
-        eprintln!(
-            "[four-gold-candidate] winner=enabled enabled_trade={:?} disabled_trade={:?}",
-            enabled_score, disabled_score
-        );
-        enabled
-    } else {
-        eprintln!(
-            "[four-gold-candidate] winner=disabled enabled_trade={:?} disabled_trade={:?}",
-            enabled_score, disabled_score
-        );
-        disabled
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assign_shift_with_preclaimed_four_gold_comparison<F>(
     blueprint: &BaseBlueprint,
@@ -774,7 +633,7 @@ pub(crate) fn assign_shift_with_preclaimed_four_gold_comparison<F>(
 where
     F: Fn(&mut AssignmentPlan) -> Result<()>,
 {
-    let enabled = assign_shift_with_preclaimed_plan(
+    assign_shift_with_preclaimed_plan(
         blueprint,
         operbox,
         instances,
@@ -784,27 +643,8 @@ where
         planning_seed,
         execution_seed,
         skip_system_ids,
-        &augment_plan,
-    )?;
-    if skip_system_ids.contains("pozyomka_durin") || !four_gold_selected(&enabled.plan) {
-        return Ok(enabled);
-    }
-
-    let mut ordinary_skip = skip_system_ids.clone();
-    ordinary_skip.insert("pozyomka_durin".to_string());
-    let disabled = assign_shift_with_preclaimed_plan(
-        blueprint,
-        operbox,
-        instances,
-        table,
-        options,
-        mode,
-        planning_seed,
-        execution_seed,
-        &ordinary_skip,
-        &augment_plan,
-    )?;
-    Ok(select_four_gold_trade_winner(blueprint, enabled, disabled))
+        augment_plan,
+    )
 }
 
 /// 同 [`assign_shift_with_plan`]，额外允许跳过指定体系。
@@ -877,185 +717,39 @@ where
         execution_seed.auto_rotation = true;
     }
 
-    let mut skip_system_ids = skip_system_ids.clone();
-    let mut disabled_conditional_packs = HashSet::new();
-    let mut skipped_optional_trade_roles = HashSet::new();
-    loop {
-        let stage_started = Instant::now();
-        let stage_before = crate::profile::solver_perf_snapshot();
-        let plan_result =
-            crate::layout::orchestrate::build_plan_with_runtime_and_disabled_packs_and_model(
-                blueprint,
-                operbox,
-                instances,
-                table,
-                effective_mood,
-                &options.system_preferences,
-                &skipped_optional_trade_roles,
-                options.support_combinations_enable,
-                options.registry_sustain_hours,
-                options.control_work_hours,
-                mode,
-                &planning_seed,
-                &skip_system_ids,
-                &mut disabled_conditional_packs,
-                options.mood_model.as_deref(),
-                &options.cancel,
-            );
-        let stage_after = crate::profile::solver_perf_snapshot();
-        crate::profile::emit_solver_stage(
-            "shift",
-            "plan_build",
-            if plan_result.is_ok() { "ok" } else { "error" },
-            stage_started.elapsed(),
-            stage_before,
-            stage_after,
-        );
-        let mut plan = plan_result?;
-        augment_plan(&mut plan)?;
-
-        let stage_started = Instant::now();
-        let stage_before = crate::profile::solver_perf_snapshot();
-        let mut variant_stage = crate::profile::start_solver_stage("shift", "trade_plan_variants");
-        let variants =
-            plan.trade_placement_variants(blueprint, &execution_seed, &options.cancel)?;
-        let assignment_result = (|| {
-            let mut winner = None;
-            let mut first_retry_error = None;
-            let mut shared_pools = None;
-            let mut peak_control_cache = pipeline::PeakControlPrepareCache::default();
-            let mut seen_symmetric_sigs = HashSet::new();
-            let symmetric_eligible = mode == AssignShiftMode::Peak && !options.auto_rotation;
-            for variant in variants {
-                options.cancel.check()?;
-                let sym_sig = symmetric_eligible
-                    .then(|| trade_variant_symmetry_key(blueprint, &execution_seed, &variant));
-                if winner.is_some()
-                    && sym_sig
-                        .as_ref()
-                        .is_some_and(|sig| seen_symmetric_sigs.contains(sig))
-                {
-                    continue;
-                }
-                match pipeline::run_shift_pipeline_with_shared(
-                    blueprint,
-                    operbox,
-                    instances,
-                    table,
-                    options,
-                    mode,
-                    &execution_seed,
-                    &variant,
-                    &mut shared_pools,
-                    &mut peak_control_cache,
-                ) {
-                    Ok((assignment, deferred, symmetric_prunable)) => {
-                        if symmetric_prunable {
-                            if let Some(sig) = sym_sig {
-                                seen_symmetric_sigs.insert(sig);
-                            }
-                        }
-                        let score = trade_assignment_score(blueprint, &assignment);
-                        if winner.as_ref().is_none_or(|(_, _, _, best)| score > *best) {
-                            winner = Some((variant, assignment, deferred, score));
-                        }
-                    }
-                    Err(
-                        error @ (Error::OptionalTradeRoleInfeasible { .. }
-                        | Error::GoldFlowCoreInfeasible { .. }),
-                    ) => {
-                        first_retry_error.get_or_insert(error);
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            if let Some((selected_plan, assignment, deferred, _)) = winner {
-                plan = selected_plan;
-                Ok((assignment, deferred))
-            } else {
-                Err(first_retry_error
-                    .unwrap_or_else(|| Error::no_candidate("no legal trade Plan placement")))
-            }
-        })();
-        variant_stage.record_result(&assignment_result);
-        drop(variant_stage);
-        let stage_after = crate::profile::solver_perf_snapshot();
-        crate::profile::emit_solver_stage(
-            "shift",
-            "pipeline",
-            if assignment_result.is_ok() {
-                "ok"
-            } else {
-                "error"
-            },
-            stage_started.elapsed(),
-            stage_before,
-            stage_after,
-        );
-        let (assignment, deferred_control_claim) = match assignment_result {
-            Ok(result) => result,
-            Err(Error::OptionalTradeRoleInfeasible {
-                system_id,
-                role_id,
-                operator,
-                message,
-            }) => {
-                let retry = (system_id, role_id, operator);
-                if skipped_optional_trade_roles.len() >= 4
-                    || !skipped_optional_trade_roles.insert(retry.clone())
-                {
-                    return Err(Error::msg(message));
-                }
-                eprintln!(
-                    "[plan-retry] omit optional trade recommendation {}/{}/{} after infeasible required fill: {}",
-                    retry.0, retry.1, retry.2, message
-                );
-                continue;
-            }
-            Err(Error::GoldFlowCoreInfeasible { message }) => {
-                if !skip_system_ids.insert("pozyomka_durin".to_string()) {
-                    return Err(Error::msg(message));
-                }
-                eprintln!(
-                    "[plan-fallback] return the three gold-flow operators to ordinary trade search after the complete core could not fill: {message}"
-                );
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        plan.commit_deferred_control_claim(deferred_control_claim);
-
-        let requires_final_pack_check = plan.rotation_reserves.iter().any(|reserve| {
-            reserve.require_pre_split_halves
-                && reserve.reuse_policy
-                    == crate::layout::orchestrate::ReserveReusePolicy::EveryEligibleHalf
-        });
-        if requires_final_pack_check {
-            let mut validation_plan = plan.clone();
-            validation_plan.resolve_actual_producer_dependencies(
-                blueprint,
-                &assignment,
-                instances,
-                table,
-            )?;
-            if let Some(pack_key) = crate::layout::orchestrate::guarded_pack_violation(
-                blueprint,
-                &assignment,
-                &validation_plan,
-            )? {
-                if !disabled_conditional_packs.insert(pack_key.clone()) {
-                    return Err(Error::msg(format!(
-                        "conditional pack {pack_key} remained rotation-infeasible after final assignment downgrade"
-                    )));
-                }
-                continue;
-            }
-        }
-
-        let mut assignment = assignment;
-        annotate_assignment(blueprint, &mut assignment);
-        return Ok(AssignShiftResult { assignment, plan });
-    }
+    let mut plan =
+        crate::layout::orchestrate::build_plan_with_runtime_and_disabled_packs_and_model(
+            blueprint,
+            operbox,
+            instances,
+            table,
+            effective_mood,
+            &options.system_preferences,
+            &HashSet::new(),
+            options.support_combinations_enable,
+            options.registry_sustain_hours,
+            options.control_work_hours,
+            mode,
+            &planning_seed,
+            skip_system_ids,
+            &mut HashSet::new(),
+            options.mood_model.as_deref(),
+            &options.cancel,
+        )?;
+    augment_plan(&mut plan)?;
+    let (mut assignment, deferred_control_claim) = pipeline::run_shift_pipeline_with_shared(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        options,
+        mode,
+        &execution_seed,
+        &mut plan,
+    )?;
+    plan.commit_deferred_control_claim(deferred_control_claim);
+    annotate_assignment(blueprint, &mut assignment);
+    Ok(AssignShiftResult { assignment, plan })
 }
 
 /// 编制内所有上岗干员。

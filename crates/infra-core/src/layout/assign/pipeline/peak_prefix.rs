@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, HashSet};
 use crate::error::{Error, Result};
 use crate::layout::blueprint::{FacilityKind, RoomId};
 use crate::layout::orchestrate::AssignmentPlan;
-use crate::layout::BranchDisableScope;
 use crate::pool::{
     add_owned_jie_market_to_trade_pool, karlan_precision_active, ControlPool, PowerPool, TradePool,
 };
@@ -12,10 +11,7 @@ use crate::search::control_inject_policy_sort_key_for_assignment;
 
 use super::super::manufacture_fill::assign_manufacture_lines_with_occupancy;
 use super::super::power_fill::assign_power_stations_with_occupancy;
-use super::super::producer_fill::{
-    assign_dorm_producers_with_occupancy, cleanup_unused_sphinx_urrbian_dorm_anchor_with_occupancy,
-    place_system_producers_with_occupancy,
-};
+use super::super::producer_fill::place_system_producers_with_occupancy;
 use super::super::run::AssignmentRun;
 use super::super::trade_fill::assign_trade_remainder_with_occupancy;
 use super::cache::SharedShiftPools;
@@ -23,15 +19,11 @@ use super::monster_deferred::finalize_deferred_monster_claim;
 use super::peak_control::PreparedPeakControlCandidate;
 use super::shadow_branch::trade_manufacture_efficiency_millis_totals;
 
-const SPHINX_NAME: &str = "深巡";
-const ULPIANUS_NAME: &str = "乌尔比安";
-
 pub(super) struct PeakPrefixCandidate<'a> {
     pub(super) run: AssignmentRun<'a>,
     pub(super) policy_sort_key: f64,
     pub(super) stable_order: usize,
     pub(super) optional_precision: bool,
-    pub(super) used_trade_joint: bool,
 }
 
 fn should_prune_peak_candidate(
@@ -205,7 +197,7 @@ fn finish_peak_prefix_candidate<'a>(
     offices: &[crate::layout::AssignedOperator],
 ) -> Result<Option<PeakPrefixCandidate<'a>>> {
     let original_control = run.state.assignment.control_operators();
-    let used_trade_joint = finish_peak_trade_prefix(
+    finish_peak_trade_prefix(
         &mut run,
         plan,
         control_pool,
@@ -266,7 +258,6 @@ fn finish_peak_prefix_candidate<'a>(
         policy_sort_key,
         stable_order,
         optional_precision,
-        used_trade_joint,
         run,
     }))
 }
@@ -280,7 +271,7 @@ pub(super) fn finish_peak_trade_prefix(
     base_trade_pool: &TradePool,
     power_pool: &PowerPool,
     gold_lines: u32,
-) -> Result<bool> {
+) -> Result<()> {
     place_system_producers_with_occupancy(
         run.blueprint,
         run.operbox,
@@ -290,30 +281,6 @@ pub(super) fn finish_peak_trade_prefix(
         run.options.mood_model.as_deref(),
     )?;
     run.mark_production_dirty();
-    if !run.options.auto_rotation {
-        assign_dorm_producers_with_occupancy(
-            run.blueprint,
-            run.operbox,
-            run.instances,
-            &mut run.state.assignment,
-            &mut run.state.occupancy,
-        )?;
-        run.mark_production_dirty();
-    }
-    if !run.options.auto_rotation
-        && !run
-            .state
-            .assignment
-            .is_in_normal_base(run.blueprint, ULPIANUS_NAME)
-    {
-        // Deepcolor's trade bonus requires Ulpianus to remain in the normal base.
-        // This pipeline does not place Ulpianus beyond the producer anchor, so
-        // exclude Deepcolor from every subsequent peak trade branch without marking a Seat.
-        run.state.occupancy.mark_branch_disabled(
-            SPHINX_NAME,
-            BranchDisableScope::Facility(FacilityKind::TradePost),
-        );
-    }
     let layout = run.resolve_snapshot(true)?;
     let mut trade_pool = base_trade_pool.clone();
     if karlan_precision_active(&layout.global_inject) {
@@ -330,7 +297,7 @@ pub(super) fn finish_peak_trade_prefix(
         run.instances,
     )?;
     run.mark_production_dirty();
-    let joint = super::super::trade_joint::assign_trade_joint_with_occupancy(
+    let joint = super::super::trade_joint::allocate_trade_rooms(
         run.blueprint,
         &trade_pool,
         run.table,
@@ -340,7 +307,10 @@ pub(super) fn finish_peak_trade_prefix(
         None,
         &mut run.state.assignment,
         &mut run.state.occupancy,
-    )?;
+        Some(run.operbox),
+        false,
+    )?
+    .is_some();
     if !joint {
         assign_trade_remainder_with_occupancy(
             run.blueprint,
@@ -350,19 +320,14 @@ pub(super) fn finish_peak_trade_prefix(
             gold_lines,
             run.options,
             &plan.anchors,
+            run.operbox,
             &mut run.state.assignment,
             &mut run.state.occupancy,
         )?;
     }
     run.mark_production_dirty();
-    cleanup_unused_sphinx_urrbian_dorm_anchor_with_occupancy(
-        run.blueprint,
-        &mut run.state.assignment,
-        &mut run.state.occupancy,
-    );
-    run.mark_production_dirty();
     finalize_deferred_monster_claim(run, plan, control_pool, control_exclusions)?;
-    Ok(joint)
+    Ok(())
 }
 
 /// Production keeps first claim on the nominee. If it or the proposed control
@@ -509,6 +474,7 @@ pub(super) fn fill_peak_manufacture(
 ) -> Result<()> {
     assign_manufacture_lines_with_occupancy(
         run.blueprint,
+        run.operbox,
         run.instances,
         manu_pool,
         run.table,

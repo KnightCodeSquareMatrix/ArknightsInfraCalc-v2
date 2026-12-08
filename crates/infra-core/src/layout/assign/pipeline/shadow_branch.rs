@@ -18,7 +18,6 @@ use super::super::manufacture_fill::{
     manufacture_candidate_pool_for_demand, pick_capacity_manu_hit, pick_manu_hit,
     prune_auto_zero_marginal_manu_hit,
 };
-use super::super::producer_fill::cleanup_unused_sphinx_urrbian_dorm_anchor_with_occupancy;
 use super::super::run::{AssignmentRun, CandidateState};
 use super::super::trade_fill::{
     assign_trade_remainder_with_occupancy_skipping, pick_trade_meta_then_plain_readonly,
@@ -257,7 +256,7 @@ fn probe_shadow_pair(
 
 /// 从工作副本上清空全部非锚点贸易/制造房占用，并定点撤销对应真实席位。
 /// Peak winner 已由候选循环填满生产房，先清空非锚点成员才能回到“首个空房对”边界，
-/// 同时保留 `preclaimed_factory_room`、`plan.anchors`（含菲亚续班等固定落位）与 `Facility(FacilityKind::TradePost)` 贸易分支禁用（「深巡」）。
+/// 同时保留 `preclaimed_factory_room`、`plan.anchors`（含菲亚续班等固定落位）与调用方的 seed。
 fn clear_production_rooms(
     run: &mut AssignmentRun<'_>,
     plan: &AssignmentPlan,
@@ -282,13 +281,18 @@ fn clear_production_rooms(
             return false;
         }
         !is_plan_anchor(room_id, spec.kind, &operator.name)
+            && !run
+                .state
+                .occupancy
+                .seat_of(&operator.name)
+                .is_some_and(|seat| seat.origin == SeatOrigin::Seed)
     };
     let removed = run.state.assignment.remove_operators_where(is_removable);
     run.state.occupancy.revoke_seats_where(|name, seat| {
         matches!(
             seat.facility,
             FacilityKind::TradePost | FacilityKind::Factory
-        ) && seat.origin != SeatOrigin::PlanAnchor
+        ) && !matches!(seat.origin, SeatOrigin::PlanAnchor | SeatOrigin::Seed)
             && frozen_factory_room.is_none_or(|frozen| &seat.room_id != frozen)
             && !is_plan_anchor(&seat.room_id, seat.facility, name)
     });
@@ -326,11 +330,6 @@ fn shadow_trade_first_branch(
         gold_lines,
         skip_trade_room,
     )?;
-    cleanup_unused_sphinx_urrbian_dorm_anchor_with_occupancy(
-        branch_run.blueprint,
-        &mut branch_run.state.assignment,
-        &mut branch_run.state.occupancy,
-    );
     fill_manufacture_remainder(&mut branch_run, manu_pool, forbid_same_room, None)?;
     branch_run.mark_production_dirty();
     settle_shadow_branch(branch_run)
@@ -358,11 +357,6 @@ fn shadow_manufacture_first_branch(
     )?;
     branch_run.mark_production_dirty();
     fill_trade_remainder(&mut branch_run, plan, trade_pool, gold_lines, None)?;
-    cleanup_unused_sphinx_urrbian_dorm_anchor_with_occupancy(
-        branch_run.blueprint,
-        &mut branch_run.state.assignment,
-        &mut branch_run.state.occupancy,
-    );
     let skip_manu_room = base_run.options.auto_rotation.then_some(&manu_room.id);
     fill_manufacture_remainder(&mut branch_run, manu_pool, forbid_same_room, skip_manu_room)?;
     branch_run.mark_production_dirty();
@@ -384,6 +378,7 @@ fn fill_trade_remainder(
         gold_lines,
         run.options,
         &plan.anchors,
+        run.operbox,
         skip_room,
         &mut run.state.assignment,
         &mut run.state.occupancy,
@@ -398,6 +393,7 @@ fn fill_manufacture_remainder(
 ) -> Result<()> {
     assign_manufacture_lines_skipping_with_occupancy(
         run.blueprint,
+        run.operbox,
         run.instances,
         manu_pool,
         run.table,

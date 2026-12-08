@@ -120,6 +120,18 @@ impl<'a> AssignmentRun<'a> {
     /// `with_table = false` 复刻流水线首个 producer 快照（仅 instances，不传 skill table）；
     /// `with_table = true` 复刻后续 consumer 搜索前的快照（含 skill table 解析效率）。
     pub(super) fn resolve_snapshot(&self, with_table: bool) -> Result<LayoutContext> {
+        if !self.options.auto_rotation {
+            return resolve_work_layout(
+                self.blueprint,
+                &self.state.assignment,
+                self.operbox,
+                self.instances,
+                self.table,
+                self.options,
+                &self.state.occupancy,
+                false,
+            );
+        }
         let table = if with_table { Some(self.table) } else { None };
         let mood = self.options.effective_mood()?;
         resolve_layout_snapshot(
@@ -144,6 +156,31 @@ impl<'a> AssignmentRun<'a> {
             Ok(None)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_work_layout(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+    occupancy: &OccupancyState,
+    assume_four_durin: bool,
+) -> Result<LayoutContext> {
+    crate::layout::resolve::resolve_layout_snapshot_with_optimistic_supports(
+        blueprint,
+        assignment,
+        operbox,
+        instances,
+        table,
+        options.effective_mood()?,
+        options.support_combinations_enable,
+        options.auto_rotation,
+        &occupancy.project_blocking_names(None),
+        assume_four_durin,
+    )
 }
 
 /// 流水线阶段计时器：收敛原先散落的 `Instant` + `eprintln`。

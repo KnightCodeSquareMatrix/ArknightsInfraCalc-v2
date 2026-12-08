@@ -68,7 +68,7 @@ pub(super) fn assign_power_stations_with_occupancy(
         .filter(|room| room.kind == FacilityKind::PowerPlant)
         .map(|room| room.id.clone())
         .collect();
-    assign_power_rooms_with_occupancy(
+    fill_power_rooms(
         blueprint,
         pool,
         table,
@@ -78,6 +78,7 @@ pub(super) fn assign_power_stations_with_occupancy(
         assignment,
         occupancy,
         Some(instances),
+        false,
     )
 }
 
@@ -133,6 +134,24 @@ pub(super) fn assign_power_rooms_with_occupancy(
     assignment: &mut BaseAssignment,
     occupancy: &mut OccupancyState,
     instances: Option<&crate::instances::OperatorInstances>,
+) -> Result<()> {
+    fill_power_rooms(
+        blueprint, pool, table, layout, options, rooms, assignment, occupancy, instances, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_power_rooms(
+    blueprint: &BaseBlueprint,
+    pool: &PowerPool,
+    table: &SkillTable,
+    layout: &LayoutContext,
+    options: &AssignBaseOptions,
+    rooms: &[RoomId],
+    assignment: &mut BaseAssignment,
+    occupancy: &mut OccupancyState,
+    instances: Option<&crate::instances::OperatorInstances>,
+    fill_unskilled: bool,
 ) -> Result<()> {
     let total_stations = blueprint
         .rooms
@@ -214,7 +233,7 @@ pub(super) fn assign_power_rooms_with_occupancy(
         );
         placed_count += 1;
     }
-    if !options.auto_rotation && placed_count < empty_rooms.len() {
+    if fill_unskilled && !options.auto_rotation && placed_count < empty_rooms.len() {
         let mut fillers: Vec<_> = pool
             .entries
             .iter()

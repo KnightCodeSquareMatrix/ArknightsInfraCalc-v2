@@ -93,6 +93,7 @@ pub(super) struct OptimisticSupports<'a> {
     pub support_combinations_enable: bool,
     pub excluded_supply: &'a HashSet<String>,
     pub assume_four_durin: bool,
+    pub perception_only: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -126,9 +127,26 @@ pub(super) fn project_optimistic_support_layout(
             spec.switch_policy
                 .is_enabled(input.support_combinations_enable, false)
                 && (spec.id != DurinTradeSupport || input.assume_four_durin)
+                && (!input.perception_only
+                    || matches!(
+                        spec.id,
+                        PerceptionHighestDormSupport | PerceptionMaxOccupancyDormSupport
+                    ))
         })
         .collect();
     let mut idle_sui = 0usize;
+    let makoto = "结城理";
+    if input.support_combinations_enable
+        && input.operbox.admits_facility(makoto, FacilityKind::Factory)
+        && input
+            .operbox
+            .progress_of(makoto)
+            .is_some_and(|progress| progress.elite >= 2)
+        && !occupied.contains(makoto)
+        && !input.excluded_supply.contains(makoto)
+    {
+        workforce.manu_workforce.push(makoto.to_owned());
+    }
 
     for (name, progress) in owned_operators(input.operbox) {
         if occupied.contains(name) || input.excluded_supply.contains(name) {
@@ -170,9 +188,65 @@ pub(super) fn project_optimistic_support_layout(
         }
     }
 
-    layout.sui_non_dorm_operator_count = (usize::from(workforce.sui_non_dorm_operator_count)
-        + idle_sui.min(free_workshops))
-    .min(5) as u8;
+    if !input.perception_only {
+        layout.sui_non_dorm_operator_count = (usize::from(workforce.sui_non_dorm_operator_count)
+            + idle_sui.min(free_workshops))
+        .min(5) as u8;
+    }
+}
+
+pub(crate) fn has_perception_consumer(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+) -> bool {
+    blueprint.rooms.iter().any(|room| {
+        matches!(room.kind, FacilityKind::Factory | FacilityKind::TradePost)
+            && assignment.operators_in(&room.id).iter().any(|op| {
+                let buffs = room_buffs(room, op, instances);
+                [
+                    DeferredSupportId::PerceptionHighestDormSupport,
+                    DeferredSupportId::PerceptionMaxOccupancyDormSupport,
+                ]
+                .into_iter()
+                .any(|id| consumes(id, room, op, &buffs, table, false))
+            })
+    })
+}
+
+pub(crate) fn available_durin_count(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    excluded: &HashSet<String>,
+) -> usize {
+    let occupied = assignment.occupied_operator_names();
+    let physical: HashSet<_> = blueprint
+        .rooms
+        .iter()
+        .filter(|room| room.kind != FacilityKind::MeetingRoom)
+        .flat_map(|room| assignment.operators_in(&room.id))
+        .filter(|op| {
+            instances
+                .tags_for(&op.name, op.tier())
+                .iter()
+                .any(|tag| tag == TAG_DURIN)
+        })
+        .map(|op| op.name.as_str())
+        .collect();
+    physical.len()
+        + owned_operators(operbox)
+            .filter(|(name, progress)| {
+                !occupied.contains(*name)
+                    && !excluded.contains(*name)
+                    && instances
+                        .tags_for(name, crate::tier::PromotionTier::from_progress(**progress))
+                        .iter()
+                        .any(|tag| tag == TAG_DURIN)
+            })
+            .count()
 }
 
 fn owned_operators(operbox: &OperBox) -> impl Iterator<Item = (&str, &OperatorProgress)> {

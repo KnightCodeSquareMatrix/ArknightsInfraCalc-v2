@@ -7,7 +7,6 @@ mod execute;
 mod plan;
 mod rules;
 mod select;
-mod trade_placement;
 pub(crate) use rules::{
     assert_auto_rotation_plan_policy, assert_support_combination_policy,
     explain_orchestration_rules, is_orchestration_rule_catalogs_initialized,
@@ -29,7 +28,5 @@ pub use plan::{
     ResolvedRoleReserve, SelectedRuleAlternative, ShiftBind, SlotFill, SystemAnchor,
     SystemConstraint,
 };
+pub(crate) use select::build_plan_with_runtime_and_disabled_packs_and_model;
 pub use select::{build_plan, build_plan_with_runtime};
-pub(crate) use select::{
-    build_plan_with_runtime_and_disabled_packs_and_model, guarded_pack_violation,
-};

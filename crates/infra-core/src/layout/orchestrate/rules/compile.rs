@@ -217,8 +217,13 @@ pub(super) fn try_admit_rule<'a>(
             }
             let mut candidate_reserves = Vec::new();
             if let Some((_, gates)) = conditional_pack {
-                let Some(reserves) =
-                    dynamic_gates_match(gates, ctx, &candidate_assignment, &candidate_used)?
+                let Some(reserves) = dynamic_gates_match(
+                    gates,
+                    ctx,
+                    &candidate_assignment,
+                    &candidate_used,
+                    &candidate_anchors,
+                )?
                 else {
                     continue;
                 };
@@ -229,6 +234,7 @@ pub(super) fn try_admit_rule<'a>(
                 ctx,
                 &candidate_assignment,
                 &candidate_used,
+                &candidate_anchors,
             )?
             else {
                 continue;
@@ -499,7 +505,8 @@ impl AdmittedRule {
             })
             .collect();
         out.scratch = candidate_assignment;
-        *used = out.scratch.operator_names();
+        used.extend(operators.iter().cloned());
+        used.extend(out.scratch.operator_names());
         out.control_reservations = control_reservations;
         excluded.extend(alternative.exclude_operators.iter().cloned());
 

@@ -56,9 +56,8 @@ pub(crate) fn publish_orchestration_rule_catalogs_locked(
 ) -> Result<()> {
     publish_rule_catalogs_locked(prepared)
 }
-pub(super) use compile::{compile_rule_specs, compile_rules, roles_with_conditional_pack};
+pub(super) use compile::{compile_rule_specs, compile_rules};
 pub(crate) use explain::explain_orchestration_rules;
-pub(super) use placement::role_matches_room;
 pub(super) use schema::{CompiledRules, RuleCatalog, RuleCompileContext};
 pub use schema::{
     SystemExplainEntry, SystemExplainReason, SystemExplainReport, SystemExplainStatus,
@@ -110,7 +109,29 @@ pub(crate) fn assert_support_combination_policy(
         let plan = plans.get(shift.plan_index).ok_or_else(|| {
             Error::msg("assert-invariants support_combination_policy failed: missing Plan")
         })?;
-        if plan.support_combinations_enable {
+        if let Some(placement) =
+            shift
+                .assignment
+                .deferred_support_placements
+                .iter()
+                .find(|placement| {
+                    crate::layout::deferred_support::registry()
+                        .iter()
+                        .any(|spec| {
+                            spec.id == placement.support_id
+                                && !spec.switch_policy.is_enabled(
+                                    plan.support_combinations_enable,
+                                    plan.auto_rotation,
+                                )
+                        })
+                })
+        {
+            return Err(Error::msg(format!(
+                "assert-invariants support_combination_policy failed in shift {}: {:?} placement {} is disabled",
+                shift.index + 1, placement.support_id, placement.operator_name,
+            )));
+        }
+        if plan.support_combinations_enable && !plan.auto_rotation {
             continue;
         }
         // Candidate lists overlap with ordinary domain winners; preserve role provenance.

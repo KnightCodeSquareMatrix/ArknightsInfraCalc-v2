@@ -33,6 +33,7 @@ fn manu_recipe_fill_priority(recipe: RecipeKind) -> u8 {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn assign_manufacture_lines_with_occupancy(
     blueprint: &BaseBlueprint,
+    operbox: &crate::operbox::OperBox,
     instances: &crate::instances::OperatorInstances,
     pool: &ManuPool,
     table: &SkillTable,
@@ -43,6 +44,7 @@ pub(super) fn assign_manufacture_lines_with_occupancy(
 ) -> Result<()> {
     assign_manufacture_lines_skipping_with_occupancy(
         blueprint,
+        operbox,
         instances,
         pool,
         table,
@@ -57,6 +59,7 @@ pub(super) fn assign_manufacture_lines_with_occupancy(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
     blueprint: &BaseBlueprint,
+    operbox: &crate::operbox::OperBox,
     instances: &crate::instances::OperatorInstances,
     pool: &ManuPool,
     table: &SkillTable,
@@ -93,13 +96,8 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
             Some(RoomProduct::Factory { recipe }) => *recipe,
             _ => continue,
         };
-        let effective_mood = options.effective_mood()?;
-        let current_layout = crate::layout::resolve_layout_snapshot(
-            blueprint,
-            assignment,
-            Some(instances),
-            Some(table),
-            effective_mood,
+        let current_layout = super::run::resolve_work_layout(
+            blueprint, assignment, operbox, instances, table, options, occupancy, false,
         )?;
         let opts = manu_options(&current_layout, options, recipe, room.level)?;
         let existing = assignment.operators_in(&room.id);

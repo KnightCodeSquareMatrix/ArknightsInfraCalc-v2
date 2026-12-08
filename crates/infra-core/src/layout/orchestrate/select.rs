@@ -469,8 +469,8 @@ fn compile_plan_once(
         control_exclusions.remove(&anchor.operator);
     }
     control_exclusions.extend(compiled.excluded_operators.iter().cloned());
-    let mut plan = AssignmentPlan {
-        trade_placement_domains: Vec::new(),
+    let plan = AssignmentPlan {
+        skipped_system_ids: skip_system_ids.clone(),
         support_combinations_enable: false,
         auto_rotation: seed.auto_rotation,
         committed_deferred_claims: Vec::new(),
@@ -492,7 +492,6 @@ fn compile_plan_once(
         rotation_reserves: compiled.rotation_reserves,
         control_candidate_requirements: compiled.control_candidate_requirements,
     };
-    super::trade_placement::retain_trade_domains(catalog, blueprint, &mut plan);
     Ok((plan, final_scratch))
 }
 

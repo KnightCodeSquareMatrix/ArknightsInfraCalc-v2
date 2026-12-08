@@ -64,12 +64,17 @@ pub(super) fn prepare_peak_control_groups<'a>(
     let joint = !blueprint.rooms_of(FacilityKind::Office).is_empty();
     let effective_mood = options.effective_mood()?;
     let producer_layout = if joint {
-        crate::layout::resolve_control_input_layout(
+        crate::layout::resolve::resolve_control_input_layout_with_optimistic_supports(
             blueprint,
             &run.state.assignment,
+            operbox,
             instances,
             table,
             effective_mood,
+            options.support_combinations_enable,
+            options.auto_rotation,
+            &run.state.occupancy.project_blocking_names(None),
+            false,
         )?
     } else {
         run.resolve_snapshot(false)?
@@ -98,6 +103,7 @@ pub(super) fn prepare_peak_control_groups<'a>(
         &run.state.occupancy,
         control_exclusions,
         run.state.deferred_monster_provider_active,
+        options.support_combinations_enable,
     )?;
     let groups = if let Some((_, cached_groups)) = peak_control_cache
         .entries

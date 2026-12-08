@@ -300,6 +300,17 @@ pub(in crate::layout::orchestrate) fn validate_rule_preferences(
     preferences: &HashMap<String, String>,
 ) -> Result<()> {
     for (rule_id, alternative_id) in preferences {
+        if rule_id == "pozyomka_durin" {
+            if !matches!(
+                alternative_id.as_str(),
+                "two_trade_gold_flow" | "three_trade_gold_flow"
+            ) {
+                return Err(Error::msg(format!(
+                    "unknown alternative in --prefer: {rule_id}={alternative_id}"
+                )));
+            }
+            continue;
+        }
         let rule = catalog
             .rules
             .iter()

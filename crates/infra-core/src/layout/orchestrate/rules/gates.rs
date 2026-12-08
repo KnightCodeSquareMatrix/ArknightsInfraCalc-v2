@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::global_resource::GlobalResourceKey;
 use crate::layout::assignment::BaseAssignment;
-use crate::layout::blueprint::{RoomBlueprint, RoomProduct};
+use crate::layout::blueprint::{FacilityKind, RoomBlueprint, RoomProduct};
 
 use super::super::plan::ReserveReusePolicy;
 use super::schema::{GateSpec, RuleCompileContext};
@@ -108,6 +108,7 @@ pub(super) fn dynamic_gates_match(
     ctx: &RuleCompileContext<'_>,
     assignment: &BaseAssignment,
     used: &HashSet<String>,
+    anchors: &[super::super::plan::SystemAnchor],
 ) -> Result<Option<Vec<GateReserve>>> {
     if !gates.iter().any(|gate| {
         matches!(
@@ -118,13 +119,63 @@ pub(super) fn dynamic_gates_match(
         return Ok(Some(Vec::new()));
     }
     ctx.cancel.check()?;
-    let layout = crate::layout::resolve_layout_snapshot(
-        ctx.blueprint,
-        assignment,
-        Some(ctx.instances),
-        Some(ctx.table),
-        ctx.mood,
-    )?;
+    let mut gate_assignment = assignment.clone();
+    for anchor in anchors
+        .iter()
+        .filter(|anchor| anchor.facility == FacilityKind::TradePost && anchor.room_id.is_none())
+    {
+        let Some(room) = ctx.blueprint.rooms.iter().find(|room| {
+            room.kind == FacilityKind::TradePost
+                && gate_assignment.operators_in(&room.id).len() < room.operator_capacity()
+                && anchor.trade_order.is_none_or(|order| {
+                    matches!(room.product, Some(RoomProduct::Trade { order: actual }) if actual == order)
+                })
+        }) else {
+            return Ok(None);
+        };
+        let Some(progress) = ctx.operbox.progress_of(&anchor.operator) else {
+            return Ok(None);
+        };
+        let mut operators = gate_assignment.operators_in(&room.id).to_vec();
+        operators.push(crate::layout::AssignedOperator::from_progress(
+            &anchor.operator,
+            progress,
+        ));
+        // Represent the required attendance for global producer atoms. The trial has no
+        // effect on the anchors or on the rooms supplied to the actual trade search.
+        gate_assignment.set_room(room.id.clone(), operators);
+    }
+    let assignment = &gate_assignment;
+    let supports_perception = !assignment.auto_rotation
+        && gates.iter().any(|gate| {
+            matches!(gate, GateSpec::ResourceAtLeast { resource, .. }
+            if GlobalResourceKey::parse(resource) == Some(GlobalResourceKey::Perception))
+        })
+        && crate::layout::deferred_support::has_perception_consumer(
+            ctx.blueprint,
+            assignment,
+            ctx.instances,
+            ctx.table,
+        );
+    let layout = if supports_perception {
+        crate::layout::resolve::resolve_perception_gate_snapshot(
+            ctx.blueprint,
+            assignment,
+            ctx.operbox,
+            ctx.instances,
+            ctx.table,
+            ctx.mood,
+            used,
+        )?
+    } else {
+        crate::layout::resolve_layout_snapshot(
+            ctx.blueprint,
+            assignment,
+            Some(ctx.instances),
+            Some(ctx.table),
+            ctx.mood,
+        )?
+    };
     let mut reserves = Vec::new();
     for gate in gates {
         ctx.cancel.check()?;

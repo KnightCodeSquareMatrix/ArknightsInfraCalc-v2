@@ -47,6 +47,7 @@ pub(super) struct TradeRoomCacheSummary {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct PeakControlCacheKey {
+    support_combinations_enable: bool,
     producer_layout_bytes: Vec<u8>,
     non_trade_rooms: Vec<(String, Vec<(String, u8, Option<u8>)>)>,
     trade_room_summaries: Vec<TradeRoomCacheSummary>,
@@ -144,6 +145,7 @@ pub(super) fn build_peak_control_cache_key(
     occupancy: &OccupancyState,
     control_exclusions: &HashSet<String>,
     deferred_monster_provider_active: bool,
+    support_combinations_enable: bool,
 ) -> Result<PeakControlCacheKey> {
     let producer_layout_bytes = crate::search::memo::encode_deterministic_layout(producer_layout)?;
     let mut non_trade_rooms: Vec<_> = assignment
@@ -201,6 +203,7 @@ pub(super) fn build_peak_control_cache_key(
     let mut exclusions_sorted: Vec<_> = control_exclusions.iter().cloned().collect();
     exclusions_sorted.sort();
     Ok(PeakControlCacheKey {
+        support_combinations_enable,
         producer_layout_bytes,
         non_trade_rooms,
         trade_room_summaries,

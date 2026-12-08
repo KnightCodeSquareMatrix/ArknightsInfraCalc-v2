@@ -72,58 +72,6 @@
       ]
     },
     {
-      "id": "pozyomka_durin",
-      "priority": 1001,
-      "tier": "cross_station",
-      "exclusive_group": "trade_core_selection",
-      "alternatives": [
-        {
-          "id": "three_trade_gold_flow",
-          "gates": [
-            { "kind": "manufacture_recipe_count", "recipe": "gold", "min": 4 },
-            { "kind": "trade_order_count", "order": "gold", "min": 3, "max": 3 }
-          ],
-          "roles": [
-            { "id": "witch", "optional_trade_recommendation": true, "facility": "trade_post", "trade_order": "gold", "min_room_level": 3, "candidates": [{ "name": "巫恋", "elite": 2 }], "min_count": 0, "room_group": "pozy_witch" },
-            { "id": "tequila", "optional_trade_recommendation": true, "facility": "trade_post", "trade_order": "gold", "min_room_level": 3, "candidates": [{ "name": "龙舌兰", "elite": 2 }], "min_count": 0, "room_group": "pozy_witch" },
-            { "id": "kirara", "facility": "trade_post", "trade_order": "gold", "min_room_level": 3, "candidates": [{ "name": "绮良", "elite": 2 }], "room_group": "pozy_witch" },
-            { "id": "docus", "optional_trade_recommendation": true, "facility": "trade_post", "trade_order": "gold", "room_level_preference": "lowest_level", "candidates": [{ "name": "但书" }], "min_count": 0, "room_group": "pozy_docus" },
-            { "id": "tuye", "facility": "trade_post", "trade_order": "gold", "candidates": [{ "name": "图耶", "elite": 2 }], "room_group": "pozy_docus" },
-            { "id": "closure", "optional_trade_recommendation": true, "facility": "trade_post", "trade_order": "gold", "room_level_preference": "highest_level", "candidates": [{ "name": "可露希尔", "elite": 2 }], "min_count": 0, "room_group": "pozy_closure" },
-            { "id": "pozyomka", "facility": "trade_post", "trade_order": "gold", "candidates": [{ "name": "鸿雪", "elite": 2 }], "room_group": "pozy_closure" },
-            { "id": "durin_presence", "facility": "dormitory", "facilities": ["factory", "power_plant", "office", "control_center", "trade_post", "workshop"], "candidates": [{ "name": "杜林" }, { "name": "桃金娘" }, { "name": "褐果" }, { "name": "至简" }, { "name": "特克诺" }], "min_count": 4, "max_count": 4 }
-          ],
-          "relations": [
-            { "kind": "forbid_same_room", "a": "绮良", "b": "鸿雪" },
-            { "kind": "forbid_same_room", "a": "绮良", "b": "图耶" },
-            { "kind": "forbid_same_room", "a": "鸿雪", "b": "图耶" }
-          ],
-          "bind_role_groups": [["kirara", "pozyomka", "tuye"]],
-          "continuous_role_ids": ["docus"]
-        },
-        {
-          "id": "two_trade_gold_flow",
-          "gates": [
-            { "kind": "manufacture_recipe_count", "recipe": "gold", "min": 4 },
-            { "kind": "trade_order_count", "order": "gold", "min": 2, "max": 2 }
-          ],
-          "roles": [
-            { "id": "witch", "optional_trade_recommendation": true, "facility": "trade_post", "trade_order": "gold", "min_room_level": 3, "candidates": [{ "name": "巫恋", "elite": 2 }], "min_count": 0, "room_group": "pozy_witch" },
-            { "id": "tequila", "optional_trade_recommendation": true, "facility": "trade_post", "trade_order": "gold", "min_room_level": 3, "candidates": [{ "name": "龙舌兰", "elite": 2 }], "min_count": 0, "room_group": "pozy_witch" },
-            { "id": "kirara", "facility": "trade_post", "trade_order": "gold", "min_room_level": 3, "candidates": [{ "name": "绮良", "elite": 2 }], "room_group": "pozy_witch" },
-            { "id": "pozyomka", "facility": "trade_post", "trade_order": "gold", "candidates": [{ "name": "鸿雪", "elite": 2 }], "room_group": "pozy_flow" },
-            { "id": "tuye", "facility": "trade_post", "trade_order": "gold", "candidates": [{ "name": "图耶", "elite": 2 }], "room_group": "pozy_flow" },
-            { "id": "durin_presence", "facility": "dormitory", "facilities": ["factory", "power_plant", "office", "control_center", "trade_post", "workshop"], "candidates": [{ "name": "杜林" }, { "name": "桃金娘" }, { "name": "褐果" }, { "name": "至简" }, { "name": "特克诺" }], "min_count": 4, "max_count": 4 }
-          ],
-          "relations": [
-            { "kind": "forbid_same_room", "a": "绮良", "b": "鸿雪" },
-            { "kind": "forbid_same_room", "a": "绮良", "b": "图耶" }
-          ],
-          "bind_role_groups": [["kirara", "pozyomka", "tuye"]]
-        }
-      ]
-    },
-    {
       "id": "trade_core",
       "priority": 1000,
       "tier": "cross_station",
@@ -213,81 +161,23 @@
             { "kind": "facility_count", "facility": "power_plant", "min": 2, "max": 3 },
             { "kind": "resource_at_least", "resource": "perception", "value": 60 }
           ],
-          "conditional_packs": [
-            {
-              "id": "three_trade_cohorts",
-              "gates": [
-                { "kind": "facility_count", "facility": "trade_post", "min": 2, "max": 2 },
-                { "kind": "trade_order_count", "order": "gold", "min": 2, "max": 2 },
-                { "kind": "operator_available", "name": "但书", "elite": 2 },
-                { "kind": "operator_available", "name": "可露希尔", "elite": 2 },
-                { "kind": "trade_role_feasible", "role": "witch", "order": "gold", "all_matching_rooms": true, "reserve_as": "trade_cohort_c", "reuse_policy": "every_eligible_half", "require_pre_split_halves": true }
-              ],
-              "replace_roles": ["blackkey"],
-              "roles": [
-                { "id": "blackkey", "facility": "trade_post", "trade_order": "gold", "candidates": [{ "name": "黑键", "elite": 2 }], "room_group": "rosemary_trade_b" },
-                { "id": "closure", "facility": "trade_post", "trade_order": "gold", "candidates": [{ "name": "可露希尔", "elite": 2 }], "room_group": "rosemary_trade_b" }
-              ],
-              "relations": [
-                { "kind": "forbid_same_room", "a": "但书", "b": "可露希尔" }
-              ]
-            }
-          ],
           "roles": [
             { "id": "rosemary", "facility": "factory", "candidates": [{ "name": "迷迭香", "elite": 2 }] },
             { "id": "blackkey", "facility": "trade_post", "candidates": [{ "name": "黑键", "elite": 2 }] },
             { "id": "refresh", "facility": "control_center", "candidates": [{ "name": "八幡海铃", "elite": 2 }] },
-            { "id": "xi", "facility": "control_center", "candidates": [{ "name": "夕", "elite": 0 }], "min_count": 0 },
-            {
-              "id": "dorm_perception",
-              "proactive_support": true,
-              "facility": "dormitory",
-              "candidates": [{ "name": "爱丽丝", "elite": 2 }, { "name": "车尔尼", "elite": 2 }],
-              "min_count": 0,
-              "max_count": 2,
-              "selection": "all_available"
-            },
-            {
-              "id": "dorm_silent_echo",
-              "proactive_support": true,
-              "facility": "dormitory",
-              "candidates": [{ "name": "塑心", "elite": 0 }],
-              "min_count": 0,
-              "max_count": 1,
-              "selection": "all_available"
-            }
+            { "id": "xi", "facility": "control_center", "candidates": [{ "name": "夕", "elite": 0 }], "min_count": 0 }
           ],
           "relations": [
             { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
             { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
           ],
-          "bind_roles": ["rosemary", "blackkey", "xi", "dorm_perception", "dorm_silent_echo"]
+          "bind_roles": ["rosemary", "blackkey", "xi"]
         },
         {
           "id": "high_perception",
           "gates": [
             { "kind": "facility_count", "facility": "power_plant", "min": 2, "max": 3 },
             { "kind": "resource_at_least", "resource": "perception", "value": 60 }
-          ],
-          "conditional_packs": [
-            {
-              "id": "three_trade_cohorts",
-              "gates": [
-                { "kind": "facility_count", "facility": "trade_post", "min": 2, "max": 2 },
-                { "kind": "trade_order_count", "order": "gold", "min": 2, "max": 2 },
-                { "kind": "operator_available", "name": "但书", "elite": 2 },
-                { "kind": "operator_available", "name": "可露希尔", "elite": 2 },
-                { "kind": "trade_role_feasible", "role": "witch", "order": "gold", "all_matching_rooms": true, "reserve_as": "trade_cohort_c", "reuse_policy": "every_eligible_half", "require_pre_split_halves": true }
-              ],
-              "replace_roles": ["blackkey"],
-              "roles": [
-                { "id": "blackkey", "facility": "trade_post", "trade_order": "gold", "candidates": [{ "name": "黑键", "elite": 2 }], "room_group": "rosemary_trade_b" },
-                { "id": "closure", "facility": "trade_post", "trade_order": "gold", "candidates": [{ "name": "可露希尔", "elite": 2 }], "room_group": "rosemary_trade_b" }
-              ],
-              "relations": [
-                { "kind": "forbid_same_room", "a": "但书", "b": "可露希尔" }
-              ]
-            }
           ],
           "roles": [
             { "id": "rosemary", "facility": "factory", "candidates": [{ "name": "迷迭香", "elite": 2 }] },
@@ -306,55 +196,17 @@
             { "kind": "facility_count", "facility": "power_plant", "min": 2, "max": 3 },
             { "kind": "resource_at_least", "resource": "perception", "value": 60 }
           ],
-          "conditional_packs": [
-            {
-              "id": "three_trade_cohorts",
-              "gates": [
-                { "kind": "facility_count", "facility": "trade_post", "min": 2, "max": 2 },
-                { "kind": "trade_order_count", "order": "gold", "min": 2, "max": 2 },
-                { "kind": "operator_available", "name": "但书", "elite": 2 },
-                { "kind": "operator_available", "name": "可露希尔", "elite": 2 },
-                { "kind": "trade_role_feasible", "role": "witch", "order": "gold", "all_matching_rooms": true, "reserve_as": "trade_cohort_c", "reuse_policy": "every_eligible_half", "require_pre_split_halves": true }
-              ],
-              "replace_roles": ["blackkey"],
-              "roles": [
-                { "id": "blackkey", "facility": "trade_post", "trade_order": "gold", "candidates": [{ "name": "黑键", "elite": 2 }], "room_group": "rosemary_trade_b" },
-                { "id": "closure", "facility": "trade_post", "trade_order": "gold", "candidates": [{ "name": "可露希尔", "elite": 2 }], "room_group": "rosemary_trade_b" }
-              ],
-              "relations": [
-                { "kind": "forbid_same_room", "a": "但书", "b": "可露希尔" }
-              ]
-            }
-          ],
           "roles": [
             { "id": "rosemary", "facility": "factory", "candidates": [{ "name": "迷迭香", "elite": 2 }] },
             { "id": "blackkey", "facility": "trade_post", "candidates": [{ "name": "黑键", "elite": 2 }] },
             { "id": "refresh", "facility": "control_center", "candidates": [{ "name": "焰狐龙梓兰", "elite": 2 }] },
-            { "id": "xi", "facility": "control_center", "candidates": [{ "name": "夕", "elite": 0 }], "min_count": 0 },
-            {
-              "id": "dorm_perception",
-              "proactive_support": true,
-              "facility": "dormitory",
-              "candidates": [{ "name": "爱丽丝", "elite": 2 }, { "name": "车尔尼", "elite": 2 }],
-              "min_count": 0,
-              "max_count": 2,
-              "selection": "all_available"
-            },
-            {
-              "id": "dorm_silent_echo",
-              "proactive_support": true,
-              "facility": "dormitory",
-              "candidates": [{ "name": "塑心", "elite": 0 }],
-              "min_count": 0,
-              "max_count": 1,
-              "selection": "all_available"
-            }
+            { "id": "xi", "facility": "control_center", "candidates": [{ "name": "夕", "elite": 0 }], "min_count": 0 }
           ],
           "relations": [
             { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
             { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
           ],
-          "bind_roles": ["rosemary", "blackkey", "xi", "dorm_perception", "dorm_silent_echo"]
+          "bind_roles": ["rosemary", "blackkey", "xi"]
         }
       ]
     },
@@ -737,149 +589,6 @@
               "id": "trade_consumer",
               "facility": "trade_post",
               "candidates": [{ "name": "乌有", "elite": 2 }]
-            }
-          ],
-          "bind_all": true
-        }
-      ]
-    },
-    {
-      "id": "sees_receivers",
-      "priority": 13,
-      "tier": "cross_station",
-      "alternatives": [
-        {
-          "id": "makoto_actual_support",
-          "roles": [
-            {
-              "id": "makoto",
-              "facility": "factory",
-              "candidates": [{ "name": "结城理", "elite": 2 }],
-              "fill_to_capacity": true
-            },
-            {
-              "id": "sees_support",
-              "proactive_support": true,
-              "facility": "dormitory",
-              "facilities": ["workshop", "office", "power_plant"],
-              "candidates": [
-                { "name": "埃癸斯", "elite": 0 },
-                { "name": "岳羽由加莉", "elite": 0 },
-                { "name": "虎狼丸", "elite": 0 }
-              ],
-              "min_count": 1,
-              "max_count": 3,
-              "selection": "all_available",
-              "one_per_room": false
-            }
-          ],
-          "active_dependencies": [
-            {
-              "consumer_roles": ["makoto"],
-              "required_roles": ["sees_support"]
-            }
-          ],
-          "bind_all": true
-        }
-      ]
-    },
-    {
-      "id": "rhine_receivers",
-      "priority": 13,
-      "tier": "cross_station",
-      "alternatives": [
-        {
-          "id": "nasti_muelsyse_actual_support",
-          "roles": [
-            {
-              "id": "nasti",
-              "facility": "factory",
-              "recipe": "gold",
-              "candidates": [{ "name": "娜斯提", "elite": 2 }],
-              "fill_to_capacity": true
-            },
-            {
-              "id": "muelsyse",
-              "facility": "power_plant",
-              "candidates": [{ "name": "缪尔赛思", "elite": 2 }]
-            },
-            {
-              "id": "rhine_support",
-              "proactive_support": true,
-              "facility": "dormitory",
-              "facilities": ["workshop", "training_room", "recycle"],
-              "shared_room_facilities": ["recycle"],
-              "candidates": [{ "name": "伊芙利特", "elite": 0 }, { "name": "塞雷娅", "elite": 0 }, { "name": "梅尔", "elite": 0 }, { "name": "麦哲伦", "elite": 0 }, { "name": "赫默", "elite": 0 }, { "name": "白面鸮", "elite": 0 }, { "name": "星源", "elite": 0 }, { "name": "多萝西", "elite": 0 }],
-              "min_count": 1,
-              "max_count": 4,
-              "selection": "ordered",
-              "one_per_room": false
-            }
-          ],
-          "active_dependencies": [
-            {
-              "consumer_roles": ["nasti", "muelsyse"],
-              "required_roles": ["rhine_support"]
-            }
-          ],
-          "bind_all": true
-        },
-        {
-          "id": "nasti_actual_support",
-          "roles": [
-            {
-              "id": "nasti",
-              "facility": "factory",
-              "recipe": "gold",
-              "candidates": [{ "name": "娜斯提", "elite": 2 }],
-              "fill_to_capacity": true
-            },
-            {
-              "id": "rhine_support",
-              "proactive_support": true,
-              "facility": "dormitory",
-              "facilities": ["workshop", "training_room", "recycle"],
-              "shared_room_facilities": ["recycle"],
-              "candidates": [{ "name": "伊芙利特", "elite": 0 }, { "name": "塞雷娅", "elite": 0 }, { "name": "梅尔", "elite": 0 }, { "name": "麦哲伦", "elite": 0 }, { "name": "赫默", "elite": 0 }, { "name": "白面鸮", "elite": 0 }, { "name": "星源", "elite": 0 }, { "name": "多萝西", "elite": 0 }],
-              "min_count": 1,
-              "max_count": 4,
-              "selection": "ordered",
-              "one_per_room": false
-            }
-          ],
-          "active_dependencies": [
-            {
-              "consumer_roles": ["nasti"],
-              "required_roles": ["rhine_support"]
-            }
-          ],
-          "bind_all": true
-        },
-        {
-          "id": "muelsyse_actual_support",
-          "roles": [
-            {
-              "id": "muelsyse",
-              "facility": "power_plant",
-              "candidates": [{ "name": "缪尔赛思", "elite": 2 }]
-            },
-            {
-              "id": "rhine_support",
-              "proactive_support": true,
-              "facility": "dormitory",
-              "facilities": ["workshop", "training_room", "recycle"],
-              "shared_room_facilities": ["recycle"],
-              "candidates": [{ "name": "伊芙利特", "elite": 0 }, { "name": "塞雷娅", "elite": 0 }, { "name": "梅尔", "elite": 0 }, { "name": "麦哲伦", "elite": 0 }, { "name": "赫默", "elite": 0 }, { "name": "白面鸮", "elite": 0 }, { "name": "星源", "elite": 0 }, { "name": "多萝西", "elite": 0 }],
-              "min_count": 1,
-              "max_count": 5,
-              "selection": "ordered",
-              "one_per_room": false
-            }
-          ],
-          "active_dependencies": [
-            {
-              "consumer_roles": ["muelsyse"],
-              "required_roles": ["rhine_support"]
             }
           ],
           "bind_all": true

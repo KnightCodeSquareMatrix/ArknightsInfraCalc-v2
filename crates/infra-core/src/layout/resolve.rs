@@ -226,6 +226,30 @@ fn resolve_base_core(
         layout.sui_facility_count = workforce.sui_facility_count;
         layout.sui_non_dorm_operator_count = workforce.sui_non_dorm_operator_count;
     }
+    if assignment.has_room_staffing() {
+        let ulpianus = crate::layout::deferred_support::ULPIANUS_NAME;
+        let rhine_members = workforce.base_tagged_members.get(crate::layout::TAG_RHINE);
+        workforce.effective_base_presence.retain(|name| {
+            if name == ulpianus {
+                return assignment.is_in_normal_base(blueprint, ulpianus);
+            }
+            rhine_members.is_some_and(|members| members.contains(name))
+                || !instances.is_some_and(|instances| {
+                    [
+                        crate::tier::PromotionTier::Tier0,
+                        crate::tier::PromotionTier::TierUp,
+                    ]
+                    .into_iter()
+                    .any(|tier| {
+                        instances.get(name, tier).is_some_and(|inst| {
+                            inst.tags.iter().any(|tag| tag == crate::layout::TAG_RHINE)
+                        })
+                    })
+                })
+        });
+        workforce.rhine_life_in_base =
+            rhine_members.map_or(0, |members| members.len().min(6) as u8);
+    }
     let mut active_global_buffs = HashSet::new();
     if let (Some(input), Some(instances), Some(table)) = (&optimistic, instances, table) {
         project_optimistic_support_layout(
@@ -522,6 +546,32 @@ pub(crate) fn resolve_layout_snapshot_with_optimistic_supports(
             support_combinations_enable,
             excluded_supply,
             assume_four_durin,
+            perception_only: false,
+        }),
+    )
+}
+
+pub(super) fn resolve_perception_gate_snapshot(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    mood: f64,
+    excluded_supply: &HashSet<String>,
+) -> Result<LayoutContext> {
+    resolve_layout_snapshot_inner(
+        blueprint,
+        assignment,
+        Some(instances),
+        Some(table),
+        mood,
+        Some(OptimisticSupports {
+            operbox,
+            support_combinations_enable: false,
+            excluded_supply,
+            assume_four_durin: false,
+            perception_only: true,
         }),
     )
 }
@@ -652,6 +702,7 @@ pub(crate) fn resolve_control_input_layout_with_optimistic_supports(
             support_combinations_enable,
             excluded_supply,
             assume_four_durin,
+            perception_only: false,
         }),
     )
     .map(|core| core.layout)

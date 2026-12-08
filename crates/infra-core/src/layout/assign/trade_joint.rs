@@ -10,9 +10,11 @@ use crate::layout::{
     AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, OccupancyState, RoomId,
     SystemConstraint,
 };
+use crate::operbox::OperBox;
 use crate::pool::{filter_trade_pool, TradePool};
 use crate::search::trade_allocation::{
-    search_trade_allocation, TradeAllocationRequest, TradeAllocationRoom, TradeAllocationState,
+    search_trade_allocation, TradeAllocationRequest, TradeAllocationRoom, TradeAllocationScore,
+    TradeAllocationState,
 };
 use crate::types::{Action, AtomScope, Condition, Selector};
 use crate::{OperatorInstances, SkillTable};
@@ -35,6 +37,27 @@ pub(super) fn assign_trade_joint_with_occupancy(
     assignment: &mut BaseAssignment,
     occupancy: &mut OccupancyState,
 ) -> Result<bool> {
+    allocate_trade_rooms(
+        blueprint, pool, table, instances, options, plan, room_ids, assignment, occupancy, None,
+        false,
+    )
+    .map(|result| result.is_some())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn allocate_trade_rooms(
+    blueprint: &BaseBlueprint,
+    pool: &TradePool,
+    table: &SkillTable,
+    instances: &OperatorInstances,
+    options: &AssignBaseOptions,
+    plan: Option<&crate::layout::orchestrate::AssignmentPlan>,
+    room_ids: Option<&[RoomId]>,
+    assignment: &mut BaseAssignment,
+    occupancy: &mut OccupancyState,
+    operbox: Option<&OperBox>,
+    four_gold: bool,
+) -> Result<Option<TradeAllocationScore>> {
     let mut stage = crate::profile::start_solver_stage("shift_pipeline", "trade_joint_fill");
     let mut rooms = blueprint.rooms_of(FacilityKind::TradePost);
     rooms.retain(|room| room_ids.is_none_or(|ids| ids.contains(&room.id)));
@@ -48,32 +71,48 @@ pub(super) fn assign_trade_joint_with_occupancy(
         .iter()
         .map(|room| assignment.operators_in(&room.id).to_vec())
         .collect();
-    let required_names: HashSet<_> = room_members
+    let fixed_names: HashSet<_> = room_members
         .iter()
         .flatten()
         .map(|op| op.name.clone())
         .collect();
+    let floating: Vec<_> = plan
+        .into_iter()
+        .flat_map(|plan| plan.floating_trade_anchors())
+        .filter(|anchor| {
+            !assignment.iter_rooms().any(|room| {
+                room_ids.is_some_and(|ids| !ids.contains(&room.room_id))
+                    && room.operators.iter().any(|op| op.name == anchor.operator)
+            })
+        })
+        .collect();
+    let mut required_names = fixed_names.clone();
+    required_names.extend(floating.iter().map(|anchor| anchor.operator.clone()));
     let mut fixed = assignment.clone();
     for room in &rooms {
         fixed.remove_room(&room.id.0);
     }
     let mut query = occupancy.query_for_room(Some(FacilityKind::TradePost));
     query.allow_names(required_names.iter().cloned());
-    // Blackkey's employment is decided by the upstream cross-facility Plan.
-    // 自动轮换不硬编码姓名黑名单：失去跨站感知后黑键按真实效率自然落选。
-    if !options.auto_rotation && !required_names.contains("黑键") {
-        query.forbid_name("黑键");
-    }
     let unavailable = query.to_excluded_set();
     let pool = filter_trade_pool(pool, &unavailable);
     let effective_mood = options.effective_mood()?;
-    let layout = crate::layout::resolve_layout_snapshot(
-        blueprint,
-        &fixed,
-        Some(instances),
-        Some(table),
-        effective_mood,
-    )?;
+    let resolve = |trial: &BaseAssignment| {
+        if let Some(operbox) = operbox {
+            super::run::resolve_work_layout(
+                blueprint, trial, operbox, instances, table, options, occupancy, four_gold,
+            )
+        } else {
+            crate::layout::resolve_layout_snapshot(
+                blueprint,
+                trial,
+                Some(instances),
+                Some(table),
+                effective_mood,
+            )
+        }
+    };
+    let layout = resolve(&fixed)?;
     if layout.global_inject.trade_tagged().iter().any(|rule| {
         matches!(
             rule.count_scope,
@@ -82,7 +121,7 @@ pub(super) fn assign_trade_joint_with_occupancy(
     }) {
         // Explicitly deferred domain (凛御银灰), retaining its current production path.
         stage.finish();
-        return Ok(false);
+        return Ok(None);
     }
     let index_of = |name: &str| pool.entries.iter().position(|entry| entry.name == name);
     let mut required_by_room: Vec<Vec<usize>> = Vec::with_capacity(room_members.len());
@@ -92,7 +131,7 @@ pub(super) fn assign_trade_joint_with_occupancy(
             let Some(idx) = index_of(&member.name) else {
                 if options.auto_rotation {
                     stage.finish();
-                    return Ok(false);
+                    return Ok(None);
                 }
                 return Err(Error::no_candidate(format!(
                     "required trade operator {} missing from admitted pool",
@@ -103,7 +142,36 @@ pub(super) fn assign_trade_joint_with_occupancy(
         }
         required_by_room.push(room_req);
     }
-    let required: Vec<_> = required_by_room.iter().flatten().copied().collect();
+    let pinned: Vec<_> = required_by_room.iter().flatten().copied().collect();
+    let mut required = pinned.clone();
+    let mut free_required = Vec::new();
+    for anchor in &floating {
+        let index = index_of(&anchor.operator).ok_or_else(|| {
+            Error::no_candidate(format!(
+                "required trade operator {} missing from admitted pool",
+                anchor.operator
+            ))
+        })?;
+        if !pinned.contains(&index) {
+            free_required.push(index);
+        }
+    }
+    let gold_core = if four_gold {
+        let [Some(kirara), Some(pozyomka), Some(tuye)] = FOUR_GOLD_CORE.map(index_of) else {
+            return Ok(None);
+        };
+        for index in [kirara, pozyomka, tuye] {
+            if !pinned.contains(&index) {
+                free_required.push(index);
+            }
+        }
+        Some([kirara, pozyomka, tuye])
+    } else {
+        None
+    };
+    free_required.sort_unstable();
+    free_required.dedup();
+    required.extend(free_required.iter().copied());
     let named_targets: HashSet<_> = pool
         .entries
         .iter()
@@ -203,7 +271,7 @@ pub(super) fn assign_trade_joint_with_occupancy(
         for (room, members) in rooms.iter().zip(&room_members) {
             context.set_room(room.id.clone(), members.clone());
         }
-        let mut remaining = selected.iter();
+        let mut remaining = free_required.iter().chain(&selected);
         for room in &rooms {
             let mut members = context.operators_in(&room.id).to_vec();
             while members.len() < room.operator_capacity() {
@@ -216,13 +284,7 @@ pub(super) fn assign_trade_joint_with_occupancy(
             context.set_room(room.id.clone(), members);
         }
         context.sort_trade_gold_flow_operators(blueprint);
-        let context_layout = crate::layout::resolve_layout_snapshot(
-            blueprint,
-            &context,
-            Some(instances),
-            Some(table),
-            effective_mood,
-        )?;
+        let context_layout = resolve(&context)?;
         let mut allowed = vec![true; pool.entries.len()];
         for &index in &sources {
             allowed[index] = selected.contains(&index);
@@ -250,7 +312,16 @@ pub(super) fn assign_trade_joint_with_occupancy(
                 order: trade_order_from_room(room)?,
                 allowed: (0..pool.entries.len())
                     .map(|index| {
-                        !required.contains(&index) || required_by_room[room_index].contains(&index)
+                        (!pinned.contains(&index) || required_by_room[room_index].contains(&index))
+                            && gold_core
+                                .is_none_or(|[kirara, ..]| index != kirara || room.level >= 3)
+                            && floating.iter().all(|anchor| {
+                                pool.entries[index].name != anchor.operator
+                                    || anchor.trade_order.is_none_or(|order| {
+                                        trade_order_from_room(room)
+                                            .is_ok_and(|actual| actual == order)
+                                    })
+                            })
                     })
                     .collect(),
                 required: required_by_room[room_index].clone(),
@@ -271,6 +342,12 @@ pub(super) fn assign_trade_joint_with_occupancy(
             .iter()
             .filter_map(|&(a, b)| Some((index_of(a)?, index_of(b)?))),
     );
+    if let Some([kirara, pozyomka, tuye]) = gold_core {
+        forbidden_pairs.extend([(kirara, pozyomka), (kirara, tuye)]);
+        if rooms.len() == 3 {
+            forbidden_pairs.push((pozyomka, tuye));
+        }
+    }
     let request = TradeAllocationRequest {
         rooms: allocation_rooms,
         states,
@@ -281,34 +358,11 @@ pub(super) fn assign_trade_joint_with_occupancy(
     let winner = match search_trade_allocation(&pool, table, &request) {
         Ok(winner) => winner,
         Err(Error::Cancelled) => return Err(Error::Cancelled),
-        Err(Error::NoCandidate(_)) if options.auto_rotation => {
+        Err(Error::NoCandidate(_)) if options.auto_rotation || four_gold => {
             stage.finish();
-            return Ok(false);
+            return Ok(None);
         }
-        Err(error) => {
-            if let (Error::NoCandidate(message), Some(plan)) = (&error, plan) {
-                if let Some(anchor) = plan.anchors.iter().find(|anchor| {
-                    anchor.optional_trade_role.is_some()
-                        && required_names.contains(&anchor.operator)
-                }) {
-                    return Err(Error::OptionalTradeRoleInfeasible {
-                        system_id: anchor.system_id.clone(),
-                        role_id: anchor.optional_trade_role.clone().unwrap_or_default(),
-                        operator: anchor.operator.clone(),
-                        message: message.clone(),
-                    });
-                }
-                if plan.anchors.iter().any(|anchor| {
-                    anchor.system_id == "pozyomka_durin"
-                        && required_names.contains(&anchor.operator)
-                }) {
-                    return Err(Error::GoldFlowCoreInfeasible {
-                        message: message.clone(),
-                    });
-                }
-            }
-            return Err(error);
-        }
+        Err(error) => return Err(error),
     };
     for (room_index, (room, members)) in rooms.iter().zip(&winner.rooms).enumerate() {
         if members.is_empty() {
@@ -352,7 +406,271 @@ pub(super) fn assign_trade_joint_with_occupancy(
         commit_trade_room_with_occupancy(assignment, &room.id, &hit, &pool, occupancy)?;
     }
     stage.finish();
-    Ok(true)
+    Ok(Some(winner.score))
+}
+
+const FOUR_GOLD_CORE: [&str; 3] = ["绮良", "鸿雪", "图耶"];
+const FOUR_GOLD_SYSTEM: &str = "pozyomka_durin";
+
+pub(super) fn try_promote_four_gold_local(
+    run: &mut super::run::AssignmentRun<'_>,
+    plan: &mut crate::layout::orchestrate::AssignmentPlan,
+    pool: &TradePool,
+) -> Result<()> {
+    if run.options.auto_rotation
+        || plan.skipped_or_disabled(FOUR_GOLD_SYSTEM)
+        || run.blueprint.gold_manu_line_count() < 4
+    {
+        return Ok(());
+    }
+
+    let gold_rooms: Vec<_> = run
+        .blueprint
+        .rooms_of(FacilityKind::TradePost)
+        .into_iter()
+        .filter(|room| trade_order_from_room(room).is_ok_and(|order| order.is_gold()))
+        .collect();
+    let alternative = match gold_rooms.len() {
+        2 => "two_trade_gold_flow",
+        3 => "three_trade_gold_flow",
+        _ => return Ok(()),
+    };
+    if !gold_rooms.iter().any(|room| room.level >= 3)
+        || run
+            .options
+            .system_preferences
+            .get(FOUR_GOLD_SYSTEM)
+            .is_some_and(|id| id != alternative)
+    {
+        return Ok(());
+    }
+
+    let gold_ids: Vec<_> = gold_rooms.iter().map(|room| room.id.clone()).collect();
+    let ordinary_cores: HashSet<_> = plan
+        .anchors
+        .iter()
+        .filter(|anchor| {
+            anchor.system_id == "trade_core" && anchor.facility == FacilityKind::TradePost
+        })
+        .map(|anchor| anchor.operator.clone())
+        .collect();
+    let protected = |name: &str| {
+        plan.anchors.iter().any(|anchor| {
+            anchor.operator == name && anchor.system_id != "trade_core" && anchor.room_id.is_some()
+        })
+    };
+    if FOUR_GOLD_CORE.iter().any(|name| {
+        !pool.entry(name).is_some_and(|entry| entry.elite >= 2)
+            || protected(name)
+            || run
+                .state
+                .occupancy
+                .seat_of(name)
+                .is_some_and(|seat| !gold_ids.contains(&seat.room_id))
+            || run.state.occupancy.entry(name).is_some_and(|entry| {
+                entry.rotation_reserve || entry.plan_excluded || entry.training_assist
+            })
+    }) {
+        return Ok(());
+    }
+
+    let mut trial = run.clone();
+    for room in &gold_rooms {
+        let members: Vec<_> = run
+            .state
+            .assignment
+            .operators_in(&room.id)
+            .iter()
+            .filter(|op| {
+                run.state.occupancy.seat_of(&op.name).is_some_and(|seat| {
+                    seat.origin == crate::layout::SeatOrigin::Seed
+                        || (seat.origin != crate::layout::SeatOrigin::PipelineFill
+                            && !ordinary_cores.contains(&op.name))
+                }) || protected(&op.name)
+            })
+            .cloned()
+            .collect();
+        for old in run.state.assignment.operators_in(&room.id) {
+            if !members.iter().any(|op| op.name == old.name) {
+                trial
+                    .state
+                    .occupancy
+                    .revoke_seat_in_room(&old.name, &room.id);
+            }
+        }
+        trial.state.assignment.set_room(room.id.clone(), members);
+    }
+    let blocked = trial.state.occupancy.project_blocking_names(None);
+    if crate::layout::deferred_support::available_durin_count(
+        run.blueprint,
+        &trial.state.assignment,
+        run.operbox,
+        run.instances,
+        &blocked,
+    ) < 4
+    {
+        return Ok(());
+    }
+
+    let score_ordinary = score_trade_assignment(run, false)?;
+    let Some(_) = allocate_trade_rooms(
+        run.blueprint,
+        pool,
+        run.table,
+        run.instances,
+        run.options,
+        Some(plan),
+        Some(&gold_ids),
+        &mut trial.state.assignment,
+        &mut trial.state.occupancy,
+        Some(run.operbox),
+        true,
+    )?
+    else {
+        return Ok(());
+    };
+    let score_four_gold = score_trade_assignment(&trial, true)?;
+    if score_four_gold <= score_ordinary {
+        return Ok(());
+    }
+    trial.state.assignment.four_gold_active = true;
+    trial.state.production_dirty = true;
+    record_four_gold_plan(
+        plan,
+        &trial.state.assignment,
+        &gold_ids,
+        alternative,
+        &ordinary_cores,
+    );
+    run.state = trial.state;
+    Ok(())
+}
+
+fn score_trade_assignment(
+    run: &super::run::AssignmentRun<'_>,
+    four_gold: bool,
+) -> Result<TradeAllocationScore> {
+    let layout = super::run::resolve_work_layout(
+        run.blueprint,
+        &run.state.assignment,
+        run.operbox,
+        run.instances,
+        run.table,
+        run.options,
+        &run.state.occupancy,
+        four_gold,
+    )?;
+    let rooms = crate::layout::resolve::build_trade_rooms(
+        run.blueprint,
+        &run.state.assignment,
+        Some(run.instances),
+        Some(run.table),
+        &layout,
+    );
+    let mut assignment = run.state.assignment.clone();
+    super::trade_fill::refresh_resolved_trade_efficiencies(
+        &mut assignment,
+        rooms,
+        run.blueprint.gold_manu_line_count(),
+        run.table,
+        run.options,
+    )?;
+    let mut score = TradeAllocationScore::default();
+    for room in run.blueprint.rooms_of(FacilityKind::TradePost) {
+        if let Some(snapshot) = assignment.efficiency_in(&room.id) {
+            score = score.add_room(
+                trade_order_from_room(room)?,
+                snapshot.trade_final_efficiency,
+            );
+        }
+    }
+    Ok(score)
+}
+
+fn record_four_gold_plan(
+    plan: &mut crate::layout::orchestrate::AssignmentPlan,
+    assignment: &BaseAssignment,
+    gold_ids: &[RoomId],
+    alternative: &str,
+    ordinary_cores: &HashSet<String>,
+) {
+    use crate::layout::orchestrate::{
+        ActivatedSystem, AnchorFillPolicy, ContinuousRole, SelectedRuleAlternative, ShiftBind,
+        SlotFill, SystemAnchor,
+    };
+
+    plan.selected_rules
+        .retain(|rule| rule.rule_id != "trade_core");
+    plan.activated
+        .retain(|system| system.system_id != "trade_core");
+    plan.anchors
+        .retain(|anchor| anchor.system_id != "trade_core");
+    plan.shift_binds.retain(|bind| {
+        !bind
+            .operators
+            .iter()
+            .all(|name| ordinary_cores.contains(name))
+    });
+    plan.continuous_roles
+        .retain(|role| !ordinary_cores.contains(&role.operator));
+
+    let mut operators = Vec::new();
+    let mut slots = Vec::new();
+    for id in gold_ids {
+        for op in assignment.operators_in(id) {
+            if !FOUR_GOLD_CORE.contains(&op.name.as_str())
+                && !matches!(op.name.as_str(), "巫恋" | "龙舌兰" | "但书" | "可露希尔")
+            {
+                continue;
+            }
+            operators.push(op.name.clone());
+            slots.push(SlotFill::Fixed {
+                operator: op.name.clone(),
+                elite: op.elite,
+                facility: FacilityKind::TradePost,
+                room_id: Some(id.clone()),
+            });
+            plan.anchors.push(SystemAnchor {
+                system_id: FOUR_GOLD_SYSTEM.to_owned(),
+                operator: op.name.clone(),
+                proactive_support: false,
+                optional_trade_role: None,
+                elite: op.elite,
+                facility: FacilityKind::TradePost,
+                room_id: Some(id.clone()),
+                recipe: None,
+                trade_order: Some(crate::trade::input::TradeOrderKind::Gold),
+                work_mood: op.work_mood,
+                rest_facility: None,
+                fill_policy: AnchorFillPolicy::TradeRole { role_id: None },
+            });
+            if gold_ids.len() == 3 && op.name == "但书" {
+                plan.continuous_roles.push(ContinuousRole {
+                    operator: op.name.clone(),
+                    facility: FacilityKind::TradePost,
+                    room_id: id.clone(),
+                });
+            }
+        }
+    }
+    plan.shift_binds.push(ShiftBind {
+        operators: FOUR_GOLD_CORE.map(str::to_owned).to_vec(),
+        on_shifts: 0,
+        off_shifts: 0,
+    });
+    plan.selected_rules.push(SelectedRuleAlternative {
+        rule_id: FOUR_GOLD_SYSTEM.to_owned(),
+        alternative_id: alternative.to_owned(),
+        conditional_pack_id: None,
+        priority: 1001,
+        operators,
+    });
+    plan.activated.push(ActivatedSystem {
+        system_id: FOUR_GOLD_SYSTEM.to_owned(),
+        priority: 1001,
+        tier: crate::layout::tier::OperatorTier::CrossStation,
+        slots,
+    });
 }
 
 fn source_subsets(

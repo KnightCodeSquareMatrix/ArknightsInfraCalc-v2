@@ -37,12 +37,8 @@ pub(super) fn assign_meeting_rooms(
         .unwrap_or(0);
     let elapsed_hours = options.shift_hours;
     let effective_mood = options.effective_mood()?;
-    let layout = crate::layout::resolve_layout_snapshot(
-        blueprint,
-        assignment,
-        Some(instances),
-        Some(table),
-        effective_mood,
+    let layout = super::super::run::resolve_work_layout(
+        blueprint, assignment, operbox, instances, table, options, occupancy, false,
     )?;
 
     let roster = operbox.roster_for_facility(crate::layout::FacilityKind::MeetingRoom);

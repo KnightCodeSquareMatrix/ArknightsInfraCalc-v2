@@ -1,6 +1,8 @@
 //! 编排计划：声明式描述「启用哪些体系、各 slot 如何填」，不含 trade/manu solve 评分。
 
-use crate::layout::blueprint::{FacilityKind, RoomId};
+use crate::error::Error;
+use crate::layout::assignment::BaseAssignment;
+use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId};
 use crate::layout::shift::AssignShiftMode;
 use crate::layout::tier::OperatorTier;
 use crate::trade::input::TradeOrderKind;
@@ -330,10 +332,9 @@ pub struct DeferredControlClaim {
 /// 单班进驻前的编排计划；`execute_plan` 将其落成 `BaseAssignment`。
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct AssignmentPlan {
-    /// Legal domains retained from role declarations, before default room preference.
-    /// Internal search provenance; final public Plan still contains resolved rooms.
+    /// Rule skips supplied by the caller also apply to local trade promotion.
     #[serde(skip)]
-    pub(crate) trade_placement_domains: Vec<super::trade_placement::TradePlacementDomain>,
+    pub(crate) skipped_system_ids: HashSet<String>,
     #[serde(skip)]
     pub(crate) support_combinations_enable: bool,
     #[serde(skip)]
@@ -383,10 +384,66 @@ pub struct AssignmentPlan {
 }
 
 impl AssignmentPlan {
+    pub(crate) fn skipped_or_disabled(&self, system_id: &str) -> bool {
+        self.auto_rotation || self.skipped_system_ids.contains(system_id)
+    }
+
+    pub(crate) fn floating_trade_anchors(&self) -> impl Iterator<Item = &SystemAnchor> {
+        self.anchors
+            .iter()
+            .filter(|anchor| anchor.facility == FacilityKind::TradePost && anchor.room_id.is_none())
+    }
+
+    pub(crate) fn resolve_floating_trade_anchors(
+        &mut self,
+        blueprint: &BaseBlueprint,
+        assignment: &BaseAssignment,
+    ) -> crate::error::Result<()> {
+        for anchor in self
+            .anchors
+            .iter_mut()
+            .filter(|anchor| anchor.facility == FacilityKind::TradePost && anchor.room_id.is_none())
+        {
+            let room = blueprint
+                .rooms
+                .iter()
+                .find(|room| {
+                    room.kind == FacilityKind::TradePost
+                        && assignment
+                            .operators_in(&room.id)
+                            .iter()
+                            .any(|op| op.name == anchor.operator)
+                })
+                .ok_or_else(|| {
+                    Error::no_candidate(format!(
+                        "floating trade operator {} was not assigned",
+                        anchor.operator
+                    ))
+                })?;
+            anchor.room_id = Some(room.id.clone());
+            for system in &mut self.activated {
+                if system.system_id != anchor.system_id {
+                    continue;
+                }
+                for slot in &mut system.slots {
+                    if let SlotFill::Fixed {
+                        operator, room_id, ..
+                    } = slot
+                    {
+                        if *operator == anchor.operator {
+                            *room_id = Some(room.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 空 Peak 计划：无体系、无 anchor、无约束。
     pub(crate) fn empty() -> Self {
         Self {
-            trade_placement_domains: Vec::new(),
+            skipped_system_ids: HashSet::new(),
             support_combinations_enable: false,
             auto_rotation: false,
             committed_deferred_claims: Vec::new(),

@@ -33,7 +33,7 @@ use super::trade_fill::refresh_trade_efficiency_snapshots;
 use super::AssignBaseOptions;
 
 use cache::build_shared_shift_pools;
-pub(super) use cache::{PeakControlPrepareCache, SharedShiftPools};
+use cache::{PeakControlPrepareCache, SharedShiftPools};
 use meeting_fill::assign_meeting_rooms;
 use monster_deferred::{
     activate_deferred_monster_provider, preserves_deferred_monster_consumption,
@@ -59,51 +59,37 @@ pub(super) fn run_shift_pipeline_with_shared(
     options: &AssignBaseOptions,
     mode: AssignShiftMode,
     seed: &BaseAssignment,
-    plan: &AssignmentPlan,
-    shared_pools: &mut Option<SharedShiftPools>,
-    peak_control_cache: &mut PeakControlPrepareCache,
-) -> Result<(BaseAssignment, Option<DeferredControlClaim>, bool)> {
-    run_shift_pipeline_with_producer_pruning(
-        blueprint,
-        operbox,
-        instances,
-        table,
-        options,
-        mode,
-        seed,
-        plan,
-        true,
-        shared_pools,
-        peak_control_cache,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_shift_pipeline_with_producer_pruning(
-    blueprint: &BaseBlueprint,
-    operbox: &OperBox,
-    instances: &OperatorInstances,
-    table: &SkillTable,
-    options: &AssignBaseOptions,
-    mode: AssignShiftMode,
-    seed: &BaseAssignment,
-    plan: &AssignmentPlan,
-    enable_producer_pruning: bool,
-    shared_pools: &mut Option<SharedShiftPools>,
-    peak_control_cache: &mut PeakControlPrepareCache,
-) -> Result<(BaseAssignment, Option<DeferredControlClaim>, bool)> {
+    plan: &mut AssignmentPlan,
+) -> Result<(BaseAssignment, Option<DeferredControlClaim>)> {
+    let mut peak_control_cache = PeakControlPrepareCache::default();
     let observe_control =
         std::env::var_os("ARKNIGHTS_INFRA_OBSERVE_CONTROL").is_some_and(|value| value == "1");
     if observe_control {
         observe_pipeline_input(blueprint, operbox, options, mode, seed, plan);
     }
-    let enable_producer_pruning =
-        producer_pruning_enabled(enable_producer_pruning, options.dynamic_producer_policy);
+    let enable_producer_pruning = producer_pruning_enabled(true, options.dynamic_producer_policy);
     let mut timer = StageTimer::new("单班");
 
     // 编排落位（execute_plan_with_occupancy：fixed/anchor core → assignment + occupancy，跳过无用投影）。
-    let (assignment, occupancy) =
-        execute_plan_with_occupancy(blueprint, operbox, table, plan, seed)?;
+    let mut fixed_plan = plan.clone();
+    fixed_plan
+        .anchors
+        .retain(|anchor| anchor.facility != FacilityKind::TradePost || anchor.room_id.is_some());
+    let (assignment, mut occupancy) =
+        execute_plan_with_occupancy(blueprint, operbox, table, &fixed_plan, seed)?;
+    let floating_trade: Vec<_> = plan.floating_trade_anchors().collect();
+    for anchor in &floating_trade {
+        for room in blueprint
+            .rooms
+            .iter()
+            .filter(|room| room.kind != FacilityKind::TradePost)
+        {
+            occupancy.mark_branch_disabled(
+                &anchor.operator,
+                crate::layout::BranchDisableScope::Facility(room.kind),
+            );
+        }
+    }
     let mut run = AssignmentRun::new(
         blueprint, operbox, instances, table, options, assignment, occupancy,
     );
@@ -111,42 +97,41 @@ fn run_shift_pipeline_with_producer_pruning(
     timer.mark("plan_execute");
 
     // 建池（中枢 / 贸易 / 制造 / 发电）+ tier 标注 + anchor 注入（跨变体复用）。
-    let pools = match shared_pools.as_ref() {
-        Some(pools) => pools,
-        None => {
-            let built = build_shared_shift_pools(
-                blueprint,
-                operbox,
-                instances,
-                table,
-                options,
-                mode,
-                plan,
-                &run.state.assignment.control_operators(),
-            )?;
-            shared_pools.insert(built)
-        }
-    };
-    let control_exclusions =
+    let pools = build_shared_shift_pools(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        options,
+        mode,
+        plan,
+        &run.state.assignment.control_operators(),
+    )?;
+    let mut control_exclusions =
         super::office_control::control_exclusions(blueprint, &run.state.assignment, plan);
+    control_exclusions.extend(floating_trade.iter().map(|anchor| anchor.operator.clone()));
     run.state.occupancy.replace_facility_branch_disabled(
         FacilityKind::ControlCenter,
         control_exclusions.iter().cloned(),
     );
     timer.mark("pool_build");
 
-    let symmetric_prunable = match mode {
+    match mode {
         AssignShiftMode::Peak => run_peak_mode_stage(
             &mut run,
             plan,
-            pools,
+            &pools,
             &control_exclusions,
             enable_producer_pruning,
-            peak_control_cache,
+            &mut peak_control_cache,
             &mut timer,
             observe_control,
         )?,
     };
+
+    super::trade_joint::try_promote_four_gold_local(&mut run, plan, &pools.trade_pool)?;
+    plan.resolve_floating_trade_anchors(blueprint, &run.state.assignment)?;
+    timer.mark("four_gold_local");
 
     finalize_pipeline_rooms(
         blueprint, operbox, instances, table, options, &mut run, &mut timer,
@@ -169,7 +154,6 @@ fn run_shift_pipeline_with_producer_pruning(
     Ok((
         run.state.assignment,
         run.state.resolved_deferred_control_claim,
-        symmetric_prunable,
     ))
 }
 
@@ -247,10 +231,9 @@ fn run_peak_mode_stage<'a>(
     peak_control_cache: &mut PeakControlPrepareCache,
     timer: &mut StageTimer,
     observe_control: bool,
-) -> Result<bool> {
+) -> Result<()> {
     let optional_precision;
     let offices;
-    let winner_used_trade_joint;
     if run.options.auto_rotation {
         optional_precision = false;
         offices = None;
@@ -272,7 +255,7 @@ fn run_peak_mode_stage<'a>(
             )?;
         }
         timer.mark("peak_prepare_control");
-        winner_used_trade_joint = finish_peak_trade_prefix(
+        finish_peak_trade_prefix(
             run,
             plan,
             &pools.control_pool,
@@ -304,22 +287,20 @@ fn run_peak_mode_stage<'a>(
             observe_control,
         )?;
         optional_precision = best.optional_precision;
-        winner_used_trade_joint = best.used_trade_joint;
         offices = Some(peak_offices);
         *run = best.run;
     }
 
-    let symmetric_prunable = apply_winner_shadow_and_nomination(
+    apply_winner_shadow_and_nomination(
         run,
         plan,
         pools,
         control_exclusions,
         optional_precision,
-        winner_used_trade_joint,
         offices.as_deref(),
     )?;
     timer.mark("peak_prefixes");
-    Ok(symmetric_prunable)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -329,9 +310,8 @@ fn apply_winner_shadow_and_nomination(
     pools: &SharedShiftPools,
     control_exclusions: &HashSet<String>,
     optional_precision: bool,
-    winner_used_trade_joint: bool,
     offices: Option<&[crate::layout::AssignedOperator]>,
-) -> Result<bool> {
+) -> Result<()> {
     // 只对最终 winner 做一次夜烟 trade/manufacture 归属比较；候选循环内不再
     // 为每个中枢候选重算整套生产填充。候选循环使用含喀兰杰市场的 trade_pool，
     // 这里的比较必须使用同一池，否则重填结果会与 winner 原结果漂移。
@@ -345,7 +325,6 @@ fn apply_winner_shadow_and_nomination(
             run.table,
         );
     }
-    let mut shadow_applied = false;
     if let Some(candidate_state) = apply_shadow_trade_manufacture_pair(
         run,
         plan,
@@ -374,11 +353,8 @@ fn apply_winner_shadow_and_nomination(
             && preserves_deferred_monster_consumption(run, &candidate_state.assignment)
         {
             run.state = candidate_state;
-            shadow_applied = true;
         }
     }
-    let symmetric_prunable =
-        !run.options.auto_rotation && winner_used_trade_joint && !shadow_applied;
     if run.state.nomination.is_some() {
         let offices = offices.unwrap_or(&[]);
         reconcile_peak_nomination(
@@ -401,7 +377,7 @@ fn apply_winner_shadow_and_nomination(
             }
         }
     }
-    Ok(symmetric_prunable)
+    Ok(())
 }
 
 fn finalize_pipeline_rooms(
