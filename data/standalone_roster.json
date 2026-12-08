@@ -166,6 +166,53 @@
           "gold",
           "originium"
         ]
+      },
+      {
+        "name": "黑键",
+        "order_types": [
+          "gold",
+          "originium"
+        ]
+      },
+      {
+        "name": "鸿雪",
+        "order_types": [
+          "gold"
+        ]
+      },
+      {
+        "name": "齐尔查克",
+        "order_types": [
+          "gold",
+          "originium"
+        ]
+      },
+      {
+        "name": "风絮",
+        "order_types": [
+          "gold",
+          "originium"
+        ]
+      },
+      {
+        "name": "乌有",
+        "min_tier": "tier_up",
+        "order_types": [
+          "gold",
+          "originium"
+        ]
+      },
+      {
+        "name": "图耶",
+        "order_types": [
+          "gold"
+        ]
+      },
+      {
+        "name": "绮良",
+        "order_types": [
+          "gold"
+        ]
       }
     ],
     "factory": [
@@ -334,6 +381,24 @@
         ]
       },
       {
+        "name": "结城理",
+        "min_tier": "tier_up",
+        "recipes": [
+          "gold",
+          "battle_record",
+          "originium"
+        ]
+      },
+      {
+        "name": "娜斯提",
+        "min_tier": "tier_up",
+        "recipes": [
+          "gold",
+          "battle_record",
+          "originium"
+        ]
+      },
+      {
         "name": "梅尔",
         "min_tier": "tier_up",
         "recipes": [
@@ -480,6 +545,14 @@
       },
       {
         "name": "空构",
+        "min_tier": "tier_up"
+      },
+      {
+        "name": "埃癸斯",
+        "min_tier": "tier_up"
+      },
+      {
+        "name": "缪尔赛思",
         "min_tier": "tier_up"
       }
     ],

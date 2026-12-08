@@ -76,7 +76,7 @@ impl ManuPoolEntry {
 /// 向后兼容别名
 pub type ManuPool = PoolCore<ManuPoolEntry>;
 
-const SYSTEM_ONLY_MANUFACTURE_OPERATORS: [&str; 3] = ["冬时", "温蒂", "迷迭香"];
+const SYSTEM_ONLY_MANUFACTURE_OPERATORS: [&str; 2] = ["冬时", "温蒂"];
 
 pub fn build_manufacture_pool(
     roster: &Roster,

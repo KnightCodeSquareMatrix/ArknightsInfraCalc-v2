@@ -75,7 +75,14 @@ pub fn collect_global_atoms(
                         } else {
                             room.level
                         },
-                        room_operator_count,
+                        room_operator_count: if assignment.dorm_autofill
+                            && room.kind == FacilityKind::Dormitory
+                            && produces_silent_echo(atom)
+                        {
+                            room.dorm_bed_count().max(room_operator_count)
+                        } else {
+                            room_operator_count
+                        },
                         room_id: room.id.clone(),
                     });
                 }

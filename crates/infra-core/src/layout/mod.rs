@@ -59,6 +59,11 @@ pub use resolve::{
     ResolvedTradeRoom,
 };
 pub(crate) use resolve::{resolve_control_input_layout, resolve_layout_snapshot};
+#[allow(unused_imports)]
+pub(crate) use resolve::{
+    resolve_control_input_layout_with_optimistic_supports,
+    resolve_layout_snapshot_with_optimistic_supports,
+};
 pub use shift::AssignShiftMode;
 pub use tier::OperatorTier;
 pub(crate) use vacancy_fill::plan_admits_workplace_candidate;

@@ -1,7 +1,11 @@
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
+use crate::global_resource::GlobalResourceKey;
 use crate::instances::{resolve_buff_ids, OperatorInstances};
 use crate::layout::{
-    AssignedOperator, FacilityKind, RoomBlueprint, RoomProduct, WorkforceIndex, TAG_DURIN,
-    TAG_RHINE,
+    AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomBlueprint, RoomProduct,
+    WorkforceIndex, TAG_DURIN, TAG_RHINE,
 };
 use crate::tier::PromotionTier;
 use crate::types::{Action, Condition, RecipeKind, Selector};
@@ -14,16 +18,12 @@ use DeferredSupportId::*;
 use FacilityKind::*;
 use SwitchPolicy::*;
 
-const SEES_TAG: &str = "cc_tag_sees";
-const SUI_TAG: &str = "cc.g.sui";
+pub(super) const SEES_TAG: &str = "cc_tag_sees";
+pub(super) const SUI_TAG: &str = "cc.g.sui";
 
 pub const ALL_SUPPORT_SPECS: [SupportSpec; 8] = [
     SupportSpec::new(SenshiDormSupport, RequiresProactiveFlag, HighestLevelDorm),
-    SupportSpec::new(
-        UlpianusDormAnchor,
-        RequiresProactiveFlag,
-        DormOrNormalBaseFallback,
-    ),
+    SupportSpec::new(UlpianusDormAnchor, RequiresProactiveFlag, DormThenWorkshop),
     SupportSpec::new(
         PerceptionHighestDormSupport,
         AlwaysIfActiveConsumer,
@@ -34,46 +34,18 @@ pub const ALL_SUPPORT_SPECS: [SupportSpec; 8] = [
         AlwaysIfActiveConsumer,
         MaxOccupancyDorm,
     ),
-    SupportSpec::new(
-        DurinTradeSupport,
-        AlwaysIfActiveConsumer,
-        AllowedFacilities {
-            allow_dorm: true,
-            allow_workshop: true,
-            allow_training_main: true,
-            allow_training_assist: false,
-            allow_office: true,
-            allow_power: true,
-            allow_recycle_shared: true,
-        },
-    ),
+    SupportSpec::new(DurinTradeSupport, AlwaysIfActiveConsumer, DormThenWorkshop),
     SupportSpec::new(
         SeesCrossStationSupport,
         RequiresProactiveFlag,
-        AllowedFacilities {
-            allow_dorm: true,
-            allow_workshop: true,
-            allow_training_main: false,
-            allow_training_assist: false,
-            allow_office: true,
-            allow_power: true,
-            allow_recycle_shared: false,
-        },
+        SeesOperatorSpecific,
     ),
     SupportSpec::new(
         RhineCrossStationSupport,
         RequiresProactiveFlag,
-        AllowedFacilities {
-            allow_dorm: true,
-            allow_workshop: true,
-            allow_training_main: true,
-            allow_training_assist: false,
-            allow_office: false,
-            allow_power: false,
-            allow_recycle_shared: true,
-        },
+        DormWorkshopRecycle,
     ),
-    SupportSpec::new(SuiProactiveFill, AlwaysIfActiveConsumer, NonDormOnlyForSui),
+    SupportSpec::new(SuiProactiveFill, AlwaysIfActiveConsumer, WorkshopOnly),
 ];
 
 pub fn room_buffs(
@@ -155,18 +127,24 @@ pub fn supply(
     instances: &OperatorInstances,
     table: &SkillTable,
 ) -> bool {
+    let tags = instances.tags_for(&op.name, op.tier());
+    supply_with_tags(id, op, instances, table, &tags)
+}
+
+pub(super) fn supply_with_tags(
+    id: DeferredSupportId,
+    op: &AssignedOperator,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    tags: &[String],
+) -> bool {
     let dorm = |ids: &[&str]| {
         instances
             .resolve_dorm_buff_ids(&op.name, op.tier())
             .iter()
             .any(|b| ids.contains(&b.as_str()) && table.get(b).is_some())
     };
-    let tagged = |tag| {
-        [PromotionTier::Tier0, PromotionTier::TierUp]
-            .into_iter()
-            .filter_map(|tier| instances.get(&op.name, tier))
-            .any(|instance| instance.tags.iter().any(|value| value == tag))
-    };
+    let tagged = |tag| tags.iter().any(|value| value == tag);
     match id {
         SenshiDormSupport => op.elite >= 2 && dorm(&["dorm_rec_bd_dungeon[000]"]),
         UlpianusDormAnchor => op.name == ULPIANUS_NAME,
@@ -178,7 +156,7 @@ pub fn supply(
                     _ => false,
                 }
         }
-        PerceptionMaxOccupancyDormSupport => dorm(&["dorm_bd_num[000]"]),
+        PerceptionMaxOccupancyDormSupport => op.name == "塑心" && dorm(&["dorm_bd_num[000]"]),
         DurinTradeSupport => tagged(TAG_DURIN),
         SeesCrossStationSupport => {
             matches!(op.name.as_str(), "埃癸斯" | "岳羽由加莉" | "虎狼丸") && tagged(SEES_TAG)
@@ -188,33 +166,219 @@ pub fn supply(
     }
 }
 
+pub(super) fn optimistic_dorm_output(
+    id: DeferredSupportId,
+    name: &str,
+    max_level: u8,
+    max_beds: u8,
+) -> Option<(GlobalResourceKey, u8, &'static str)> {
+    use GlobalResourceKey::*;
+
+    let (key, amount, buff) = match (id, name) {
+        (PerceptionHighestDormSupport, "爱丽丝") => (Dream, max_level, "dorm_rec_bd_n1_n2[000]"),
+        (PerceptionHighestDormSupport, "车尔尼") => {
+            (MusicalSection, max_level, "dorm_rec_bd_n1_n3[000]")
+        }
+        (SenshiDormSupport, _) => (MonsterCuisine, max_level, "dorm_rec_bd_dungeon[000]"),
+        (PerceptionMaxOccupancyDormSupport, _) => (SilentEcho, max_beds, "dorm_bd_num[000]"),
+        _ => return None,
+    };
+    (amount > 0).then_some((key, amount, buff))
+}
+
 pub fn remaining_demand(
     id: DeferredSupportId,
     workforce: &WorkforceIndex,
     power_consumer: bool,
 ) -> usize {
-    let tagged_count = |tag| {
+    let tagged_count = |tag: &str| {
+        if tag == TAG_DURIN {
+            return usize::from(workforce.durin_in_base);
+        }
         workforce
             .base_tagged_members
             .get(tag)
             .map_or(0, |ops| ops.len())
     };
+    demand_after_natural(
+        id,
+        tagged_count,
+        workforce
+            .effective_base_presence
+            .iter()
+            .any(|name| name == ULPIANUS_NAME),
+        usize::from(workforce.sui_non_dorm_operator_count),
+        power_consumer,
+    )
+}
+
+pub(super) fn demand_after_natural(
+    id: DeferredSupportId,
+    tagged_count: impl Fn(&str) -> usize,
+    has_ulpianus: bool,
+    non_dorm_sui: usize,
+    power_consumer: bool,
+) -> usize {
     match id {
-        UlpianusDormAnchor => usize::from(
-            !workforce
-                .effective_base_presence
-                .iter()
-                .any(|name| name == ULPIANUS_NAME),
-        ),
-        DurinTradeSupport => 4usize.saturating_sub(usize::from(workforce.durin_in_base)),
+        UlpianusDormAnchor => usize::from(!has_ulpianus),
+        DurinTradeSupport => 4usize.saturating_sub(tagged_count(TAG_DURIN)),
         SeesCrossStationSupport => 4usize.saturating_sub(tagged_count(SEES_TAG)),
         RhineCrossStationSupport => {
             (5 + usize::from(power_consumer)).saturating_sub(tagged_count(TAG_RHINE))
         }
-        SuiProactiveFill => {
-            5usize.saturating_sub(usize::from(workforce.sui_non_dorm_operator_count))
-        }
+        SuiProactiveFill => 5usize.saturating_sub(non_dorm_sui),
         PerceptionHighestDormSupport => 2,
         SenshiDormSupport | PerceptionMaxOccupancyDormSupport => 1,
+    }
+}
+
+struct Vacancy<'a> {
+    room: &'a RoomBlueprint,
+    occupied: usize,
+    free: usize,
+}
+
+#[derive(Default)]
+struct SeatChoices {
+    high_dorm: Option<usize>,
+    low_dorm: Option<usize>,
+    first_dorm: Option<usize>,
+    power: Option<usize>,
+    office: Option<usize>,
+    workshop: Option<usize>,
+    recycle: Option<usize>,
+}
+
+pub(super) struct SupportVacancies<'a> {
+    rooms: Vec<Vacancy<'a>>,
+    choices: SeatChoices,
+    dorm_autofill: bool,
+}
+
+impl<'a> SupportVacancies<'a> {
+    pub(super) fn new(
+        blueprint: &'a BaseBlueprint,
+        assignment: &BaseAssignment,
+        recycle_skill_reserve: usize,
+    ) -> Self {
+        let occupied: HashMap<_, _> = assignment
+            .iter_rooms()
+            .map(|room| (&room.room_id, room.operators.len()))
+            .collect();
+        let rooms = blueprint.rooms.iter().filter_map(|room| {
+            let occupied = occupied.get(&room.id).copied().unwrap_or(0);
+            let capacity = match room.kind {
+                Dormitory => usize::from(room.dorm_bed_count()),
+                Workshop | Office | PowerPlant => 1,
+                Recycle => room
+                    .operator_capacity()
+                    .saturating_sub(recycle_skill_reserve),
+                _ => return None,
+            };
+            let free = capacity.saturating_sub(occupied);
+            (free > 0).then_some(Vacancy {
+                room,
+                occupied,
+                free,
+            })
+        });
+        let mut vacancies = Self {
+            rooms: rooms.collect(),
+            choices: SeatChoices::default(),
+            dorm_autofill: assignment.dorm_autofill,
+        };
+        vacancies.refresh_choices();
+        vacancies
+    }
+
+    fn refresh_choices(&mut self) {
+        let free_rooms = || {
+            self.rooms
+                .iter()
+                .enumerate()
+                .filter(|(_, room)| room.free > 0)
+        };
+        let first = |kind| {
+            free_rooms()
+                .find(|(_, room)| room.room.kind == kind)
+                .map(|(index, _)| index)
+        };
+        let dorms = || free_rooms().filter(|(_, room)| room.room.kind == Dormitory);
+        self.choices = SeatChoices {
+            high_dorm: dorms()
+                .min_by_key(|(_, room)| (Reverse(room.room.level), &room.room.id.0))
+                .map(|(index, _)| index),
+            low_dorm: dorms()
+                .min_by_key(|(_, room)| (room.occupied, room.room.level, &room.room.id.0))
+                .map(|(index, _)| index),
+            first_dorm: first(Dormitory),
+            power: first(PowerPlant),
+            office: first(Office),
+            workshop: first(Workshop),
+            recycle: first(Recycle),
+        };
+    }
+
+    fn occupancy_dorm(&self, ordinary_rest_count: usize) -> Option<usize> {
+        let dorms = || {
+            self.rooms
+                .iter()
+                .enumerate()
+                .filter(|(_, room)| room.room.kind == Dormitory && room.free > 0)
+        };
+        let free_beds: usize = dorms().map(|(_, room)| room.free).sum();
+        if self.dorm_autofill || ordinary_rest_count >= free_beds {
+            return self.choices.first_dorm;
+        }
+        let mut remaining_rest = ordinary_rest_count;
+        dorms()
+            .map(|(index, room)| {
+                let with_support = room.occupied + 1 + remaining_rest.min(room.free - 1);
+                remaining_rest = remaining_rest.saturating_sub(room.free);
+                (
+                    index,
+                    Reverse(with_support),
+                    Reverse(room.room.level),
+                    &room.room.id.0,
+                )
+            })
+            .min_by_key(|(_, occupants, level, id)| (*occupants, *level, *id))
+            .map(|(index, ..)| index)
+    }
+
+    pub(super) fn pick(
+        &mut self,
+        strategy: ContainerStrategy,
+        name: &str,
+        admits_work: &impl Fn(&str, FacilityKind) -> bool,
+        ordinary_rest_count: impl FnOnce() -> usize,
+    ) -> Option<&'a RoomBlueprint> {
+        let seats = &self.choices;
+        let work = |index: Option<usize>, kind| index.filter(|_| admits_work(name, kind));
+        let workshop = || work(seats.workshop, Workshop);
+        let index = match strategy {
+            HighestLevelDorm => seats.high_dorm,
+            MaxOccupancyDorm => self.occupancy_dorm(ordinary_rest_count()),
+            DormThenWorkshop => seats.low_dorm.or_else(workshop),
+            SeesOperatorSpecific => {
+                let preferred = match name {
+                    "埃癸斯" => work(seats.power, PowerPlant),
+                    "岳羽由加莉" => work(seats.office, Office),
+                    _ => None,
+                };
+                preferred.or(seats.first_dorm).or_else(workshop)
+            }
+            DormWorkshopRecycle => seats
+                .first_dorm
+                .or_else(workshop)
+                .or_else(|| work(seats.recycle, Recycle)),
+            WorkshopOnly => workshop(),
+        }?;
+        let seat = &mut self.rooms[index];
+        let room = seat.room;
+        seat.free -= 1;
+        seat.occupied += 1;
+        self.refresh_choices();
+        Some(room)
     }
 }

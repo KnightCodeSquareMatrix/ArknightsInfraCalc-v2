@@ -2,6 +2,7 @@ use crate::control::{
     apply_control_to_layout, apply_control_to_layout_with_trace, ControlOperator,
     ControlSettlementTrace,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,8 +12,10 @@ use crate::instances::OperatorInstances;
 use crate::layout::assignment::{AssignedOperator, BaseAssignment};
 use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId, RoomProduct};
 use crate::layout::context::{LayoutContext, DEFAULT_DORM_OCCUPANT_COUNT};
+use crate::layout::deferred_support::{project_optimistic_support_layout, OptimisticSupports};
 use crate::layout::workforce::WorkforceIndex;
 use crate::manufacture::input::ManuOperator;
+use crate::operbox::OperBox;
 use crate::pool::compile_operator_atoms;
 use crate::power::{apply_power_to_layout, PowerOperator};
 use crate::skill_table::SkillTable;
@@ -150,12 +153,13 @@ fn resolve_base_core(
     mood: f64,
     trace_enabled: bool,
     stop_before_control: bool,
+    optimistic: Option<OptimisticSupports<'_>>,
 ) -> Result<ResolvedBaseCore> {
     blueprint.validate()?;
     let mut trace = ResolveTrace::default();
 
     let phase_started = Instant::now();
-    let workforce = WorkforceIndex::build(blueprint, assignment, instances);
+    let mut workforce = WorkforceIndex::build(blueprint, assignment, instances);
     crate::profile::record_resolve_phase(
         crate::profile::ResolvePhase::Workforce,
         phase_started.elapsed(),
@@ -222,6 +226,19 @@ fn resolve_base_core(
         layout.sui_facility_count = workforce.sui_facility_count;
         layout.sui_non_dorm_operator_count = workforce.sui_non_dorm_operator_count;
     }
+    let mut active_global_buffs = HashSet::new();
+    if let (Some(input), Some(instances), Some(table)) = (&optimistic, instances, table) {
+        project_optimistic_support_layout(
+            blueprint,
+            assignment,
+            instances,
+            table,
+            input,
+            &mut workforce,
+            &mut layout,
+            &mut active_global_buffs,
+        );
+    }
     workforce.apply_to_layout(&mut layout);
     if let Some(instances) = instances {
         workforce.apply_cross_facility_stats(&mut layout, blueprint, Some(instances));
@@ -231,7 +248,6 @@ fn resolve_base_core(
         phase_started.elapsed(),
     );
 
-    let mut active_global_buffs = std::collections::HashSet::new();
     if let (Some(instances), Some(table)) = (instances, table) {
         let mechanics_started = Instant::now();
         let power_ops: Vec<(RoomId, PowerOperator)> = workforce
@@ -285,14 +301,14 @@ fn resolve_base_core(
             support_started.elapsed(),
         );
         let mechanics_started = Instant::now();
-        if stop_before_control {
+        if stop_before_control && optimistic.is_none() {
             return Ok(ResolvedBaseCore {
                 workforce,
                 layout,
                 trace,
             });
         }
-        if !control_ops.is_empty() {
+        if !stop_before_control && !control_ops.is_empty() {
             if trace_enabled {
                 let (_, control_trace) =
                     apply_control_to_layout_with_trace(&mut layout, &control_ops, table, mood);
@@ -310,14 +326,16 @@ fn resolve_base_core(
                 .collect();
         }
 
-        crate::office::apply_office_to_layout(
-            &mut layout,
-            blueprint,
-            assignment,
-            instances,
-            table,
-            mood,
-        );
+        if !stop_before_control {
+            crate::office::apply_office_to_layout(
+                &mut layout,
+                blueprint,
+                assignment,
+                instances,
+                table,
+                mood,
+            );
+        }
         crate::profile::record_resolve_phase(
             crate::profile::ResolvePhase::Mechanics,
             mechanics_started.elapsed(),
@@ -398,6 +416,7 @@ fn resolve_base_inner(
         mood,
         trace_enabled,
         false,
+        None,
     )?;
     let ResolvedBaseCore {
         workforce,
@@ -447,20 +466,64 @@ pub(crate) fn resolve_layout_snapshot(
     table: Option<&SkillTable>,
     mood: f64,
 ) -> Result<LayoutContext> {
+    resolve_layout_snapshot_inner(blueprint, assignment, instances, table, mood, None)
+}
+
+fn resolve_layout_snapshot_inner(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: Option<&OperatorInstances>,
+    table: Option<&SkillTable>,
+    mood: f64,
+    optimistic: Option<OptimisticSupports<'_>>,
+) -> Result<LayoutContext> {
     let started = Instant::now();
     let _resolve_perf = crate::profile::begin_resolve_perf();
-    let result = resolve_base_core(blueprint, assignment, instances, table, mood, false, false)
-        .and_then(|core| {
-            validate_support_room_constraints(
-                blueprint,
-                assignment,
-                core.layout.work_hours,
-                instances.is_none() || table.is_none(),
-            )?;
-            Ok(core.layout)
-        });
+    let result = resolve_base_core(
+        blueprint, assignment, instances, table, mood, false, false, optimistic,
+    )
+    .and_then(|core| {
+        validate_support_room_constraints(
+            blueprint,
+            assignment,
+            core.layout.work_hours,
+            instances.is_none() || table.is_none(),
+        )?;
+        Ok(core.layout)
+    });
     crate::profile::record_resolve(started.elapsed());
     result
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn resolve_layout_snapshot_with_optimistic_supports(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    mood: f64,
+    support_combinations_enable: bool,
+    auto_rotation: bool,
+    excluded_supply: &HashSet<String>,
+    assume_four_durin: bool,
+) -> Result<LayoutContext> {
+    if auto_rotation {
+        return resolve_layout_snapshot(blueprint, assignment, Some(instances), Some(table), mood);
+    }
+    resolve_layout_snapshot_inner(
+        blueprint,
+        assignment,
+        Some(instances),
+        Some(table),
+        mood,
+        Some(OptimisticSupports {
+            operbox,
+            support_combinations_enable,
+            excluded_supply,
+            assume_four_durin,
+        }),
+    )
 }
 
 fn validate_support_room_constraints(
@@ -555,6 +618,41 @@ pub(crate) fn resolve_control_input_layout(
         mood,
         false,
         true,
+        None,
+    )
+    .map(|core| core.layout)
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn resolve_control_input_layout_with_optimistic_supports(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    mood: f64,
+    support_combinations_enable: bool,
+    auto_rotation: bool,
+    excluded_supply: &HashSet<String>,
+    assume_four_durin: bool,
+) -> Result<LayoutContext> {
+    if auto_rotation {
+        return resolve_control_input_layout(blueprint, assignment, instances, table, mood);
+    }
+    resolve_base_core(
+        blueprint,
+        assignment,
+        Some(instances),
+        Some(table),
+        mood,
+        false,
+        true,
+        Some(OptimisticSupports {
+            operbox,
+            support_combinations_enable,
+            excluded_supply,
+            assume_four_durin,
+        }),
     )
     .map(|core| core.layout)
 }

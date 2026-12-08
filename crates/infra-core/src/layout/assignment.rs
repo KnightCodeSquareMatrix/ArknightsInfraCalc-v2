@@ -537,6 +537,10 @@ pub struct BaseAssignment {
     /// Execution fact submitted by dorm completion; wording never controls MAA.
     #[serde(skip)]
     pub(crate) dorm_autofill: bool,
+    #[serde(skip)]
+    pub deferred_support_placements: Vec<crate::layout::deferred_support::DeferredSupportPlacement>,
+    #[serde(skip)]
+    pub four_gold_active: bool,
     /// Room permutations committed by warmup continuity during construction.
     #[serde(skip)]
     pub(crate) rotation_room_moves: std::collections::HashMap<RoomId, RoomId>,
@@ -548,6 +552,26 @@ pub struct BaseAssignment {
 }
 
 impl BaseAssignment {
+    pub fn clear_deferred_supports(&mut self) {
+        let mut placed: HashMap<_, HashSet<_>> = HashMap::new();
+        for placement in std::mem::take(&mut self.deferred_support_placements) {
+            placed
+                .entry(placement.room_id)
+                .or_default()
+                .insert(placement.operator_name);
+        }
+        for room in &mut self.rooms {
+            if let Some(names) = placed.get(&room.room_id) {
+                let before = room.operators.len();
+                room.operators.retain(|op| !names.contains(&op.name));
+                if room.operators.len() != before {
+                    room.efficiency = None;
+                    room.notes.clear();
+                }
+            }
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let json = std::fs::read_to_string(path)?;
         serde_json::from_str(&json)
