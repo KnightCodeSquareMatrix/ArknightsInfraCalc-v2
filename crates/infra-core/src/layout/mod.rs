@@ -2,6 +2,7 @@ pub(crate) mod assign;
 mod assignment;
 mod blueprint;
 mod context;
+pub mod deferred_support;
 mod occupancy;
 pub(crate) use occupancy::*;
 mod orchestrate;
