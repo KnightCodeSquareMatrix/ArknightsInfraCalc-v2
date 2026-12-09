@@ -19,7 +19,8 @@ use super::super::fiammetta_events;
 use super::super::rotation_scoring::clear_production_efficiencies;
 use super::super::rotation_types::{
     validate_rotation_duration_hours, DailyTotals, RoomEfficiencyLine, ShiftEfficiencies,
-    ShiftTransition, TeamAssignment, TeamRotationReport, TeamShiftResult, TimedRotationProfile,
+    ShiftTransition, TeamAssignment, TeamLabel, TeamRotationReport, TeamShiftResult,
+    TimedRotationProfile,
 };
 use super::super::shift_bind::shift_binds_from_plan;
 use super::*;
@@ -248,6 +249,10 @@ pub(super) fn prepare_rotation_state(
     let draft_mood_model = state.mood_model.clone();
     let model = resolve_mood_model(draft_mood_model.as_deref())?;
     let report = &mut state.report;
+    // The 8/8/4/4 probe reuses prepared assignments but keeps the ABC team roster.
+    for shift in &mut report.shifts {
+        shift.assignment.clear_deferred_supports();
+    }
     // Ordinary proposals have no cross-team dependency; confirm them before
     // any new workplace uses their recovery. Specialized candidates validate
     // their promised actions before reaching this boundary.
@@ -298,6 +303,7 @@ pub(super) fn prepare_rotation_state(
             Err(error) => return Err(error),
         }
     }
+    materialize_rotation_deferred_supports(blueprint, operbox, instances, table, report, model)?;
     if let Err(error) = fill_rotation_vacancies_with_model(
         blueprint,
         operbox,
@@ -338,6 +344,177 @@ pub(super) fn prepare_rotation_state(
         })?;
     }
     state.prepared = true;
+    Ok(())
+}
+
+fn materialize_rotation_deferred_supports(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    report: &mut TeamRotationReport,
+    model: &MoodModel,
+) -> Result<()> {
+    let ordinary_rest_by_shift = dorm_finalizer::ordinary_rest_by_shift(blueprint, &report.shifts);
+    let pre_work_by_shift: Vec<_> = report
+        .shifts
+        .iter()
+        .map(|shift| shift.assignment.work_position_operator_names(blueprint))
+        .collect();
+    let pre_work_any_shift: HashSet<&str> = pre_work_by_shift
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    let mut current_work_by_shift = pre_work_by_shift.clone();
+    let shift_count = report.shifts.len();
+    let two_team = report.profile.is_two_team();
+    let track_team_members = two_team || report.profile.is_single_shift();
+    let shift_active_teams: Vec<Vec<TeamLabel>> = report
+        .shifts
+        .iter()
+        .map(|shift| shift.active_teams.clone())
+        .collect();
+
+    for index in 0..shift_count {
+        if report.shifts[index].transition == ShiftTransition::FiammettaOnly {
+            continue;
+        }
+        let mut continuation_end = index + 1;
+        while continuation_end < shift_count
+            && report.shifts[continuation_end].transition == ShiftTransition::FiammettaOnly
+        {
+            continuation_end += 1;
+        }
+        let shift = &mut report.shifts[index];
+        let Some(plan) = report.assignment_plans.get(shift.plan_index) else {
+            continue;
+        };
+        if plan.auto_rotation || shift.assignment.auto_rotation {
+            continue;
+        }
+        let work_hours = shift.assignment.work_hours.unwrap_or(shift.duration_hours);
+        let admitted =
+            operbox.with_roster_eta_with_model(blueprint, instances, work_hours, Some(model))?;
+        let mut excluded: HashSet<_> = plan.excluded_operators.iter().cloned().collect();
+        excluded.insert(fiammetta_events::FIAMMETTA_NAME.to_string());
+        let support_operbox = operbox.excluding(&excluded);
+        let inactive_team_names: HashSet<&str> = report
+            .teams
+            .iter()
+            .filter(|team| !shift.active_teams.contains(&team.label))
+            .flat_map(|team| team.operators.iter().map(String::as_str))
+            .collect();
+        let work_filter = |name: &str, kind| {
+            if kind != FacilityKind::Workshop
+                || excluded.contains(name)
+                || !admitted.admits_facility(name, kind)
+            {
+                return false;
+            }
+            if shift_count <= 1 {
+                return true;
+            }
+            if pre_work_any_shift.contains(name) || inactive_team_names.contains(name) {
+                return false;
+            }
+            let other_work_count = current_work_by_shift
+                .iter()
+                .enumerate()
+                .filter(|(other, names)| *other != index && names.contains(name))
+                .count();
+            if two_team {
+                let other_team_work =
+                    current_work_by_shift
+                        .iter()
+                        .enumerate()
+                        .any(|(other, names)| {
+                            other != index
+                                && shift_active_teams[other] != shift_active_teams[index]
+                                && names.contains(name)
+                        });
+                !other_team_work && other_work_count + (continuation_end - index) < shift_count
+            } else {
+                other_work_count + (continuation_end - index) < shift_count
+            }
+        };
+        crate::layout::deferred_support::materialize_linear_supports(
+            blueprint,
+            &mut shift.assignment,
+            &support_operbox,
+            instances,
+            table,
+            plan.support_combinations_enable,
+            plan.auto_rotation,
+            &ordinary_rest_by_shift[index],
+            Some(&work_filter),
+        );
+        let base_work_placements: Vec<_> = shift
+            .assignment
+            .deferred_support_placements
+            .iter()
+            .filter(|placement| {
+                blueprint
+                    .room(&placement.room_id)
+                    .is_some_and(|room| room.kind == FacilityKind::Workshop)
+            })
+            .filter_map(|placement| {
+                shift
+                    .assignment
+                    .operators_in(&placement.room_id)
+                    .iter()
+                    .find(|op| op.name == placement.operator_name)
+                    .map(|op| (placement.clone(), op.clone()))
+            })
+            .collect();
+        let placed_workers = base_work_placements.iter().map(|(_, op)| op.name.clone());
+        current_work_by_shift[index].extend(placed_workers.clone());
+        if track_team_members && !base_work_placements.is_empty() {
+            if let Some(team) = shift
+                .active_teams
+                .first()
+                .and_then(|label| report.teams.iter_mut().find(|team| team.label == *label))
+            {
+                team.operators.extend(placed_workers);
+                team.operators.sort();
+                team.operators.dedup();
+            }
+        }
+
+        for cont_idx in index + 1..continuation_end {
+            let assignment = &mut report.shifts[cont_idx].assignment;
+            let mut occupied = assignment.occupied_operator_names();
+            let mut inherited_placements = Vec::new();
+            for (placement, operator) in &base_work_placements {
+                let crew = assignment.operators_in(&placement.room_id);
+                if !crew.iter().any(|op| op.name == operator.name) {
+                    if !occupied.insert(operator.name.clone()) {
+                        continue;
+                    }
+                    let mut crew = crew.to_vec();
+                    crew.push(operator.clone());
+                    assignment.set_room(placement.room_id.clone(), crew);
+                }
+                current_work_by_shift[cont_idx].insert(operator.name.clone());
+                inherited_placements.push(placement.clone());
+            }
+            crate::layout::deferred_support::materialize_linear_supports(
+                blueprint,
+                assignment,
+                &support_operbox,
+                instances,
+                table,
+                plan.support_combinations_enable,
+                plan.auto_rotation,
+                &ordinary_rest_by_shift[cont_idx],
+                Some(&|_, _| false),
+            );
+            // Restore provenance after dorm support materialization clears old placements.
+            assignment
+                .deferred_support_placements
+                .extend(inherited_placements);
+        }
+    }
     Ok(())
 }
 

@@ -291,6 +291,19 @@ impl<'a> SupportVacancies<'a> {
         vacancies
     }
 
+    pub(super) fn reserve_first_dorm_beds(&mut self, mut count: usize) {
+        for room in &mut self.rooms {
+            if room.room.kind != Dormitory || count == 0 {
+                continue;
+            }
+            let take = room.free.min(count);
+            room.free -= take;
+            room.occupied += take;
+            count -= take;
+        }
+        self.refresh_choices();
+    }
+
     fn refresh_choices(&mut self) {
         let free_rooms = || {
             self.rooms

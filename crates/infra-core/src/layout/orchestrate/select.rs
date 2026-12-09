@@ -12,7 +12,7 @@ use crate::skill_table::{default_skill_table_path, SkillTable};
 const ABYSSAL_CONTROL_BETA_BUFF: &str = "control_mp_aegir2[010]";
 const ABYSSAL_TAG: &str = "cc.g.abyssal";
 
-use super::plan::AssignmentPlan;
+use super::plan::{AssignmentPlan, SystemConstraint};
 use super::rules::{
     compile_rule_specs, compile_rules, default_rule_catalog_for_table, validate_rule_preferences,
     CompiledRules, RuleCatalog, RuleCompileContext,
@@ -282,7 +282,7 @@ fn compile_plan_once(
 ) -> Result<(AssignmentPlan, BaseAssignment)> {
     cancel.check()?;
     let shift_hours = seed.work_hours.unwrap_or(24.0);
-    // 阶段 A（>=18）：先行体系（含 4gold/trade_core/automation_group/pinus/rosemary/human_fireworks_perception）。
+    // 阶段 A（>=18）：先行体系（含 4gold/trade_core/automation_group/pinus/human_fireworks_perception）。
     let mut compiled = compile_rules(
         catalog,
         &RuleCompileContext {
@@ -309,6 +309,32 @@ fn compile_plan_once(
     rule_skip.extend(compiled.skip_rule_ids.iter().cloned());
     let mut inherited_excluded: std::collections::HashSet<_> =
         compiled.excluded_operators.iter().cloned().collect();
+
+    let perception_deferred_eligible = crate::layout::deferred_support::perception_chain_eligible(
+        blueprint,
+        &compiled.scratch,
+        operbox,
+        instances,
+        table,
+        mood,
+        &inherited_excluded,
+        skip_system_ids,
+    );
+    if perception_deferred_eligible {
+        rule_skip.insert("human_fireworks_pure".into());
+        for teammate in ["清流", "温蒂"] {
+            let already_forbidden = compiled.constraints.iter().any(|constraint| {
+                matches!(constraint, SystemConstraint::ForbidSameRoom { a, b }
+                    if (a == "迷迭香" && b == teammate) || (a == teammate && b == "迷迭香"))
+            });
+            if !already_forbidden {
+                compiled.constraints.push(SystemConstraint::ForbidSameRoom {
+                    a: "迷迭香".into(),
+                    b: teammate.into(),
+                });
+            }
+        }
+    }
 
     // 阶段 B（15..=17）：峰值专用组合（纯人间烟火 17 -> 龙门 16 -> 怪猎延迟双路径 15）。
     let mid = compile_rules(
@@ -473,6 +499,7 @@ fn compile_plan_once(
         skipped_system_ids: skip_system_ids.clone(),
         support_combinations_enable: false,
         auto_rotation: seed.auto_rotation,
+        perception_deferred_eligible,
         committed_deferred_claims: Vec::new(),
         mode,
         activated: compiled.activated,

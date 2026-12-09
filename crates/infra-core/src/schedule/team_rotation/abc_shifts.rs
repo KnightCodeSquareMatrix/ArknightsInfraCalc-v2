@@ -4,7 +4,9 @@ use std::time::Instant;
 use crate::efficiency::Efficiency;
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
-use crate::layout::{AssignBaseOptions, AssignedOperator, BaseAssignment, BaseBlueprint, RoomId};
+use crate::layout::{
+    AssignBaseOptions, AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
+};
 use crate::skill_table::SkillTable;
 
 use super::super::base_rotation::evaluate_base_assignment_efficiencies_with_model_and_cancel;
@@ -73,8 +75,9 @@ fn assign_shift_control_and_aux(
         table,
         control_options.resolved_mood(&scaffold.mood_model)?,
     )?;
-    let selection_exclusions =
-        crate::layout::assign::office_control::control_exclusions(blueprint, a, peak_plan);
+    let selection_exclusions = crate::layout::assign::office_control::control_exclusions(
+        blueprint, a, peak_plan, instances, table,
+    );
     if current_layout.office_room_count == 0 {
         if let Some(final_pool) = final_pool {
             crate::layout::assign_control_with_saileach(
@@ -103,7 +106,7 @@ fn assign_shift_control_and_aux(
                        op: &AssignedOperator|
          -> Result<bool> {
             if !crate::layout::plan_admits_workplace_candidate(
-                blueprint, peak_plan, trial, room, op,
+                blueprint, peak_plan, trial, room, op, instances, table,
             ) {
                 return Ok(false);
             }
@@ -151,6 +154,8 @@ fn assign_shift_control_and_aux(
     assign_meetings_for_shift(
         a,
         blueprint,
+        &scaffold.admitted,
+        &scaffold.peak_plan.excluded_operators,
         active,
         &dirs.rotating_meeting_team,
         &dirs.meeting_pool,
@@ -166,6 +171,26 @@ fn assign_shift_control_and_aux(
         &dirs.recycle_skill_pool,
     );
     Ok(())
+}
+
+fn peak_active_rooms(active: &[TeamLabel], halves: &AbcHalvesState) -> HashSet<RoomId> {
+    [
+        (TeamLabel::Alpha, &halves.alpha),
+        (TeamLabel::Beta, &halves.beta),
+    ]
+    .into_iter()
+    .filter(|(label, _)| active.contains(label))
+    .flat_map(|(_, half)| half.iter_rooms().map(|room| room.room_id.clone()))
+    .collect()
+}
+
+fn shift_four_gold_active(
+    blueprint: &BaseBlueprint,
+    scaffold: &AbcPeakScaffold,
+    assignment: &BaseAssignment,
+) -> bool {
+    scaffold.peak.four_gold_active
+        && assignment.works_in_facility(blueprint, FacilityKind::TradePost, "鸿雪")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -201,6 +226,7 @@ fn assemble_abc_s2_abyssal_shift(
         &dirs.rotating_anchor_team,
     )?;
     clear_room(&mut base, "control");
+    base.four_gold_active = shift_four_gold_active(blueprint, scaffold, &base);
     let mut base_used = base.operator_names();
     assign_shift_control_and_aux(
         blueprint,
@@ -219,12 +245,14 @@ fn assemble_abc_s2_abyssal_shift(
         &[],
     )?;
     let mut base_warmup_rooms = warmup_sticky_rooms.clone();
+    let active_peak_rooms = peak_active_rooms(active, halves);
     align_warmup_rooms(
         blueprint,
         instances,
         &mut base,
         &mut base_warmup_rooms,
         &scaffold.originium_pair,
+        &active_peak_rooms,
     );
     let score_base = evaluate_base_assignment_efficiencies_with_model_and_cancel(
         blueprint,
@@ -239,6 +267,7 @@ fn assemble_abc_s2_abyssal_shift(
     // 路径 B: 有深海（S2 短班候选）
     let mut abyssal_perf = crate::profile::start_solver_stage("rotation_abc", "abyssal_backup");
     let alpha_blocked_ops: HashSet<String> = operators_of(&halves.alpha).into_iter().collect();
+    let forbid_same_room = super::forbid_same_room_pairs(&scaffold.peak_plan);
     let abyssal_candidates = build_abyssal_s2_candidates(&AbyssalBuildCtx {
         operbox,
         instances,
@@ -255,6 +284,7 @@ fn assemble_abc_s2_abyssal_shift(
         gamma_h1: &halves.gamma_h1,
         mutable_manu_rooms: &halves.h1.manu,
         required_manu_by_room: &halves.required_manu_by_room,
+        forbid_same_room: &forbid_same_room,
         admitted_control_producer: dirs.branch_producer.as_deref(),
     })?;
     let mut best_abyssal: Option<(AbyssalCandidate, ShiftEfficiencies, HashMap<String, RoomId>)> =
@@ -268,6 +298,8 @@ fn assemble_abc_s2_abyssal_shift(
             &dirs.rotating_anchor_team,
         )?;
         clear_room(&mut candidate.assignment, "control");
+        candidate.assignment.four_gold_active =
+            shift_four_gold_active(blueprint, scaffold, &candidate.assignment);
         let mut aby_used = candidate.assignment.operator_names();
         let control_producer = candidate.control_producer.clone();
         assign_shift_control_and_aux(
@@ -293,6 +325,7 @@ fn assemble_abc_s2_abyssal_shift(
             &mut candidate.assignment,
             &mut candidate_warmup_rooms,
             &scaffold.originium_pair,
+            &active_peak_rooms,
         );
         if !candidate
             .assignment
@@ -398,6 +431,7 @@ fn assemble_abc_ordinary_shift(
         &dirs.rotating_anchor_team,
     )?;
     clear_room(&mut assignment, "control");
+    assignment.four_gold_active = shift_four_gold_active(blueprint, scaffold, &assignment);
     let mut s13_used = assignment.operator_names();
     assign_shift_control_and_aux(
         blueprint,
@@ -421,6 +455,7 @@ fn assemble_abc_ordinary_shift(
         &mut assignment,
         warmup_sticky_rooms,
         &scaffold.originium_pair,
+        &peak_active_rooms(active, halves),
     );
     Ok(TeamShiftResult {
         index,

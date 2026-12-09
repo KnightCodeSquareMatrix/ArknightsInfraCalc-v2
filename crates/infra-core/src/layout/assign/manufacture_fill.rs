@@ -96,11 +96,25 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
             Some(RoomProduct::Factory { recipe }) => *recipe,
             _ => continue,
         };
-        let current_layout = super::run::resolve_work_layout(
+        let mut current_layout = super::run::resolve_work_layout(
             blueprint, assignment, operbox, instances, table, options, occupancy, false,
         )?;
-        let opts = manu_options(&current_layout, options, recipe, room.level)?;
         let existing = assignment.operators_in(&room.id);
+        if !existing.is_empty() {
+            let room_atoms = existing.iter().map(|op| {
+                let ids = instances.resolve_manufacture_buff_ids(&op.name, op.tier());
+                table.compile_manufacture_atoms(&ids)
+            });
+            let mut room_global = current_layout.global.clone();
+            crate::layout::resolve::deduct_room_global_atoms(
+                &mut room_global,
+                room_atoms,
+                &current_layout,
+            );
+            current_layout.global = room_global;
+        }
+        let mut opts = manu_options(&current_layout, options, recipe, room.level)?;
+        opts.forbid_same_room = forbid_same_room.to_vec();
         if existing.len() > 1 {
             let anchors: Vec<_> = existing
                 .iter()
@@ -113,6 +127,12 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
                 ));
                 continue;
             }
+            let mut forbidden: Vec<_> = existing
+                .iter()
+                .flat_map(|op| forbidden_teammates(&op.name, forbid_same_room))
+                .collect();
+            forbidden.sort_unstable();
+            forbidden.dedup();
             assign_manu_room_with_anchors_with_occupancy(
                 assignment,
                 &room.id,
@@ -126,7 +146,8 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
                 occupancy,
                 &[],
                 &[],
-                &[],
+                &forbidden,
+                forbid_same_room,
             )?;
             continue;
         }
@@ -143,7 +164,7 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
                 Err(Error::NoCandidate(_)) => {
                     match pick_manu_hit(pool, table, opts, &room_query, options.top_k) {
                         Ok(hit) => Ok(hit),
-                        Err(Error::NoCandidate(_)) => pick_capacity_manu_hit(
+                        Err(Error::NoCandidate(_)) => pick_capacity_manu_hit_with_forbid(
                             pool,
                             table,
                             &current_layout,
@@ -151,6 +172,7 @@ pub(super) fn assign_manufacture_lines_skipping_with_occupancy(
                             recipe,
                             &room_query,
                             room.level,
+                            forbid_same_room,
                         ),
                         Err(err) => Err(err),
                     }
@@ -487,6 +509,7 @@ pub(crate) fn refill_manu_room_with_core(
     instances: &crate::instances::OperatorInstances,
     options: &AssignBaseOptions,
     forbidden_names: &[String],
+    forbid_same_room: &[(String, String)],
     assignment: &mut BaseAssignment,
 ) -> Result<()> {
     let room = blueprint
@@ -502,7 +525,8 @@ pub(crate) fn refill_manu_room_with_core(
     assignment.remove_operators_where(|_, operator| operator.name == core);
     assignment.set_room(room_id.clone(), Vec::new());
     let occupancy = OccupancyState::from_seed(blueprint, assignment);
-    let forbidden: HashSet<String> = forbidden_names.iter().cloned().collect();
+    let mut forbidden: HashSet<String> = forbidden_names.iter().cloned().collect();
+    forbidden.extend(forbidden_teammates(core, forbid_same_room));
     let mut query = occupancy.query_for_room(Some(FacilityKind::Factory));
     query.forbid_names(forbidden.iter().cloned());
     let effective_mood = options.effective_mood()?;
@@ -525,6 +549,7 @@ pub(crate) fn refill_manu_room_with_core(
             layout: std::sync::Arc::new(layout),
             recipe_mode: crate::manufacture::ManuSearchRecipeMode::Single(*recipe),
             must_include_name: Some(core.to_string()),
+            forbid_same_room: forbid_same_room.to_vec(),
             full_pool: true,
             mood_model: options.mood_model.clone(),
             cancel: options.cancel.clone(),
@@ -562,6 +587,7 @@ pub(crate) fn assign_manu_room_with_anchors(
     room_level: u8,
     used: &mut HashSet<String>,
     forbidden_filler_buff_ids: &[&str],
+    forbid_same_room: &[(String, String)],
 ) -> Result<()> {
     let empty_blueprint = BaseBlueprint {
         template: None,
@@ -584,6 +610,7 @@ pub(crate) fn assign_manu_room_with_anchors(
         forbidden_filler_buff_ids,
         &[],
         &[],
+        forbid_same_room,
     )?;
     occupancy.sync_legacy_used(None, used);
     Ok(())
@@ -604,6 +631,7 @@ pub(crate) fn assign_manu_room_with_anchors_with_occupancy(
     forbidden_filler_buff_ids: &[&str],
     allow_anchor_names: &[String],
     forbidden_filler_names: &[String],
+    forbid_same_room: &[(String, String)],
 ) -> Result<()> {
     let capacity = station_operator_capacity(room_level);
     if anchors.is_empty() || anchors.len() > capacity {
@@ -676,6 +704,11 @@ pub(crate) fn assign_manu_room_with_anchors_with_occupancy(
             &mut ticks,
             &mut entries,
             &mut |entries| {
+                if forbid_same_room.iter().any(|(a, b)| {
+                    entries.iter().any(|e| e.name == *a) && entries.iter().any(|e| e.name == *b)
+                }) {
+                    return Ok(());
+                }
                 let Some(hit) =
                     score_manu_entries(entries, table, &score_layout, options, recipe, room_level)?
                 else {
@@ -869,6 +902,20 @@ pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
     used: &U,
     room_level: u8,
 ) -> Result<ManuSearchHit> {
+    pick_capacity_manu_hit_with_forbid(pool, table, layout, options, recipe, used, room_level, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pick_capacity_manu_hit_with_forbid<U: BlockedNameLookup + ?Sized>(
+    pool: &ManuPool,
+    table: &SkillTable,
+    layout: &LayoutContext,
+    options: &AssignBaseOptions,
+    recipe: RecipeKind,
+    used: &U,
+    room_level: u8,
+    forbid_same_room: &[(String, String)],
+) -> Result<ManuSearchHit> {
     let capacity = station_operator_capacity(room_level);
     if options.auto_rotation {
         let ready_pool = filter_manufacture_pool_by_lookup(pool, used);
@@ -877,6 +924,7 @@ pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
             options.cancel.check()?;
             let mut opts = manu_options(layout, options, recipe, room_level)?;
             opts.operator_capacity = count;
+            opts.forbid_same_room = forbid_same_room.to_vec();
             match search_manu_hit_in_pool(
                 &ready_pool,
                 table,
@@ -896,17 +944,26 @@ pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
     }
     let effective_mood = options.effective_mood()?;
     let general_pool = filter_general_manufacture_search_pool(pool);
-    let entries: Vec<_> = general_pool
-        .entries
-        .iter()
-        .filter(|entry| !used.is_blocked_name(&entry.name))
-        .take(capacity)
-        .cloned()
-        .collect();
-    let operators = entries
-        .iter()
-        .map(|entry| entry.to_manu_operator())
-        .collect();
+    let mut operators = Vec::with_capacity(capacity);
+    for entry in &general_pool.entries {
+        if operators.len() == capacity {
+            break;
+        }
+        if used.is_blocked_name(&entry.name) {
+            continue;
+        }
+        let forbidden = forbidden_teammates(&entry.name, forbid_same_room);
+        if operators
+            .iter()
+            .any(|op: &crate::manufacture::ManuOperator| forbidden.contains(&op.name))
+        {
+            continue;
+        }
+        operators.push(entry.to_manu_operator());
+        if !crate::search::manufacture_peers_compatible(&operators, table) {
+            operators.pop();
+        }
+    }
     let input = crate::manufacture::ManuRoomInput {
         level: room_level,
         operators,
@@ -922,7 +979,7 @@ pub(super) fn pick_capacity_manu_hit<U: BlockedNameLookup + ?Sized>(
         options.mood_model.as_deref(),
         &options.cancel,
     )?;
-    let names = entries.iter().map(|entry| entry.name.clone()).collect();
+    let names = input.operators.iter().map(|op| op.name.clone()).collect();
     let mut per_station = crate::manufacture::ManuProdBreakdown::default();
     let mut storage = crate::manufacture::ManuStorageBreakdown::default();
     let recipe_label = match recipe {

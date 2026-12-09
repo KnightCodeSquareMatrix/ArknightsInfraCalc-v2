@@ -169,6 +169,55 @@ pub(super) fn resolve_work_layout(
     occupancy: &OccupancyState,
     assume_four_durin: bool,
 ) -> Result<LayoutContext> {
+    resolve_work_layout_with_projection(
+        blueprint,
+        assignment,
+        operbox,
+        instances,
+        table,
+        options,
+        occupancy,
+        assume_four_durin,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_work_layout_for_trade(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+    occupancy: &OccupancyState,
+    assume_four_durin: bool,
+) -> Result<LayoutContext> {
+    resolve_work_layout_with_projection(
+        blueprint,
+        assignment,
+        operbox,
+        instances,
+        table,
+        options,
+        occupancy,
+        assume_four_durin,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_work_layout_with_projection(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+    occupancy: &OccupancyState,
+    assume_four_durin: bool,
+    project_rosemary_for_trade: bool,
+) -> Result<LayoutContext> {
     crate::layout::resolve::resolve_layout_snapshot_with_optimistic_supports(
         blueprint,
         assignment,
@@ -180,6 +229,7 @@ pub(super) fn resolve_work_layout(
         options.auto_rotation,
         &occupancy.project_blocking_names(None),
         assume_four_durin,
+        project_rosemary_for_trade,
     )
 }
 

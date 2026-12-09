@@ -199,6 +199,20 @@ pub(super) fn has_multi_member_shift_bind(name: &str, shift_binds: &[RuntimeShif
     })
 }
 
+pub(super) fn forbid_same_room_pairs(
+    plan: &crate::layout::AssignmentPlan,
+) -> Vec<(String, String)> {
+    plan.constraints
+        .iter()
+        .filter_map(|constraint| match constraint {
+            crate::layout::SystemConstraint::ForbidSameRoom { a, b } => {
+                Some((a.clone(), b.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_profile_fiammetta_rotation(
     blueprint: &BaseBlueprint,
@@ -211,6 +225,7 @@ pub(super) fn apply_profile_fiammetta_rotation(
     continuous_roles: &[crate::layout::ContinuousRole],
     shift_binds: &[RuntimeShiftBind],
     originium_pair: &OriginiumPairContext,
+    assignment_plans: &[crate::layout::AssignmentPlan],
     shifts: &mut [TeamShiftResult],
 ) -> Result<bool> {
     if !operbox.owns("菲亚梅塔") || shifts.is_empty() {
@@ -329,17 +344,24 @@ pub(super) fn apply_profile_fiammetta_rotation(
                         &forbidden_names,
                         &mut shift.assignment,
                     ),
-                    FacilityKind::Factory if target == "清流" => refill_manu_room_with_core(
-                        blueprint,
-                        &room_id,
-                        target,
-                        &manu_pool,
-                        table,
-                        instances,
-                        &shift_options,
-                        &forbidden_names,
-                        &mut shift.assignment,
-                    ),
+                    FacilityKind::Factory if target == "清流" => {
+                        let forbid_same_room = assignment_plans
+                            .get(shift.plan_index)
+                            .map(forbid_same_room_pairs)
+                            .unwrap_or_default();
+                        refill_manu_room_with_core(
+                            blueprint,
+                            &room_id,
+                            target,
+                            &manu_pool,
+                            table,
+                            instances,
+                            &shift_options,
+                            &forbidden_names,
+                            &forbid_same_room,
+                            &mut shift.assignment,
+                        )
+                    }
                     _ => Err(Error::msg("unsupported Fiammetta continuous core facility")),
                 };
                 match refill {

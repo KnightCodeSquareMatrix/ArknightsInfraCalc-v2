@@ -2,9 +2,11 @@ use crate::error::Result;
 use crate::instances::OperatorInstances;
 use crate::layout::assignment::BaseAssignment;
 use crate::layout::blueprint::{BaseBlueprint, FacilityKind};
+use crate::layout::deferred_support::{four_gold_meeting_durin_budget, is_durin};
 use crate::layout::{OccupancyState, SeatOrigin};
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
+use crate::tier::PromotionTier;
 
 use super::super::AssignBaseOptions;
 
@@ -50,6 +52,15 @@ pub(super) fn assign_meeting_rooms(
         options.cancel.check()?;
         let mut operators = assignment.operators_in(&room.id).to_vec();
         while operators.len() < room.operator_capacity() {
+            let mut durin_excluded = occupancy.project_blocking_names(None);
+            durin_excluded.insert("菲亚梅塔".to_owned());
+            let durin_budget = four_gold_meeting_durin_budget(
+                blueprint,
+                assignment,
+                operbox,
+                instances,
+                &durin_excluded,
+            );
             let winter_available = operators
                 .iter()
                 .any(|operator| operator.name == "忍冬" && operator.elite >= 2)
@@ -72,6 +83,10 @@ pub(super) fn assign_meeting_rooms(
                     !occupancy.is_blocked(name.as_str(), Some(FacilityKind::MeetingRoom), false)
                 })
                 .filter_map(|name| roster.progress(name).map(|progress| (name, progress)))
+                .filter(|(name, progress)| {
+                    durin_budget > 0
+                        || !is_durin(instances, name, PromotionTier::from_progress(*progress))
+                })
                 .collect::<Vec<_>>();
 
             // 空房先比较完整的双人组合，避免第一席用哨兵评分时丢掉
@@ -135,6 +150,20 @@ pub(super) fn assign_meeting_rooms(
                             || (right_name.as_str() == "铃兰" && left_name.as_str() != "忍冬")
                         {
                             continue;
+                        }
+                        if durin_budget < 2 {
+                            let pair_durins = usize::from(is_durin(
+                                instances,
+                                left_name,
+                                PromotionTier::from_progress(*left_progress),
+                            )) + usize::from(is_durin(
+                                instances,
+                                right_name,
+                                PromotionTier::from_progress(*right_progress),
+                            ));
+                            if pair_durins > durin_budget {
+                                continue;
+                            }
                         }
                         let support_ops = vec![
                             crate::support_facility::SupportOperator {

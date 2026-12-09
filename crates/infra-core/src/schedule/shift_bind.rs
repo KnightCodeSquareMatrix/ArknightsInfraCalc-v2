@@ -57,6 +57,12 @@ pub fn shift_binds_from_plan(plan: &AssignmentPlan) -> Vec<RuntimeShiftBind> {
                 .any(|operator| merged.operators.contains(operator))
             {
                 let existing = normalized.remove(index);
+                if merged.on_shifts == 0 {
+                    merged.on_shifts = existing.on_shifts;
+                }
+                if merged.off_shifts == 0 {
+                    merged.off_shifts = existing.off_shifts;
+                }
                 merged.operators.extend(existing.operators);
                 merged.operators.sort();
                 merged.operators.dedup();

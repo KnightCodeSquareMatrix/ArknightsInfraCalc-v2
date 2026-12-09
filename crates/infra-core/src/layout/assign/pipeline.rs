@@ -35,10 +35,7 @@ use super::AssignBaseOptions;
 use cache::build_shared_shift_pools;
 use cache::{PeakControlPrepareCache, SharedShiftPools};
 use meeting_fill::assign_meeting_rooms;
-use monster_deferred::{
-    activate_deferred_monster_provider, preserves_deferred_monster_consumption,
-    producer_pruning_enabled,
-};
+use monster_deferred::{activate_deferred_monster_provider, producer_pruning_enabled};
 use peak_control::{fill_peak_control, prepare_peak_control_groups};
 pub(super) use peak_prefix::forbid_same_room_pairs;
 use peak_prefix::{
@@ -71,25 +68,8 @@ pub(super) fn run_shift_pipeline_with_shared(
     let mut timer = StageTimer::new("单班");
 
     // 编排落位（execute_plan_with_occupancy：fixed/anchor core → assignment + occupancy，跳过无用投影）。
-    let mut fixed_plan = plan.clone();
-    fixed_plan
-        .anchors
-        .retain(|anchor| anchor.facility != FacilityKind::TradePost || anchor.room_id.is_some());
-    let (assignment, mut occupancy) =
-        execute_plan_with_occupancy(blueprint, operbox, table, &fixed_plan, seed)?;
-    let floating_trade: Vec<_> = plan.floating_trade_anchors().collect();
-    for anchor in &floating_trade {
-        for room in blueprint
-            .rooms
-            .iter()
-            .filter(|room| room.kind != FacilityKind::TradePost)
-        {
-            occupancy.mark_branch_disabled(
-                &anchor.operator,
-                crate::layout::BranchDisableScope::Facility(room.kind),
-            );
-        }
-    }
+    let (assignment, occupancy) =
+        execute_plan_with_occupancy(blueprint, operbox, table, plan, seed)?;
     let mut run = AssignmentRun::new(
         blueprint, operbox, instances, table, options, assignment, occupancy,
     );
@@ -107,16 +87,20 @@ pub(super) fn run_shift_pipeline_with_shared(
         plan,
         &run.state.assignment.control_operators(),
     )?;
-    let mut control_exclusions =
-        super::office_control::control_exclusions(blueprint, &run.state.assignment, plan);
-    control_exclusions.extend(floating_trade.iter().map(|anchor| anchor.operator.clone()));
+    let control_exclusions = super::office_control::peak_control_exclusions(
+        blueprint,
+        &run.state.assignment,
+        plan,
+        operbox,
+        &run.state.occupancy,
+    );
     run.state.occupancy.replace_facility_branch_disabled(
         FacilityKind::ControlCenter,
         control_exclusions.iter().cloned(),
     );
     timer.mark("pool_build");
 
-    match mode {
+    let optional_precision = match mode {
         AssignShiftMode::Peak => run_peak_mode_stage(
             &mut run,
             plan,
@@ -129,8 +113,12 @@ pub(super) fn run_shift_pipeline_with_shared(
         )?,
     };
 
-    super::trade_joint::try_promote_four_gold_local(&mut run, plan, &pools.trade_pool)?;
-    plan.resolve_floating_trade_anchors(blueprint, &run.state.assignment)?;
+    super::trade_joint::try_promote_four_gold_local(
+        &mut run,
+        plan,
+        &pools.trade_pool,
+        optional_precision,
+    )?;
     timer.mark("four_gold_local");
 
     finalize_pipeline_rooms(
@@ -231,7 +219,7 @@ fn run_peak_mode_stage<'a>(
     peak_control_cache: &mut PeakControlPrepareCache,
     timer: &mut StageTimer,
     observe_control: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let optional_precision;
     let offices;
     if run.options.auto_rotation {
@@ -300,7 +288,14 @@ fn run_peak_mode_stage<'a>(
         offices.as_deref(),
     )?;
     timer.mark("peak_prefixes");
-    Ok(())
+    Ok(optional_precision)
+}
+
+pub(super) fn preserves_deferred_monster_consumption(
+    run: &AssignmentRun<'_>,
+    candidate: &BaseAssignment,
+) -> bool {
+    monster_deferred::preserves_deferred_monster_consumption(run, candidate)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -351,6 +346,17 @@ fn apply_winner_shadow_and_nomination(
                 )
                 .is_empty())
             && preserves_deferred_monster_consumption(run, &candidate_state.assignment)
+            && super::office_control::saileach_office_is_legal(
+                run.blueprint,
+                &candidate_state.assignment,
+                plan,
+                run.instances,
+                run.table,
+                candidate_state
+                    .nomination
+                    .as_ref()
+                    .map(|n| (n, &candidate_state.occupancy)),
+            )
         {
             run.state = candidate_state;
         }

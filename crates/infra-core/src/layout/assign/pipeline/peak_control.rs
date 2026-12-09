@@ -163,7 +163,7 @@ pub(super) fn prepare_peak_control_groups<'a>(
                     false,
                     |a, r, o| {
                         Ok(crate::layout::plan_admits_workplace_candidate(
-                            blueprint, plan, a, r, o,
+                            blueprint, plan, a, r, o, instances, table,
                         ))
                     },
                 )?

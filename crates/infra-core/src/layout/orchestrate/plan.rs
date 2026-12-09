@@ -1,6 +1,5 @@
 //! 编排计划：声明式描述「启用哪些体系、各 slot 如何填」，不含 trade/manu solve 评分。
 
-use crate::error::Error;
 use crate::layout::assignment::BaseAssignment;
 use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId};
 use crate::layout::shift::AssignShiftMode;
@@ -340,6 +339,8 @@ pub struct AssignmentPlan {
     #[serde(skip)]
     pub(crate) auto_rotation: bool,
     #[serde(skip)]
+    pub(crate) perception_deferred_eligible: bool,
+    #[serde(skip)]
     pub(crate) committed_deferred_claims: Vec<DeferredControlClaim>,
     pub mode: AssignShiftMode,
     /// 计划阶段已确定的规则 alternatives 统一视图。
@@ -388,64 +389,13 @@ impl AssignmentPlan {
         self.auto_rotation || self.skipped_system_ids.contains(system_id)
     }
 
-    pub(crate) fn floating_trade_anchors(&self) -> impl Iterator<Item = &SystemAnchor> {
-        self.anchors
-            .iter()
-            .filter(|anchor| anchor.facility == FacilityKind::TradePost && anchor.room_id.is_none())
-    }
-
-    pub(crate) fn resolve_floating_trade_anchors(
-        &mut self,
-        blueprint: &BaseBlueprint,
-        assignment: &BaseAssignment,
-    ) -> crate::error::Result<()> {
-        for anchor in self
-            .anchors
-            .iter_mut()
-            .filter(|anchor| anchor.facility == FacilityKind::TradePost && anchor.room_id.is_none())
-        {
-            let room = blueprint
-                .rooms
-                .iter()
-                .find(|room| {
-                    room.kind == FacilityKind::TradePost
-                        && assignment
-                            .operators_in(&room.id)
-                            .iter()
-                            .any(|op| op.name == anchor.operator)
-                })
-                .ok_or_else(|| {
-                    Error::no_candidate(format!(
-                        "floating trade operator {} was not assigned",
-                        anchor.operator
-                    ))
-                })?;
-            anchor.room_id = Some(room.id.clone());
-            for system in &mut self.activated {
-                if system.system_id != anchor.system_id {
-                    continue;
-                }
-                for slot in &mut system.slots {
-                    if let SlotFill::Fixed {
-                        operator, room_id, ..
-                    } = slot
-                    {
-                        if *operator == anchor.operator {
-                            *room_id = Some(room.id.clone());
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// 空 Peak 计划：无体系、无 anchor、无约束。
     pub(crate) fn empty() -> Self {
         Self {
             skipped_system_ids: HashSet::new(),
             support_combinations_enable: false,
             auto_rotation: false,
+            perception_deferred_eligible: false,
             committed_deferred_claims: Vec::new(),
             mode: AssignShiftMode::Peak,
             activated: Vec::new(),
@@ -480,7 +430,7 @@ impl AssignmentPlan {
             ScheduleDependencyRelation,
         };
 
-        self.derive_binds_from_actual_assignment(assignment);
+        self.derive_binds_from_actual_assignment(blueprint, assignment);
         let room_ids_for = |names: &[String]| {
             let mut rooms: Vec<_> = assignment
                 .iter_rooms()
@@ -611,7 +561,12 @@ impl AssignmentPlan {
         self.committed_deferred_claims.push(claim);
     }
 
-    fn derive_binds_from_actual_assignment(&mut self, assignment: &crate::layout::BaseAssignment) {
+    fn derive_binds_from_actual_assignment(
+        &mut self,
+        blueprint: &BaseBlueprint,
+        assignment: &BaseAssignment,
+    ) {
+        let auto_rotation = self.auto_rotation;
         let actual = assignment.operator_names();
         let mut push_bind = |candidates: Vec<String>, on_shifts: u8, off_shifts: u8| {
             let mut operators: Vec<_> = candidates
@@ -636,6 +591,28 @@ impl AssignmentPlan {
                 off_shifts,
             });
         };
+
+        if !auto_rotation && self.perception_deferred_eligible {
+            let matching_members = |kind, names: &[&str], min_elite| {
+                assignment
+                    .rooms_of_kind(blueprint, kind)
+                    .flat_map(|room| &room.operators)
+                    .filter(|op| op.elite >= min_elite && names.contains(&op.name.as_str()))
+                    .map(|op| op.name.clone())
+                    .collect::<Vec<_>>()
+            };
+            let mut members = matching_members(FacilityKind::Factory, &["迷迭香"], 0);
+            members.extend(matching_members(FacilityKind::TradePost, &["黑键"], 0));
+            if !members.is_empty() {
+                members.extend(matching_members(FacilityKind::Office, &["絮雨"], 2));
+                members.extend(matching_members(
+                    FacilityKind::ControlCenter,
+                    &["夕", "令"],
+                    0,
+                ));
+                push_bind(members, 0, 0);
+            }
+        }
 
         let requirements = self.control_candidate_requirements.clone();
         for requirement in requirements.into_iter().filter(|req| req.bind_all) {

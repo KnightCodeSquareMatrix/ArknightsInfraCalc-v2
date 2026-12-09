@@ -112,6 +112,35 @@ pub(super) fn try_admit_rule<'a>(
     initial_control_reservations: usize,
     disabled_conditional_packs: &HashSet<String>,
 ) -> Result<Option<(&'a AlternativeSpec, AdmittedCandidate)>> {
+    try_admit_rule_with_skipped(
+        rule,
+        ctx,
+        seed,
+        used,
+        excluded,
+        existing_constraints,
+        _existing_anchors,
+        _existing_dependencies,
+        initial_control_reservations,
+        disabled_conditional_packs,
+        &HashSet::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_admit_rule_with_skipped<'a>(
+    rule: &'a RuleSpec,
+    ctx: &RuleCompileContext<'_>,
+    seed: &BaseAssignment,
+    used: &HashSet<String>,
+    excluded: &HashSet<String>,
+    existing_constraints: &[SystemConstraint],
+    _existing_anchors: &[SystemAnchor],
+    _existing_dependencies: &[ActiveDependency],
+    initial_control_reservations: usize,
+    disabled_conditional_packs: &HashSet<String>,
+    externally_skipped: &HashSet<String>,
+) -> Result<Option<(&'a AlternativeSpec, AdmittedCandidate)>> {
     let mut alternatives: Vec<_> = rule.alternatives.iter().collect();
     if let Some(preferred) = ctx.preferences.get(&rule.id) {
         alternatives.sort_by_key(|alternative| (alternative.id != *preferred,));
@@ -223,6 +252,7 @@ pub(super) fn try_admit_rule<'a>(
                     &candidate_assignment,
                     &candidate_used,
                     &candidate_anchors,
+                    externally_skipped,
                 )?
                 else {
                     continue;
@@ -235,6 +265,7 @@ pub(super) fn try_admit_rule<'a>(
                 &candidate_assignment,
                 &candidate_used,
                 &candidate_anchors,
+                externally_skipped,
             )?
             else {
                 continue;
@@ -383,7 +414,7 @@ pub(in crate::layout::orchestrate) fn compile_rule_specs(
         {
             continue;
         }
-        if let Some((alternative, admitted)) = try_admit_rule(
+        if let Some((alternative, admitted)) = try_admit_rule_with_skipped(
             rule,
             ctx,
             &out.scratch,
@@ -394,6 +425,7 @@ pub(in crate::layout::orchestrate) fn compile_rule_specs(
             &out.active_dependencies,
             out.control_reservations,
             disabled_conditional_packs,
+            &skipped,
         )? {
             if rule.deferred {
                 let primary_claim = build_deferred_claim(
@@ -410,18 +442,21 @@ pub(in crate::layout::orchestrate) fn compile_rule_specs(
                             .find(|candidate| candidate.id == fallback_id)
                         {
                             if !(fallback_rule.peak_only && seed.auto_rotation) {
-                                if let Some((fallback_alt, fallback_admitted)) = try_admit_rule(
-                                    fallback_rule,
-                                    ctx,
-                                    &out.scratch,
-                                    &used,
-                                    &excluded,
-                                    &out.constraints,
-                                    &out.anchors,
-                                    &out.active_dependencies,
-                                    out.control_reservations,
-                                    disabled_conditional_packs,
-                                )? {
+                                if let Some((fallback_alt, fallback_admitted)) =
+                                    try_admit_rule_with_skipped(
+                                        fallback_rule,
+                                        ctx,
+                                        &out.scratch,
+                                        &used,
+                                        &excluded,
+                                        &out.constraints,
+                                        &out.anchors,
+                                        &out.active_dependencies,
+                                        out.control_reservations,
+                                        disabled_conditional_packs,
+                                        &skipped,
+                                    )?
+                                {
                                     out.deferred_control_claims.push(build_deferred_claim(
                                         fallback_rule,
                                         fallback_alt,

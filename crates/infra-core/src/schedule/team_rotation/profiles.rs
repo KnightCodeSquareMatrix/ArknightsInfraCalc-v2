@@ -907,6 +907,7 @@ pub(super) fn schedule_fiammetta_8_8_4_4(
     )?;
     report.report.auxiliary_initial_mood = options.effective_mood()?;
     report.runtime_shift_binds = binds;
+    let mut fiammetta_candidate = report.clone();
     prepare_rotation_state(
         blueprint,
         operbox,
@@ -916,50 +917,53 @@ pub(super) fn schedule_fiammetta_8_8_4_4(
         false,
         &options.cancel,
     )?;
-    let ordinary = report.clone();
-    report.prepared = false;
-    if options.fiammetta_enable {
-        let inactive_originium_pair = OriginiumPairContext {
-            preclaim: OriginiumPairPreclaim::Inactive,
-            warning: None,
-        };
-        let applied = apply_profile_fiammetta_rotation(
-            blueprint,
-            operbox,
-            instances,
-            table,
-            options,
-            TimedRotationProfile::Fiammetta8_8_4_4,
-            &report.report.teams,
-            &raw.peak_plan.continuous_roles,
-            &report.report.runtime_shift_binds,
-            &inactive_originium_pair,
-            &mut report.report.shifts,
-        )?;
-        if !applied {
-            report.warnings.push(format!(
-                "{FINAL_INVARIANT_WARNING_PREFIX} fiammetta-8844 has no accepted Fiammetta action; ordinary 8/8/4/4 assignments retained"
-            ));
-        }
+    if !options.fiammetta_enable {
+        return Ok(report);
     }
-    if let Err(error) = prepare_rotation_state(
+
+    let inactive_originium_pair = OriginiumPairContext {
+        preclaim: OriginiumPairPreclaim::Inactive,
+        warning: None,
+    };
+    let applied = apply_profile_fiammetta_rotation(
         blueprint,
         operbox,
         instances,
         table,
-        &mut report,
+        options,
+        TimedRotationProfile::Fiammetta8_8_4_4,
+        &fiammetta_candidate.report.teams,
+        &raw.peak_plan.continuous_roles,
+        &fiammetta_candidate.report.runtime_shift_binds,
+        &inactive_originium_pair,
+        &fiammetta_candidate.report.assignment_plans,
+        &mut fiammetta_candidate.report.shifts,
+    )?;
+    if !applied {
+        report.warnings.push(format!(
+            "{FINAL_INVARIANT_WARNING_PREFIX} fiammetta-8844 has no accepted Fiammetta action; ordinary 8/8/4/4 assignments retained"
+        ));
+        return Ok(report);
+    }
+
+    match prepare_rotation_state(
+        blueprint,
+        operbox,
+        instances,
+        table,
+        &mut fiammetta_candidate,
         true,
         &options.cancel,
     ) {
-        match error {
-            Error::FiammettaCandidateUnavailable(message) => {
-                report = ordinary;
-                report.warnings.push(format!("{FINAL_INVARIANT_WARNING_PREFIX} fiammetta-8844 candidate unavailable: {message}; ordinary state retained"));
-            }
-            error => return Err(error),
+        Ok(()) => Ok(fiammetta_candidate),
+        Err(Error::FiammettaCandidateUnavailable(message)) => {
+            report.warnings.push(format!(
+                "{FINAL_INVARIANT_WARNING_PREFIX} fiammetta-8844 candidate unavailable: {message}; ordinary state retained"
+            ));
+            Ok(report)
         }
+        Err(error) => Err(error),
     }
-    Ok(report)
 }
 
 pub(super) fn office_assignment_conflicts(
@@ -1108,7 +1112,9 @@ pub(super) fn validate_rotation_shift_structure(
             })
             .count();
         let inactive = shifts.len().saturating_sub(active);
-        if active != usize::from(bind.on_shifts) || inactive != usize::from(bind.off_shifts) {
+        if (bind.on_shifts > 0 && active != usize::from(bind.on_shifts))
+            || (bind.off_shifts > 0 && inactive != usize::from(bind.off_shifts))
+        {
             return Err(Error::msg(format!(
                 "bind {:?} expected {} active/{} resting shifts, got {active}/{inactive}",
                 bind.operators, bind.on_shifts, bind.off_shifts

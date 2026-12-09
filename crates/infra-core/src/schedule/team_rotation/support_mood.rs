@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
+use crate::layout::deferred_support::{four_gold_preserves_four_durins, is_durin};
 use crate::layout::{
     fill_workplace_vacancies_with_model, ordinary_room_compatible_with_model, ordinary_workplace,
     AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
@@ -20,8 +21,9 @@ use super::super::rotation_types::{
 };
 use super::*;
 
-// Auxiliary admission consumes actual working drains and explicit dorm presence.
-// An unassigned operator receives no assumed recovery, including MAA autofill.
+// Explicit dorm occupants recover at their actual dorm rates.
+// With dorm autofill and a dorm present, frequent player swaps let resting operators without an
+// explicit bed recover to full.
 pub(super) fn advance_rotation_mood(
     model: &MoodModel,
     blueprint: &BaseBlueprint,
@@ -55,15 +57,21 @@ pub(super) fn advance_rotation_mood(
         }
         *value = next.clamp(0.0, model.mood_cap);
     }
-    for room in blueprint.rooms_of(FacilityKind::Dormitory) {
+    let working_names = assignment.work_position_operator_names(blueprint);
+    let dorms = blueprint.rooms_of(FacilityKind::Dormitory);
+    let mut explicit_dorm_names = HashSet::new();
+    for room in &dorms {
         let occupants: Vec<_> = assignment
             .operators_in(&room.id)
             .iter()
-            .map(|operator| DormOccupant {
-                name: operator.name.clone(),
-                elite: operator.elite,
-                drain_hint: model.mood_cap
-                    - mood.get(&operator.name).copied().unwrap_or(model.mood_cap),
+            .map(|operator| {
+                explicit_dorm_names.insert(operator.name.as_str());
+                DormOccupant {
+                    name: operator.name.clone(),
+                    elite: operator.elite,
+                    drain_hint: model.mood_cap
+                        - mood.get(&operator.name).copied().unwrap_or(model.mood_cap),
+                }
             })
             .collect();
         for (name, rate) in try_dorm_recovery_rates(model, room.dorm_skill_level(), &occupants)? {
@@ -81,6 +89,15 @@ pub(super) fn advance_rotation_mood(
                 )));
             }
             *value = next.clamp(0.0, model.mood_cap);
+        }
+    }
+    if assignment.dorm_autofill && !dorms.is_empty() && hours > 0.0 {
+        for (name, value) in mood.iter_mut() {
+            if !working_names.contains(name.as_str())
+                && !explicit_dorm_names.contains(name.as_str())
+            {
+                *value = model.mood_cap;
+            }
         }
     }
     Ok(())
@@ -609,6 +626,8 @@ pub(super) fn rotation_vacancy_commit_with_model(
         bound: &bound,
     });
     let mut assignment = report.shifts[index].assignment.clone();
+    let mut durin_excluded: HashSet<String> = plan.excluded_operators.iter().cloned().collect();
+    durin_excluded.insert(FIAMMETTA_NAME.to_string());
     let placements = fill_workplace_vacancies_with_model(
         blueprint,
         &mut assignment,
@@ -619,8 +638,20 @@ pub(super) fn rotation_vacancy_commit_with_model(
         Some(model),
         cancel,
         |trial, room, candidate| {
+            if room.kind == FacilityKind::MeetingRoom
+                && is_durin(instances, &candidate.name, candidate.tier())
+                && !four_gold_preserves_four_durins(
+                    blueprint,
+                    trial,
+                    operbox,
+                    instances,
+                    &durin_excluded,
+                )
+            {
+                return Ok(false);
+            }
             if !crate::layout::plan_admits_workplace_candidate(
-                blueprint, plan, trial, room, candidate,
+                blueprint, plan, trial, room, candidate, instances, table,
             ) {
                 return Ok(false);
             }

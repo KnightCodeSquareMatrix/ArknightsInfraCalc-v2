@@ -12,7 +12,7 @@ use crate::skill_table::SkillTable;
 use super::commit::{commit_manu_room_with_occupancy, commit_trade_room_with_occupancy};
 use super::manufacture_fill::{
     assign_manu_room_with_anchors_with_occupancy, forbidden_teammates, manu_options,
-    manufacture_candidate_pool_for_demand, pick_capacity_manu_hit, pick_manu_hit,
+    manufacture_candidate_pool_for_demand, pick_capacity_manu_hit_with_forbid, pick_manu_hit,
 };
 use super::pipeline::forbid_same_room_pairs;
 use super::power_fill::assign_power_rooms_with_occupancy;
@@ -381,7 +381,8 @@ fn assign_team_manu_rooms(
             Some(table),
             effective_mood,
         )?;
-        let opts = manu_options(&current_layout, options, recipe, room.level)?;
+        let mut opts = manu_options(&current_layout, options, recipe, room.level)?;
+        opts.forbid_same_room = forbid_same_room.to_vec();
         if let Some(required) = required_manu_by_room.get(room_id) {
             let anchors: Vec<_> = required
                 .iter()
@@ -416,6 +417,7 @@ fn assign_team_manu_rooms(
                 &[],
                 required,
                 &forbidden,
+                forbid_same_room,
             )?;
         } else {
             let room_query = occupancy.query_for_room(Some(FacilityKind::Factory));
@@ -430,7 +432,7 @@ fn assign_team_manu_rooms(
                 Err(Error::NoCandidate(_)) => {
                     match pick_manu_hit(manu_pool, table, opts, &room_query, options.top_k) {
                         Ok(hit) => Ok(hit),
-                        Err(Error::NoCandidate(_)) => pick_capacity_manu_hit(
+                        Err(Error::NoCandidate(_)) => pick_capacity_manu_hit_with_forbid(
                             manu_pool,
                             table,
                             &current_layout,
@@ -438,6 +440,7 @@ fn assign_team_manu_rooms(
                             recipe,
                             &room_query,
                             room.level,
+                            forbid_same_room,
                         ),
                         Err(err) => Err(err),
                     }

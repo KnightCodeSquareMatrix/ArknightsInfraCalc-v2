@@ -47,7 +47,6 @@ pub(super) fn assign_trade_remainder_with_occupancy(
     instances: &OperatorInstances,
     gold_lines: u32,
     options: &AssignBaseOptions,
-    plan_anchors: &[crate::layout::orchestrate::SystemAnchor],
     operbox: &crate::operbox::OperBox,
     assignment: &mut BaseAssignment,
     occupancy: &mut OccupancyState,
@@ -59,7 +58,7 @@ pub(super) fn assign_trade_remainder_with_occupancy(
         instances,
         gold_lines,
         options,
-        plan_anchors,
+        &[],
         operbox,
         None,
         assignment,
@@ -75,7 +74,7 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
     instances: &OperatorInstances,
     gold_lines: u32,
     options: &AssignBaseOptions,
-    plan_anchors: &[crate::layout::orchestrate::SystemAnchor],
+    _plan_anchors: &[crate::layout::orchestrate::SystemAnchor],
     operbox: &crate::operbox::OperBox,
     skip_room: Option<&RoomId>,
     assignment: &mut BaseAssignment,
@@ -91,30 +90,15 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
         })
         .collect();
 
-    let mut floating: Vec<_> = plan_anchors
-        .iter()
-        .filter(|anchor| {
-            anchor.facility == FacilityKind::TradePost
-                && anchor.room_id.is_none()
-                && occupancy.seat_of(&anchor.operator).is_none()
-        })
-        .collect();
     while let Some(room) =
         take_next_trade_room_with_occupancy(&mut rooms, pool, assignment, occupancy)
     {
-        let current_layout = super::run::resolve_work_layout(
+        let current_layout = super::run::resolve_work_layout_for_trade(
             blueprint, assignment, operbox, instances, table, options, occupancy, false,
         )?;
         let order = trade_order_from_room(room)?;
         let existing = assignment.operators_in(&room.id);
-        let mut anchors: Vec<_> = existing.iter().map(|op| op.name.clone()).collect();
-        let floating_here: Vec<_> = floating
-            .iter()
-            .copied()
-            .filter(|anchor| anchor.trade_order.is_none_or(|required| required == order))
-            .take(room.operator_capacity() - existing.len())
-            .collect();
-        anchors.extend(floating_here.iter().map(|anchor| anchor.operator.clone()));
+        let anchors: Vec<_> = existing.iter().map(|op| op.name.clone()).collect();
         if anchors.is_empty()
             && pool.entries.iter().all(|entry| {
                 occupancy.is_blocked(&entry.name, Some(FacilityKind::TradePost), false)
@@ -124,7 +108,6 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
         }
         let mut query = occupancy.query_for_room(Some(FacilityKind::TradePost));
         query.allow_room_seats(assignment, &room.id);
-        query.allow_names(floating_here.iter().map(|anchor| anchor.operator.clone()));
         let hit = pick_trade_meta_then_plain_readonly(
             pool,
             table,
@@ -141,9 +124,6 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
             Ok(hit) => hit,
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(Error::NoCandidate(message)) => {
-                if !floating_here.is_empty() && !rooms.is_empty() {
-                    continue;
-                }
                 assignment
                     .construction_warnings
                     .push(format!("trade {}: {message}", room.id.0));
@@ -172,18 +152,6 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
             hit
         };
         commit_trade_room_with_occupancy(assignment, &room.id, &hit, pool, occupancy)?;
-        floating.retain(|anchor| {
-            !assignment
-                .operators_in(&room.id)
-                .iter()
-                .any(|op| op.name == anchor.operator)
-        });
-    }
-    if let Some(anchor) = floating.first() {
-        return Err(Error::no_candidate(format!(
-            "no feasible trade seat for {}",
-            anchor.operator
-        )));
     }
     Ok(())
 }

@@ -757,6 +757,7 @@ struct ManuOptionsKey<'a> {
     layout: usize,
     shift_hours: Option<f64>,
     must_include_name: Option<&'a str>,
+    forbid_same_room: Vec<(&'a str, &'a str)>,
     full_pool: bool,
     mood_model_id: Option<usize>,
 }
@@ -808,6 +809,13 @@ pub(crate) fn manu_key(
             .as_ref()
             .map(|model| memo.mood_model_id(model))
             .transpose()?;
+        let mut forbid_same_room: Vec<_> = options
+            .forbid_same_room
+            .iter()
+            .map(|(a, b)| (a.min(b).as_str(), a.max(b).as_str()))
+            .collect();
+        forbid_same_room.sort_unstable();
+        forbid_same_room.dedup();
         // 与贸易相同：skipped 不参与叶搜索或成功报告。
         encode(&ManuKey {
             table_identity: table.identity(),
@@ -821,6 +829,7 @@ pub(crate) fn manu_key(
                 layout,
                 shift_hours: options.shift_hours,
                 must_include_name: options.must_include_name.as_deref(),
+                forbid_same_room,
                 full_pool: options.full_pool,
                 mood_model_id,
             },

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
+use crate::layout::deferred_support::{four_gold_meeting_durin_budget, is_durin};
 use crate::layout::{
     AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, LayoutContext, RoomId,
     RoomProduct,
@@ -529,6 +530,8 @@ pub(super) fn meeting_pair_score_with_registry(
 pub(super) fn assign_meetings_for_shift(
     assignment: &mut BaseAssignment,
     blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    plan_excluded: &[String],
     active_teams: &[TeamLabel],
     rotating_team: &HashMap<String, TeamLabel>,
     candidates: &[AssignedOperator],
@@ -557,8 +560,27 @@ pub(super) fn assign_meetings_for_shift(
         .unwrap_or(0);
     let (full_control, control_ops) = crate::mood::control_context_for_eta(blueprint, assignment);
     let mut used = assignment.occupied_operator_names();
+    let mut durin_excluded: HashSet<_> = plan_excluded.iter().cloned().collect();
+    durin_excluded.insert(FIAMMETTA_NAME.to_owned());
     for room in blueprint.rooms_of(FacilityKind::MeetingRoom) {
-        let mut fixed = assignment.operators_in(&room.id).to_vec();
+        let existing = assignment.operators_in(&room.id);
+        let existing_names: HashSet<&str> = existing.iter().map(|op| op.name.as_str()).collect();
+        let durin_budget = four_gold_meeting_durin_budget(
+            blueprint,
+            assignment,
+            operbox,
+            budget.instances,
+            &durin_excluded,
+        );
+        let extra_durins = |ops: &[AssignedOperator]| {
+            ops.iter()
+                .filter(|op| {
+                    !existing_names.contains(op.name.as_str())
+                        && is_durin(budget.instances, &op.name, op.tier())
+                })
+                .count()
+        };
+        let mut fixed = existing.to_vec();
         for candidate in candidates.iter().filter(|candidate| {
             rotating_team
                 .get(&candidate.name)
@@ -567,7 +589,11 @@ pub(super) fn assign_meetings_for_shift(
             if fixed.len() >= room.operator_capacity() {
                 break;
             }
-            if used.insert(candidate.name.clone()) {
+            if (durin_budget == usize::MAX
+                || extra_durins(&fixed) + extra_durins(std::slice::from_ref(candidate))
+                    <= durin_budget)
+                && used.insert(candidate.name.clone())
+            {
                 fixed.push(candidate.clone());
             }
         }
@@ -611,6 +637,7 @@ pub(super) fn assign_meetings_for_shift(
         )?;
         let mut consider = |members: Vec<AssignedOperator>| -> Result<()> {
             if members.len() > room.operator_capacity()
+                || (durin_budget != usize::MAX && extra_durins(&members) > durin_budget)
                 || (members.iter().any(|op| op.name == "铃兰")
                     && !members.iter().any(|op| op.name == "忍冬" && op.elite >= 2))
             {

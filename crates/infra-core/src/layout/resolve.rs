@@ -123,7 +123,7 @@ pub fn resolve_base_with_trace(
 }
 
 /// 蓝图的静态场景输入；实际成员统计在后续结算时填入。
-fn layout_from_blueprint(blueprint: &BaseBlueprint) -> LayoutContext {
+pub(super) fn layout_from_blueprint(blueprint: &BaseBlueprint) -> LayoutContext {
     LayoutContext {
         meeting_max_level: blueprint.meeting_max_level(),
         training_room_level: blueprint.training_room_max_level(),
@@ -194,7 +194,7 @@ fn resolve_base_core(
                     .control_operators()
                     .iter()
                     .map(|op| to_control_operator(instances, op))
-                    .collect::<Result<_>>()?;
+                    .collect();
                 if !control_ops.is_empty() {
                     if trace_enabled {
                         let (_, control_trace) = apply_control_to_layout_with_trace(
@@ -305,7 +305,7 @@ fn resolve_base_core(
             .control_operators()
             .iter()
             .map(|op| to_control_operator(instances, op))
-            .collect::<Result<_>>()?;
+            .collect();
         let office_projection;
         let office_input = if !control_ops.is_empty()
             && assignment
@@ -531,6 +531,7 @@ pub(crate) fn resolve_layout_snapshot_with_optimistic_supports(
     auto_rotation: bool,
     excluded_supply: &HashSet<String>,
     assume_four_durin: bool,
+    project_rosemary_for_trade: bool,
 ) -> Result<LayoutContext> {
     if auto_rotation {
         return resolve_layout_snapshot(blueprint, assignment, Some(instances), Some(table), mood);
@@ -547,6 +548,7 @@ pub(crate) fn resolve_layout_snapshot_with_optimistic_supports(
             excluded_supply,
             assume_four_durin,
             perception_only: false,
+            project_rosemary_for_trade,
         }),
     )
 }
@@ -572,6 +574,7 @@ pub(super) fn resolve_perception_gate_snapshot(
             excluded_supply,
             assume_four_durin: false,
             perception_only: true,
+            project_rosemary_for_trade: false,
         }),
     )
 }
@@ -703,6 +706,7 @@ pub(crate) fn resolve_control_input_layout_with_optimistic_supports(
             excluded_supply,
             assume_four_durin,
             perception_only: false,
+            project_rosemary_for_trade: false,
         }),
     )
     .map(|core| core.layout)
@@ -1174,19 +1178,19 @@ fn to_power_operator(
     Ok(power)
 }
 
-fn to_control_operator(
+pub(super) fn to_control_operator(
     instances: &OperatorInstances,
     op: &AssignedOperator,
-) -> Result<ControlOperator> {
+) -> ControlOperator {
     let tier = op.tier();
     let buff_ids = instances.resolve_control_buff_ids(&op.name, tier);
     let tags = instances.tags_for(&op.name, tier);
-    Ok(ControlOperator {
+    ControlOperator {
         name: op.name.clone(),
         elite: op.elite,
         buff_ids,
         tags,
-    })
+    }
 }
 
 fn instance_tags(

@@ -183,22 +183,12 @@ fn place_role_recursive(
             }
         }
         for (room_id, candidate, progress) in placement {
-            let floating = rule_id == "rosemary_perception"
-                && role.id == "blackkey"
-                && role.facility == FacilityKind::TradePost
-                && role.room_group.is_none()
-                && matches!(
-                    role.room_level_preference,
-                    RoomLevelPreference::BlueprintOrder
-                );
-            if !floating {
-                let mut operators = next.assignment.operators_in(&room_id).to_vec();
-                operators.push(
-                    AssignedOperator::from_progress(&candidate.name, progress)
-                        .with_work_mood(work_mood),
-                );
-                next.assignment.set_room(room_id.clone(), operators);
-            }
+            let mut operators = next.assignment.operators_in(&room_id).to_vec();
+            operators.push(
+                AssignedOperator::from_progress(&candidate.name, progress)
+                    .with_work_mood(work_mood),
+            );
+            next.assignment.set_room(room_id.clone(), operators);
             next.used.insert(candidate.name.clone());
             next.selected_roles.record(&role.id, &candidate.name);
             next.anchors.push(SystemAnchor {
@@ -212,7 +202,7 @@ fn place_role_recursive(
                     .room(&room_id)
                     .map(|room| room.kind)
                     .unwrap_or(role.facility),
-                room_id: (!floating).then(|| room_id.clone()),
+                room_id: Some(room_id.clone()),
                 recipe: role.recipe,
                 trade_order: role.trade_order,
                 work_mood,

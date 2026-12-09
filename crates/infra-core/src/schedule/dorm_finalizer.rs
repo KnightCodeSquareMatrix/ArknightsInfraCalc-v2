@@ -41,27 +41,22 @@ pub(crate) fn finalize_dorms(
     operbox: &OperBox,
     shifts: &mut [TeamShiftResult],
 ) -> Result<Vec<DormFinalizerWarning>> {
-    if shifts.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let work_by_shift = working_operators_by_shift(blueprint, shifts);
+    let ordinary_rest_by_shift = ordinary_rest_by_shift(blueprint, shifts);
     let mut warnings = Vec::new();
 
-    for index in 0..shifts.len() {
-        let (rooms, warning) =
-            match plan_shift_dorm_at(blueprint, operbox, &work_by_shift, shifts, index) {
-                Ok(plan) => plan,
-                Err(Error::ScheduleQuality(message)) => {
-                    shifts[index].assignment.construction_warnings.push(message);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+    for (shift, ordinary_rest) in shifts.iter_mut().zip(&ordinary_rest_by_shift) {
+        let (rooms, warning) = match plan_shift_dorm(blueprint, operbox, ordinary_rest, shift) {
+            Ok(plan) => plan,
+            Err(Error::ScheduleQuality(message)) => {
+                shift.assignment.construction_warnings.push(message);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         for (room_id, operators) in rooms {
-            shifts[index].assignment.set_room(room_id, operators);
+            shift.assignment.set_room(room_id, operators);
         }
-        shifts[index].assignment.dorm_autofill = warning.is_some();
+        shift.assignment.dorm_autofill = warning.is_some();
         if let Some(warning) = warning {
             warnings.push(warning);
         }
@@ -75,15 +70,18 @@ pub(crate) fn warnings(
     operbox: &OperBox,
     shifts: &[TeamShiftResult],
 ) -> Result<Vec<DormFinalizerWarning>> {
-    if shifts.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let work_by_shift = working_operators_by_shift(blueprint, shifts);
-    let ordinary_rest_by_shift: Vec<Vec<AssignedOperator>> = (0..shifts.len())
-        .map(|index| ordinary_rest_for_shift(&work_by_shift, index))
-        .collect();
+    let ordinary_rest_by_shift = ordinary_rest_by_shift(blueprint, shifts);
     warnings_with_ordinary_rest(blueprint, operbox, shifts, &ordinary_rest_by_shift)
+}
+
+pub(crate) fn ordinary_rest_by_shift(
+    blueprint: &BaseBlueprint,
+    shifts: &[TeamShiftResult],
+) -> Vec<Vec<AssignedOperator>> {
+    let work_by_shift = working_operators_by_shift(blueprint, shifts);
+    (0..shifts.len())
+        .map(|index| ordinary_rest_for_shift(&work_by_shift, index))
+        .collect()
 }
 
 pub(crate) fn warnings_with_ordinary_rest(
@@ -140,17 +138,6 @@ fn ordinary_rest_for_shift(
         .collect()
 }
 
-fn plan_shift_dorm_at(
-    blueprint: &BaseBlueprint,
-    operbox: &OperBox,
-    work_by_shift: &[Vec<AssignedOperator>],
-    shifts: &[TeamShiftResult],
-    index: usize,
-) -> Result<PlannedShiftDorm> {
-    let ordinary_rest = ordinary_rest_for_shift(work_by_shift, index);
-    plan_shift_dorm(blueprint, operbox, &ordinary_rest, &shifts[index])
-}
-
 fn working_operators(
     blueprint: &BaseBlueprint,
     assignment: &crate::layout::BaseAssignment,
@@ -163,10 +150,7 @@ fn plan_shift_dorm(
     operbox: &OperBox,
     ordinary_rest: &[AssignedOperator],
     shift: &TeamShiftResult,
-) -> Result<(
-    Vec<(RoomId, Vec<AssignedOperator>)>,
-    Option<DormFinalizerWarning>,
-)> {
+) -> Result<PlannedShiftDorm> {
     let dorms = blueprint.rooms_of(FacilityKind::Dormitory);
     if dorms.is_empty() {
         return if ordinary_rest.is_empty() {
@@ -191,7 +175,9 @@ fn plan_shift_dorm(
     let existing_operators = existing
         .iter()
         .flat_map(|(_, operators)| operators.iter().cloned());
-    let mut resting = unique_operators(existing_operators.chain(ordinary_rest.iter().cloned()));
+    let resting: Vec<_> = existing_operators
+        .chain(ordinary_rest.iter().cloned())
+        .collect();
 
     let special = shift
         .dorm_rest
@@ -207,7 +193,6 @@ fn plan_shift_dorm(
                 .collect()
         })
         .unwrap_or_default();
-    resting.retain(|operator| !special_names.contains(&operator.name));
     let fiammetta_room_index =
         if shift.fiammetta.is_some() && !special_names.contains(FIAMMETTA_NAME) {
             existing.iter().position(|(_, operators)| {
@@ -218,11 +203,12 @@ fn plan_shift_dorm(
         } else {
             None
         };
-    let fiammetta_operator = fiammetta_room_index.and_then(|_| {
-        resting
+    let fiammetta_operator = fiammetta_room_index.and_then(|index| {
+        existing[index]
+            .1
             .iter()
-            .position(|operator| operator.name == FIAMMETTA_NAME)
-            .map(|position| resting.remove(position))
+            .find(|operator| operator.name == FIAMMETTA_NAME)
+            .cloned()
     });
 
     let capacities: Vec<usize> = dorms
@@ -280,73 +266,73 @@ fn plan_shift_dorm(
         )));
     }
 
-    let ordinary_names: HashSet<String> = ordinary_rest
+    let mut placements: Vec<_> = dorms
         .iter()
-        .map(|operator| operator.name.clone())
+        .map(|room| (room.id.clone(), Vec::new()))
         .collect();
-    let ordinary_new_count = ordinary_names
-        .iter()
-        .filter(|name| !preserved_names.contains(*name) && !special_names.contains(*name))
-        .count();
-    let ordinary_overflow = ordinary_new_count > total_capacity.saturating_sub(protected_count);
-    if ordinary_overflow {
-        resting.retain(|operator| {
-            !ordinary_names.contains(&operator.name) || preserved_names.contains(&operator.name)
-        });
+    let mut seen_locked = special_names;
+    if let (Some(index), Some(operator)) = (fiammetta_room_index, fiammetta_operator) {
+        seen_locked.insert(operator.name.clone());
+        placements[index].1.push(operator);
     }
-    let mut remaining = resting.into_iter();
-    let mut placements = Vec::new();
-    for (index, room) in dorms.iter().enumerate() {
-        let mut occupants = Vec::new();
-        if Some(index) == fiammetta_room_index {
-            if let Some(operator) = fiammetta_operator.as_ref() {
-                occupants.push(operator.clone());
-            }
-        }
-        if Some(index) == special_room_index {
-            if let Some(special) = special.as_ref() {
-                for operator in special {
-                    occupants.push(operator.clone());
-                }
-            }
-        }
-        while occupants.len() < capacities[index] {
-            let Some(operator) = remaining.next() else {
-                break;
-            };
-            occupants.push(operator);
-        }
-        placements.push((room.id.clone(), occupants));
+    if let (Some(index), Some(special)) = (special_room_index, special) {
+        placements[index].1.extend(special);
     }
 
-    let omitted_names: Vec<String> = ordinary_rest
+    let mut spilled_preserved = Vec::new();
+    for (index, (_, existing)) in existing.into_iter().enumerate() {
+        let occupants = &mut placements[index].1;
+        for operator in existing {
+            if !seen_locked.insert(operator.name.clone()) {
+                continue;
+            }
+            if occupants.len() < capacities[index] {
+                occupants.push(operator);
+            } else {
+                spilled_preserved.push(operator);
+            }
+        }
+    }
+    fill_remaining_beds(&mut placements, &capacities, spilled_preserved);
+
+    let mut ordinary_names = HashSet::new();
+    let ordinary_new: Vec<_> = ordinary_rest
         .iter()
-        .filter(|operator| {
-            !dorms.iter().any(|room| {
-                placements
-                    .iter()
-                    .find(|(id, _)| id == &room.id)
-                    .is_some_and(|(_, members)| {
-                        members.iter().any(|placed| placed.name == operator.name)
-                    })
-            })
+        .filter(|&operator| {
+            ordinary_names.insert(operator.name.as_str()) && !seen_locked.contains(&operator.name)
         })
-        .map(|operator| operator.name.clone())
+        .cloned()
         .collect();
-    if omitted_names.is_empty() {
+    let available_beds = total_capacity.saturating_sub(protected_count);
+    if ordinary_new.len() <= available_beds {
+        fill_remaining_beds(&mut placements, &capacities, ordinary_new);
         return Ok((placements, None));
     }
 
-    let available_beds = total_capacity.saturating_sub(protected_count);
     Ok((
         placements,
         Some(DormFinalizerWarning {
             shift_index: shift.index,
             available_beds,
             candidate_count: ordinary_names.len(),
-            omitted_names,
+            omitted_names: ordinary_new
+                .into_iter()
+                .map(|operator| operator.name)
+                .collect(),
         }),
     ))
+}
+
+fn fill_remaining_beds(
+    placements: &mut [(RoomId, Vec<AssignedOperator>)],
+    capacities: &[usize],
+    operators: Vec<AssignedOperator>,
+) {
+    let mut remaining = operators.into_iter();
+    for ((_, occupants), &capacity) in placements.iter_mut().zip(capacities) {
+        let free_beds = capacity - occupants.len();
+        occupants.extend(remaining.by_ref().take(free_beds));
+    }
 }
 
 fn dorm_occupants(

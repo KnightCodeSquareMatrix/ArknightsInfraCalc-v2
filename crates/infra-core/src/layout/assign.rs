@@ -440,6 +440,8 @@ pub(crate) fn complete_standalone_assignment(
                 trial,
                 room,
                 candidate,
+                instances,
+                table,
             ))
         },
     )?;
@@ -485,6 +487,8 @@ pub(crate) fn complete_standalone_assignment(
                 trial,
                 room,
                 candidate,
+                instances,
+                table,
             ))
         },
     )?;

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::global_resource::TradeTaggedCountScope;
+use crate::layout::deferred_support::ULPIANUS_NAME;
 use crate::layout::{
     AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, OccupancyState, RoomId,
     SystemConstraint,
@@ -57,30 +58,18 @@ fn allocate_trade_rooms(
         .flatten()
         .map(|op| op.name.clone())
         .collect();
-    let floating: Vec<_> = plan
-        .into_iter()
-        .flat_map(|plan| plan.floating_trade_anchors())
-        .filter(|anchor| {
-            !assignment.iter_rooms().any(|room| {
-                room_ids.is_some_and(|ids| !ids.contains(&room.room_id))
-                    && room.operators.iter().any(|op| op.name == anchor.operator)
-            })
-        })
-        .collect();
-    let mut required_names = fixed_names.clone();
-    required_names.extend(floating.iter().map(|anchor| anchor.operator.clone()));
     let mut fixed = assignment.clone();
     for room in &rooms {
         fixed.remove_room(&room.id.0);
     }
     let mut query = occupancy.query_for_room(Some(FacilityKind::TradePost));
-    query.allow_names(required_names.iter().cloned());
+    query.allow_names(fixed_names.iter().cloned());
     let unavailable = query.to_excluded_set();
     let pool = filter_trade_pool(pool, &unavailable);
     let effective_mood = options.effective_mood()?;
     let resolve = |trial: &BaseAssignment| {
         if let Some(operbox) = operbox {
-            super::run::resolve_work_layout(
+            super::run::resolve_work_layout_for_trade(
                 blueprint, trial, operbox, instances, table, options, occupancy, four_gold,
             )
         } else {
@@ -126,17 +115,6 @@ fn allocate_trade_rooms(
     let pinned: Vec<_> = required_by_room.iter().flatten().copied().collect();
     let mut required = pinned.clone();
     let mut free_required = Vec::new();
-    for anchor in &floating {
-        let index = index_of(&anchor.operator).ok_or_else(|| {
-            Error::no_candidate(format!(
-                "required trade operator {} missing from admitted pool",
-                anchor.operator
-            ))
-        })?;
-        if !pinned.contains(&index) {
-            free_required.push(index);
-        }
-    }
     let gold_core = if four_gold {
         let [Some(kirara), Some(pozyomka), Some(tuye)] = FOUR_GOLD_CORE.map(index_of) else {
             return Ok(None);
@@ -296,13 +274,6 @@ fn allocate_trade_rooms(
                         (!pinned.contains(&index) || required_by_room[room_index].contains(&index))
                             && gold_core
                                 .is_none_or(|[kirara, ..]| index != kirara || room.level >= 3)
-                            && floating.iter().all(|anchor| {
-                                pool.entries[index].name != anchor.operator
-                                    || anchor.trade_order.is_none_or(|order| {
-                                        trade_order_from_room(room)
-                                            .is_ok_and(|actual| actual == order)
-                                    })
-                            })
                     })
                     .collect(),
                 required: required_by_room[room_index].clone(),
@@ -397,6 +368,7 @@ pub(super) fn try_promote_four_gold_local(
     run: &mut super::run::AssignmentRun<'_>,
     plan: &mut crate::layout::orchestrate::AssignmentPlan,
     pool: &TradePool,
+    optional_precision: bool,
 ) -> Result<()> {
     if run.options.auto_rotation
         || plan.skipped_or_disabled(FOUR_GOLD_SYSTEM)
@@ -493,6 +465,19 @@ pub(super) fn try_promote_four_gold_local(
         return Ok(());
     }
 
+    let mut precision_pool;
+    let pool = if crate::pool::karlan_precision_active(&run.resolve_snapshot(true)?.global_inject) {
+        precision_pool = pool.clone();
+        crate::pool::add_owned_jie_market_to_trade_pool(
+            &mut precision_pool,
+            run.operbox,
+            run.instances,
+            run.table,
+        );
+        &precision_pool
+    } else {
+        pool
+    };
     let score_ordinary = score_trade_assignment(run, false)?;
     let Some(_) = allocate_trade_rooms(
         run.blueprint,
@@ -510,6 +495,67 @@ pub(super) fn try_promote_four_gold_local(
     else {
         return Ok(());
     };
+    let preserves_plan_anchors = plan.anchors.iter().all(|anchor| {
+        anchor.system_id == "trade_core"
+            || anchor.room_id.as_ref().is_none_or(|room_id| {
+                trial
+                    .state
+                    .assignment
+                    .operators_in(room_id)
+                    .iter()
+                    .any(|op| op.name == anchor.operator)
+            })
+    });
+    if !preserves_plan_anchors
+        || (optional_precision
+            && crate::response_dependency::karlan_precision_consumer_rooms(
+                run.blueprint,
+                &trial.state.assignment,
+                run.instances,
+            )
+            .is_empty())
+        || !super::pipeline::preserves_deferred_monster_consumption(run, &trial.state.assignment)
+        || !super::office_control::saileach_office_is_legal(
+            run.blueprint,
+            &trial.state.assignment,
+            plan,
+            run.instances,
+            run.table,
+            None,
+        )
+    {
+        return Ok(());
+    }
+    let mut trial_blocked = trial.state.occupancy.project_blocking_names(None);
+    trial_blocked.extend(plan.excluded_operators.iter().cloned());
+    trial_blocked.insert("菲亚梅塔".to_owned());
+    let trial_occupied = trial.state.assignment.occupied_operator_names();
+    let reserve_fiammetta = run.options.fiammetta_enable
+        && run.operbox.owns("菲亚梅塔")
+        && !trial_occupied.contains("菲亚梅塔");
+    let reserve_ulpianus =
+        trial
+            .state
+            .assignment
+            .works_in_facility(run.blueprint, FacilityKind::TradePost, "深巡")
+            && !trial
+                .state
+                .assignment
+                .is_in_normal_base(run.blueprint, ULPIANUS_NAME)
+            && run.operbox.owns(ULPIANUS_NAME);
+    let reserved_dorm_beds = usize::from(reserve_fiammetta) + usize::from(reserve_ulpianus);
+    if !crate::layout::deferred_support::can_materialize_four_durins(
+        run.blueprint,
+        &trial.state.assignment,
+        run.operbox,
+        run.instances,
+        run.table,
+        plan.support_combinations_enable,
+        &trial_blocked,
+        reserved_dorm_beds,
+    ) {
+        return Ok(());
+    }
     let score_four_gold = score_trade_assignment(&trial, true)?;
     if score_four_gold <= score_ordinary {
         return Ok(());
@@ -531,7 +577,7 @@ fn score_trade_assignment(
     run: &super::run::AssignmentRun<'_>,
     four_gold: bool,
 ) -> Result<TradeAllocationScore> {
-    let layout = super::run::resolve_work_layout(
+    let layout = super::run::resolve_work_layout_for_trade(
         run.blueprint,
         &run.state.assignment,
         run.operbox,
@@ -595,13 +641,27 @@ fn record_four_gold_plan(
     plan.continuous_roles
         .retain(|role| !ordinary_cores.contains(&role.operator));
 
+    let core_room = |name: &str| {
+        gold_ids
+            .iter()
+            .find(|id| assignment.operators_in(id).iter().any(|op| op.name == name))
+    };
+    let kirara_room = core_room("绮良");
+    let tuye_room = core_room("图耶");
+    let pozyomka_room = core_room("鸿雪");
     let mut operators = Vec::new();
     let mut slots = Vec::new();
     for id in gold_ids {
         for op in assignment.operators_in(id) {
-            if !FOUR_GOLD_CORE.contains(&op.name.as_str())
-                && !matches!(op.name.as_str(), "巫恋" | "龙舌兰" | "但书" | "可露希尔")
-            {
+            let is_core = FOUR_GOLD_CORE.contains(&op.name.as_str());
+            let optional_trade_role = match op.name.as_str() {
+                "巫恋" if kirara_room == Some(id) => Some("witch".to_owned()),
+                "龙舌兰" if kirara_room == Some(id) => Some("tequila".to_owned()),
+                "但书" if tuye_room == Some(id) => Some("docus".to_owned()),
+                "可露希尔" if pozyomka_room == Some(id) => Some("closure".to_owned()),
+                _ => None,
+            };
+            if !is_core && optional_trade_role.is_none() {
                 continue;
             }
             operators.push(op.name.clone());
@@ -615,7 +675,7 @@ fn record_four_gold_plan(
                 system_id: FOUR_GOLD_SYSTEM.to_owned(),
                 operator: op.name.clone(),
                 proactive_support: false,
-                optional_trade_role: None,
+                optional_trade_role,
                 elite: op.elite,
                 facility: FacilityKind::TradePost,
                 room_id: Some(id.clone()),
@@ -636,8 +696,8 @@ fn record_four_gold_plan(
     }
     plan.shift_binds.push(ShiftBind {
         operators: FOUR_GOLD_CORE.map(str::to_owned).to_vec(),
-        on_shifts: 0,
-        off_shifts: 0,
+        on_shifts: 2,
+        off_shifts: 1,
     });
     plan.selected_rules.push(SelectedRuleAlternative {
         rule_id: FOUR_GOLD_SYSTEM.to_owned(),

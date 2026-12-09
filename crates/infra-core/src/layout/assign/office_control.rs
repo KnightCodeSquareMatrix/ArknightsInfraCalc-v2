@@ -6,6 +6,8 @@ use crate::control::{
     ControlRoomInput,
 };
 use crate::error::Result;
+use crate::instances::OperatorInstances;
+use crate::layout::deferred_support::has_perception_consumer;
 use crate::layout::{
     AssignedOperator, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, LayoutContext,
     OccupancyState, RoomBlueprint, SeatOrigin, SlotFill,
@@ -14,6 +16,7 @@ use crate::operbox::OperBox;
 use crate::pool::ControlPool;
 use crate::skill_table::SkillTable;
 use crate::support_facility::{SupportEffect, SupportFacility, SupportOperator, SupportRegistry};
+use crate::types::Action;
 
 // A bounded selection policy, not a list of the operators whose skills may settle.
 const CONTRIBUTORS: &[&str] = &[
@@ -34,36 +37,150 @@ const CONTRIBUTORS: &[&str] = &[
 const TRADERS: [&str; 2] = ["伺夜", "贝洛内"];
 fn system_office(plan: &AssignmentPlan, name: &str) -> bool {
     plan.activated.iter().any(|system| {
-        matches!((system.system_id.as_str(), name), ("rosemary_perception", "絮雨") | ("human_fireworks_pure", "桑葚"))
+        matches!((system.system_id.as_str(), name), ("human_fireworks_pure", "桑葚"))
             && system.slots.iter().any(|s|matches!(s,SlotFill::Fixed{operator,facility:FacilityKind::Office,..} if operator==name))
     })
 }
+fn saileach_office_ok(
+    plan: &AssignmentPlan,
+    op: &AssignedOperator,
+    prefer_perception_office: bool,
+) -> bool {
+    system_office(plan, &op.name) || (prefer_perception_office && is_e2_whisperain(op))
+}
+
+fn is_e2_whisperain(op: &AssignedOperator) -> bool {
+    op.name == "絮雨" && op.elite >= 2
+}
+
+fn is_e2_whisperain_in_room(room: &RoomBlueprint, op: &AssignedOperator) -> bool {
+    room.level >= 2 && is_e2_whisperain(op)
+}
+
+fn available_perception_office_operator(
+    operbox: &OperBox,
+    occupancy: &OccupancyState,
+) -> Option<AssignedOperator> {
+    let name = "絮雨";
+    if !operbox.admits_facility(name, FacilityKind::Office)
+        || occupancy.is_blocked(name, Some(FacilityKind::Office), false)
+    {
+        return None;
+    }
+    operbox
+        .progress_of(name)
+        .filter(|progress| progress.elite >= 2)
+        .map(|progress| AssignedOperator::from_progress(name, progress))
+}
+
 pub(crate) fn required_saileach(plan: &AssignmentPlan) -> bool {
     plan.anchors.iter().any(|a| a.facility==FacilityKind::ControlCenter && a.operator=="琴柳")
         || plan.activated.iter().flat_map(|s| &s.slots).any(|s|matches!(s,SlotFill::Fixed{operator,facility:FacilityKind::ControlCenter,..} if operator=="琴柳"))
         || plan.control_candidate_requirements.iter().any(|g| g.min_count>0 && g.candidates.as_slice()==["琴柳"])
 }
+/// Optional 琴柳 needs a system office or E2 絮雨 with a staffed perception consumer.
+pub(crate) fn saileach_office_is_legal(
+    bp: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    plan: &AssignmentPlan,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    pending_office: Option<(&Nomination, &OccupancyState)>,
+) -> bool {
+    if !assignment
+        .control_operators()
+        .iter()
+        .any(|op| op.name == "琴柳")
+        || required_saileach(plan)
+    {
+        return true;
+    }
+    let offices = bp.rooms_of(FacilityKind::Office);
+    let mut staffed_whisperain = false;
+    for room in &offices {
+        for op in assignment.operators_in(&room.id) {
+            if system_office(plan, &op.name) {
+                return true;
+            }
+            staffed_whisperain |= is_e2_whisperain_in_room(room, op);
+        }
+    }
+
+    let nominated_whisperain = pending_office.is_some_and(|(nomination, occupancy)| {
+        nomination.operator.as_ref().is_some_and(|op| {
+            !occupancy.is_blocked(&op.name, Some(FacilityKind::Office), false)
+                && offices.first().is_some_and(|room| {
+                    assignment.operators_in(&room.id).is_empty()
+                        && is_e2_whisperain_in_room(room, op)
+                })
+        })
+    });
+    (staffed_whisperain || nominated_whisperain)
+        && has_perception_consumer(bp, assignment, instances, table)
+}
+
 pub(crate) fn allows_saileach(
     bp: &BaseBlueprint,
     a: &BaseAssignment,
     plan: &AssignmentPlan,
+    instances: &OperatorInstances,
+    table: &SkillTable,
 ) -> bool {
-    a.rooms_of_kind(bp, FacilityKind::Office)
-        .flat_map(|r| &r.operators)
-        .any(|op| system_office(plan, &op.name))
+    let has_consumer = has_perception_consumer(bp, a, instances, table);
+    bp.rooms_of(FacilityKind::Office).into_iter().any(|room| {
+        a.operators_in(&room.id).iter().any(|op| {
+            system_office(plan, &op.name) || (has_consumer && is_e2_whisperain_in_room(room, op))
+        })
+    })
 }
 /// Apply once to every ordinary control candidate pool, including a layout with no office.
 pub(crate) fn control_exclusions(
     bp: &BaseBlueprint,
     assignment: &BaseAssignment,
     plan: &AssignmentPlan,
+    instances: &OperatorInstances,
+    table: &SkillTable,
 ) -> HashSet<String> {
+    control_exclusions_with_office(
+        plan,
+        allows_saileach(bp, assignment, plan, instances, table),
+    )
+}
+
+pub(super) fn peak_control_exclusions(
+    bp: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    plan: &AssignmentPlan,
+    operbox: &OperBox,
+    occupancy: &OccupancyState,
+) -> HashSet<String> {
+    let has_system_office = bp.rooms_of(FacilityKind::Office).into_iter().any(|room| {
+        assignment
+            .operators_in(&room.id)
+            .iter()
+            .any(|op| system_office(plan, &op.name))
+    });
+    let has_whisperain_office = plan.perception_deferred_eligible
+        && bp.rooms_of(FacilityKind::Office).into_iter().any(|room| {
+            let operators = assignment.operators_in(&room.id);
+            room.level >= 2
+                && (operators
+                    .iter()
+                    .any(|op| is_e2_whisperain_in_room(room, op))
+                    || (operators.is_empty()
+                        && available_perception_office_operator(operbox, occupancy).is_some()))
+        });
+    let office_ok = has_system_office || has_whisperain_office;
+    control_exclusions_with_office(plan, office_ok)
+}
+
+fn control_exclusions_with_office(plan: &AssignmentPlan, office_ok: bool) -> HashSet<String> {
     let mut exclusions = plan
         .control_exclusions
         .iter()
         .cloned()
         .collect::<HashSet<_>>();
-    if !required_saileach(plan) && !allows_saileach(bp, assignment, plan) {
+    if !required_saileach(plan) && !office_ok {
         exclusions.insert("琴柳".into());
     }
     exclusions
@@ -210,6 +327,94 @@ struct Bin {
 fn units(v: f64) -> i64 {
     (v * 1000.).round() as i64
 }
+
+fn perception_efficiency_gain(buff_ids: &[String], table: &SkillTable, perception: f64) -> f64 {
+    let actions = || {
+        buff_ids
+            .iter()
+            .filter_map(|id| table.get(id))
+            .flat_map(|skill| skill.atoms.iter().map(|atom| &atom.action))
+    };
+    let mut ratios = HashMap::new();
+    for action in actions() {
+        if let Action::StateConvert { from, to, ratio } = action {
+            if from == "Perception" {
+                *ratios.entry(to.as_str()).or_insert(0.0) += ratio;
+            }
+        }
+    }
+    actions()
+        .filter_map(|action| match action {
+            Action::StateConsumeToEff {
+                key,
+                div,
+                multiplier,
+            } if *div > 0.0 => {
+                let ratio = if key == "Perception" {
+                    1.0
+                } else {
+                    *ratios.get(key.as_str())?
+                };
+                Some(perception * ratio / div * multiplier.unwrap_or(1.0))
+            }
+            _ => None,
+        })
+        .sum()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perception_office_bonus(
+    op: &AssignedOperator,
+    room: &RoomBlueprint,
+    bp: &BaseBlueprint,
+    a: &BaseAssignment,
+    bx: &OperBox,
+    plan: &AssignmentPlan,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    fixed_trade: bool,
+) -> (i64, i64) {
+    if !plan.perception_deferred_eligible || !is_e2_whisperain_in_room(room, op) {
+        return (0, 0);
+    }
+    let perception = f64::from(room.level - 1) * 10.0;
+    let trade_gain = |op: &AssignedOperator| {
+        let buffs = instances.resolve_trade_buff_ids(&op.name, op.tier());
+        units(perception_efficiency_gain(&buffs, table, perception))
+    };
+    let manufacture_gain = |op: &AssignedOperator| {
+        let buffs = instances.resolve_manufacture_buff_ids(&op.name, op.tier());
+        units(perception_efficiency_gain(&buffs, table, perception))
+    };
+    if !fixed_trade {
+        let trade = bx.progress_of("黑键").map_or(0, |progress| {
+            trade_gain(&AssignedOperator::from_progress("黑键", progress))
+        });
+        let manufacture = bx.progress_of("迷迭香").map_or(0, |progress| {
+            manufacture_gain(&AssignedOperator::from_progress("迷迭香", progress))
+        });
+        return (trade, manufacture);
+    }
+
+    let mut trade = 0;
+    let mut manufacture = 0;
+    for room in &bp.rooms {
+        match room.kind {
+            FacilityKind::TradePost => {
+                trade += a.operators_in(&room.id).iter().map(trade_gain).sum::<i64>();
+            }
+            FacilityKind::Factory => {
+                manufacture += a
+                    .operators_in(&room.id)
+                    .iter()
+                    .map(manufacture_gain)
+                    .sum::<i64>();
+            }
+            _ => {}
+        }
+    }
+    (trade, manufacture)
+}
 fn named(n: &str) -> usize {
     TRADERS.iter().position(|t| *t == n).map_or(0, |i| 1 << i)
 }
@@ -296,6 +501,8 @@ struct PaperPrecomputed<'a> {
     capacity: usize,
     office_room: Option<&'a RoomBlueprint>,
     all_offices: Vec<&'a AssignedOperator>,
+    office_perception_bonus: Vec<(i64, i64)>,
+    saileach_offices: BTreeSet<String>,
     base_speed: Vec<Option<f64>>,
     masks: Vec<PaperMaskEntry>,
     scenarios_fixed_trade: Vec<Scenario>,
@@ -309,6 +516,7 @@ fn build_paper_precomputed<'a>(
     plan: &AssignmentPlan,
     bx: &OperBox,
     pool: &ControlPool,
+    instances: &OperatorInstances,
     table: &SkillTable,
     layout: &LayoutContext,
     mood: f64,
@@ -318,6 +526,7 @@ fn build_paper_precomputed<'a>(
     required: &HashSet<String>,
     excluded: &HashSet<String>,
     fixed_trade: bool,
+    prefer_perception_office: bool,
     registry: &SupportRegistry,
     mood_model: Option<&crate::mood::MoodModel>,
 ) -> Result<Option<PaperPrecomputed<'a>>> {
@@ -381,14 +590,26 @@ fn build_paper_precomputed<'a>(
             _ => Ok(None),
         })
         .collect::<Result<Vec<_>>>()?;
-    let source = locked.is_some_and(|o| system_office(plan, &o.name));
+    let saileach_offices: BTreeSet<_> = all_offices
+        .iter()
+        .filter(|op| saileach_office_ok(plan, op, prefer_perception_office))
+        .map(|op| op.name.clone())
+        .collect();
+    let office_perception_bonus = all_offices
+        .iter()
+        .map(|op| {
+            office_room.map_or((0, 0), |room| {
+                perception_office_bonus(op, room, bp, a, bx, plan, instances, table, fixed_trade)
+            })
+        })
+        .collect();
     let extra: Vec<_> = CONTRIBUTORS
         .iter()
         .filter(|&&n| {
             !core.contains(n)
                 && !excluded.contains(n)
                 && !occupancy.is_blocked(n, Some(FacilityKind::ControlCenter), false)
-                && (n != "琴柳" || source)
+                && (n != "琴柳" || !saileach_offices.is_empty())
         })
         .filter_map(|n| pool.entry(n))
         .filter(|e| !e.buff_ids.is_empty() || e.tags.iter().any(|t| t == "cc.g.rainbow"))
@@ -448,6 +669,8 @@ fn build_paper_precomputed<'a>(
         capacity,
         office_room,
         all_offices,
+        office_perception_bonus,
+        saileach_offices,
         base_speed,
         masks,
         scenarios_fixed_trade,
@@ -490,10 +713,13 @@ fn paper_with_precomputed(
         .map(|_| Bin::default())
         .collect::<Vec<_>>();
     for (mask_idx, entry) in pre.masks.iter_mut().enumerate() {
+        let has_unpinned_saileach = !pinned_saileach && entry.names.iter().any(|n| n == "琴柳");
         for &opt_oi in &os {
             if let Some(oi) = opt_oi {
                 let o = pre.all_offices[oi];
-                if entry.ops.iter().any(|c| c.name == o.name) {
+                if (has_unpinned_saileach && !pre.saileach_offices.contains(&o.name))
+                    || entry.ops.iter().any(|c| c.name == o.name)
+                {
                     continue;
                 }
                 let e = match entry.office_effects[oi] {
@@ -525,7 +751,13 @@ fn paper_with_precomputed(
                 }
                 let identities = 3 & !named(&o.name) & !entry.ops_named_mask;
                 let b = &mut bins[8 * entry.seats + identities + 4 * usize::from(e.tagged > 0)];
-                let key = [e.trade, e.manufacture, e.contact, -(entry.seats as i64)];
+                let (pt, pm) = pre.office_perception_bonus[oi];
+                let key = [
+                    e.trade + pt,
+                    e.manufacture + pm,
+                    e.contact,
+                    -(entry.seats as i64),
+                ];
                 if b.best.is_none_or(|old| key > old) {
                     b.best = Some(key);
                     b.bonus = e.tagged;
@@ -535,6 +767,9 @@ fn paper_with_precomputed(
                     b.members.push((mask_idx, oi));
                 }
             } else {
+                if has_unpinned_saileach {
+                    continue;
+                }
                 let e = match entry.none_effects {
                     Some(cached) => cached,
                     None => {
@@ -624,6 +859,7 @@ fn completions(
     fixed_trade: bool,
     registry: &SupportRegistry,
     completion_cache: &mut HashMap<CompletionCacheKey, CompletionCacheValue>,
+    pinned_saileach: bool,
 ) -> Result<Vec<Offer>> {
     let effective_mood = options.effective_mood()?;
     let lists = match pre {
@@ -649,6 +885,17 @@ fn completions(
         let mut need = required.clone();
         need.extend(add);
         let mut reject = excluded.clone();
+        let can_offer_saileach = pre.as_ref().is_some_and(|paper| {
+            office
+                .iter()
+                .any(|name| paper.saileach_offices.contains(name))
+        });
+        if !pinned_saileach && !can_offer_saileach {
+            if need.contains("琴柳") {
+                continue;
+            }
+            reject.insert("琴柳".into());
+        }
         // Unselected office specialists must not re-enter as ordinary filler:
         // they would invalidate the very effect ledger the paper step compared.
         if !office.is_empty() {
@@ -718,18 +965,34 @@ fn completions(
                         .map(Some),
                 );
             }
-            if office.is_empty() || office.iter().any(|n| !ids.contains(n)) {
+            let has_unpinned_saileach = !pinned_saileach && ids.iter().any(|n| n == "琴柳");
+            let eligible_offices: BTreeSet<_> = if has_unpinned_saileach {
+                let Some(paper) = pre.as_ref() else {
+                    continue;
+                };
+                let eligible: BTreeSet<_> = office
+                    .intersection(&paper.saileach_offices)
+                    .cloned()
+                    .collect();
+                if !eligible.iter().any(|n| !ids.contains(n)) {
+                    continue;
+                }
+                eligible
+            } else {
+                office.clone()
+            };
+            if eligible_offices.is_empty() || eligible_offices.iter().any(|n| !ids.contains(n)) {
                 // An ordinary fill (no nominated office) and a paid prefix have
                 // different eligibility and seat cost even if control is identical.
-                let id = (ids, seats, office.is_empty());
+                let id = (ids, seats, eligible_offices.is_empty());
                 if let Some(&index) = seen.get(&id) {
-                    out[index].offices.extend(office.iter().cloned());
+                    out[index].offices.extend(eligible_offices);
                 } else {
                     seen.insert(id, out.len());
                     out.push(Offer {
                         assignment: trial,
                         occupancy: occupied,
-                        offices: office.clone(),
+                        offices: eligible_offices,
                         seats,
                     });
                 }
@@ -810,9 +1073,12 @@ pub(super) fn choose_with_occupancy(
         return Ok(None);
     };
     let fixed = a.operators_in(&room.id).first();
+    let prefer_perception_office = plan.perception_deferred_eligible
+        && room.level >= 2
+        && (!fixed_trade || has_perception_consumer(bp, a, instances, table));
+    let control_ops = a.control_operators();
     let registry = SupportRegistry::load_default_shared()?;
-    let pinned_saileach =
-        a.control_operators().iter().any(|o| o.name == "琴柳") || required_saileach(plan);
+    let pinned_saileach = control_ops.iter().any(|o| o.name == "琴柳") || required_saileach(plan);
     let effective_mood = options.effective_mood()?;
     let mut precomputed = build_paper_precomputed(
         bp,
@@ -820,6 +1086,7 @@ pub(super) fn choose_with_occupancy(
         plan,
         bx,
         pool,
+        instances,
         table,
         layout,
         effective_mood,
@@ -829,6 +1096,7 @@ pub(super) fn choose_with_occupancy(
         required,
         excluded,
         fixed_trade,
+        prefer_perception_office,
         &registry,
         options.mood_model.as_deref(),
     )?;
@@ -865,6 +1133,7 @@ pub(super) fn choose_with_occupancy(
             fixed_trade,
             &registry,
             &mut completion_cache,
+            pinned_saileach,
         )? {
             options.cancel.check()?;
             let ops: Vec<_> = offer
@@ -873,6 +1142,12 @@ pub(super) fn choose_with_occupancy(
                 .iter()
                 .filter_map(|op| pool.entry(&op.name).map(|e| e.to_control_operator()))
                 .collect();
+            let has_unpinned_saileach = !pinned_saileach
+                && offer
+                    .assignment
+                    .control_operators()
+                    .iter()
+                    .any(|op| op.name == "琴柳");
             let projected = projection(layout, &ops, effective_mood, table);
             let footprint =
                 crate::search::project_control_inject(&projected, bp, &offer.assignment, instances);
@@ -887,6 +1162,9 @@ pub(super) fn choose_with_occupancy(
             let mut scores = HashMap::new();
             let mut ranked = Vec::new();
             let names = &offer.offices;
+            if names.is_empty() && has_unpinned_saileach {
+                continue;
+            }
             for op in fixed.into_iter().chain(available.iter().filter(|op| {
                 fixed.is_none()
                     && !offer
@@ -894,6 +1172,10 @@ pub(super) fn choose_with_occupancy(
                         .is_blocked(&op.name, Some(FacilityKind::Office), false)
                     && (names.is_empty() || names.contains(&op.name))
             })) {
+                if has_unpinned_saileach && !saileach_office_ok(plan, op, prefer_perception_office)
+                {
+                    continue;
+                }
                 let own = speed(
                     op,
                     room,
@@ -906,14 +1188,29 @@ pub(super) fn choose_with_occupancy(
                     .entry(own.to_bits())
                     .or_insert_with(|| effects(&mut input, own, true, pinned_saileach, table));
                 if e.legal {
-                    ranked.push((e.contact, op));
+                    let (pt, pm) = perception_office_bonus(
+                        op,
+                        room,
+                        bp,
+                        a,
+                        bx,
+                        plan,
+                        instances,
+                        table,
+                        fixed_trade,
+                    );
+                    ranked.push((trade + pt, manu + pm, e.contact, op));
                 }
             }
-            ranked.sort_by(|(s, a), (t, b)| t.cmp(s).then_with(|| a.name.cmp(&b.name)));
+            ranked.sort_by(|s, t| {
+                (t.0, t.1, t.2)
+                    .cmp(&(s.0, s.1, s.2))
+                    .then_with(|| s.3.name.cmp(&t.3.name))
+            });
             let mut pick = None;
             let mut could_win = true;
-            for (contact, op) in ranked {
-                let key = [trade, manu, contact, -(offer.seats as i64)];
+            for (eff_trade, eff_manu, contact, op) in ranked {
+                let key = [eff_trade, eff_manu, contact, -(offer.seats as i64)];
                 if best.as_ref().is_some_and(|(old, _)| *old >= key) {
                     could_win = false;
                     break;

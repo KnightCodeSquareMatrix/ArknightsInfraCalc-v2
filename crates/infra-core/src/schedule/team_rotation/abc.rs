@@ -652,6 +652,7 @@ fn apply_abc_fiammetta_and_finalize_draft(
             &report.report.peak_plan.continuous_roles,
             &report.report.runtime_shift_binds,
             &scaffold.originium_pair,
+            &report.report.assignment_plans,
             &mut report.report.shifts,
         )?;
         for shift in &report.report.shifts {

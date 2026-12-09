@@ -311,6 +311,17 @@ pub(in crate::layout::orchestrate) fn validate_rule_preferences(
             }
             continue;
         }
+        if rule_id == "rosemary_perception" {
+            if !matches!(
+                alternative_id.as_str(),
+                "recruit_refresh" | "high_perception" | "recruit_refresh_zilan"
+            ) {
+                return Err(Error::msg(format!(
+                    "unknown alternative in --prefer: {rule_id}={alternative_id}"
+                )));
+            }
+            continue;
+        }
         let rule = catalog
             .rules
             .iter()

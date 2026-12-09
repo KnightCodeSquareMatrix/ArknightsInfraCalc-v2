@@ -150,67 +150,6 @@
       ]
     },
     {
-      "id": "rosemary_perception",
-      "priority": 18,
-      "tier": "cross_station",
-      "skip_rule_ids": ["human_fireworks_pure"],
-      "alternatives": [
-        {
-          "id": "recruit_refresh",
-          "gates": [
-            { "kind": "facility_count", "facility": "power_plant", "min": 2, "max": 3 },
-            { "kind": "resource_at_least", "resource": "perception", "value": 60 }
-          ],
-          "roles": [
-            { "id": "rosemary", "facility": "factory", "candidates": [{ "name": "迷迭香", "elite": 2 }] },
-            { "id": "blackkey", "facility": "trade_post", "candidates": [{ "name": "黑键", "elite": 2 }] },
-            { "id": "refresh", "facility": "control_center", "candidates": [{ "name": "八幡海铃", "elite": 2 }] },
-            { "id": "xi", "facility": "control_center", "candidates": [{ "name": "夕", "elite": 0 }], "min_count": 0 }
-          ],
-          "relations": [
-            { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
-            { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
-          ],
-          "bind_roles": ["rosemary", "blackkey", "xi"]
-        },
-        {
-          "id": "high_perception",
-          "gates": [
-            { "kind": "facility_count", "facility": "power_plant", "min": 2, "max": 3 },
-            { "kind": "resource_at_least", "resource": "perception", "value": 60 }
-          ],
-          "roles": [
-            { "id": "rosemary", "facility": "factory", "candidates": [{ "name": "迷迭香", "elite": 2 }] },
-            { "id": "blackkey", "facility": "trade_post", "candidates": [{ "name": "黑键", "elite": 2 }] },
-            { "id": "xuyu", "facility": "office", "candidates": [{ "name": "絮雨", "elite": 2 }] }
-          ],
-          "relations": [
-            { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
-            { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
-          ],
-          "bind_roles": ["rosemary", "blackkey", "xuyu"]
-        },
-        {
-          "id": "recruit_refresh_zilan",
-          "gates": [
-            { "kind": "facility_count", "facility": "power_plant", "min": 2, "max": 3 },
-            { "kind": "resource_at_least", "resource": "perception", "value": 60 }
-          ],
-          "roles": [
-            { "id": "rosemary", "facility": "factory", "candidates": [{ "name": "迷迭香", "elite": 2 }] },
-            { "id": "blackkey", "facility": "trade_post", "candidates": [{ "name": "黑键", "elite": 2 }] },
-            { "id": "refresh", "facility": "control_center", "candidates": [{ "name": "焰狐龙梓兰", "elite": 2 }] },
-            { "id": "xi", "facility": "control_center", "candidates": [{ "name": "夕", "elite": 0 }], "min_count": 0 }
-          ],
-          "relations": [
-            { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
-            { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
-          ],
-          "bind_roles": ["rosemary", "blackkey", "xi"]
-        }
-      ]
-    },
-    {
       "id": "automation_group",
       "priority": 20,
       "tier": "cross_station",
@@ -252,7 +191,11 @@
               "room_group": "automation_factory"
             }
           ],
-          "bind_all": true
+          "bind_all": true,
+          "relations": [
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
+          ]
         },
         {
           "id": "two_power_control_eunectes_general",
@@ -290,7 +233,11 @@
               "rest_facility": "workshop"
             }
           ],
-          "bind_all": true
+          "bind_all": true,
+          "relations": [
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
+          ]
         },
         {
           "id": "two_power_factory_eunectes",
@@ -314,7 +261,11 @@
             },
             { "id": "virtual_power", "facility": "power_plant", "candidates": [{ "name": "承曦格雷伊", "elite": 2 }], "min_count": 0 }
           ],
-          "bind_all": true
+          "bind_all": true,
+          "relations": [
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
+          ]
         },
         {
           "id": "two_power_factory_eunectes_general",
@@ -343,7 +294,11 @@
             },
             { "id": "virtual_power", "facility": "power_plant", "candidates": [{ "name": "承曦格雷伊", "elite": 2 }], "min_count": 0 }
           ],
-          "bind_all": true
+          "bind_all": true,
+          "relations": [
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
+          ]
         },
         {
           "id": "two_power_gold_without_eunectes",
@@ -380,7 +335,11 @@
             },
             { "id": "virtual_power", "facility": "power_plant", "candidates": [{ "name": "承曦格雷伊", "elite": 2 }], "min_count": 0 }
           ],
-          "bind_all": true
+          "bind_all": true,
+          "relations": [
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
+          ]
         },
         {
           "id": "two_power_general",
@@ -408,7 +367,11 @@
             },
             { "id": "virtual_power", "facility": "power_plant", "candidates": [{ "name": "承曦格雷伊", "elite": 2 }], "min_count": 0 }
           ],
-          "bind_all": true
+          "bind_all": true,
+          "relations": [
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
+          ]
         },
         {
           "id": "three_power_gold",
@@ -441,7 +404,11 @@
             },
             { "id": "virtual_power", "facility": "power_plant", "candidates": [{ "name": "承曦格雷伊", "elite": 2 }], "min_count": 0 }
           ],
-          "bind_all": true
+          "bind_all": true,
+          "relations": [
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
+          ]
         },
         {
           "id": "three_power_general",
@@ -468,7 +435,11 @@
             },
             { "id": "virtual_power", "facility": "power_plant", "candidates": [{ "name": "承曦格雷伊", "elite": 2 }], "min_count": 0 }
           ],
-          "bind_all": true
+          "bind_all": true,
+          "relations": [
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
+          ]
         },
         {
           "id": "three_power_general_fallback",
@@ -492,7 +463,11 @@
             },
             { "id": "virtual_power", "facility": "power_plant", "candidates": [{ "name": "承曦格雷伊", "elite": 2 }], "min_count": 0 }
           ],
-          "bind_all": true
+          "bind_all": true,
+          "relations": [
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
+          ]
         },
         {
           "id": "three_power_gold_one_trade_fallback",
@@ -526,7 +501,11 @@
             },
             { "id": "virtual_power", "facility": "power_plant", "candidates": [{ "name": "承曦格雷伊", "elite": 2 }], "min_count": 0 }
           ],
-          "bind_all": true
+          "bind_all": true,
+          "relations": [
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "清流" },
+            { "kind": "forbid_same_room", "a": "迷迭香", "b": "温蒂" }
+          ]
         }
       ]
     },

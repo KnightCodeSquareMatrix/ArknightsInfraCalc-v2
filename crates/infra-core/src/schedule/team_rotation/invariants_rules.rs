@@ -6,7 +6,10 @@ use crate::efficiency::Efficiency;
 use crate::error::{Error, Result};
 use crate::global_resource::GlobalResourceKey;
 use crate::instances::OperatorInstances;
-use crate::layout::{resolve_layout_snapshot, BaseBlueprint, FacilityKind, RoomId, RoomProduct};
+use crate::layout::{
+    resolve_layout_snapshot, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
+    RoomProduct, SlotFill, SystemConstraint,
+};
 use crate::mood::MoodModel;
 use crate::notes::annotate_assignment;
 use crate::operbox::OperBox;
@@ -14,11 +17,89 @@ use crate::pool::build_control_pool_with_fillers;
 use crate::skill_table::SkillTable;
 use crate::trade::input::{TradeOperator, TradeOrderKind};
 use crate::trade::shortcut::match_witch_group_shortcut;
+use crate::types::Action;
 
 use super::super::rotation_types::TeamRotationReport;
 use super::invariants::{FinalInvariantFacts, RotationIssue};
 use super::invariants_trade_pair::*;
 use super::*;
+
+fn final_saileach_office_is_valid(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    plan: &AssignmentPlan,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+) -> bool {
+    let required = plan.anchors.iter().any(|anchor| {
+        anchor.facility == FacilityKind::ControlCenter && anchor.operator == "琴柳"
+    }) || plan
+        .activated
+        .iter()
+        .flat_map(|system| &system.slots)
+        .any(|slot| {
+            matches!(slot, SlotFill::Fixed { facility: FacilityKind::ControlCenter, operator, .. } if operator == "琴柳")
+        })
+        || plan.control_candidate_requirements.iter().any(|requirement| {
+            requirement.min_count > 0 && requirement.candidates.as_slice() == ["琴柳"]
+        });
+    if required {
+        return true;
+    }
+
+    let offices = blueprint.rooms_of(FacilityKind::Office);
+    let pure_fireworks = plan.activated.iter().any(|system| {
+        system.system_id == "human_fireworks_pure"
+            && system.slots.iter().any(|slot| {
+                matches!(slot, SlotFill::Fixed { facility: FacilityKind::Office, operator, .. } if operator == "桑葚")
+            })
+    });
+    if pure_fireworks
+        && offices.iter().any(|room| {
+            assignment
+                .operators_in(&room.id)
+                .iter()
+                .any(|op| op.name == "桑葚")
+        })
+    {
+        return true;
+    }
+    if !offices.iter().any(|room| {
+        room.level >= 2
+            && assignment
+                .operators_in(&room.id)
+                .iter()
+                .any(|op| op.name == "絮雨" && op.elite >= 2)
+    }) {
+        return false;
+    }
+
+    blueprint.rooms.iter().any(|room| {
+        let resolve_buffs = match room.kind {
+            FacilityKind::Factory => OperatorInstances::resolve_manufacture_buff_ids,
+            FacilityKind::TradePost => OperatorInstances::resolve_trade_buff_ids,
+            _ => return false,
+        };
+        assignment.operators_in(&room.id).iter().any(|op| {
+            resolve_buffs(instances, &op.name, op.tier())
+                .iter()
+                .filter_map(|buff_id| table.get(buff_id))
+                .flat_map(|skill| &skill.atoms)
+                .any(|atom| match &atom.action {
+                    Action::StateConsumeToEff { key, .. }
+                    | Action::StateConsume { key, .. }
+                    | Action::AddLimitFromState { key, .. } => {
+                        matches!(
+                            key.as_str(),
+                            "Perception" | "ThoughtChainRing" | "SilentEcho"
+                        )
+                    }
+                    Action::StateConvert { from, .. } => from == "Perception",
+                    _ => false,
+                })
+        })
+    })
+}
 
 pub(super) fn collect_mechanism_issues(
     blueprint: &BaseBlueprint,
@@ -384,21 +465,49 @@ pub(super) fn collect_mechanism_issues(
                 }
             }
         });
+        let plan = report.assignment_plans.get(shift.plan_index);
+        check!("forbid_same_room", {
+            let plan = plan.ok_or_else(|| Error::msg("forbid_same_room: missing Plan"))?;
+            for constraint in &plan.constraints {
+                let SystemConstraint::ForbidSameRoom { a, b } = constraint else {
+                    continue;
+                };
+                for room in shift.assignment.iter_rooms() {
+                    if blueprint
+                        .room(&room.room_id)
+                        .is_some_and(|spec| spec.kind == FacilityKind::Dormitory)
+                    {
+                        continue;
+                    }
+                    if room.operators.iter().any(|op| &op.name == a)
+                        && room.operators.iter().any(|op| &op.name == b)
+                    {
+                        return Err(Error::msg(format!(
+                            "assert-invariants forbid_same_room failed in shift {}: {} and {} in room {}",
+                            shift.index + 1,
+                            a,
+                            b,
+                            room.room_id.0,
+                        )));
+                    }
+                }
+            }
+        });
         let control = shift.assignment.control_operators();
         check!("office_control_system", {
             if control.iter().any(|op| op.name == "琴柳") {
-                let p = report
-                    .assignment_plans
-                    .get(shift.plan_index)
-                    .ok_or_else(|| Error::msg("office_control_system: missing Plan"))?;
-                // Inspect actual room assignments and the owning Plan separately from candidate admission.
-                let witness=p.activated.iter().any(|sys|{
-                    let expected=match sys.system_id.as_str(){"rosemary_perception"=>"絮雨","human_fireworks_pure"=>"桑葚",_=>return false};
-                    sys.slots.iter().any(|slot|matches!(slot,crate::layout::SlotFill::Fixed{operator,facility:FacilityKind::Office,..} if operator==expected))
-                        && shift.assignment.room_of_operator(expected).is_some_and(|room|blueprint.room(&room.room_id).is_some_and(|bp|bp.kind==FacilityKind::Office))
-                });
-                if !witness && !crate::layout::assign::office_control::required_saileach(p) {
-                    return Err(Error::msg(format!("office_control_system: optional 琴柳 without the active system office in shift {}",shift.index+1)));
+                let plan = plan.ok_or_else(|| Error::msg("office_control_system: missing Plan"))?;
+                if !final_saileach_office_is_valid(
+                    blueprint,
+                    &shift.assignment,
+                    plan,
+                    instances,
+                    table,
+                ) {
+                    return Err(Error::msg(format!(
+                        "office_control_system: optional 琴柳 without the active system office in shift {}",
+                        shift.index + 1,
+                    )));
                 }
             }
         });

@@ -15,8 +15,8 @@ use super::super::commit::{
 };
 use super::super::manufacture_fill::{
     assign_manufacture_lines_skipping_with_occupancy, manu_options,
-    manufacture_candidate_pool_for_demand, pick_capacity_manu_hit, pick_manu_hit,
-    prune_auto_zero_marginal_manu_hit,
+    manufacture_candidate_pool_for_demand, pick_capacity_manu_hit,
+    pick_capacity_manu_hit_with_forbid, pick_manu_hit, prune_auto_zero_marginal_manu_hit,
 };
 use super::super::run::{AssignmentRun, CandidateState};
 use super::super::trade_fill::{
@@ -65,8 +65,14 @@ pub(super) fn apply_shadow_trade_manufacture_pair(
     let mut base_run = run.clone();
     clear_production_rooms(&mut base_run, plan, frozen_factory_room);
 
-    let Some((trade_room, manu_room, trade_hit, manu_hit)) =
-        probe_shadow_pair(run, &base_run, trade_pool, manu_pool, gold_lines)?
+    let Some((trade_room, manu_room, trade_hit, manu_hit)) = probe_shadow_pair(
+        run,
+        &base_run,
+        trade_pool,
+        manu_pool,
+        gold_lines,
+        forbid_same_room,
+    )?
     else {
         return Ok(None);
     };
@@ -119,6 +125,7 @@ fn probe_shadow_pair(
     trade_pool: &TradePool,
     manu_pool: &crate::pool::ManuPool,
     gold_lines: u32,
+    forbid_same_room: &[(String, String)],
 ) -> Result<
     Option<(
         crate::layout::blueprint::RoomBlueprint,
@@ -216,6 +223,7 @@ fn probe_shadow_pair(
         manu_recipe,
         manu_room.level,
         &manu_excluded,
+        forbid_same_room,
     ) {
         Ok(hit) => hit,
         Err(Error::NoCandidate(_)) => return Ok(None),
@@ -474,8 +482,10 @@ fn pick_shadow_manufacture(
     recipe: crate::types::RecipeKind,
     room_level: u8,
     used: &HashSet<String>,
+    forbid_same_room: &[(String, String)],
 ) -> Result<ManuSearchHit> {
-    let options = manu_options(layout, run.options, recipe, room_level)?;
+    let mut options = manu_options(layout, run.options, recipe, room_level)?;
+    options.forbid_same_room = forbid_same_room.to_vec();
     let top_k = options.top_k;
     let candidate_pool = if run.options.auto_rotation {
         crate::pool::filter_manufacture_pool(pool, used)
@@ -486,7 +496,7 @@ fn pick_shadow_manufacture(
         Ok(hit) => Ok(hit),
         Err(Error::NoCandidate(_)) => match pick_manu_hit(pool, run.table, options, used, top_k) {
             Ok(hit) => Ok(hit),
-            Err(Error::NoCandidate(_)) => pick_capacity_manu_hit(
+            Err(Error::NoCandidate(_)) if forbid_same_room.is_empty() => pick_capacity_manu_hit(
                 pool,
                 run.table,
                 layout,
@@ -494,6 +504,16 @@ fn pick_shadow_manufacture(
                 recipe,
                 used,
                 room_level,
+            ),
+            Err(Error::NoCandidate(_)) => pick_capacity_manu_hit_with_forbid(
+                pool,
+                run.table,
+                layout,
+                run.options,
+                recipe,
+                used,
+                room_level,
+                forbid_same_room,
             ),
             Err(error) => Err(error),
         },

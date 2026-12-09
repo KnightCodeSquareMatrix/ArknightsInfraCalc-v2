@@ -119,6 +119,7 @@ pub(super) fn align_warmup_rooms(
     assignment: &mut BaseAssignment,
     sticky_rooms: &mut HashMap<String, RoomId>,
     originium_pair: &OriginiumPairContext,
+    peak_active_rooms: &HashSet<RoomId>,
 ) {
     let ops: Vec<(String, FacilityKind)> = assignment
         .iter_rooms()
@@ -157,7 +158,10 @@ pub(super) fn align_warmup_rooms(
         {
             // Compose the committed room permutation so Plan consumers retain
             // the original anchor identity through compatible warmup moves.
-            for room in [&current_room, &anchor_room] {
+            for room in [&current_room, &anchor_room]
+                .into_iter()
+                .filter(|room| peak_active_rooms.contains(*room))
+            {
                 assignment
                     .rotation_room_moves
                     .entry(room.clone())
@@ -200,6 +204,7 @@ pub(super) struct AbyssalBuildCtx<'a> {
     pub(super) gamma_h1: &'a BaseAssignment,
     pub(super) mutable_manu_rooms: &'a [RoomId],
     pub(super) required_manu_by_room: &'a HashMap<RoomId, Vec<String>>,
+    pub(super) forbid_same_room: &'a [(String, String)],
     pub(super) admitted_control_producer: Option<&'a str>,
 }
 
@@ -387,6 +392,7 @@ pub(super) fn build_abyssal_s2_candidates(
                 room.level,
                 &mut used,
                 &ABYSSAL_FORBID_SAME_ROOM_MANU_BUFFS,
+                ctx.forbid_same_room,
             ) {
                 Ok(_) => {}
                 Err(Error::NoCandidate(_)) => {

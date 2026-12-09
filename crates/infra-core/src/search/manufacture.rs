@@ -146,6 +146,7 @@ pub struct ManuSearchOptions {
     /// 定时班次平均效率窗口；`None` 保持独立探索的静态纸面口径。
     pub shift_hours: Option<f64>,
     pub must_include_name: Option<String>,
+    pub forbid_same_room: Vec<(String, String)>,
     pub full_pool: bool,
     pub mood_model: Option<Arc<crate::mood::MoodModel>>,
     pub cancel: crate::cancel::CancelToken,
@@ -162,6 +163,7 @@ impl Default for ManuSearchOptions {
             layout: Arc::new(LayoutContext::search_baseline()),
             shift_hours: None,
             must_include_name: None,
+            forbid_same_room: Vec::new(),
             full_pool: false,
             mood_model: None,
             cancel: crate::cancel::CancelToken::none(),
@@ -309,6 +311,17 @@ fn search_manufacture_single_recipe(
         }
     };
     let n = sub.entries.len();
+    let mut forbidden_index_pairs: Vec<_> = options
+        .forbid_same_room
+        .iter()
+        .filter_map(|(a, b)| {
+            let a = sub.entries.iter().position(|entry| entry.name == *a)?;
+            let b = sub.entries.iter().position(|entry| entry.name == *b)?;
+            Some((a.min(b), a.max(b)))
+        })
+        .collect();
+    forbidden_index_pairs.sort_unstable();
+    forbidden_index_pairs.dedup();
     let must_idx = options
         .must_include_name
         .as_ref()
@@ -381,6 +394,12 @@ fn search_manufacture_single_recipe(
             if !manufacture_peer_traits_compatible(
                 combo.iter().map(|index| entry_traits[*index].peer),
             ) {
+                return Ok(None);
+            }
+            if forbidden_index_pairs
+                .iter()
+                .any(|&(a, b)| combo.contains(&a) && combo.contains(&b))
+            {
                 return Ok(None);
             }
             let mut all_compiled = true;

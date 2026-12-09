@@ -499,7 +499,7 @@ pub(super) fn collect_recycle_rotation_issues(
                         members.push(candidate.clone());
                         trial.set_room(room.id.clone(), members);
                         if crate::layout::plan_admits_workplace_candidate(
-                            blueprint, plan, &trial, room, candidate,
+                            blueprint, plan, &trial, room, candidate, instances, table,
                         ) {
                             return Err(Error::msg(format!(
                                 "recycle_support_priority: shift {} support {} occupies an available skilled seat for {}",

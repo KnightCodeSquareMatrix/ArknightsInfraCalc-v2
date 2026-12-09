@@ -6,9 +6,13 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::control::apply_control_to_layout;
+use crate::global_resource::GlobalResourceKey;
 use crate::instances::OperatorInstances;
 use crate::operbox::OperBox;
 use crate::roster::OperatorProgress;
+use crate::tier::PromotionTier;
+use crate::types::{Action, Condition, Phase};
 use crate::SkillTable;
 
 use super::{
@@ -17,6 +21,7 @@ use super::{
 };
 
 pub const ULPIANUS_NAME: &str = "乌尔比安";
+const OFFICE_MEMORY_FRAGMENT_BUFF: &str = "office_memory_fragment[000]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,6 +99,7 @@ pub(super) struct OptimisticSupports<'a> {
     pub excluded_supply: &'a HashSet<String>,
     pub assume_four_durin: bool,
     pub perception_only: bool,
+    pub project_rosemary_for_trade: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -189,10 +195,283 @@ pub(super) fn project_optimistic_support_layout(
     }
 
     if !input.perception_only {
+        let can_project = |name, facility| {
+            !occupied.contains(name)
+                && !input.excluded_supply.contains(name)
+                && input.operbox.admits_facility(name, facility)
+                && input
+                    .operbox
+                    .progress_of(name)
+                    .is_some_and(|op| op.elite >= 2)
+        };
+        if can_project("絮雨", FacilityKind::Office) {
+            let office_level = blueprint
+                .rooms_of(FacilityKind::Office)
+                .into_iter()
+                .filter(|room| {
+                    room.level >= 2
+                        && workforce
+                            .by_room
+                            .get(&room.id.0)
+                            .is_none_or(|ops| ops.iter().all(|op| op.name == "絮雨"))
+                })
+                .map(|room| room.level)
+                .max();
+            if let Some(level) = office_level {
+                layout.global.add(
+                    GlobalResourceKey::MemoryFragment,
+                    f64::from(level - 1) * 10.0,
+                );
+                active_buffs.insert(("絮雨".into(), OFFICE_MEMORY_FRAGMENT_BUFF.into()));
+            }
+        }
+        if input.project_rosemary_for_trade
+            && can_project("迷迭香", FacilityKind::Factory)
+            && blueprint
+                .rooms_of(FacilityKind::Factory)
+                .into_iter()
+                .any(|room| assignment.operators_in(&room.id).len() < room.operator_capacity())
+        {
+            layout.global.add(
+                GlobalResourceKey::Perception,
+                f64::from(layout.dorm_occupant_count),
+            );
+        }
+
         layout.sui_non_dorm_operator_count = (usize::from(workforce.sui_non_dorm_operator_count)
             + idle_sui.min(free_workshops))
         .min(5) as u8;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn perception_chain_eligible(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    mood: f64,
+    excluded: &HashSet<String>,
+    skip_system_ids: &HashSet<String>,
+) -> bool {
+    projected_deferred_perception(
+        blueprint,
+        assignment,
+        operbox,
+        instances,
+        table,
+        mood,
+        excluded,
+        skip_system_ids,
+    )
+    .is_some_and(|perception| perception >= 60.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn projected_deferred_perception(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    mood: f64,
+    excluded: &HashSet<String>,
+    skip_system_ids: &HashSet<String>,
+) -> Option<f64> {
+    if assignment.auto_rotation
+        || skip_system_ids.contains("rosemary_perception")
+        || !(2..=3).contains(&blueprint.count_facility(FacilityKind::PowerPlant))
+    {
+        return None;
+    }
+
+    let occupied = assignment.occupied_operator_names();
+    let owns_e2 = |name: &str| operbox.progress_of(name).is_some_and(|op| op.elite >= 2);
+    let is_idle = |name: &str| !occupied.contains(name) && !excluded.contains(name);
+    let rosemary_progress = operbox.progress_of("迷迭香").filter(|op| op.elite >= 2)?;
+    if !operbox.admits_facility("迷迭香", FacilityKind::Factory)
+        || !owns_e2("黑键")
+        || !operbox.admits_facility("黑键", FacilityKind::TradePost)
+    {
+        return None;
+    }
+    let black_key_has_room = blueprint
+        .rooms_of(FacilityKind::TradePost)
+        .into_iter()
+        .any(|room| {
+            let ops = assignment.operators_in(&room.id);
+            ops.iter().any(|op| op.name == "黑键")
+                || (is_idle("黑键") && ops.len() < room.operator_capacity())
+        });
+    if !black_key_has_room {
+        return None;
+    }
+    let rosemary = AssignedOperator::from_progress("迷迭香", rosemary_progress);
+    let rosemary_idle = is_idle("迷迭香");
+    let compatible_factory = blueprint
+        .rooms_of(FacilityKind::Factory)
+        .into_iter()
+        .any(|room| {
+            let ops = assignment.operators_in(&room.id);
+            let has_rosemary = ops.iter().any(|op| op.name == "迷迭香");
+            if !(has_rosemary || (rosemary_idle && ops.len() < room.operator_capacity()))
+                || ops
+                    .iter()
+                    .any(|op| matches!(op.name.as_str(), "清流" | "温蒂"))
+            {
+                return false;
+            }
+            let manu_ops: Vec<_> = ops
+                .iter()
+                .chain((!has_rosemary).then_some(&rosemary))
+                .map(|op| crate::manufacture::ManuOperator {
+                    name: op.name.clone(),
+                    elite: op.elite,
+                    buff_ids: instances.resolve_manufacture_buff_ids(&op.name, op.tier()),
+                    tags: instances.tags_for(&op.name, op.tier()),
+                    compiled_atoms: None,
+                })
+                .collect();
+            crate::search::manufacture_peers_compatible(&manu_ops, table)
+        });
+    if !compatible_factory {
+        return None;
+    }
+
+    let office_level = if owns_e2("絮雨") && operbox.admits_facility("絮雨", FacilityKind::Office)
+    {
+        blueprint
+            .rooms_of(FacilityKind::Office)
+            .into_iter()
+            .filter(|room| {
+                let ops = assignment.operators_in(&room.id);
+                room.level >= 2
+                    && ((ops.iter().any(|op| op.name == "絮雨" && op.elite >= 2)
+                        && ops.iter().all(|op| op.name == "絮雨"))
+                        || (is_idle("絮雨") && ops.is_empty()))
+            })
+            .map(|room| room.level)
+            .max()
+    } else {
+        None
+    };
+    let mut base_layout = super::resolve::layout_from_blueprint(blueprint);
+    base_layout.work_hours = assignment.work_hours;
+    let control_ops: Vec<_> = assignment
+        .control_operators()
+        .iter()
+        .map(|op| super::resolve::to_control_operator(instances, op))
+        .collect();
+    if !control_ops.is_empty() {
+        apply_control_to_layout(&mut base_layout, &control_ops, table, mood);
+    }
+
+    let mut active_buffs = HashSet::new();
+    if let Some(level) = office_level {
+        base_layout.global.add(
+            GlobalResourceKey::MemoryFragment,
+            f64::from(level - 1) * 10.0,
+        );
+        active_buffs.insert(("絮雨".into(), OFFICE_MEMORY_FRAGMENT_BUFF.into()));
+    }
+    let dorms = blueprint.rooms_of(FacilityKind::Dormitory);
+    let max_dorm_level = dorms.iter().map(|room| room.dorm_skill_level()).max();
+    for name in ["爱丽丝", "车尔尼"] {
+        if !owns_e2(name) {
+            continue;
+        }
+        let level = dorms
+            .iter()
+            .find_map(|room| {
+                assignment
+                    .operators_in(&room.id)
+                    .iter()
+                    .any(|op| op.name == name && op.elite >= 2)
+                    .then(|| room.dorm_skill_level())
+            })
+            .or(max_dorm_level.filter(|_| is_idle(name)));
+        if let Some((key, amount, buff)) = level.and_then(|level| {
+            specs::optimistic_dorm_output(
+                DeferredSupportId::PerceptionHighestDormSupport,
+                name,
+                level,
+                0,
+            )
+        }) {
+            base_layout.global.add(key, f64::from(amount));
+            active_buffs.insert((name.into(), buff.into()));
+        }
+    }
+    base_layout.global.run_conversions(&active_buffs);
+    // 黑键与迷迭香各自产出等于宿舍人数的感知。
+    let mut perception = base_layout.global.get(GlobalResourceKey::Perception)
+        + 2.0 * f64::from(base_layout.dorm_occupant_count);
+
+    let control_capacity: usize = blueprint
+        .rooms_of(FacilityKind::ControlCenter)
+        .into_iter()
+        .map(|room| room.operator_capacity())
+        .sum();
+    let free_control_slots = control_capacity.saturating_sub(control_ops.len());
+    if free_control_slots > 0 {
+        let mut candidates = Vec::new();
+        for (name, progress) in owned_operators(operbox) {
+            if !is_idle(name) || !operbox.admits_facility(name, FacilityKind::ControlCenter) {
+                continue;
+            }
+            let gain = static_control_perception_produce(name, progress, instances, table, mood);
+            if gain > 0.0 {
+                candidates.push((gain, name));
+            }
+        }
+        candidates.sort_by(|(gain_a, name_a), (gain_b, name_b)| {
+            gain_b.total_cmp(gain_a).then_with(|| name_a.cmp(name_b))
+        });
+        perception += candidates
+            .into_iter()
+            .take(free_control_slots)
+            .map(|(gain, _)| gain)
+            .sum::<f64>();
+    }
+    Some(perception)
+}
+
+fn static_control_perception_produce(
+    name: &str,
+    progress: &OperatorProgress,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    mood: f64,
+) -> f64 {
+    let tier = AssignedOperator::from_progress(name, *progress).tier();
+    instances
+        .resolve_control_buff_ids(name, tier)
+        .into_iter()
+        .filter_map(|bid| table.get(&bid))
+        .filter(|skill| skill.facility == "control")
+        .flat_map(|skill| &skill.atoms)
+        .filter_map(|atom| {
+            if atom.phase != Phase::StateWrite || atom.selector.is_some() {
+                return None;
+            }
+            let Action::StateProduce { key, amount } = &atom.action else {
+                return None;
+            };
+            if GlobalResourceKey::parse(key) != Some(GlobalResourceKey::Perception) {
+                return None;
+            }
+            let active = match &atom.condition {
+                None => true,
+                Some(Condition::MoodAbove { n }) => mood > f64::from(*n),
+                Some(Condition::MoodAboveOrEq { n }) => mood >= f64::from(*n),
+                Some(Condition::MoodBelow { n }) => mood < f64::from(*n),
+                Some(Condition::MoodBelowOrEq { n }) => mood <= f64::from(*n),
+                _ => false,
+            };
+            active.then_some(*amount)
+        })
+        .sum()
 }
 
 pub(crate) fn has_perception_consumer(
@@ -222,31 +501,155 @@ pub(crate) fn available_durin_count(
     instances: &OperatorInstances,
     excluded: &HashSet<String>,
 ) -> usize {
+    physical_durin_names(blueprint, assignment, instances).len()
+        + idle_durin_count(assignment, operbox, instances, excluded)
+}
+
+pub(crate) fn is_durin(instances: &OperatorInstances, name: &str, tier: PromotionTier) -> bool {
+    instances
+        .tags_for(name, tier)
+        .iter()
+        .any(|tag| tag == TAG_DURIN)
+}
+
+fn idle_durin_count(
+    assignment: &BaseAssignment,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    excluded: &HashSet<String>,
+) -> usize {
     let occupied = assignment.occupied_operator_names();
-    let physical: HashSet<_> = blueprint
+    owned_operators(operbox)
+        .filter(|(name, progress)| {
+            !occupied.contains(*name)
+                && !excluded.contains(*name)
+                && is_durin(instances, name, PromotionTier::from_progress(**progress))
+        })
+        .count()
+}
+
+fn physical_durin_names<'a>(
+    blueprint: &BaseBlueprint,
+    assignment: &'a BaseAssignment,
+    instances: &OperatorInstances,
+) -> HashSet<&'a str> {
+    blueprint
         .rooms
         .iter()
         .filter(|room| room.kind != FacilityKind::MeetingRoom)
         .flat_map(|room| assignment.operators_in(&room.id))
-        .filter(|op| {
-            instances
-                .tags_for(&op.name, op.tier())
-                .iter()
-                .any(|tag| tag == TAG_DURIN)
-        })
+        .filter(|op| is_durin(instances, &op.name, op.tier()))
         .map(|op| op.name.as_str())
+        .collect()
+}
+
+pub(crate) fn four_gold_meeting_durin_budget(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    excluded: &HashSet<String>,
+) -> usize {
+    if !assignment.four_gold_active {
+        return usize::MAX;
+    }
+    let physical = physical_durin_names(blueprint, assignment, instances).len();
+    if physical >= 4 {
+        return usize::MAX;
+    }
+    (physical + idle_durin_count(assignment, operbox, instances, excluded)).saturating_sub(4)
+}
+
+pub(crate) fn four_gold_preserves_four_durins(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    excluded: &HashSet<String>,
+) -> bool {
+    if !assignment.four_gold_active {
+        return true;
+    }
+    let physical = physical_durin_names(blueprint, assignment, instances).len();
+    physical >= 4 || physical + idle_durin_count(assignment, operbox, instances, excluded) >= 4
+}
+
+const FOUR_DURIN_SUPPORT_ORDER: [DeferredSupportId; 2] = [
+    DeferredSupportId::PerceptionHighestDormSupport,
+    DeferredSupportId::DurinTradeSupport,
+];
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn can_materialize_four_durins(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    support_combinations_enable: bool,
+    excluded: &HashSet<String>,
+    reserved_dorm_beds: usize,
+) -> bool {
+    let mut durin_count = physical_durin_names(blueprint, assignment, instances)
+        .len()
+        .min(4);
+    if durin_count == 4 {
+        return true;
+    }
+    let mut occupied = assignment.occupied_operator_names();
+    let candidates: Vec<_> = owned_operators(operbox)
+        .filter(|(name, _)| !occupied.contains(*name) && !excluded.contains(*name))
+        .map(|(name, progress)| {
+            let op = AssignedOperator::from_progress(name, *progress);
+            let tags = instances.tags_for(name, op.tier());
+            (op, tags)
+        })
         .collect();
-    physical.len()
-        + owned_operators(operbox)
-            .filter(|(name, progress)| {
-                !occupied.contains(*name)
-                    && !excluded.contains(*name)
-                    && instances
-                        .tags_for(name, crate::tier::PromotionTier::from_progress(**progress))
-                        .iter()
-                        .any(|tag| tag == TAG_DURIN)
-            })
-            .count()
+    let mut vacancies = specs::SupportVacancies::new(blueprint, assignment, 0);
+    vacancies.reserve_first_dorm_beds(reserved_dorm_beds);
+    let admits_work = |_: &str, _: FacilityKind| false;
+    for id in FOUR_DURIN_SUPPORT_ORDER {
+        let Some(spec) = registry().iter().find(|spec| {
+            spec.id == id
+                && spec
+                    .switch_policy
+                    .is_enabled(support_combinations_enable, assignment.auto_rotation)
+        }) else {
+            continue;
+        };
+        if !blueprint.rooms.iter().any(|room| {
+            room.kind != FacilityKind::Dormitory
+                && assignment.operators_in(&room.id).iter().any(|op| {
+                    let buffs = room_buffs(room, op, instances);
+                    consumes(id, room, op, &buffs, table, true)
+                })
+        }) {
+            continue;
+        }
+        let mut demand = specs::demand_after_natural(
+            id,
+            |tag| if tag == TAG_DURIN { durin_count } else { 0 },
+            false,
+            0,
+            false,
+        );
+        for (op, tags) in &candidates {
+            if demand == 0 {
+                break;
+            }
+            if !occupied.contains(&op.name)
+                && specs::supply_with_tags(id, op, instances, table, tags)
+                && vacancies
+                    .pick(spec.container, &op.name, &admits_work, || 0)
+                    .is_some()
+            {
+                occupied.insert(op.name.clone());
+                durin_count += usize::from(tags.iter().any(|tag| tag == TAG_DURIN));
+                demand -= 1;
+            }
+        }
+    }
+    durin_count >= 4
 }
 
 fn owned_operators(operbox: &OperBox) -> impl Iterator<Item = (&str, &OperatorProgress)> {
@@ -372,19 +775,17 @@ pub fn materialize_linear_supports(
     }
 
     let mut vacancies = specs::SupportVacancies::new(blueprint, assignment, recycle_skill_reserve);
-    // Allocate the dorm-only level producers first, then the four-gold requirement.
+    // Allocate the perception level producers and required Durins before optional supports.
     // Choose the occupancy producer after work fallbacks have consumed their seats.
-    for id in [
-        PerceptionHighestDormSupport,
+    for id in FOUR_DURIN_SUPPORT_ORDER.into_iter().chain([
         SenshiDormSupport,
-        DurinTradeSupport,
         UlpianusDormAnchor,
         SeesCrossStationSupport,
         RhineCrossStationSupport,
         SuiProactiveFill,
         PerceptionMaxOccupancyDormSupport,
-    ] {
-        let (Some(consumer_evidence), Some(candidates)) =
+    ]) {
+        let (Some(consumer_evidence), Some(mut candidates)) =
             (evidence.get(&id), candidates.remove(&id))
         else {
             continue;
@@ -394,6 +795,9 @@ pub fn materialize_linear_supports(
             .find(|spec| spec.id == id)
             .map(|spec| spec.container);
         let Some(container) = container else { continue };
+        if container == ContainerStrategy::DormThenWorkshop {
+            candidates.sort_by_key(|op| admits_work(&op.name, FacilityKind::Workshop));
+        }
         let mut demand = specs::demand_after_natural(
             id,
             |tag| members.get(tag).map_or(0, HashSet::len),

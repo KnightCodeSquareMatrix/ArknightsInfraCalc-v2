@@ -221,16 +221,29 @@ fn finish_peak_prefix_candidate<'a>(
     }
     // Manufacturing cannot change the completed trade consumer witness above.
     fill_peak_manufacture(&mut run, manu_pool, forbid_same_room)?;
+    let control_changed = original_control != run.state.assignment.control_operators();
     if run.state.nomination.is_some() {
-        let changed = original_control != run.state.assignment.control_operators();
         reconcile_peak_nomination(
             &mut run,
             plan,
             control_pool,
             control_exclusions,
             offices,
-            changed,
+            control_changed,
         )?;
+    }
+    if !super::super::office_control::saileach_office_is_legal(
+        run.blueprint,
+        &run.state.assignment,
+        plan,
+        run.instances,
+        run.table,
+        run.state
+            .nomination
+            .as_ref()
+            .map(|n| (n, &run.state.occupancy)),
+    ) {
+        return Ok(None);
     }
     let policy_sort_key = match run.options.dynamic_producer_policy {
         ScoringPolicyId::ControlInjectRawSumV0 => {
@@ -281,6 +294,16 @@ pub(super) fn finish_peak_trade_prefix(
         run.options.mood_model.as_deref(),
     )?;
     run.mark_production_dirty();
+    if !run.options.auto_rotation
+        && !run
+            .operbox
+            .owns(crate::layout::deferred_support::ULPIANUS_NAME)
+    {
+        run.state.occupancy.mark_branch_disabled(
+            "深巡",
+            crate::layout::BranchDisableScope::Facility(FacilityKind::TradePost),
+        );
+    }
     let layout = run.resolve_snapshot(true)?;
     let mut trade_pool = base_trade_pool.clone();
     if karlan_precision_active(&layout.global_inject) {
@@ -305,7 +328,6 @@ pub(super) fn finish_peak_trade_prefix(
         run.instances,
         gold_lines,
         run.options,
-        &plan.anchors,
         run.operbox,
         &mut run.state.assignment,
         &mut run.state.occupancy,
@@ -402,6 +424,8 @@ pub(super) fn reconcile_peak_nomination(
                 a,
                 r,
                 o,
+                run.instances,
+                run.table,
             ))
         },
     )? {
