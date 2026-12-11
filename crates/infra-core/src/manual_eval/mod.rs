@@ -21,10 +21,11 @@ use crate::layout::{
 };
 use crate::roster::OperatorProgress;
 use crate::runtime::SolverCoreData;
-use crate::schedule::evaluate_base_assignment_efficiencies;
+use crate::schedule::evaluate_base_assignment_efficiencies_for_manual;
 use crate::tier::PromotionTier;
 use crate::trade::input::TradeOrderKind;
 use crate::trade::unit_output::regular_trade_unit_output_per_day;
+use crate::trade::GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY;
 use crate::types::RecipeKind;
 
 const ORUNDUM_ORDER_BASE_DAILY: f64 = 240.0;
@@ -276,7 +277,7 @@ pub fn evaluate_manual_schedule(
             cancel,
         )?;
 
-        let efficiencies = evaluate_base_assignment_efficiencies(
+        let efficiencies = evaluate_base_assignment_efficiencies_for_manual(
             &shift_blueprint,
             &shift_assignment,
             &core.instances,
@@ -290,6 +291,7 @@ pub fn evaluate_manual_schedule(
             shift,
             &efficiencies,
             request.mode,
+            core,
         );
 
         let trade_eff = round3(
@@ -309,30 +311,26 @@ pub fn evaluate_manual_schedule(
         let power_increment: f64 = eval_rooms
             .iter()
             .filter(|r| r.facility == ContractFacilityKind::PowerPlant)
-            .map(|r| r.detail.final_efficiency - 1.0)
+            .map(|r| r.detail.final_efficiency)
             .sum();
-        let power_eff = if power_increment > 0.0 {
-            round3(1.0 + power_increment)
-        } else {
-            0.0
-        };
+        let power_eff = round3(1.0 + power_increment);
 
-        let weighted_trade = round3(trade_eff * shift.duration_hours / total_hours);
-        let weighted_manufacture = round3(manu_eff * shift.duration_hours / total_hours);
-        let weighted_power = round3(power_eff * shift.duration_hours / total_hours);
+        let raw_weighted_trade = trade_eff * shift.duration_hours / total_hours;
+        let raw_weighted_manufacture = manu_eff * shift.duration_hours / total_hours;
+        let raw_weighted_power = power_eff * shift.duration_hours / total_hours;
         shifts_summary.push(EvalShiftSummary {
             duration_hours: shift.duration_hours,
-            weighted_trade,
-            weighted_manufacture,
-            weighted_power,
+            weighted_trade: raw_weighted_trade,
+            weighted_manufacture: raw_weighted_manufacture,
+            weighted_power: raw_weighted_power,
         });
         shift_efficiencies.push(ContractShiftEfficiencies {
             trade_efficiency: trade_eff,
             manufacture_efficiency: manu_eff,
             power_efficiency: power_eff,
-            weighted_trade,
-            weighted_manufacture,
-            weighted_power,
+            weighted_trade: round3(raw_weighted_trade),
+            weighted_manufacture: round3(raw_weighted_manufacture),
+            weighted_power: round3(raw_weighted_power),
         });
         rooms_by_shift.push(eval_rooms);
         shift_blueprints.push(shift_blueprint);
@@ -985,6 +983,7 @@ fn build_shift_room_evaluations(
     shift: &ContractScheduleExportShiftInput,
     efficiencies: &crate::schedule::ShiftEfficiencies,
     mode: ManualEvaluateMode,
+    core: &SolverCoreData,
 ) -> Vec<EvalRoomRecord> {
     let lines_by_id: HashMap<&str, &crate::schedule::RoomEfficiencyLine> = efficiencies
         .room_lines
@@ -1046,13 +1045,20 @@ fn build_shift_room_evaluations(
                         Some(daily_output),
                     )
                 } else {
+                    let order_multiplier = match order {
+                        TradeOrderKind::Gold => round3(
+                            regular_trade_unit_output_per_day(room.level)
+                                / GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY,
+                        ),
+                        TradeOrderKind::Originium => 1.0,
+                    };
                     (
                         ContractRoomEfficiencyDetail {
                             base_efficiency: 0.0,
                             skill_efficiency: 0.0,
                             global_efficiency: 0.0,
                             total_efficiency: 0.0,
-                            order_multiplier: 1.0,
+                            order_multiplier,
                             final_efficiency: 0.0,
                             gold_equivalent_efficiency: 0.0,
                             gold_output_multiplier: Some(0.0),
@@ -1118,14 +1124,13 @@ fn build_shift_room_evaluations(
                 }
             }
             FacilityKind::PowerPlant => {
-                let skill_eff = line
-                    .filter(|_| !members.is_empty())
-                    .map(|l| l.operator_efficiency.as_f64())
-                    .unwrap_or(0.0);
-                let total_eff = round3(1.0 + skill_eff);
+                let line = line.filter(|_| !members.is_empty());
+                let base_eff = line.map(|l| l.base_efficiency.as_f64()).unwrap_or(0.0);
+                let skill_eff = line.map(|l| l.operator_efficiency.as_f64()).unwrap_or(0.0);
+                let total_eff = line.map(|l| l.power_efficiency.as_f64()).unwrap_or(0.0);
                 (
                     ContractRoomEfficiencyDetail {
-                        base_efficiency: 1.0,
+                        base_efficiency: base_eff,
                         skill_efficiency: skill_eff,
                         global_efficiency: 0.0,
                         total_efficiency: total_eff,
@@ -1169,17 +1174,31 @@ fn build_shift_room_evaluations(
             _ => continue,
         };
 
-        if mode == ManualEvaluateMode::Efficiency {
+        if mode == ManualEvaluateMode::Efficiency
+            && !(room.kind == FacilityKind::PowerPlant && members.is_empty())
+        {
             if let Some(pct) = find_shift_room(shift, &room.id.0)
                 .and_then(|r| r.manual_skill_efficiency_pct)
                 .filter(|v| v.is_finite() && *v >= 0.0)
             {
+                let ignores_order_eff = room.kind == FacilityKind::TradePost
+                    && matches!(
+                        room.product,
+                        Some(RoomProduct::Trade {
+                            order: TradeOrderKind::Gold
+                        }) | None
+                    )
+                    && assignment.operators_in(&room.id).iter().any(|op| {
+                        let buff_ids = core.instances.resolve_trade_buff_ids(&op.name, op.tier());
+                        crate::trade::input::is_pepe_exclusive_uncached(&buff_ids, &core.table)
+                    });
                 apply_manual_skill_efficiency(
                     room,
                     &members,
                     &mut detail,
                     &mut trade_output_per_day,
                     pct,
+                    ignores_order_eff,
                 );
             }
         }
@@ -1201,11 +1220,20 @@ fn apply_manual_skill_efficiency(
     eval: &mut ContractRoomEfficiencyDetail,
     trade_output_per_day: &mut Option<f64>,
     manual_skill_efficiency_pct: f64,
+    ignores_order_eff: bool,
 ) {
+    let skill_efficiency = round3(manual_skill_efficiency_pct / 100.0);
+    if ignores_order_eff {
+        eval.skill_efficiency = skill_efficiency;
+        eval.total_efficiency =
+            round3(eval.base_efficiency + skill_efficiency + eval.global_efficiency);
+        eval.used_manual_skill_override = Some(manual_skill_efficiency_pct);
+        return;
+    }
+
     let orig_total = eval.total_efficiency;
     let orig_daily = eval.daily_output.unwrap_or(0.0);
 
-    let skill_efficiency = round3(manual_skill_efficiency_pct / 100.0);
     let total_efficiency = round3(eval.base_efficiency + skill_efficiency + eval.global_efficiency);
     let final_efficiency = round3(total_efficiency * eval.order_multiplier);
     let gold_mult = eval.gold_output_multiplier.unwrap_or(0.0);
@@ -1286,15 +1314,7 @@ fn compute_drone_accounting(
             + evals
                 .iter()
                 .filter(|r| r.facility == ContractFacilityKind::PowerPlant)
-                .map(|r| {
-                    let equiv = r.detail.skill_efficiency.max(0.0);
-                    let working_bonus = if !r.members.is_empty() && equiv > 0.0 {
-                        0.05
-                    } else {
-                        0.0
-                    };
-                    working_bonus + equiv
-                })
+                .map(|r| r.detail.final_efficiency)
                 .sum::<f64>();
 
         let drones = power_charge / 6.0 * shift.duration_hours * 60.0;
@@ -1329,10 +1349,11 @@ fn compute_drone_accounting(
                             let gold_mult = eval_room
                                 .and_then(|r| r.detail.gold_output_multiplier)
                                 .unwrap_or(0.0);
-                            lmd = equiv_eff
-                                * regular_trade_unit_output_per_day(room.level)
-                                * order_mult
-                                * scale;
+                            lmd = if eval_room.is_none_or(|r| r.members.is_empty()) {
+                                equiv_eff * regular_trade_unit_output_per_day(room.level) * scale
+                            } else {
+                                equiv_eff * GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY * order_mult * scale
+                            };
                             pure_gold = equiv_eff * (gold_mult * GOLD_VALUE_BASE_DAILY) * scale;
                         }
                     }
@@ -1426,9 +1447,9 @@ fn compute_daily_totals(
 
     let orundum = (originium_shards * ORUNDUM_PER_SHARD).min(orundum_trade);
     ContractDailyTotals {
-        trade: shifts.iter().map(|s| s.weighted_trade).sum(),
-        manufacture: shifts.iter().map(|s| s.weighted_manufacture).sum(),
-        power: shifts.iter().map(|s| s.weighted_power).sum(),
+        trade: round3(shifts.iter().map(|s| s.weighted_trade).sum()),
+        manufacture: round3(shifts.iter().map(|s| s.weighted_manufacture).sum()),
+        power: round3(shifts.iter().map(|s| s.weighted_power).sum()),
         production: ContractDailyProduction {
             lmd,
             pure_gold,

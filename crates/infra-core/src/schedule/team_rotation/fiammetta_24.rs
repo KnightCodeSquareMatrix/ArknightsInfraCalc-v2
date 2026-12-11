@@ -331,6 +331,7 @@ pub(super) fn resolve_24_24_fiammetta_backup(
     let selected_main_targets = main_backup_24_24_fiammetta_targets(blueprint, &main);
 
     'reentered_targets: for first_target in &selected_main_targets {
+        options.cancel.check()?;
         let mut backup_unavailable = main_forbidden.clone();
         backup_unavailable.remove(first_target);
         let candidate_operbox = operbox.excluding(&backup_unavailable);
@@ -387,6 +388,7 @@ pub(super) fn resolve_24_24_fiammetta_backup(
             "[fiammetta-24-24] normal backup Trade search result for reentered target={first_target}: legal selected targets={selected_backup_targets:?}"
         );
         for second_target in selected_backup_targets {
+            options.cancel.check()?;
             if second_target == *first_target {
                 *fiammetta_rejection_counts
                     .entry("normal_trade_search_reused_first_target")
@@ -559,7 +561,9 @@ pub(super) fn resolve_24_24_fiammetta_backup(
                     (0usize, &selected_main_targets, &single_main_assignment),
                     (1usize, &disjoint_backup_targets, &single_backup_assignment),
                 ] {
+                    options.cancel.check()?;
                     for target in candidates {
+                        options.cancel.check()?;
                         let Some(action) = main_backup_24_24_fiammetta_single_action(
                             blueprint, assignment, target,
                         ) else {

@@ -318,7 +318,7 @@ fn complete_trade_role(
         top_k: 20,
         gold_production_lines: ctx.blueprint.gold_manu_line_count(),
         prefer_witch: false,
-        full_pool: optional_receiver,
+        full_pool: true,
     };
     let hit = match crate::search::query_trade_meta_then_plain_with_cancel(
         &pool,

@@ -463,6 +463,30 @@ fn split_and_build_gamma_halves(
         &mut gamma_h2,
         &mut occupancy_g2,
     )?);
+    let disable_gamma_perception = |coexist: &BaseAssignment, occupancy: &mut OccupancyState| {
+        let coexist_ops = coexist.operator_names();
+        let excluded: HashSet<String> = used_ab
+            .iter()
+            .filter(|name| !coexist_ops.contains(*name))
+            .cloned()
+            .collect();
+        if !crate::layout::deferred_support::plan_allows_perception_consumers(
+            peak_plan,
+            blueprint,
+            operbox,
+            instances,
+            table,
+            initial_mood,
+            Some(&excluded),
+        ) {
+            for name in crate::layout::deferred_support::PERCEPTION_CONSUMER_OPERATORS {
+                if !peak_plan.has_anchor(name) {
+                    occupancy.mark_branch_disabled(name, BranchDisableScope::BranchAll);
+                }
+            }
+        }
+    };
+
     let mut gamma_h1_coexist = gamma_h1_context.assignment.clone();
     merge_rooms(&mut gamma_h1_coexist, &gamma_h1);
     if !gamma_h1_coexist.is_in_normal_base(blueprint, ULPIANUS_NAME) {
@@ -471,6 +495,7 @@ fn split_and_build_gamma_halves(
         // Deepcolor when the shared/coexisting assignment already proves presence.
         occupancy_g1.mark_branch_disabled(SPHINX_NAME, BranchDisableScope::BranchAll);
     }
+    disable_gamma_perception(&gamma_h1_coexist, &mut occupancy_g1);
     let mut gamma_h1_perf = crate::profile::start_solver_stage("rotation_abc", "gamma_h1");
     assign_gamma_half(
         blueprint,
@@ -504,6 +529,7 @@ fn split_and_build_gamma_halves(
     if !gamma_h2_coexist.is_in_normal_base(blueprint, ULPIANUS_NAME) {
         occupancy_g2.mark_branch_disabled(SPHINX_NAME, BranchDisableScope::BranchAll);
     }
+    disable_gamma_perception(&gamma_h2_coexist, &mut occupancy_g2);
 
     let mut gamma_h2_perf = crate::profile::start_solver_stage("rotation_abc", "gamma_h2");
     assign_gamma_half(

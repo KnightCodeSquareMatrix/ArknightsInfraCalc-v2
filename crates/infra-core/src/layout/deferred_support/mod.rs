@@ -21,7 +21,41 @@ use super::{
 };
 
 pub const ULPIANUS_NAME: &str = "乌尔比安";
+pub(crate) const PERCEPTION_CONSUMER_OPERATORS: [&str; 2] = ["迷迭香", "黑键"];
 const OFFICE_MEMORY_FRAGMENT_BUFF: &str = "office_memory_fragment[000]";
+
+pub(crate) fn is_perception_consumer_operator(name: &str) -> bool {
+    PERCEPTION_CONSUMER_OPERATORS.contains(&name)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_allows_perception_consumers(
+    plan: &super::AssignmentPlan,
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    mood: f64,
+    shift_excluded: Option<&HashSet<String>>,
+) -> bool {
+    if !plan.perception_deferred_eligible || plan.auto_rotation {
+        return false;
+    }
+    let Some(excluded) = shift_excluded else {
+        return true;
+    };
+    let empty = BaseAssignment::default();
+    perception_chain_eligible(
+        blueprint,
+        &empty,
+        operbox,
+        instances,
+        table,
+        mood,
+        excluded,
+        &plan.skipped_system_ids,
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,6 +134,34 @@ pub(super) struct OptimisticSupports<'a> {
     pub assume_four_durin: bool,
     pub perception_only: bool,
     pub project_rosemary_for_trade: bool,
+}
+
+thread_local! {
+    static PERCEPTION_PROJECTION_ELIGIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The shift pipeline resolves its optimistic snapshots synchronously on the owning thread.
+#[must_use]
+pub(super) struct PerceptionProjectionScope {
+    previous: bool,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+pub(super) fn enter_perception_projection(eligible: bool) -> PerceptionProjectionScope {
+    PerceptionProjectionScope {
+        previous: PERCEPTION_PROJECTION_ELIGIBLE.replace(eligible),
+        _thread_bound: std::marker::PhantomData,
+    }
+}
+
+impl Drop for PerceptionProjectionScope {
+    fn drop(&mut self) {
+        PERCEPTION_PROJECTION_ELIGIBLE.set(self.previous);
+    }
+}
+
+pub(crate) fn perception_projection_is_eligible() -> bool {
+    PERCEPTION_PROJECTION_ELIGIBLE.get()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -204,38 +266,70 @@ pub(super) fn project_optimistic_support_layout(
                     .progress_of(name)
                     .is_some_and(|op| op.elite >= 2)
         };
-        if can_project("絮雨", FacilityKind::Office) {
-            let office_level = blueprint
-                .rooms_of(FacilityKind::Office)
-                .into_iter()
-                .filter(|room| {
-                    room.level >= 2
-                        && workforce
-                            .by_room
-                            .get(&room.id.0)
-                            .is_none_or(|ops| ops.iter().all(|op| op.name == "絮雨"))
-                })
-                .map(|room| room.level)
-                .max();
-            if let Some(level) = office_level {
-                layout.global.add(
-                    GlobalResourceKey::MemoryFragment,
-                    f64::from(level - 1) * 10.0,
-                );
-                active_buffs.insert(("絮雨".into(), OFFICE_MEMORY_FRAGMENT_BUFF.into()));
+        if perception_projection_is_eligible() {
+            if can_project("絮雨", FacilityKind::Office) {
+                let office_level = blueprint
+                    .rooms_of(FacilityKind::Office)
+                    .into_iter()
+                    .filter(|room| {
+                        room.level >= 2
+                            && workforce
+                                .by_room
+                                .get(&room.id.0)
+                                .is_none_or(|ops| ops.iter().all(|op| op.name == "絮雨"))
+                    })
+                    .map(|room| room.level)
+                    .max();
+                if let Some(level) = office_level {
+                    layout.global.add(
+                        GlobalResourceKey::MemoryFragment,
+                        f64::from(level - 1) * 10.0,
+                    );
+                    active_buffs.insert(("絮雨".into(), OFFICE_MEMORY_FRAGMENT_BUFF.into()));
+                }
             }
-        }
-        if input.project_rosemary_for_trade
-            && can_project("迷迭香", FacilityKind::Factory)
-            && blueprint
-                .rooms_of(FacilityKind::Factory)
-                .into_iter()
-                .any(|room| assignment.operators_in(&room.id).len() < room.operator_capacity())
-        {
-            layout.global.add(
-                GlobalResourceKey::Perception,
-                f64::from(layout.dorm_occupant_count),
-            );
+            if !occupied.contains("夕")
+                && !input.excluded_supply.contains("夕")
+                && input.operbox.owns("夕")
+                && input
+                    .operbox
+                    .admits_facility("夕", FacilityKind::ControlCenter)
+                && !assignment
+                    .control_operators()
+                    .iter()
+                    .any(|op| op.name == "夕")
+                && blueprint
+                    .rooms_of(FacilityKind::ControlCenter)
+                    .into_iter()
+                    .any(|room| assignment.operators_in(&room.id).len() < room.operator_capacity())
+            {
+                layout.global.add(GlobalResourceKey::Perception, 10.0);
+            }
+            if input.project_rosemary_for_trade {
+                if can_project("迷迭香", FacilityKind::Factory)
+                    && blueprint
+                        .rooms_of(FacilityKind::Factory)
+                        .into_iter()
+                        .any(|room| {
+                            assignment.operators_in(&room.id).len() < room.operator_capacity()
+                        })
+                {
+                    layout.global.add(
+                        GlobalResourceKey::Perception,
+                        f64::from(layout.dorm_occupant_count),
+                    );
+                }
+            } else if can_project("黑键", FacilityKind::TradePost)
+                && blueprint
+                    .rooms_of(FacilityKind::TradePost)
+                    .into_iter()
+                    .any(|room| assignment.operators_in(&room.id).len() < room.operator_capacity())
+            {
+                layout.global.add(
+                    GlobalResourceKey::Perception,
+                    f64::from(layout.dorm_occupant_count),
+                );
+            }
         }
 
         layout.sui_non_dorm_operator_count = (usize::from(workforce.sui_non_dorm_operator_count)

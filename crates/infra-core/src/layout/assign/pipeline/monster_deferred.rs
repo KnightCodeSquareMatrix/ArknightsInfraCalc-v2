@@ -73,6 +73,19 @@ fn monster_pair_claim(claim: &DeferredControlClaim) -> DeferredControlClaim {
     pair
 }
 
+impl AssignmentRun<'_> {
+    pub(in crate::layout::assign) fn downgrade_unconsumed_monster_claim(&mut self) {
+        if assignment_has_matatabi_consumption(self.blueprint, &self.state.assignment) {
+            return;
+        }
+        if let Some(claim) = self.state.resolved_deferred_control_claim.as_ref() {
+            if MONHUN_CONTROL_SYSTEM_IDS.contains(&claim.system_id.as_str()) {
+                self.state.resolved_deferred_control_claim = Some(monster_pair_claim(claim));
+            }
+        }
+    }
+}
+
 fn assignment_has_matatabi_consumption(
     blueprint: &BaseBlueprint,
     assignment: &BaseAssignment,

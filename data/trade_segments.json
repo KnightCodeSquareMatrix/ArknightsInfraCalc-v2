@@ -63,16 +63,6 @@
       "id": "closure",
       "pick_steps": [
         {
-          "kind": "shortcut",
-          "shortcut_id": "gsl_blackkey_closure",
-          "must_include_name": "可露希尔"
-        },
-        {
-          "kind": "filtered",
-          "hit_filter": "closure",
-          "must_include_name": "可露希尔"
-        },
-        {
           "kind": "unfiltered",
           "must_include_name": "可露希尔"
         }
@@ -135,15 +125,18 @@
       "pick_steps": [
         {
           "kind": "segment",
-          "segment_id": "penguin_exusiai_lemuen"
+          "segment_id": "penguin_exusiai_lemuen",
+          "must_include_names": ["能天使", "蕾缪安"]
         },
         {
           "kind": "segment",
-          "segment_id": "penguin_texangel_e2"
+          "segment_id": "penguin_texangel_e2",
+          "must_include_names": ["德克萨斯", "能天使"]
         },
         {
           "kind": "segment",
-          "segment_id": "penguin_texlap_e0"
+          "segment_id": "penguin_texlap_e0",
+          "must_include_names": ["德克萨斯", "拉普兰德"]
         }
       ]
     }

@@ -23,8 +23,43 @@ pub fn hit_docus_syracusa_shortcut(hit: &TradeSearchHit) -> bool {
     hit.rule_id.as_deref() == Some("gsl_docus_syracusa")
 }
 
-pub fn hit_shortcut_id(hit: &TradeSearchHit, shortcut_id: &str) -> bool {
+fn hit_shortcut_id(hit: &TradeSearchHit, shortcut_id: &str) -> bool {
     hit.rule_id.as_deref() == Some(shortcut_id)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+pub enum TradeHitFilterId {
+    DocusSolo,
+    DocusSyracusa,
+    Closure,
+    BlackkeyClosure,
+    Witch,
+    WitchBeta,
+    WitchAlpha,
+    WitchBlank,
+    PenguinTexlapE0,
+    PenguinTexangelE2,
+    PenguinExusiaiLemuen,
+    Karlan,
+}
+
+impl TradeHitFilterId {
+    pub(super) fn matches(self, hit: &TradeSearchHit) -> bool {
+        match self {
+            Self::DocusSolo => hit_docus_solo_shortcut(hit),
+            Self::DocusSyracusa => hit_docus_syracusa_shortcut(hit),
+            Self::Closure => hit_closure_shortcut(hit),
+            Self::BlackkeyClosure => hit_blackkey_closure_shortcut(hit),
+            Self::Witch => hit_witch_shortcut(hit),
+            Self::WitchBeta => hit_witch_beta(hit),
+            Self::WitchAlpha => hit_witch_alpha(hit),
+            Self::WitchBlank => hit_witch_blank(hit),
+            Self::PenguinTexlapE0 => hit_shortcut_id(hit, "gsl_penguin_texlap_e0"),
+            Self::PenguinTexangelE2 => hit_shortcut_id(hit, "gsl_penguin_texangel_e2"),
+            Self::PenguinExusiaiLemuen => hit_shortcut_id(hit, "gsl_penguin_exusiai_lemuen"),
+            Self::Karlan => hit_karlan_jie(hit),
+        }
+    }
 }
 
 /// Meta 站落位：按 `roles[].pick_steps` 顺序尝试。
@@ -54,7 +89,7 @@ pub fn pick_trade_role_hit_requiring(
     search_opts: TradeSearchOptions,
     layout: &LayoutContext,
     used: &HashSet<String>,
-    top_k: usize,
+    _top_k: usize,
     additional_required: &[String],
 ) -> Result<TradeSearchHit> {
     search_opts.cancel.check()?;
@@ -74,7 +109,7 @@ pub fn pick_trade_role_hit_requiring(
         )));
     }
     let mut opts = search_opts;
-    opts.top_k = top_k;
+    opts.top_k = 1;
 
     for step in &role.pick_steps {
         opts.cancel.check()?;
@@ -144,13 +179,13 @@ pub(crate) enum ParsedRolePickStep<'a> {
     Segment {
         segment: &'a TradeSegmentDef,
         only_if_producer: bool,
-        hit_filter: fn(&TradeSearchHit) -> bool,
+        hit_filter: TradeHitFilterId,
     },
     Shortcut {
-        hit_filter: fn(&TradeSearchHit) -> bool,
+        hit_filter: TradeHitFilterId,
     },
     Filtered {
-        hit_filter: fn(&TradeSearchHit) -> bool,
+        hit_filter: TradeHitFilterId,
     },
     Unfiltered,
 }
@@ -294,7 +329,7 @@ fn pick_with_step_filter(
     pool: &TradePool,
     table: &SkillTable,
     search_opts: &TradeSearchOptions,
-    hit_filter: Option<fn(&TradeSearchHit) -> bool>,
+    hit_filter: Option<TradeHitFilterId>,
     must_include_names: Vec<String>,
     used: &HashSet<String>,
 ) -> Result<TradeSearchHit> {
@@ -331,33 +366,33 @@ fn step_must_include_names(
     names
 }
 
-fn shortcut_hit_filter(shortcut_id: &str) -> Option<fn(&TradeSearchHit) -> bool> {
+fn shortcut_hit_filter(shortcut_id: &str) -> Option<TradeHitFilterId> {
+    use TradeHitFilterId::*;
     match shortcut_id {
-        "gsl_docus_solo" => Some(hit_docus_solo_shortcut),
-        "gsl_docus_syracusa" => Some(hit_docus_syracusa_shortcut),
-        id if id.starts_with("gsl_closure") => Some(hit_closure_shortcut),
-        id if id.starts_with("gsl_witch") => Some(hit_witch_shortcut),
-        "gsl_penguin_texlap_e0" => Some(|hit| hit_shortcut_id(hit, "gsl_penguin_texlap_e0")),
-        "gsl_penguin_texangel_e2" => Some(|hit| hit_shortcut_id(hit, "gsl_penguin_texangel_e2")),
-        "gsl_penguin_exusiai_lemuen" => {
-            Some(|hit| hit_shortcut_id(hit, "gsl_penguin_exusiai_lemuen"))
-        }
-        "gsl_blackkey_closure" => Some(|hit| hit_shortcut_id(hit, "gsl_blackkey_closure")),
+        "gsl_docus_solo" => Some(DocusSolo),
+        "gsl_docus_syracusa" => Some(DocusSyracusa),
+        id if id.starts_with("gsl_closure") => Some(Closure),
+        id if id.starts_with("gsl_witch") => Some(Witch),
+        "gsl_penguin_texlap_e0" => Some(PenguinTexlapE0),
+        "gsl_penguin_texangel_e2" => Some(PenguinTexangelE2),
+        "gsl_penguin_exusiai_lemuen" => Some(PenguinExusiaiLemuen),
+        "gsl_blackkey_closure" => Some(BlackkeyClosure),
         _ => None,
     }
 }
 
-fn named_hit_filter(filter_id: &str) -> Option<fn(&TradeSearchHit) -> bool> {
+fn named_hit_filter(filter_id: &str) -> Option<TradeHitFilterId> {
+    use TradeHitFilterId::*;
     match filter_id {
-        "docus_solo" => Some(hit_docus_solo_shortcut),
-        "docus_syracusa" => Some(hit_docus_syracusa_shortcut),
-        "closure" => Some(hit_closure_shortcut),
-        "blackkey_closure" => Some(hit_blackkey_closure_shortcut),
-        "witch_beta" => Some(hit_witch_beta),
-        "witch_alpha" => Some(hit_witch_alpha),
-        "witch_blank" => Some(hit_witch_blank),
-        "witch_fallback" => Some(hit_witch_shortcut),
-        "karlan" => Some(hit_karlan_jie),
+        "docus_solo" => Some(DocusSolo),
+        "docus_syracusa" => Some(DocusSyracusa),
+        "closure" => Some(Closure),
+        "blackkey_closure" => Some(BlackkeyClosure),
+        "witch_beta" => Some(WitchBeta),
+        "witch_alpha" => Some(WitchAlpha),
+        "witch_blank" => Some(WitchBlank),
+        "witch_fallback" => Some(Witch),
+        "karlan" => Some(Karlan),
         _ => None,
     }
 }
@@ -400,10 +435,12 @@ fn pick_disjoint_trade_hit(
         .ok_or_else(|| crate::error::Error::no_candidate("no disjoint trade triple"))
 }
 
-fn role_pick_sort_key(hit: &TradeSearchHit) -> Efficiency {
-    hit.breakdown
+fn role_pick_sort_key(hit: &TradeSearchHit) -> (Efficiency, Efficiency) {
+    let final_efficiency = hit
+        .breakdown
         .as_ref()
-        .map_or(hit.final_efficiency, |breakdown| breakdown.final_efficiency)
+        .map_or(hit.final_efficiency, |breakdown| breakdown.final_efficiency);
+    (hit.ranking_efficiency, final_efficiency)
 }
 
 fn trade_hit_names(hit: &TradeSearchHit) -> &[String] {

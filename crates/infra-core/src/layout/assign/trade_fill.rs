@@ -93,6 +93,7 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
     while let Some(room) =
         take_next_trade_room_with_occupancy(&mut rooms, pool, assignment, occupancy)
     {
+        options.cancel.check()?;
         let current_layout = super::run::resolve_work_layout_for_trade(
             blueprint, assignment, operbox, instances, table, options, occupancy, false,
         )?;
@@ -118,7 +119,7 @@ pub(super) fn assign_trade_remainder_with_occupancy_skipping(
             room.level,
             &query,
             &anchors,
-            false,
+            true,
         );
         let hit = match hit {
             Ok(hit) => hit,
@@ -186,7 +187,7 @@ pub(super) fn prune_auto_zero_marginal_trade_hit(
             })
     };
     let effective_mood = options.effective_mood()?;
-    let eval_ops = |ops: Vec<crate::trade::input::TradeOperator>| -> Result<(f64, f64, i32)> {
+    let eval_ops = |ops: Vec<crate::trade::input::TradeOperator>| -> Result<(f64, f64, f64, i32)> {
         let solved = crate::trade::solve_trade_with_shift(
             &crate::trade::TradeRoomInput {
                 level: room_level,
@@ -203,6 +204,7 @@ pub(super) fn prune_auto_zero_marginal_trade_hit(
             hours,
         )?;
         Ok((
+            solved.efficiency.ranking_efficiency.as_f64(),
             solved.efficiency.final_efficiency.as_f64(),
             solved.efficiency.total_efficiency.as_f64(),
             solved.final_order_limit,
@@ -210,13 +212,15 @@ pub(super) fn prune_auto_zero_marginal_trade_hit(
     };
     let mut pruned_any = false;
     loop {
+        options.cancel.check()?;
         if names.is_empty() {
             return Ok(None);
         }
         let current_ops: Vec<_> = names.iter().map(|name| to_trade_op(name)).collect();
-        let (cur_final, cur_total, cur_limit) = eval_ops(current_ops.clone())?;
+        let (cur_ranking, cur_final, cur_total, cur_limit) = eval_ops(current_ops.clone())?;
         let mut remove_idx = None;
         for (idx, name) in names.iter().enumerate() {
+            options.cancel.check()?;
             if required_names.contains(name) {
                 continue;
             }
@@ -228,8 +232,9 @@ pub(super) fn prune_auto_zero_marginal_trade_hit(
                 tags: Vec::new(),
                 compiled_atoms: Arc::from([]),
             };
-            let (dummy_final, dummy_total, dummy_limit) = eval_ops(dummy_ops)?;
-            if cur_final <= dummy_final + 1e-9
+            let (dummy_ranking, dummy_final, dummy_total, dummy_limit) = eval_ops(dummy_ops)?;
+            if cur_ranking <= dummy_ranking + 1e-9
+                && cur_final <= dummy_final + 1e-9
                 && cur_total <= dummy_total + 1e-9
                 && cur_limit <= dummy_limit
             {
@@ -426,7 +431,7 @@ pub(crate) fn refill_witch_room_with_tailor(
         .collect::<Result<Vec<_>>>()?;
     assignment.set_room(room_id.clone(), operators);
     assignment.clear_production_room_efficiencies(blueprint);
-    Ok(hit.final_efficiency)
+    Ok(hit.ranking_efficiency)
 }
 
 pub(super) fn take_next_trade_room_with_occupancy<'a>(
@@ -479,8 +484,10 @@ fn trade_room_core_rank(assignment: &BaseAssignment, room: &RoomBlueprint) -> u8
         || trade_room_has_operator(assignment, &room.id, TEQUILA_TRADE_NAME)
     {
         2
-    } else {
+    } else if !assignment.operators_in(&room.id).is_empty() {
         3
+    } else {
+        4
     }
 }
 
@@ -612,7 +619,7 @@ pub(super) fn trade_order_from_room(room: &RoomBlueprint) -> Result<TradeOrderKi
     }
 }
 
-/// 未被 plan 认领的金单贸易站：但书 -> 可露希尔 -> 完整龙巫 -> 巫恋兜底 -> 企鹅 -> 普通散件。
+/// 已锚定站按核心补齐；空金单站按最终效率比较角色与普通组合。
 ///
 /// Peak 的首个但书 / 一贸可露希尔通常已由 Plan 落位；同一入口也供 gamma fill 使用。
 #[allow(clippy::too_many_arguments)]
@@ -665,6 +672,9 @@ pub(super) fn trade_room_options(
         layout: Arc::new(layout.clone()),
         gold_production_lines: gold_lines,
         order_mode: TradeSearchOrderMode::Single(order),
+        perception_rosemary_credit:
+            crate::layout::deferred_support::perception_projection_is_eligible()
+                && order == TradeOrderKind::Gold,
         cancel: options.cancel.clone(),
         ..TradeSearchOptions::default()
     })

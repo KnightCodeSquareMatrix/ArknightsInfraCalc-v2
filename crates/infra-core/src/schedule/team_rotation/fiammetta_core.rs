@@ -228,6 +228,7 @@ pub(super) fn apply_profile_fiammetta_rotation(
     assignment_plans: &[crate::layout::AssignmentPlan],
     shifts: &mut [TeamShiftResult],
 ) -> Result<bool> {
+    options.cancel.check()?;
     if !operbox.owns("菲亚梅塔") || shifts.is_empty() {
         return Ok(false);
     }
@@ -235,16 +236,53 @@ pub(super) fn apply_profile_fiammetta_rotation(
     if slots.is_empty() {
         return Ok(false);
     }
+    let mood_model = resolve_mood_model(options.mood_model.as_deref())?;
+    let initial_mood = options.resolved_mood(&mood_model)?;
     let trade_pool = build_trade_pool(&operbox.trade_roster(instances), instances, table)?;
     let manu_pool =
         build_manufacture_pool(&operbox.manufacture_roster(instances), instances, table)?;
     let mut candidate_shifts = shifts.to_vec();
+    let shift_allows_perception: Vec<bool> = candidate_shifts
+        .iter()
+        .map(|shift| {
+            assignment_plans.get(shift.plan_index).is_some_and(|plan| {
+                shift_allows_perception_consumers(
+                    blueprint,
+                    operbox,
+                    instances,
+                    table,
+                    plan,
+                    teams,
+                    &candidate_shifts,
+                    shift,
+                    initial_mood,
+                )
+            })
+        })
+        .collect();
+    let mut current_value = shifts_kb_value(
+        blueprint,
+        instances,
+        table,
+        &candidate_shifts,
+        Some(mood_model),
+        &options.cancel,
+    )?;
     let mut used_targets = HashSet::new();
     let mut applied = false;
 
     for slot in slots {
+        options.cancel.check()?;
+        let baseline_missing_anchors = super::invariants::collect_missing_plan_anchors(
+            blueprint,
+            profile,
+            teams,
+            assignment_plans,
+            &candidate_shifts,
+        )?;
         let mut selected = false;
         for target in fiammetta_return_priority(blueprint) {
+            options.cancel.check()?;
             if used_targets.contains(target)
                 || !matches!(target, "但书" | "可露希尔" | "清流")
                 || has_multi_member_shift_bind(target, shift_binds)
@@ -297,7 +335,7 @@ pub(super) fn apply_profile_fiammetta_rotation(
             }
             let mut trial = candidate_shifts.clone();
             let mut failed = false;
-            for shift in &mut trial {
+            for (shift_pos, shift) in trial.iter_mut().enumerate() {
                 if shift.assignment.operator_names().contains(target) {
                     continue;
                 }
@@ -317,7 +355,7 @@ pub(super) fn apply_profile_fiammetta_rotation(
                 shift_options.shift_hours = shift.duration_hours;
                 let mut active_names = active_team_names(teams, &shift.active_teams);
                 active_names.insert(target.to_string());
-                let forbidden_names: Vec<String> = match room_kind {
+                let mut forbidden_names: Vec<String> = match room_kind {
                     FacilityKind::TradePost => trade_pool
                         .entries
                         .iter()
@@ -332,6 +370,14 @@ pub(super) fn apply_profile_fiammetta_rotation(
                         .collect(),
                     _ => Vec::new(),
                 };
+                if !shift_allows_perception[shift_pos] {
+                    let shift_plan = assignment_plans.get(shift.plan_index);
+                    for name in crate::layout::deferred_support::PERCEPTION_CONSUMER_OPERATORS {
+                        if name != target && !shift_plan.is_some_and(|plan| plan.has_anchor(name)) {
+                            forbidden_names.push(name.to_string());
+                        }
+                    }
+                }
                 let refill = match room_kind {
                     FacilityKind::TradePost => refill_trade_room_with_core(
                         blueprint,
@@ -387,8 +433,6 @@ pub(super) fn apply_profile_fiammetta_rotation(
             let Some(action_room_id) = action_room_id else {
                 continue;
             };
-            let mood_model = resolve_mood_model(options.mood_model.as_deref())?;
-            let initial_mood = options.resolved_mood(&mood_model)?;
             if !fiammetta_events::try_accept_action(
                 &mut trial,
                 slot,
@@ -405,7 +449,32 @@ pub(super) fn apply_profile_fiammetta_rotation(
             if validate_fiammetta_continuous_targets(blueprint, profile, &trial).is_err() {
                 continue;
             }
+            let trial_missing_anchors = super::invariants::collect_missing_plan_anchors(
+                blueprint,
+                profile,
+                teams,
+                assignment_plans,
+                &trial,
+            )?;
+            if trial_missing_anchors
+                .iter()
+                .any(|missing| !baseline_missing_anchors.contains(missing))
+            {
+                continue;
+            }
+            let trial_value = shifts_kb_value(
+                blueprint,
+                instances,
+                table,
+                &trial,
+                Some(mood_model),
+                &options.cancel,
+            )?;
+            if trial_value <= current_value + 1e-6 {
+                continue;
+            }
             candidate_shifts = trial;
+            current_value = trial_value;
             used_targets.insert(target.to_string());
             applied = true;
             selected = true;

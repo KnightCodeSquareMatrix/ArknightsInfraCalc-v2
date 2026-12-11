@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{
     ordinary_workplace, AssignedOperator, AssignmentPlan, BaseAssignment, BaseBlueprint,
-    FacilityKind, RoomBlueprint,
+    FacilityKind, RoomBlueprint, RoomId, RoomProduct,
 };
 use crate::mood::{resolve_mood_model, MoodModel};
 use crate::operbox::OperBox;
@@ -14,8 +14,8 @@ use super::super::control_rotation::assert_final_control_rotation;
 use super::super::cycle_mood::collect_cycle_mood_issue_with_model;
 use super::super::fiammetta_events;
 use super::super::rotation_types::{
-    validate_rotation_duration_hours, TeamLabel, TeamRotationReport, TeamShiftResult,
-    TimedRotationProfile,
+    validate_rotation_duration_hours, TeamAssignment, TeamLabel, TeamRotationReport,
+    TeamShiftResult, TimedRotationProfile,
 };
 use super::super::shift_bind::validate_final_bind_cycle;
 use super::invariants_profile::*;
@@ -394,63 +394,20 @@ pub(super) fn collect_final_rotation_issues_with_model(
             }
         });
         check!("plan_anchors", {
-            let plan = report
-                .assignment_plans
-                .get(shift.plan_index)
-                .ok_or_else(|| {
-                    Error::msg(format!(
-                        "shift {}: cannot evaluate anchors without Plan",
-                        shift.index + 1
-                    ))
-                })?;
-            for anchor in &plan.anchors {
-                let Some(original_room) = &anchor.room_id else {
-                    return Err(Error::msg("anchor has unresolved room"));
-                };
-                let room_id = shift
-                    .assignment
-                    .rotation_room_moves
-                    .get(original_room)
-                    .unwrap_or(original_room);
-                if !rooms_compatible_for_swap(blueprint, original_room, room_id, anchor.facility) {
-                    return Err(Error::msg(
-                        "anchor room move is incompatible with its original placement",
-                    ));
-                }
-                let active = !report.profile.is_ordinary_abc()
-                    && report.profile != TimedRotationProfile::Fiammetta8_8_4_4
-                    || report.teams.iter().any(|team| {
-                        shift.active_teams.contains(&team.label)
-                            && team.operators.contains(&anchor.operator)
-                    })
-                    || !report
-                        .teams
-                        .iter()
-                        .any(|team| team.operators.contains(&anchor.operator));
-                if active
-                    && !if anchor.facility == FacilityKind::Dormitory {
-                        facts.dorm_rooms.iter().any(|room| {
-                            shift
-                                .assignment
-                                .operators_in(&room.id)
-                                .iter()
-                                .any(|op| op.name == anchor.operator)
-                        })
-                    } else {
-                        shift
-                            .assignment
-                            .operators_in(room_id)
-                            .iter()
-                            .any(|op| op.name == anchor.operator)
-                    }
-                {
-                    return Err(Error::msg(format!(
-                        "shift {}: required {} missing from {}",
-                        shift.index + 1,
-                        anchor.operator,
-                        room_id.0
-                    )));
-                }
+            if let Some(issue) = collect_shift_plan_anchor_issues(
+                blueprint,
+                report.profile,
+                &report.teams,
+                &report.assignment_plans,
+                &facts.fiammetta_targets,
+                &facts.trade_rooms,
+                &facts.dorm_rooms,
+                shift,
+            )
+            .into_iter()
+            .next()
+            {
+                return Err(Error::msg(issue.into_message()));
             }
         });
     }
@@ -654,6 +611,52 @@ pub(super) fn collect_final_rotation_issues_with_model(
                         "assert-invariants ordinary_fallback_admission failed: invalid workplace member {} in shift {}",
                         operator.name, shift.index + 1,
                     )));
+                    }
+                }
+            }
+        }
+    });
+    check!("inactive_perception_consumer", {
+        for shift in &report.shifts {
+            let plan = report
+                .assignment_plans
+                .get(shift.plan_index)
+                .ok_or_else(|| {
+                    Error::msg(
+                        "assert-invariants inactive_perception_consumer failed: missing Plan",
+                    )
+                })?;
+            if shift_allows_perception_consumers(
+                blueprint,
+                operbox,
+                instances,
+                table,
+                plan,
+                &report.teams,
+                &report.shifts,
+                shift,
+                initial_mood,
+            ) {
+                continue;
+            }
+            for room in shift.assignment.iter_rooms() {
+                if blueprint
+                    .room(&room.room_id)
+                    .is_none_or(|spec| spec.kind == FacilityKind::Dormitory)
+                {
+                    continue;
+                }
+                for operator in &room.operators {
+                    if crate::layout::deferred_support::is_perception_consumer_operator(
+                        &operator.name,
+                    ) && !plan.has_anchor(&operator.name)
+                    {
+                        return Err(Error::msg(format!(
+                            "assert-invariants inactive_perception_consumer failed in shift {} room {}: {} placed while perception inactive",
+                            shift.index + 1,
+                            room.room_id.0,
+                            operator.name
+                        )));
                     }
                 }
             }
@@ -948,4 +951,201 @@ pub(crate) fn assert_assignment_identity(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct MissingPlanAnchor {
+    pub(super) shift_index: usize,
+    pub(super) room_id: RoomId,
+    pub(super) operator: String,
+}
+
+enum ShiftPlanAnchorIssue {
+    Structural(String),
+    Missing {
+        anchor: MissingPlanAnchor,
+        message: String,
+    },
+}
+
+impl ShiftPlanAnchorIssue {
+    fn into_message(self) -> String {
+        match self {
+            Self::Structural(message) | Self::Missing { message, .. } => message,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_shift_plan_anchor_issues(
+    blueprint: &BaseBlueprint,
+    profile: TimedRotationProfile,
+    teams: &[TeamAssignment],
+    assignment_plans: &[AssignmentPlan],
+    fiammetta_targets: &HashSet<&str>,
+    trade_rooms: &[&RoomBlueprint],
+    dorm_rooms: &[&RoomBlueprint],
+    shift: &TeamShiftResult,
+) -> Vec<ShiftPlanAnchorIssue> {
+    let mut issues = Vec::new();
+    let abc_profile =
+        profile.is_ordinary_abc() || profile == TimedRotationProfile::Fiammetta8_8_4_4;
+    let Some(plan) = assignment_plans.get(shift.plan_index) else {
+        issues.push(ShiftPlanAnchorIssue::Structural(format!(
+            "shift {}: cannot evaluate anchors without Plan",
+            shift.index + 1
+        )));
+        return issues;
+    };
+    for anchor in &plan.anchors {
+        let Some(original_room) = &anchor.room_id else {
+            issues.push(ShiftPlanAnchorIssue::Structural(
+                "anchor has unresolved room".to_string(),
+            ));
+            continue;
+        };
+        let room_id = shift
+            .assignment
+            .rotation_room_moves
+            .get(original_room)
+            .unwrap_or(original_room);
+        if !rooms_compatible_for_swap(blueprint, original_room, room_id, anchor.facility) {
+            issues.push(ShiftPlanAnchorIssue::Structural(
+                "anchor room move is incompatible with its original placement".to_string(),
+            ));
+            continue;
+        }
+        let gamma_trade_anchor = abc_profile
+            && anchor.facility == FacilityKind::TradePost
+            && fiammetta_targets.contains(anchor.operator.as_str())
+            && shift.active_teams.contains(&TeamLabel::Gamma)
+            && teams.iter().any(|team| {
+                team.label == TeamLabel::Gamma && team.operators.contains(&anchor.operator)
+            })
+            && {
+                let mut peak_teams = teams
+                    .iter()
+                    .filter(|team| {
+                        matches!(team.label, TeamLabel::Alpha | TeamLabel::Beta)
+                            && team.operators.contains(&anchor.operator)
+                    })
+                    .peekable();
+                peak_teams.peek().is_some()
+                    && peak_teams.all(|team| !shift.active_teams.contains(&team.label))
+            };
+        if gamma_trade_anchor {
+            if !trade_rooms.iter().any(|room| {
+                anchor.trade_order.is_none_or(|required| {
+                    matches!(room.product, Some(RoomProduct::Trade { order }) if order == required)
+                }) && shift
+                    .assignment
+                    .operators_in(&room.id)
+                    .iter()
+                    .any(|op| op.name == anchor.operator)
+            }) {
+                issues.push(ShiftPlanAnchorIssue::Missing {
+                    anchor: MissingPlanAnchor {
+                        shift_index: shift.index,
+                        room_id: room_id.clone(),
+                        operator: anchor.operator.clone(),
+                    },
+                    message: format!(
+                        "shift {}: required {} missing from TradePost with order requirement {:?}",
+                        shift.index + 1,
+                        anchor.operator,
+                        anchor.trade_order
+                    ),
+                });
+            }
+            continue;
+        }
+        let active = !abc_profile
+            || teams.iter().any(|team| {
+                shift.active_teams.contains(&team.label)
+                    && team.operators.contains(&anchor.operator)
+            })
+            || !teams
+                .iter()
+                .any(|team| team.operators.contains(&anchor.operator));
+        if active
+            && !if anchor.facility == FacilityKind::Dormitory {
+                dorm_rooms.iter().any(|room| {
+                    shift
+                        .assignment
+                        .operators_in(&room.id)
+                        .iter()
+                        .any(|op| op.name == anchor.operator)
+                })
+            } else {
+                shift
+                    .assignment
+                    .operators_in(room_id)
+                    .iter()
+                    .any(|op| op.name == anchor.operator)
+            }
+        {
+            issues.push(ShiftPlanAnchorIssue::Missing {
+                anchor: MissingPlanAnchor {
+                    shift_index: shift.index,
+                    room_id: room_id.clone(),
+                    operator: anchor.operator.clone(),
+                },
+                message: format!(
+                    "shift {}: required {} missing from {}",
+                    shift.index + 1,
+                    anchor.operator,
+                    room_id.0
+                ),
+            });
+        }
+    }
+    issues
+}
+
+pub(super) fn collect_missing_plan_anchors(
+    blueprint: &BaseBlueprint,
+    profile: TimedRotationProfile,
+    teams: &[TeamAssignment],
+    assignment_plans: &[AssignmentPlan],
+    shifts: &[TeamShiftResult],
+) -> Result<HashSet<MissingPlanAnchor>> {
+    let fiammetta_targets: HashSet<&str> = shifts
+        .iter()
+        .filter_map(|shift| {
+            shift
+                .fiammetta
+                .as_ref()
+                .map(|action| action.target.as_str())
+        })
+        .collect();
+    let mut dorm_rooms = Vec::new();
+    let mut trade_rooms = Vec::new();
+    for room in &blueprint.rooms {
+        match room.kind {
+            FacilityKind::Dormitory => dorm_rooms.push(room),
+            FacilityKind::TradePost => trade_rooms.push(room),
+            _ => {}
+        }
+    }
+    let mut missing = HashSet::new();
+    for shift in shifts {
+        for issue in collect_shift_plan_anchor_issues(
+            blueprint,
+            profile,
+            teams,
+            assignment_plans,
+            &fiammetta_targets,
+            &trade_rooms,
+            &dorm_rooms,
+            shift,
+        ) {
+            match issue {
+                ShiftPlanAnchorIssue::Structural(message) => return Err(Error::msg(message)),
+                ShiftPlanAnchorIssue::Missing { anchor, .. } => {
+                    missing.insert(anchor);
+                }
+            }
+        }
+    }
+    Ok(missing)
 }

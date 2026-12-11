@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,22 +11,23 @@ use crate::layout::{LayoutContext, SharedLayout};
 use crate::pool::{
     build_trade_combo_operator_refs_with_masks, compute_trade_pool_static_predicates,
     filter_standalone_exact_with, trade_operator_refs_require_candidate_projection,
-    StandaloneFilter, TradePool,
+    StandaloneFilter, TradePool, TradePoolEntry,
 };
 use crate::skill_table::SkillTable;
 use crate::trade::input::{
-    TradeOperator, TradeOperatorRef, TradeOrderKind, TradeRoomView, TradeSearchOrderMode,
-    TradeStationScenario,
+    compute_trade_static_predicate_mask, TradeOperator, TradeOperatorRef, TradeOrderKind,
+    TradeRoomView, TradeSearchOrderMode, TradeStationScenario, PRED_PEPE_FORBIDDEN_FLAT_EFF,
 };
 use crate::trade::layout::TradeLayoutProjection;
 use crate::trade::shortcut::trade_station_exclusive_violation_refs;
 use crate::trade::solver::{
-    solve_trade_with_shift_prevalidated_view, solve_trade_with_shift_prevalidated_view_efficiency,
+    solve_trade_with_shift_prevalidated_view, solve_trade_with_shift_prevalidated_view_scores,
     TradeResult,
 };
-use crate::types::{Action, AtomScope, EffectAtom, Selector};
+use crate::types::{Action, AtomScope, Condition, EffectAtom, Phase, Selector};
 
 use super::enumerate::{evaluate_flat_combinations_result, flat_combinations};
+use super::TradeHitFilterId;
 
 /// 贸易站评分的完整分解。
 ///
@@ -68,6 +70,8 @@ pub struct TradeSearchHit {
     pub originium_names: Vec<String>,
     #[serde(rename = "total_efficiency")]
     pub final_efficiency: Efficiency,
+    #[serde(skip_serializing)]
+    pub ranking_efficiency: Efficiency,
     pub mechanic_equivalent_efficiency: Efficiency,
     pub rule_id: Option<String>,
     pub unit_trade_per_day: f64,
@@ -111,6 +115,7 @@ pub struct TradeSearchOptions {
     pub shift_hours: f64,
     pub order_mode: TradeSearchOrderMode,
     pub full_pool: bool,
+    pub perception_rosemary_credit: bool,
     pub cancel: crate::cancel::CancelToken,
 }
 
@@ -126,6 +131,7 @@ impl Default for TradeSearchOptions {
             shift_hours: 24.0,
             order_mode: TradeSearchOrderMode::default(),
             full_pool: false,
+            perception_rosemary_credit: false,
             cancel: crate::cancel::CancelToken::none(),
         }
     }
@@ -158,7 +164,7 @@ pub struct SearchTripleFilter {
     /// When set, that named slot uses this operator instead of pool entry (精0 孑摊贩).
     pub must_operator_override: Option<TradeOperator>,
     /// Keep only hits passing this predicate (e.g. witch / closure shortcut).
-    pub hit_filter: Option<fn(&TradeSearchHit) -> bool>,
+    pub hit_filter: Option<TradeHitFilterId>,
     /// 同站禁配，包含 Plan 约束及贸易搜索的全布局产品政策。
     pub forbidden_pairs: Vec<(String, String)>,
 }
@@ -225,17 +231,24 @@ fn search_trade_split_stations(
     let ori_report =
         search_trade_single_order(pool, table, &ori_opts, TradeOrderKind::Originium, filter)?;
 
-    let gold_millis = i128::from(trade_efficiency_sort_key(&gold_report.best).millis())
-        * i128::from(scenario.gold_order_stations);
-    let ori_millis = i128::from(trade_efficiency_sort_key(&ori_report.best).millis())
-        * i128::from(scenario.originium_order_stations);
+    let (gold_rank, gold_final) = trade_efficiency_sort_key(&gold_report.best);
+    let (ori_rank, ori_final) = trade_efficiency_sort_key(&ori_report.best);
+    let gold_millis = i128::from(gold_final.millis()) * i128::from(scenario.gold_order_stations);
+    let ori_millis = i128::from(ori_final.millis()) * i128::from(scenario.originium_order_stations);
     let composite_efficiency = Efficiency::try_from_millis(gold_millis + ori_millis)?;
+    let ranking_gold_millis =
+        i128::from(gold_rank.millis()) * i128::from(scenario.gold_order_stations);
+    let ranking_ori_millis =
+        i128::from(ori_rank.millis()) * i128::from(scenario.originium_order_stations);
+    let composite_ranking_efficiency =
+        Efficiency::try_from_millis(ranking_gold_millis + ranking_ori_millis)?;
 
     let best = TradeSearchHit {
         names: vec![],
         gold_names: gold_report.best.names.clone(),
         originium_names: ori_report.best.names.clone(),
         final_efficiency: composite_efficiency,
+        ranking_efficiency: composite_ranking_efficiency,
         mechanic_equivalent_efficiency: gold_report.best.mechanic_equivalent_efficiency,
         rule_id: None,
         unit_trade_per_day: gold_report.best.unit_trade_per_day,
@@ -258,10 +271,28 @@ fn search_trade_split_stations(
     })
 }
 
-fn trade_efficiency_sort_key(hit: &TradeSearchHit) -> Efficiency {
-    hit.breakdown
+fn trade_efficiency_sort_key(hit: &TradeSearchHit) -> (Efficiency, Efficiency) {
+    let final_efficiency = hit
+        .breakdown
         .as_ref()
-        .map_or(hit.final_efficiency, |breakdown| breakdown.final_efficiency)
+        .map_or(hit.final_efficiency, |breakdown| breakdown.final_efficiency);
+    (hit.ranking_efficiency, final_efficiency)
+}
+
+#[derive(Clone, Copy)]
+struct TradeLight {
+    ranking_efficiency: Efficiency,
+    final_efficiency: Efficiency,
+    index: usize,
+}
+
+fn trade_pairs_allowed<'a>(
+    names: impl Iterator<Item = &'a str> + Clone,
+    forbidden_pairs: &[(String, String)],
+) -> bool {
+    forbidden_pairs
+        .iter()
+        .all(|(a, b)| !(names.clone().any(|name| name == a) && names.clone().any(|name| name == b)))
 }
 
 fn search_trade_single_order(
@@ -303,10 +334,9 @@ fn search_trade_single_order(
                 .map(|&(a, b)| (a.to_string(), b.to_string())),
         );
     }
-    let sub = trade_search_pool_for_order(pool, order_kind, options, &filter);
-    let n = sub.entries.len();
+    let mut sub = trade_search_pool_for_order(pool, order_kind, options, &filter);
     let operator_capacity = options.operator_capacity.clamp(1, 3);
-    if n < operator_capacity {
+    if sub.entries.len() < operator_capacity {
         return Err(crate::error::Error::no_candidate(format!(
             "trade pool has fewer than {operator_capacity} ready operators"
         )));
@@ -320,6 +350,17 @@ fn search_trade_single_order(
             operator_capacity
         )));
     }
+    if options.top_k == 1 && sub.entries.len() > operator_capacity {
+        prune_dominated_pure_flat_eff_entries(
+            &mut sub,
+            table,
+            options,
+            &filter,
+            &must_names,
+            operator_capacity,
+        );
+    }
+    let n = sub.entries.len();
     let mut must_indices = Vec::with_capacity(must_names.len());
     for name in &must_names {
         let Some(idx) = sub
@@ -388,35 +429,95 @@ fn search_trade_single_order(
     perf.mark_live_started();
     let entry_masks = compute_trade_pool_static_predicates(&sub, table);
     let batch_counters = perf.hot_path_batch_counters();
-    let hits: Vec<TradeSearchHit> = evaluate_flat_combinations_result(
-        &flat,
-        operator_capacity,
-        &options.cancel,
-        &batch_counters,
-        |_, combo| {
-            eval_combo_hit_with_masks(
-                &sub,
-                Some(&entry_masks),
-                table,
-                options,
-                order_kind,
-                combo,
-                must_name.as_deref(),
-                override_op.as_ref(),
-            )
-        },
-        |hit| {
-            hit_filter.is_none_or(|f| f(hit))
-                && forbidden_pairs.iter().all(|(a, b)| {
-                    !(hit.names.iter().any(|name| name == a)
-                        && hit.names.iter().any(|name| name == b))
-                })
-        },
-    )?;
+    let evaluate_full = |combo: &[usize]| {
+        eval_combo_hit_with_masks(
+            &sub,
+            Some(&entry_masks),
+            table,
+            options,
+            order_kind,
+            combo,
+            must_name.as_deref(),
+            override_op.as_ref(),
+        )
+    };
+    let (mut order, mut full_hits) = if let Some(hit_filter) = hit_filter {
+        let hits = evaluate_flat_combinations_result(
+            &flat,
+            operator_capacity,
+            &options.cancel,
+            &batch_counters,
+            |_, combo| evaluate_full(combo),
+            |hit| {
+                hit_filter.matches(hit)
+                    && trade_pairs_allowed(hit.names.iter().map(String::as_str), forbidden_pairs)
+            },
+        )?;
+        let mut order = Vec::with_capacity(hits.len());
+        let mut hit_slots = Vec::with_capacity(hits.len());
+        for (index, hit) in hits.into_iter().enumerate() {
+            if (index & 255) == 0 {
+                options.cancel.check()?;
+            }
+            let (ranking_efficiency, final_efficiency) = trade_efficiency_sort_key(&hit);
+            order.push(TradeLight {
+                ranking_efficiency,
+                final_efficiency,
+                index,
+            });
+            hit_slots.push(Some(hit));
+        }
+        (order, Some(hit_slots))
+    } else {
+        let order = evaluate_flat_combinations_result(
+            &flat,
+            operator_capacity,
+            &options.cancel,
+            &batch_counters,
+            |index, combo| {
+                options
+                    .finish_trade_combo_with_masks(
+                        &sub,
+                        Some(&entry_masks),
+                        table,
+                        order_kind,
+                        combo,
+                        must_name.as_deref(),
+                        override_op.as_ref(),
+                        |input, table, shift_hours| {
+                            let bonus = options
+                                .perception_rosemary_ranking_bonus(order_kind, &input.operators)?;
+                            let scores = solve_trade_with_shift_prevalidated_view_scores(
+                                input,
+                                table,
+                                shift_hours,
+                            )?;
+                            // Match the original post-solve filter, including errors from
+                            // forbidden combos and the names after applying the override.
+                            let allowed = trade_pairs_allowed(
+                                input.operators.iter().map(|op| op.name),
+                                forbidden_pairs,
+                            );
+                            if !allowed {
+                                return Ok(None);
+                            }
+                            Ok(Some(TradeLight {
+                                ranking_efficiency: scores.ranking_efficiency.try_add(bonus)?,
+                                final_efficiency: scores.final_efficiency,
+                                index,
+                            }))
+                        },
+                    )
+                    .map(Option::flatten)
+            },
+            |_| true,
+        )?;
+        (order, None)
+    };
     let evaluate_elapsed = evaluate_started.elapsed();
 
     let candidate_attempts = (flat.len() / operator_capacity) as u64;
-    let evaluated = hits.len() as u64;
+    let evaluated = order.len() as u64;
     perf.set_progress(
         combo_count,
         candidate_attempts,
@@ -428,18 +529,21 @@ fn search_trade_single_order(
         },
     );
     let sort_started = Instant::now();
-    let mut order: Vec<(Efficiency, usize)> = Vec::with_capacity(hits.len());
-    for (idx, hit) in hits.iter().enumerate() {
-        if (idx & 255) == 0 {
-            options.cancel.check()?;
-        }
-        order.push((trade_efficiency_sort_key(hit), idx));
+    // The previous stable order broke ties by position in the indexed enumeration.
+    let cmp = |a: &TradeLight, b: &TradeLight| {
+        b.ranking_efficiency
+            .cmp(&a.ranking_efficiency)
+            .then_with(|| b.final_efficiency.cmp(&a.final_efficiency))
+            .then_with(|| a.index.cmp(&b.index))
+    };
+    let keep = options.top_k.max(1).min(order.len());
+    if keep < order.len() {
+        super::cancellable_select_nth_by(&mut order, keep - 1, &options.cancel, &cmp)?;
+        order.truncate(keep);
     }
-    super::cancellable_merge_sort_by(&mut order, &options.cancel, &|a, b| {
-        b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-    })?;
+    super::cancellable_merge_sort_by(&mut order, &options.cancel, &cmp)?;
     options.cancel.check()?;
-    let best_idx = order.first().map(|&(_, idx)| idx).ok_or_else(|| {
+    let no_match = || {
         crate::error::Error::no_candidate(
             if filter.hit_filter.is_some()
                 || filter.has_must_include()
@@ -451,29 +555,24 @@ fn search_trade_single_order(
             }
             .to_string(),
         )
-    })?;
-    let mut hit_slots: Vec<Option<TradeSearchHit>> = Vec::with_capacity(hits.len());
-    for (pos, hit) in hits.into_iter().enumerate() {
+    };
+    let mut top = Vec::with_capacity(keep);
+    for (pos, candidate) in order.into_iter().enumerate() {
         if (pos & 255) == 0 {
             options.cancel.check()?;
         }
-        hit_slots.push(Some(hit));
+        let hit = if let Some(hits) = &mut full_hits {
+            hits[candidate.index].take()
+        } else {
+            let offset = candidate.index * operator_capacity;
+            evaluate_full(&flat[offset..offset + operator_capacity])?
+        };
+        top.push(hit.ok_or_else(no_match)?);
     }
-    let mut top = Vec::with_capacity(options.top_k.min(order.len()));
-    for (pos, &(_, idx)) in order.iter().take(options.top_k).enumerate() {
-        if (pos & 255) == 0 {
-            options.cancel.check()?;
-        }
-        if let Some(hit) = hit_slots[idx].take() {
-            top.push(hit);
-        }
-    }
-    let best = if let Some(first) = top.first() {
-        first.clone()
+    let best = if options.top_k == 0 {
+        top.pop().ok_or_else(no_match)?
     } else {
-        hit_slots[best_idx]
-            .take()
-            .expect("best trade hit must be present")
+        top.first().cloned().ok_or_else(no_match)?
     };
     let sort_topk_elapsed = sort_started.elapsed();
 
@@ -556,6 +655,241 @@ fn trade_search_pool_for_order(
     }
 }
 
+fn is_shortcut_or_special_trade_name(name: &str) -> bool {
+    matches!(
+        name,
+        "但书"
+            | "可露希尔"
+            | "巫恋"
+            | "龙舌兰"
+            | "黑键"
+            | "佩佩"
+            | "伺夜"
+            | "贝洛内"
+            | "德克萨斯"
+            | "拉普兰德"
+            | "能天使"
+            | "蕾缪安"
+            | "推进之王"
+            | "摩根"
+            | "维娜·维多利亚"
+            | "绮良"
+            | "鸿雪"
+            | "图耶"
+            | "孑"
+            | "银灰"
+    )
+}
+
+fn is_pure_constant_flat_eff_atom(atom: &EffectAtom) -> Option<f64> {
+    if atom.scope != AtomScope::Room
+        || atom.condition.is_some()
+        || atom.selector.is_some()
+        || atom.phase != Phase::Constant
+    {
+        return None;
+    }
+    let Action::AddFlatEff {
+        value,
+        recipe: None,
+    } = atom.action
+    else {
+        return None;
+    };
+    value.is_finite().then_some(value)
+}
+
+fn collect_skill_table_referenced_names(table: &SkillTable) -> HashSet<&str> {
+    let mut names = HashSet::new();
+    for skill in table.skills() {
+        for atom in &skill.atoms {
+            match &atom.condition {
+                Some(
+                    Condition::PartnerInRoom { name }
+                    | Condition::OperatorInBase { name }
+                    | Condition::OperatorInPower { name }
+                    | Condition::OperatorInManufacture { name }
+                    | Condition::OperatorInTraining { name }
+                    | Condition::OperatorInTrade { name },
+                ) => {
+                    names.insert(name.as_str());
+                }
+                _ => {}
+            }
+            if let Action::MoodDrainDeltaForOperator { operator, .. } = &atom.action {
+                names.insert(operator.as_str());
+            }
+        }
+    }
+    names
+}
+
+fn collect_trade_referenced_tags<'a>(
+    table: &'a SkillTable,
+    layout: &'a LayoutContext,
+) -> HashSet<&'a str> {
+    let mut tags = HashSet::new();
+    for skill in table.skills() {
+        for atom in &skill.atoms {
+            if let Some(Condition::TagPresentInRoom { tag } | Condition::PeerTagInRoom { tag }) =
+                &atom.condition
+            {
+                tags.insert(tag.as_str());
+            }
+            if let Some(
+                Selector::TaggedCountInRoom { tag }
+                | Selector::TaggedCountInCurrentTradeRoom { tag }
+                | Selector::TaggedCountInTradeSum { tag }
+                | Selector::TradeStationsWithTaggedGte { tag, .. }
+                | Selector::TaggedCountInBase { tag },
+            ) = &atom.selector
+            {
+                tags.insert(tag.as_str());
+            }
+        }
+    }
+    for rule in layout.global_inject.trade_tagged() {
+        tags.insert(rule.target_tag.as_str());
+    }
+    tags.insert(crate::layout::TAG_DURIN);
+    tags.insert("cc.g.karlan");
+    tags
+}
+
+fn pure_constant_flat_eff_bits(
+    entry: &TradePoolEntry,
+    table: &SkillTable,
+    referenced_names: &HashSet<&str>,
+    referenced_tags: &HashSet<&str>,
+    filter: &SearchTripleFilter,
+    must_names: &[String],
+    gold_line_sources: &[(String, u32, bool)],
+) -> Option<u64> {
+    if entry.is_mechanic
+        || entry
+            .tags
+            .iter()
+            .any(|tag| referenced_tags.contains(tag.as_str()))
+    {
+        return None;
+    }
+    if must_names.iter().any(|name| name == &entry.name) {
+        return None;
+    }
+    if filter
+        .must_operator_override
+        .as_ref()
+        .is_some_and(|op| op.name == entry.name)
+    {
+        return None;
+    }
+    if filter
+        .forbidden_pairs
+        .iter()
+        .any(|(a, b)| a == &entry.name || b == &entry.name)
+    {
+        return None;
+    }
+    if is_shortcut_or_special_trade_name(&entry.name)
+        || referenced_names.contains(entry.name.as_str())
+        || gold_line_sources
+            .iter()
+            .any(|(name, _, _)| name == &entry.name)
+    {
+        return None;
+    }
+    let mask =
+        compute_trade_static_predicate_mask(&entry.name, entry.elite, &entry.buff_ids, table);
+    if (mask & !PRED_PEPE_FORBIDDEN_FLAT_EFF) != 0 {
+        return None;
+    }
+
+    let mut buff_sum = 0.0f64;
+    for bid in &entry.buff_ids {
+        if bid.contains("line_gold")
+            || bid.contains("spd&gold")
+            || bid.contains("line_durin")
+            || bid == "trade_ord_law[000]"
+            || bid == "trade_ord_limit_count[000]"
+            || bid == crate::trade::input::TEX_MOQI_BUFF
+            || bid == crate::trade::input::BLACKKEY_PERCEPTION_BUFF
+            || bid.starts_with("trade_ord_spd_variable2")
+            || bid.starts_with("trade_ord_long")
+            || bid.starts_with("trade_ord_wt&cost")
+            || bid.starts_with("trade_ord_pepe")
+        {
+            return None;
+        }
+        let skill = table.get(bid)?;
+        if skill.facility != "trade" || skill.atoms.is_empty() {
+            return None;
+        }
+        for atom in &skill.atoms {
+            buff_sum += is_pure_constant_flat_eff_atom(atom)?;
+        }
+    }
+
+    let effective_sum = if !entry.compiled_atoms.is_empty() {
+        let mut compiled_sum = 0.0f64;
+        for compiled in entry.compiled_atoms.iter() {
+            compiled_sum += is_pure_constant_flat_eff_atom(&compiled.atom)?;
+        }
+        compiled_sum
+    } else {
+        buff_sum
+    };
+    let canonical = if effective_sum == 0.0 {
+        0.0
+    } else {
+        effective_sum
+    };
+    Some(canonical.to_bits())
+}
+
+/// 仅在 `top_k == 1` 时裁剪严格不可区分的纯 `AddFlatEff` 冗余干员：
+/// 同分桶内按原池下标保留前 `operator_capacity` 名，不跨桶裁剪低值，
+/// 保证即使与 `孑`/阶梯技能或 `index ASC` 平局打破组合也与原全集 100% 等价。
+fn prune_dominated_pure_flat_eff_entries(
+    sub: &mut TradePool,
+    table: &SkillTable,
+    options: &TradeSearchOptions,
+    filter: &SearchTripleFilter,
+    must_names: &[String],
+    operator_capacity: usize,
+) {
+    let referenced_names = collect_skill_table_referenced_names(table);
+    let referenced_tags = collect_trade_referenced_tags(table, &options.layout);
+    let mut bucket_counts: HashMap<u64, usize> = HashMap::new();
+    let mut keep = Vec::with_capacity(sub.entries.len());
+    let mut pruned_any = false;
+
+    for entry in &sub.entries {
+        if let Some(bits) = pure_constant_flat_eff_bits(
+            entry,
+            table,
+            &referenced_names,
+            &referenced_tags,
+            filter,
+            must_names,
+            &options.layout.trade_gold_line_sources,
+        ) {
+            let count = bucket_counts.entry(bits).or_insert(0);
+            if *count >= operator_capacity {
+                keep.push(false);
+                pruned_any = true;
+                continue;
+            }
+            *count += 1;
+        }
+        keep.push(true);
+    }
+
+    if pruned_any {
+        let mut iter = keep.into_iter();
+        sub.entries.retain(|_| iter.next().unwrap_or(true));
+    }
+}
+
 impl TradeSearchOptions {
     /// 单个组合的 live 命中构造（含候选投影与同房禁配预筛）。
     ///
@@ -600,12 +934,11 @@ impl TradeSearchOptions {
             must_name,
             override_op,
             |input, table, shift_hours| {
-                solve_trade_with_shift_prevalidated_view(input, table, shift_hours).map(|result| {
-                    (
-                        trade_search_hit_from_result(&input.operators, &result),
-                        result,
-                    )
-                })
+                let bonus = self.perception_rosemary_ranking_bonus(order_kind, &input.operators)?;
+                let result = solve_trade_with_shift_prevalidated_view(input, table, shift_hours)?;
+                let mut hit = trade_search_hit_from_result(&input.operators, &result);
+                hit.ranking_efficiency = hit.ranking_efficiency.try_add(bonus)?;
+                Ok((hit, result))
             },
         )
     }
@@ -627,9 +960,32 @@ impl TradeSearchOptions {
             None,
             None,
             |input, table, shift_hours| {
-                solve_trade_with_shift_prevalidated_view_efficiency(input, table, shift_hours)
+                let bonus = self.perception_rosemary_ranking_bonus(order_kind, &input.operators)?;
+                let scores =
+                    solve_trade_with_shift_prevalidated_view_scores(input, table, shift_hours)?;
+                scores.ranking_efficiency.try_add(bonus)
             },
         )
+    }
+
+    fn perception_rosemary_ranking_bonus(
+        &self,
+        order_kind: TradeOrderKind,
+        operators: &[TradeOperatorRef<'_>],
+    ) -> Result<Efficiency> {
+        if !self.perception_rosemary_credit
+            || order_kind != TradeOrderKind::Gold
+            || !operators
+                .iter()
+                .any(|op| op.name == "黑键" && op.elite >= 2)
+        {
+            return Ok(Efficiency::ZERO);
+        }
+        let bonus = crate::trade::efficiency::perception_rosemary_trade_ranking_bonus(
+            self.layout.dorm_occupant_count,
+            crate::trade::efficiency::GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY,
+        );
+        Efficiency::try_from_decimal(bonus)
     }
 
     pub(super) fn allocation_score_context(
@@ -646,6 +1002,7 @@ impl TradeSearchOptions {
             shift_hours,
             order_mode: _,
             full_pool: _,
+            perception_rosemary_credit,
             cancel: _,
         } = self;
         TradeAllocationScoreContext {
@@ -654,6 +1011,7 @@ impl TradeSearchOptions {
             mood_bits: mood.to_bits(),
             shift_hours_bits: shift_hours.to_bits(),
             gold_production_lines: *gold_production_lines,
+            perception_rosemary_credit: *perception_rosemary_credit,
         }
     }
 
@@ -708,6 +1066,7 @@ pub(super) struct TradeAllocationScoreContext {
     mood_bits: u64,
     shift_hours_bits: u64,
     gold_production_lines: u32,
+    perception_rosemary_credit: bool,
 }
 
 fn trade_search_hit_from_result(
@@ -748,6 +1107,7 @@ fn trade_search_hit_from_result(
         gold_names: vec![],
         originium_names: vec![],
         final_efficiency: efficiency.final_efficiency,
+        ranking_efficiency: efficiency.ranking_efficiency,
         mechanic_equivalent_efficiency: result.order_mechanic.mechanic_equivalent_efficiency,
         rule_id: result.rule_id.clone(),
         unit_trade_per_day: result.production.unit.unit_trade_per_day,

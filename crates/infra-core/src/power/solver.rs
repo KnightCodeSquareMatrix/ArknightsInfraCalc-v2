@@ -38,11 +38,7 @@ pub fn try_aggregate_power_efficiency(
     for increment in increments {
         total_millis += i128::from(increment.millis());
     }
-    if total_millis == 0 {
-        Ok(Efficiency::ZERO)
-    } else {
-        Efficiency::try_from_millis(i128::from(Efficiency::ONE.millis()) + total_millis)
-    }
+    Efficiency::try_from_millis(i128::from(Efficiency::ONE.millis()) + total_millis)
 }
 
 /// 逐发电站求值，将各站 `StateWrite` 产出的虚拟发电站等资源写回 `layout.global`。
@@ -120,6 +116,11 @@ pub(crate) fn solve_power_with_layout_and_flags(
         .unwrap_or(0.0);
 
     let zero_mood_work = operator.work_mood.unwrap_or(mood) <= 0.0;
+    let base_efficiency = if zero_mood_work {
+        Efficiency::ZERO
+    } else {
+        Efficiency::try_from_percent_points(5.0)?
+    };
     let skill_efficiency = if zero_mood_work {
         Efficiency::ZERO
     } else {
@@ -130,9 +131,11 @@ pub(crate) fn solve_power_with_layout_and_flags(
     } else {
         Efficiency::try_from_percent_points(ramp)?
     };
-    let final_efficiency = skill_efficiency.try_add(ramp_efficiency)?;
+    let final_efficiency = base_efficiency
+        .try_add(skill_efficiency)?
+        .try_add(ramp_efficiency)?;
     Ok(PowerResult {
-        base_efficiency: Efficiency::ZERO,
+        base_efficiency,
         skill_efficiency,
         ramp_efficiency,
         final_efficiency,

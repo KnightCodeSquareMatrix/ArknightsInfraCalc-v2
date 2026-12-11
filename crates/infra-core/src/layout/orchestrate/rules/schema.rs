@@ -207,6 +207,8 @@ pub(in crate::layout::orchestrate) enum GateSpec {
         name: String,
         #[serde(default)]
         elite: u8,
+        #[serde(default)]
+        facility: Option<FacilityKind>,
     },
     OperatorUnavailable {
         name: String,

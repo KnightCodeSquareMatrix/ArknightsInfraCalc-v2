@@ -9,9 +9,9 @@ use serde::Serialize;
 use crate::error::{Error, Result};
 use crate::global_resource::GlobalResourceKey;
 use crate::instances::OperatorInstances;
-use crate::layout::{BaseAssignment, BaseBlueprint, FacilityKind, RoomProduct};
+use crate::layout::{BaseAssignment, BaseBlueprint, FacilityKind, LayoutContext, RoomProduct};
 use crate::skill_table::SkillTable;
-use crate::types::RecipeKind;
+use crate::types::{Action, AtomScope, Condition, Phase, RecipeKind, Selector};
 
 use super::drain::{try_control_tag_drain, try_operator_net_drain_with_context, DrainInputs};
 use super::{facility_key, MoodModel};
@@ -207,6 +207,10 @@ pub(crate) fn try_resolve_mood_fireworks(
     if !uses_dynamic_mood_fireworks(model, assignment) {
         return Ok(0);
     }
+    if let Some(fireworks) = lightweight_fireworks(model, blueprint, assignment, instances, table)?
+    {
+        return Ok(fireworks);
+    }
     let layout = crate::layout::resolve_layout_snapshot(
         blueprint,
         assignment,
@@ -215,6 +219,248 @@ pub(crate) fn try_resolve_mood_fireworks(
         model.mood_cap,
     )?;
     Ok(layout.global.get_u32(GlobalResourceKey::HumanFireworks))
+}
+
+fn is_fireworks(key: &str) -> bool {
+    GlobalResourceKey::parse(key) == Some(GlobalResourceKey::HumanFireworks)
+}
+
+#[derive(Clone, Copy)]
+struct FireworksTable {
+    supported: bool,
+    max_power_skill: f64,
+}
+
+impl FireworksTable {
+    fn inspect(table: &SkillTable) -> Self {
+        let mut result = Self {
+            supported: !crate::global_resource::CONVERSIONS.iter().any(|rule| {
+                rule.from == GlobalResourceKey::HumanFireworks
+                    || rule.to == GlobalResourceKey::HumanFireworks
+            }),
+            max_power_skill: 0.,
+        };
+        for skill in table.skills() {
+            let mut power_bound = 0.;
+            for atom in &skill.atoms {
+                if skill.facility == "power"
+                    && matches!(atom.phase, Phase::Constant | Phase::EffVar)
+                {
+                    let bound = match &atom.action {
+                        Action::AddFlatEff { value, .. } => value.abs(),
+                        Action::AddFlatEffFromSelector {
+                            multiplier, cap, ..
+                        } => {
+                            let scale = match atom.selector {
+                                Some(Selector::DroneCap) => f64::from(u32::MAX),
+                                Some(Selector::DormLevelSum) => f64::from(u16::MAX),
+                                _ => 255.,
+                            };
+                            let bound = (scale * multiplier.abs()).next_up();
+                            if !bound.is_finite() || cap.is_some_and(|cap| !cap.is_finite()) {
+                                f64::INFINITY
+                            } else {
+                                match cap {
+                                    Some(cap) if *multiplier >= 0. && *cap >= 0. => bound.min(*cap),
+                                    Some(cap) => bound.max(cap.abs()),
+                                    None => bound,
+                                }
+                            }
+                        }
+                        _ => 0.,
+                    };
+                    power_bound = if bound.is_finite() {
+                        (power_bound + bound).next_up()
+                    } else {
+                        f64::INFINITY
+                    };
+                }
+                if atom.phase != Phase::StateWrite {
+                    continue;
+                }
+                match &atom.action {
+                    Action::StateConvert { to, .. }
+                        if atom.scope == AtomScope::Global && is_fireworks(to) =>
+                    {
+                        result.supported = false;
+                    }
+                    Action::StateProduce { key, .. } if is_fireworks(key) => {
+                        if skill.facility == "control" {
+                            result.supported &= matches!(
+                                atom.condition,
+                                None | Some(
+                                    Condition::MoodAbove { .. }
+                                        | Condition::MoodAboveOrEq { .. }
+                                        | Condition::MoodBelow { .. }
+                                        | Condition::MoodBelowOrEq { .. }
+                                )
+                            ) && matches!(
+                                atom.selector,
+                                None | Some(
+                                    Selector::DormOccupantCount
+                                        | Selector::SuiNonDormOperatorCount
+                                        | Selector::CappedSuiNonDormOperatorCount { .. }
+                                )
+                            );
+                        }
+                        if atom.scope == AtomScope::Global {
+                            result.supported &= matches!(
+                                atom.selector,
+                                None | Some(
+                                    Selector::DormOccupantCount
+                                        | Selector::FacilityLevel
+                                        | Selector::FacilityLevelMinusOne
+                                        | Selector::RoomOperatorCount
+                                )
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            result.max_power_skill = result.max_power_skill.max(power_bound);
+        }
+        result
+    }
+}
+
+thread_local! {
+    static FIREWORKS_TABLE: std::cell::Cell<Option<(u64, FireworksTable)>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+fn lightweight_fireworks(
+    model: &MoodModel,
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+) -> Result<Option<u32>> {
+    let capabilities = FIREWORKS_TABLE.with(|cache| match cache.get() {
+        Some((id, inspected)) if id == table.identity() => inspected,
+        _ => {
+            let inspected = FireworksTable::inspect(table);
+            cache.set(Some((table.identity(), inspected)));
+            inspected
+        }
+    });
+    let hours = assignment.work_hours.unwrap_or(24.);
+    if !capabilities.supported
+        || !hours.is_finite()
+        || hours <= 0.
+        || hours > 168.
+        || !(0. ..=255.).contains(&model.mood_cap)
+    {
+        return Ok(None);
+    }
+    blueprint.validate()?;
+    let registry = crate::support_facility::SupportRegistry::load_default_shared()?;
+    for room in &blueprint.rooms {
+        let ops = assignment.operators_in(&room.id);
+        match room.kind {
+            FacilityKind::PowerPlant => {
+                // Power settlement publishes VirtualPower only. A conservative
+                // efficiency range check preserves fallible power settlement.
+                if ops.iter().any(|op| {
+                    let count = instances.resolve_power_buff_ids(&op.name, op.tier()).len();
+                    count > 0 && count as f64 * capabilities.max_power_skill > 100_000_000.
+                }) {
+                    return Ok(None);
+                }
+            }
+            FacilityKind::Office | FacilityKind::MeetingRoom => {
+                if ops.len() > room.operator_capacity()
+                    || ops
+                        .iter()
+                        .enumerate()
+                        .any(|(i, op)| ops[..i].iter().any(|prev| prev.name == op.name))
+                {
+                    return Ok(None);
+                }
+                if room.kind == FacilityKind::Office && registry.entries.iter().any(|entry| {
+                    entry.facility == crate::support_facility::SupportFacility::Office
+                        && ops.iter().any(|op| op.name == entry.operator)
+                        && entry.effects.iter().any(|effect| {
+                            matches!(effect, crate::support_facility::SupportEffect::SpeedPerState { state, step, .. }
+                                if *step <= 0. || GlobalResourceKey::parse(state).is_none())
+                        })
+                }) {
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let sui = |name: &str| {
+        use crate::tier::PromotionTier::{Tier0, TierUp};
+        [Tier0, TierUp].into_iter().any(|tier| {
+            instances
+                .get(name, tier)
+                .is_some_and(|instance| instance.tags.iter().any(|tag| tag == "cc.g.sui"))
+        })
+    };
+    let non_dorm_sui = blueprint
+        .rooms
+        .iter()
+        .filter(|room| room.kind != FacilityKind::Dormitory)
+        .flat_map(|room| assignment.operators_in(&room.id))
+        .filter(|op| sui(&op.name))
+        .count()
+        + usize::from(
+            assignment
+                .training_assist
+                .as_ref()
+                .is_some_and(|op| sui(&op.name))
+                && blueprint
+                    .rooms
+                    .iter()
+                    .any(|room| room.kind == FacilityKind::TrainingRoom),
+        );
+    let mut layout = LayoutContext {
+        global: blueprint.initial_global_pool(),
+        dorm_occupant_count: blueprint
+            .scenario
+            .dorm_occupant_count
+            .unwrap_or(crate::layout::DEFAULT_DORM_OCCUPANT_COUNT),
+        sui_non_dorm_operator_count: u8::try_from(non_dorm_sui).unwrap_or(u8::MAX),
+        ..LayoutContext::default()
+    };
+    let control: Vec<_> = assignment
+        .control_operators()
+        .into_iter()
+        .filter_map(|op| {
+            let mut buffs = instances.resolve_control_buff_ids(&op.name, op.tier());
+            buffs.retain(|id| {
+                table.get(id).is_some_and(|skill| {
+                    skill.atoms.iter().any(|atom| {
+            atom.phase == Phase::StateWrite
+                && matches!(&atom.action, Action::StateProduce { key, .. } if is_fireworks(key))
+        })
+                })
+            });
+            (!buffs.is_empty())
+                .then(|| crate::control::ControlOperator::new(op.name, op.elite, buffs))
+        })
+        .collect();
+    if !control.is_empty() {
+        layout.global =
+            crate::control::solve_control_with_layout(&control, model.mood_cap, &layout, table)
+                .global;
+    }
+    let mut atoms = crate::cross_facility::collect_global_atoms(
+        blueprint, assignment, instances, table, &layout,
+    );
+    atoms.retain(|entry| {
+        entry.atom.phase == Phase::StateWrite
+            && matches!(&entry.atom.action, Action::StateProduce { key, .. } if is_fireworks(key))
+    });
+    let snapshot =
+        crate::cross_facility::orchestrate_global_atoms(&atoms, &layout, layout.global.clone());
+    Ok(Some(
+        snapshot.global.get_u32(GlobalResourceKey::HumanFireworks),
+    ))
 }
 
 pub(crate) fn uses_dynamic_mood_fireworks(model: &MoodModel, assignment: &BaseAssignment) -> bool {

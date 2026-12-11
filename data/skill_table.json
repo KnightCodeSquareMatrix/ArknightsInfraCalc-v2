@@ -156,8 +156,8 @@
               "value": 10.0
             }
           },
-          "phase": "order_mechanic",
-          "phase_order": 10
+          "phase": "constant",
+          "phase_order": 20
         }
       ]
     },
@@ -1881,7 +1881,7 @@
             }
           },
           "phase": "peer_absorb",
-          "phase_order": 10
+          "phase_order": 20
         },
         {
           "action": {
@@ -2085,8 +2085,8 @@
               "value": 10.0
             }
           },
-          "phase": "order_mechanic",
-          "phase_order": 5
+          "phase": "constant",
+          "phase_order": 20
         },
         {
           "action": {

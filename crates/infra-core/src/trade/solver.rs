@@ -3,7 +3,6 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::skill_table::SkillTable;
-use crate::tier::PromotionTier;
 use crate::trade::efficiency::{
     PaperTradeEfficiency, TradeEfficiency, GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY,
 };
@@ -72,46 +71,19 @@ fn resolve_unit_output(
     } else {
         order_mechanic::baseline_unit_trade_lv3_originium()
     };
-    let docus = mechanic.order_kind.is_gold()
-        && ctx.mechanic_caps().law
-        && mechanic.dominant_kind == SpecialOrderKind::NormalGold;
-    let mut unit = if docus {
-        let caps = ctx.mechanic_caps();
-        compute_unit_output(ctx, &mechanic.gold_distribution, &caps, mechanic)
-    } else {
-        sc.and_then(|m| m.unit_output_from_anchor(reference))
-            .unwrap_or_else(|| {
-                let caps = ctx.mechanic_caps();
-                compute_unit_output(ctx, &mechanic.gold_distribution, &caps, mechanic)
-            })
-    };
+    let mut unit = sc
+        .and_then(|m| m.unit_output_from_anchor(reference))
+        .unwrap_or_else(|| {
+            let caps = ctx.mechanic_caps();
+            compute_unit_output(ctx, &mechanic.gold_distribution, &caps, mechanic)
+        });
 
-    let community_trade_unit = if docus {
-        let docus_e2 = ctx
-            .operators
-            .iter()
-            .find(|operator| operator.name == "但书")
-            .is_some_and(|operator| {
-                PromotionTier::from_elite(operator.elite) == PromotionTier::TierUp
-            });
-        let shortcut_id = if docus_e2 {
-            "gsl_docus_solo"
-        } else {
-            "gsl_docus_solo_e0"
-        };
-        Some(shortcut::required_community_unit_trade_per_day_by_id(
-            shortcut_id,
-            level,
-            reference,
-        )?)
-    } else {
-        sc.and_then(|m| m.community_unit_trade_per_day(level, reference))
-    };
+    let community_trade_unit = sc.and_then(|m| m.community_unit_trade_per_day(level, reference));
 
     if let Some(unit_trade_per_day) = community_trade_unit {
         unit.replace_trade_unit_output(unit_trade_per_day, reference);
     } else if mechanic.order_kind.is_gold()
-        && sc.is_none()
+        && sc.is_none_or(|m| m.entry.tailor_tier == shortcut::ShortcutTailorTier::Regular)
         && mechanic.dominant_kind == SpecialOrderKind::NormalGold
         && mechanic.mechanic_equivalent_efficiency.is_zero()
     {
@@ -157,17 +129,26 @@ pub(crate) fn solve_trade_with_shift_prevalidated_view(
     solve_trade_with_shift_inner(input, table, shift_hours, false, finalize_trade_result)
 }
 
-pub(crate) fn solve_trade_with_shift_prevalidated_view_efficiency(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TradeEfficiencyScores {
+    pub final_efficiency: crate::efficiency::Efficiency,
+    pub ranking_efficiency: crate::efficiency::Efficiency,
+}
+
+pub(crate) fn solve_trade_with_shift_prevalidated_view_scores(
     input: &TradeRoomView<'_, '_>,
     table: &SkillTable,
     shift_hours: f64,
-) -> Result<crate::efficiency::Efficiency> {
+) -> Result<TradeEfficiencyScores> {
     solve_trade_with_shift_inner(
         input,
         table,
         shift_hours,
         false,
-        |_, _, _, efficiency, _, _, _| efficiency.final_efficiency,
+        |_, _, _, efficiency, _, _, _| TradeEfficiencyScores {
+            final_efficiency: efficiency.final_efficiency,
+            ranking_efficiency: efficiency.ranking_efficiency,
+        },
     )
 }
 
@@ -181,6 +162,20 @@ pub fn solve_trade_with_shift(
         table,
         shift_hours,
         true,
+        finalize_trade_result,
+    )
+}
+
+pub(crate) fn solve_trade_with_shift_allow_exclusivity_overlap(
+    input: &TradeRoomInput,
+    table: &SkillTable,
+    shift_hours: f64,
+) -> Result<TradeResult> {
+    solve_trade_with_shift_inner(
+        &input.as_view(),
+        table,
+        shift_hours,
+        false,
         finalize_trade_result,
     )
 }

@@ -628,6 +628,33 @@ pub(super) fn rotation_vacancy_commit_with_model(
     let mut assignment = report.shifts[index].assignment.clone();
     let mut durin_excluded: HashSet<String> = plan.excluded_operators.iter().cloned().collect();
     durin_excluded.insert(FIAMMETTA_NAME.to_string());
+    let shift_perception_active = std::iter::once(index)
+        .chain(continuation_indices.iter().copied())
+        .all(|shift_idx| {
+            let shift = &report.shifts[shift_idx];
+            report
+                .assignment_plans
+                .get(shift.plan_index)
+                .is_some_and(|shift_plan| {
+                    shift_allows_perception_consumers(
+                        blueprint,
+                        operbox,
+                        instances,
+                        table,
+                        shift_plan,
+                        &report.teams,
+                        &report.shifts,
+                        shift,
+                        report.auxiliary_initial_mood,
+                    )
+                })
+        });
+    if !shift_perception_active {
+        candidates.retain(|candidate| {
+            !crate::layout::deferred_support::is_perception_consumer_operator(&candidate.name)
+                || plan.has_anchor(&candidate.name)
+        });
+    }
     let placements = fill_workplace_vacancies_with_model(
         blueprint,
         &mut assignment,

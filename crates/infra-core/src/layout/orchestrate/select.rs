@@ -276,7 +276,7 @@ fn compile_plan_once(
     skip_system_ids: &std::collections::HashSet<String>,
     disabled_conditional_packs: &std::collections::HashSet<String>,
     registry_sustain_hours: Option<f64>,
-    _control_work_hours: Option<f64>,
+    control_work_hours: Option<f64>,
     mood_model: Option<&crate::mood::MoodModel>,
     cancel: &crate::cancel::CancelToken,
 ) -> Result<(AssignmentPlan, BaseAssignment)> {
@@ -482,8 +482,6 @@ fn compile_plan_once(
         )?;
         merge_compiled_rules(&mut compiled, mujica);
     }
-    let final_scratch = compiled.scratch.clone();
-
     // 有序集合：该列表会原样写入 rotation 输出，HashSet 的迭代顺序每次运行都不同。
     let mut control_exclusions: std::collections::BTreeSet<_> =
         compiled.inactive_control_exclusions.into_iter().collect();
@@ -495,6 +493,78 @@ fn compile_plan_once(
         control_exclusions.remove(&anchor.operator);
     }
     control_exclusions.extend(compiled.excluded_operators.iter().cloned());
+
+    if perception_deferred_eligible
+        && mood >= 12.0
+        && !compiled
+            .anchors
+            .iter()
+            .any(|anchor| anchor.operator == "夕")
+        && !compiled.scratch.has_operator("夕")
+        && !compiled.excluded_operators.iter().any(|name| name == "夕")
+        && !control_exclusions.contains("夕")
+        && operbox.admits_facility("夕", crate::layout::FacilityKind::ControlCenter)
+    {
+        if let (Some(progress), Some(control_room)) = (
+            operbox.progress_of("夕"),
+            blueprint
+                .rooms_of(crate::layout::FacilityKind::ControlCenter)
+                .into_iter()
+                .next(),
+        ) {
+            let reserved_control: usize = compiled
+                .control_candidate_requirements
+                .iter()
+                .map(|req| usize::from(req.min_count))
+                .sum::<usize>()
+                + compiled
+                    .search_anchors
+                    .iter()
+                    .filter(|anchor| anchor.facility == crate::layout::FacilityKind::ControlCenter)
+                    .map(|anchor| usize::from(anchor.required_count))
+                    .sum::<usize>();
+            let anchored_control = compiled
+                .anchors
+                .iter()
+                .filter(|anchor| anchor.facility == crate::layout::FacilityKind::ControlCenter)
+                .count();
+            let seated_control = compiled.scratch.operators_in(&control_room.id).len();
+            let has_capacity = anchored_control + reserved_control
+                < control_room.operator_capacity()
+                && seated_control + reserved_control < control_room.operator_capacity();
+            let fits_mood = match control_work_hours.or(registry_sustain_hours) {
+                Some(hours) => {
+                    let model = crate::mood::resolve_mood_model(mood_model)?;
+                    crate::mood::control_roster_fits(model, "夕", progress.elite, mood, hours)?
+                }
+                None => true,
+            };
+            if has_capacity && fits_mood {
+                let mut operators = compiled.scratch.operators_in(&control_room.id).to_vec();
+                operators.push(crate::layout::AssignedOperator::from_progress(
+                    "夕", progress,
+                ));
+                compiled
+                    .scratch
+                    .set_room(control_room.id.clone(), operators);
+                compiled.anchors.push(super::plan::SystemAnchor {
+                    system_id: "rosemary_perception".to_string(),
+                    operator: "夕".to_string(),
+                    proactive_support: false,
+                    optional_trade_role: None,
+                    elite: progress.elite,
+                    facility: crate::layout::FacilityKind::ControlCenter,
+                    room_id: Some(control_room.id.clone()),
+                    recipe: None,
+                    trade_order: None,
+                    work_mood: None,
+                    rest_facility: None,
+                    fill_policy: super::plan::AnchorFillPolicy::Plain,
+                });
+            }
+        }
+    }
+    let final_scratch = compiled.scratch.clone();
     let plan = AssignmentPlan {
         skipped_system_ids: skip_system_ids.clone(),
         support_combinations_enable: false,

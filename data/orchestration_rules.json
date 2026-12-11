@@ -2,32 +2,6 @@
   "version": 1,
   "rules": [
     {
-      "id": "recycle_skilled",
-      "priority": 14,
-      "tier": "cross_station",
-      "alternatives": [
-        {
-          "id": "recycle_skill_priority",
-          "roles": [
-            {
-              "id": "recycle_workers",
-              "facility": "recycle",
-              "candidates": [
-                { "name": "国度", "elite": 0 },
-                { "name": "旅骨", "elite": 0 },
-                { "name": "行铃", "elite": 0 }
-              ],
-              "min_count": 1,
-              "max_count": 2,
-              "same_room": true,
-              "selection": "recycle_objective"
-            }
-          ],
-          "bind_all": true
-        }
-      ]
-    },
-    {
       "id": "mujica_fallback",
       "priority": -10,
       "tier": "cross_station",
@@ -551,6 +525,7 @@
         {
           "id": "actual_perception_core",
           "gates": [
+            { "kind": "operator_available", "name": "乌有", "elite": 2, "facility": "trade_post" },
             { "kind": "resource_at_least", "resource": "perception", "value": 50 }
           ],
           "exclude_operators": ["桑葚"],
@@ -563,11 +538,6 @@
               "max_count": 2,
               "selection": "all_available",
               "same_room": true
-            },
-            {
-              "id": "trade_consumer",
-              "facility": "trade_post",
-              "candidates": [{ "name": "乌有", "elite": 2 }]
             }
           ],
           "bind_all": true
@@ -582,6 +552,9 @@
       "alternatives": [
         {
           "id": "pure_human_fireworks",
+          "gates": [
+            { "kind": "operator_available", "name": "乌有", "elite": 2, "facility": "trade_post" }
+          ],
           "roles": [
             {
               "id": "control_search",
@@ -592,12 +565,6 @@
                 { "name": "重岳", "elite": 0 },
                 { "name": "令", "elite": 2 }
               ]
-            },
-            {
-              "id": "trade_core",
-              "facility": "trade_post",
-              "one_per_room": true,
-              "candidates": [{ "name": "乌有", "elite": 2 }]
             },
             {
               "id": "office_core",

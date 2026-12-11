@@ -315,17 +315,27 @@ fn auto_room_baseline_and_gain(
                 )
                 .map(|res| {
                     (
+                        res.efficiency.ranking_efficiency.as_f64(),
                         res.efficiency.final_efficiency.as_f64(),
                         res.efficiency.total_efficiency.as_f64(),
                     )
                 })
             };
-            let (dummy_final, dummy_total) = eval_trade(dummy_ops)?;
-            let (cand_final, cand_total) = eval_trade(cand_ops)?;
+            let (dummy_ranking, dummy_final, dummy_total) = eval_trade(dummy_ops)?;
+            let (cand_ranking, cand_final, cand_total) = eval_trade(cand_ops)?;
+            let delta_ranking = cand_ranking - dummy_ranking;
             let delta_final = cand_final - dummy_final;
             let delta_total = cand_total - dummy_total;
-            if delta_final > 1e-9 || (delta_final >= -1e-9 && delta_total > 1e-9) {
-                Ok(Some((delta_final, delta_total)))
+            if delta_ranking > 1e-9
+                || (delta_ranking >= -1e-9 && delta_final > 1e-9)
+                || (delta_ranking >= -1e-9 && delta_final >= -1e-9 && delta_total > 1e-9)
+            {
+                let secondary = if delta_final.abs() > 1e-9 {
+                    delta_final
+                } else {
+                    delta_total * 1e-6
+                };
+                Ok(Some((delta_ranking, secondary)))
             } else {
                 Ok(None)
             }
@@ -395,7 +405,10 @@ fn auto_room_baseline_and_gain(
                 },
                 table,
             )?;
-            let eff = solved.final_efficiency.as_f64();
+            let eff = solved
+                .skill_efficiency
+                .try_add(solved.ramp_efficiency)?
+                .as_f64();
             if eff > 1e-9 {
                 Ok(Some((eff, 0.0)))
             } else {
@@ -721,7 +734,11 @@ pub(crate) fn fill_workplace_vacancies_with_model(
                         instances,
                         table,
                         Some(model),
-                    ) || !admits(&trial, room, candidate)?
+                    ) || !plan.is_none_or(|plan| {
+                        plan_admits_workplace_candidate(
+                            blueprint, plan, &trial, room, candidate, instances, table,
+                        )
+                    }) || !admits(&trial, room, candidate)?
                     {
                         continue;
                     }
@@ -883,7 +900,11 @@ pub(crate) fn fill_workplace_vacancies_with_model(
                     instances,
                     table,
                     Some(model),
-                ) || !admits(&trial, room, candidate)?
+                ) || !plan.is_none_or(|plan| {
+                    plan_admits_workplace_candidate(
+                        blueprint, plan, &trial, room, candidate, instances, table,
+                    )
+                }) || !admits(&trial, room, candidate)?
                 {
                     continue;
                 }
@@ -910,6 +931,13 @@ pub(crate) fn plan_admits_workplace_candidate(
     instances: &OperatorInstances,
     table: &SkillTable,
 ) -> bool {
+    if room.kind != FacilityKind::Dormitory
+        && super::deferred_support::is_perception_consumer_operator(&candidate.name)
+        && !plan.perception_deferred_eligible
+        && !plan.has_anchor(&candidate.name)
+    {
+        return false;
+    }
     !(room.kind == FacilityKind::ControlCenter
         && (plan.control_exclusions.contains(&candidate.name)
             || (candidate.name == "琴柳"

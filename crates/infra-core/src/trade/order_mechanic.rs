@@ -10,8 +10,6 @@ use super::interpreter::{MechanicCaps, TradeEvaluationContext};
 use crate::trade::input::TradeOrderKind;
 
 const LMD_PER_GOLD: f64 = 500.0;
-/// 公孙表：但书在 2/3 金订单上额外 +1000 龙门币（4 金不变）。
-pub const DOCUS_SUB4_LMD_BONUS: f64 = 1200.0;
 
 /// PRTS：特别独占订单 4:30:00，0 赤金，1000 龙门币；不受订单获取效率影响。
 pub const PEPE_ORDER_DURATION_MIN: f64 = 270.0;
@@ -218,13 +216,9 @@ pub fn order_lmd_and_gold(
     caps: &MechanicCaps,
     long_lmd_bonus: i32,
 ) -> (f64, f64, f64) {
-    let mut lmd = tier_params(base_gold).1;
+    let (dur, mut lmd) = tier_params(base_gold);
     let mut gold = base_gold as i32;
-    let mut breach = false;
-    if caps.law && gold < 4 {
-        breach = true;
-        lmd += DOCUS_SUB4_LMD_BONUS;
-    }
+    let breach = caps.law && base_gold < 4;
     if breach && caps.breach_add > 0 {
         gold += caps.breach_add;
         lmd += caps.breach_add as f64 * LMD_PER_GOLD;
@@ -232,8 +226,6 @@ pub fn order_lmd_and_gold(
     if base_gold == 4 && long_lmd_bonus > 0 {
         lmd += long_lmd_bonus as f64;
     }
-    let final_gold = gold.clamp(2, 4) as u8;
-    let dur = tier_params(final_gold).0;
     (dur, lmd, gold as f64)
 }
 
@@ -339,17 +331,21 @@ fn weighted_minutes_per_gold(
     caps: &MechanicCaps,
     long_lmd_bonus: i32,
 ) -> f64 {
-    let mut sum = 0.0;
+    let mut exp_dur = 0.0;
+    let mut exp_gold = 0.0;
     for (g, p) in [(2u8, dist.p2), (3, dist.p3), (4, dist.p4)] {
         if p <= 0.0 {
             continue;
         }
         let (dur, _, gold) = order_lmd_and_gold(g, caps, long_lmd_bonus);
-        if gold > 0.0 {
-            sum += p * (dur / gold);
-        }
+        exp_dur += p * dur;
+        exp_gold += p * gold;
     }
-    sum
+    if exp_gold > 0.0 {
+        exp_dur / exp_gold
+    } else {
+        0.0
+    }
 }
 
 fn expected_gold_avg(dist: &GoldDistribution, caps: &MechanicCaps, long_lmd_bonus: i32) -> f64 {
@@ -424,15 +420,24 @@ pub fn unit_per_slot_per_day(
     caps: &MechanicCaps,
     order_lmd_bonus: i32,
 ) -> (f64, f64) {
-    let mut lmd_rate = 0.0;
-    let mut gold_rate = 0.0;
+    let mut exp_dur = 0.0;
+    let mut exp_lmd = 0.0;
+    let mut exp_gold = 0.0;
     for (g, p) in [(2u8, dist.p2), (3, dist.p3), (4, dist.p4)] {
         if p <= 0.0 {
             continue;
         }
         let (dur, lmd, gold) = order_lmd_and_gold(g, caps, order_lmd_bonus);
-        lmd_rate += p * (lmd / dur);
-        gold_rate += p * (gold / dur);
+        exp_dur += p * dur;
+        exp_lmd += p * lmd;
+        exp_gold += p * gold;
     }
-    (lmd_rate * MINUTES_PER_DAY, gold_rate * MINUTES_PER_DAY)
+    if exp_dur > 0.0 {
+        (
+            exp_lmd / exp_dur * MINUTES_PER_DAY,
+            exp_gold / exp_dur * MINUTES_PER_DAY,
+        )
+    } else {
+        (0.0, 0.0)
+    }
 }

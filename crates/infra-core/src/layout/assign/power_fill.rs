@@ -206,7 +206,14 @@ fn fill_power_rooms(
     let report = search_power_assignment(&sub, table, &opts)?;
     let mut placed_count = 0usize;
     for (room_id, station) in empty_rooms.iter().zip(report.assignments.iter()) {
-        if options.auto_rotation && station.hit.final_efficiency <= crate::Efficiency::ZERO {
+        if options.auto_rotation
+            && station
+                .hit
+                .breakdown
+                .skill_efficiency
+                .try_add(station.hit.breakdown.ramp_efficiency)?
+                <= crate::Efficiency::ZERO
+        {
             continue;
         }
         let op = pool

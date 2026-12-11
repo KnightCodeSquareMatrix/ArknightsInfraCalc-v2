@@ -1543,7 +1543,6 @@ async fn solve_handler(
             cancel.cancel();
             state.log_lifecycle("cancel_set", &tag);
             drop_guard.disarm();
-            let _ = rx.await;
             Err(api_error(
                 StatusCode::REQUEST_TIMEOUT,
                 "SOLVE_TIMEOUT",
@@ -2077,7 +2076,6 @@ async fn submit_job_handler(
             Err(_elapsed) => {
                 cancel.cancel();
                 state_bg.log_lifecycle("cancel_set", &tag);
-                let _ = rx.await;
                 JobExecutionOutcome::TimedOut
             }
         };
@@ -2349,7 +2347,6 @@ async fn manual_evaluate_handler(
             cancel.cancel();
             state.log_lifecycle("cancel_set", &tag);
             drop_guard.disarm();
-            let _ = rx.await;
             Err(api_error(
                 StatusCode::REQUEST_TIMEOUT,
                 "FAST_TIMEOUT",
@@ -2437,7 +2434,6 @@ async fn mood_simulate_handler(
             cancel.cancel();
             state.log_lifecycle("cancel_set", &tag);
             drop_guard.disarm();
-            let _ = rx.await;
             Err(api_error(
                 StatusCode::REQUEST_TIMEOUT,
                 "FAST_TIMEOUT",
@@ -2548,7 +2544,6 @@ async fn schedule_import_handler(
             cancel.cancel();
             state.log_lifecycle("cancel_set", &tag);
             drop_guard.disarm();
-            let _ = rx.await;
             Err(api_error(
                 StatusCode::REQUEST_TIMEOUT,
                 "FAST_TIMEOUT",
@@ -2657,7 +2652,6 @@ async fn schedule_export_handler(
             cancel.cancel();
             state.log_lifecycle("cancel_set", &tag);
             drop_guard.disarm();
-            let _ = rx.await;
             Err(api_error(
                 StatusCode::REQUEST_TIMEOUT,
                 "FAST_TIMEOUT",

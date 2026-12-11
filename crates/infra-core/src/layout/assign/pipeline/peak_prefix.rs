@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::{Error, Result};
+use crate::global_resource::GlobalResourceKey;
 use crate::layout::blueprint::{FacilityKind, RoomId};
 use crate::layout::orchestrate::AssignmentPlan;
 use crate::pool::{
@@ -8,6 +9,7 @@ use crate::pool::{
 };
 use crate::scoring::ScoringPolicyId;
 use crate::search::control_inject_policy_sort_key_for_assignment;
+use crate::types::{Action, Phase, RecipeKind, Selector};
 
 use super::super::manufacture_fill::assign_manufacture_lines_with_occupancy;
 use super::super::power_fill::assign_power_stations_with_occupancy;
@@ -34,6 +36,265 @@ fn should_prune_peak_candidate(
     enabled
         && best_policy_sort_key
             .is_some_and(|best_policy_sort_key| best_policy_sort_key > candidate_upper_bound)
+}
+
+/// Upper envelope for all control rosters reachable after office reconciliation.
+/// Ignore conditions, competing seats and all negative modifiers. Aggregate
+/// static/whole-base effects by family, and bound local trade *increments*
+/// separately (a family max can rise by at most its local positive maximum).
+fn reconciled_policy_upper_bound(
+    candidate: &PreparedPeakControlCandidate<'_>,
+    plan: &AssignmentPlan,
+    pool: &ControlPool,
+    exclusions: &HashSet<String>,
+    tagged_operators: &HashMap<String, HashSet<String>>,
+) -> Option<f64> {
+    let run = &candidate.run;
+    if run.state.deferred_monster_provider_active || run.options.auto_rotation {
+        return None;
+    }
+    let blueprint = run.blueprint;
+    let current = run.state.assignment.control_operators();
+    let (required, excluded) = run.state.peak_control_dynamic_set.as_ref()?;
+    // If all five slots are protected, the retry can only reproduce this roster.
+    let protected = |name: &str| run.control_prefix_names.contains(name) || required.contains(name);
+    let full_protected = current.len() == 5 && current.iter().all(|op| protected(&op.name));
+    let current_seats = current.iter().map(|op| (op.name.as_str(), op.tier()));
+    let possible_seats = pool
+        .entries
+        .iter()
+        .filter(|entry| {
+            !full_protected && !excluded.contains(&entry.name) && !exclusions.contains(&entry.name)
+        })
+        .map(|entry| {
+            (
+                entry.name.as_str(),
+                crate::tier::PromotionTier::from_elite(entry.progress.elite),
+            )
+        });
+    let producer_seats = plan
+        .producers
+        .iter()
+        .filter(|producer| current.len() < 5 && producer.facility == FacilityKind::ControlCenter)
+        .map(|producer| {
+            let elite = run
+                .operbox
+                .progress_of(&producer.operator)
+                .map_or(producer.elite, |progress| progress.elite);
+            (
+                producer.operator.as_str(),
+                crate::tier::PromotionTier::from_elite(elite),
+            )
+        });
+    let mut buffs = HashMap::<String, HashMap<&str, usize>>::new();
+    for (name, tier) in current_seats.chain(possible_seats).chain(producer_seats) {
+        let mut copies = HashMap::<_, usize>::new();
+        for id in run.instances.resolve_control_buff_ids(name, tier) {
+            *copies.entry(id).or_default() += 1;
+        }
+        for (id, count) in copies {
+            let operator = buffs.entry(id).or_default().entry(name).or_default();
+            *operator = (*operator).max(count);
+        }
+    }
+    let atoms: Vec<_> = buffs
+        .iter()
+        .filter_map(|(id, owners)| run.table.get(id).map(|skill| (skill, owners)))
+        .flat_map(|(skill, owners)| {
+            let copies = owners.values().sum::<usize>() as f64;
+            skill.atoms.iter().map(move |atom| (atom, copies))
+        })
+        .collect();
+    let rooms_of = |kind| blueprint.rooms.iter().filter(move |room| room.kind == kind);
+    let trade_rooms = || rooms_of(FacilityKind::TradePost);
+    let factory_rooms = || rooms_of(FacilityKind::Factory);
+    let trade_slots = trade_rooms()
+        .map(|room| room.operator_capacity())
+        .sum::<usize>();
+    let factory_slots = factory_rooms()
+        .map(|room| room.operator_capacity())
+        .sum::<usize>();
+    let possible_tag_count = |tag: &str| {
+        tagged_operators.get(tag).map_or(0, |names| {
+            names.iter().filter(|name| !protected(name)).count()
+        })
+    };
+    let tagged_trade_rooms = |min| {
+        trade_rooms()
+            .filter(|room| room.operator_capacity() >= min)
+            .count()
+    };
+    let dorm_occupants = blueprint
+        .scenario
+        .dorm_occupant_count
+        .unwrap_or(crate::layout::DEFAULT_DORM_OCCUPANT_COUNT);
+    let mut passion_bound = None;
+    let mut fixed_scale = |selector: Option<&Selector>| -> Option<f64> {
+        Some(match selector {
+            None => 1.,
+            Some(Selector::ControlOperatorCount | Selector::TaggedCountInControl { .. }) => 5.,
+            Some(Selector::DormOccupantCount) => f64::from(dorm_occupants),
+            Some(Selector::TaggedCountInTradeSum { tag }) => {
+                trade_slots.min(possible_tag_count(tag)) as f64
+            }
+            Some(Selector::TradeStationsWithTaggedGte { tag, min }) => {
+                let min = usize::from(*min);
+                tagged_trade_rooms(min).min(
+                    possible_tag_count(tag)
+                        .checked_div(min)
+                        .unwrap_or(usize::MAX),
+                ) as f64
+            }
+            Some(Selector::TaggedCountInManuSum { tag }) => {
+                factory_slots.min(possible_tag_count(tag)) as f64
+            }
+            Some(Selector::StatePoolFloored { key, div })
+                if GlobalResourceKey::parse(key) == Some(GlobalResourceKey::Passion)
+                    && div.is_finite()
+                    && *div > 0. =>
+            {
+                // Before control, Passion comes from scenario input. Power
+                // publishes VirtualPower, and optimistic support never writes Passion.
+                let bound = *passion_bound.get_or_insert_with(|| {
+                    let mut bound = blueprint
+                        .initial_global_pool()
+                        .get(GlobalResourceKey::Passion)
+                        .abs();
+                    if !bound.is_finite() || bound.fract() != 0. {
+                        return f64::INFINITY;
+                    }
+                    for &(atom, copies) in &atoms {
+                        if let Action::StateProduce { key, amount } = &atom.action {
+                            if atom.phase == Phase::StateWrite
+                                && GlobalResourceKey::parse(key) == Some(GlobalResourceKey::Passion)
+                            {
+                                let scale = match atom.selector {
+                                    None => 1.,
+                                    Some(Selector::DormOccupantCount) => f64::from(dorm_occupants),
+                                    _ => return f64::INFINITY,
+                                };
+                                if !amount.is_finite() || amount.fract() != 0. {
+                                    return f64::INFINITY;
+                                }
+                                bound += copies * amount.abs() * scale;
+                            }
+                        }
+                    }
+                    if bound < (1u64 << 48) as f64 {
+                        bound
+                    } else {
+                        f64::INFINITY
+                    }
+                });
+                (bound / div).ceil()
+            }
+            _ => return None,
+        })
+    };
+    let mut trade = BTreeMap::<&str, f64>::new();
+    let mut local_trade = BTreeMap::<&str, f64>::new();
+    let mut manu = HashMap::<(&str, Option<RecipeKind>), f64>::new();
+    let mut tagged_manu = 0.;
+    let mut absolute_budget = 0.;
+    for (atom, copies) in atoms
+        .iter()
+        .copied()
+        .filter(|(atom, _)| atom.phase == Phase::GlobalInject)
+    {
+        let selector = atom.selector.as_ref();
+        let (value, scale, slot, weight) = match &atom.action {
+            Action::GlobalInjectTradeEff { value } => {
+                let family = atom
+                    .tag
+                    .as_deref()
+                    .unwrap_or(crate::control::INJECT_FAMILY_TRADE_GLOBAL_FLAT);
+                if let Some(Selector::TaggedCountInCurrentTradeRoom { tag }) = selector {
+                    (
+                        *value,
+                        trade_slots.min(possible_tag_count(tag)) as f64,
+                        Some(local_trade.entry(family).or_default()),
+                        1.,
+                    )
+                } else {
+                    (
+                        *value,
+                        fixed_scale(selector)?,
+                        Some(trade.entry(family).or_default()),
+                        1.,
+                    )
+                }
+            }
+            Action::GlobalInjectManuEff { value, recipe } => {
+                let family = atom
+                    .tag
+                    .as_deref()
+                    .unwrap_or(crate::control::INJECT_FAMILY_MANU_GLOBAL_ALL);
+                let recipe = recipe.filter(|recipe| *recipe != RecipeKind::All);
+                let weight = match recipe {
+                    None => 2.,
+                    Some(RecipeKind::Gold | RecipeKind::BattleRecord) => 1.,
+                    _ => 0.,
+                };
+                (
+                    *value,
+                    fixed_scale(selector)?,
+                    Some(manu.entry((family, recipe)).or_default()),
+                    weight,
+                )
+            }
+            Action::GlobalInjectManuTaggedEff {
+                value,
+                recipe,
+                target_tag,
+            } => {
+                let slots = factory_rooms().filter(|room| {
+                    matches!(room.product, Some(crate::layout::RoomProduct::Factory { recipe: actual })
+                        if matches!(actual, RecipeKind::Gold | RecipeKind::BattleRecord)
+                            && recipe.is_none_or(|target| target == actual))
+                }).map(|room| room.operator_capacity()).sum::<usize>();
+                (
+                    *value,
+                    fixed_scale(selector)? * slots.min(possible_tag_count(target_tag)) as f64,
+                    None,
+                    1.,
+                )
+            }
+            Action::GlobalInjectKarlanPrecision { .. } => return None,
+            _ => continue,
+        };
+        // Integer selector scales and bounded half-point values make all sums
+        // and the trade global subtraction exact in f64, in any roster order.
+        if !value.is_finite() || (2.0_f64 * value).fract() != 0. || !scale.is_finite() {
+            return None;
+        }
+        absolute_budget += copies * value.abs() * scale * weight;
+        let signed_scale = matches!(selector, Some(Selector::StatePoolFloored { .. }));
+        let upper = if signed_scale {
+            value.abs()
+        } else {
+            value.max(0.)
+        } * scale;
+        if let Some(slot) = slot {
+            *slot = slot.max(upper);
+        } else {
+            tagged_manu += copies * upper;
+        }
+    }
+    if absolute_budget >= (1u64 << 48) as f64 {
+        return None;
+    }
+    Some(
+        trade.values().chain(local_trade.values()).sum::<f64>()
+            + tagged_manu
+            + manu
+                .into_iter()
+                .filter_map(|((_, recipe), value)| match recipe {
+                    None => Some(2. * value),
+                    Some(RecipeKind::Gold | RecipeKind::BattleRecord) => Some(value),
+                    _ => None,
+                })
+                .sum::<f64>(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -66,40 +327,79 @@ pub(super) fn select_peak_prefix_winner<'a>(
     let gold_lines = pools.gold_lines;
     let forbid_same_room = &pools.forbid_same_room;
 
-    let mut groups: Vec<_> = groups.into_values().collect();
-    // A retry can change the control ledger. Its previous score is not
-    // an upper bound. Never prune one side of a Siracusa comparison.
-    let upper = |g: &[PreparedPeakControlCandidate<'_>]| {
-        g.iter()
-            .map(|p| {
-                if p.run.state.nomination.is_some() && p.run.state.deferred_monster_provider_active
-                    || p.run.state.nomination.as_ref().is_some_and(|n| {
-                        n.operator
-                            .as_ref()
-                            .is_some_and(|o| !p.run.state.occupancy.is_blocked_for_anchor(&o.name))
-                    })
-                {
-                    f64::INFINITY
-                } else {
-                    p.policy_upper_bound
+    let mut tagged_operators = HashMap::<String, HashSet<String>>::new();
+    if enable_producer_pruning {
+        let seeded: HashSet<_> = run.state.assignment.operator_names();
+        let producers: HashSet<_> = plan.producers.iter().map(|p| p.operator.as_str()).collect();
+        // All subsequent physical production placements use the owned Box,
+        // pre-existing assignments, or named Plan producers.
+        for (name, instance) in run.instances.iter() {
+            if run.operbox.owns(name) || seeded.contains(name) || producers.contains(name.as_str())
+            {
+                for tag in &instance.tags {
+                    tagged_operators
+                        .entry(tag.clone())
+                        .or_default()
+                        .insert(name.clone());
                 }
-            })
-            .fold(f64::NEG_INFINITY, f64::max)
-    };
-    groups.sort_by(|a, b| {
-        upper(b)
-            .total_cmp(&upper(a))
+            }
+        }
+    }
+    let mut groups: Vec<_> = groups
+        .into_values()
+        .map(|group| {
+            // A whole Siracusa comparison is the unit of pruning.
+            let upper = group
+                .iter()
+                .map(|candidate| {
+                    if !enable_producer_pruning {
+                        if candidate.run.state.nomination.is_some()
+                            && candidate.run.state.deferred_monster_provider_active
+                            || candidate.run.state.nomination.as_ref().is_some_and(|n| {
+                                n.operator.as_ref().is_some_and(|op| {
+                                    !candidate
+                                        .run
+                                        .state
+                                        .occupancy
+                                        .is_blocked_for_anchor(&op.name)
+                                })
+                            })
+                        {
+                            f64::INFINITY
+                        } else {
+                            candidate.policy_upper_bound
+                        }
+                    } else {
+                        reconciled_policy_upper_bound(
+                            candidate,
+                            plan,
+                            control_pool,
+                            control_exclusions,
+                            &tagged_operators,
+                        )
+                        .unwrap_or(f64::INFINITY)
+                    }
+                })
+                .fold(f64::NEG_INFINITY, f64::max);
+            (upper, group)
+        })
+        .collect();
+    groups.sort_by(|(a_bound, a), (b_bound, b)| {
+        b_bound
+            .total_cmp(a_bound)
             .then_with(|| a[0].stable_order.cmp(&b[0].stable_order))
     });
     let cancel = run.options.cancel.clone();
     let mut best: Option<PeakPrefixCandidate<'_>> = None;
-    for group in groups {
+    let mut pruned = 0;
+    for (upper, group) in groups {
         cancel.check()?;
         if should_prune_peak_candidate(
             enable_producer_pruning,
             best.as_ref().map(|c| c.policy_sort_key),
-            upper(&group),
+            upper,
         ) {
+            pruned += 1;
             continue;
         }
         let compare_actual = group.len() > 1;
@@ -167,7 +467,7 @@ pub(super) fn select_peak_prefix_winner<'a>(
         }
     };
     observe!(
-        "peak_prefix_winner mask={} policy_sort_key={:?} control={:?}",
+        "peak_prefix_winner mask={} policy_sort_key={:?} pruned_groups={pruned} control={:?}",
         best.stable_order,
         best.policy_sort_key,
         best.run
@@ -222,16 +522,14 @@ fn finish_peak_prefix_candidate<'a>(
     // Manufacturing cannot change the completed trade consumer witness above.
     fill_peak_manufacture(&mut run, manu_pool, forbid_same_room)?;
     let control_changed = original_control != run.state.assignment.control_operators();
-    if run.state.nomination.is_some() {
-        reconcile_peak_nomination(
-            &mut run,
-            plan,
-            control_pool,
-            control_exclusions,
-            offices,
-            control_changed,
-        )?;
-    }
+    reconcile_peak_nomination(
+        &mut run,
+        plan,
+        control_pool,
+        control_exclusions,
+        offices,
+        control_changed,
+    )?;
     if !super::super::office_control::saileach_office_is_legal(
         run.blueprint,
         &run.state.assignment,
@@ -348,9 +646,44 @@ pub(super) fn reconcile_peak_nomination(
     offices: &[crate::layout::AssignedOperator],
     control_changed: bool,
 ) -> Result<()> {
-    let Some(nomination) = run.state.nomination.take() else {
+    let production_has_perception_pair =
+        super::super::office_control::has_e2_perception_pair(run.blueprint, &run.state.assignment);
+    let previous_nomination = run.state.nomination.take();
+    if production_has_perception_pair
+        && run
+            .blueprint
+            .rooms_of(FacilityKind::Office)
+            .first()
+            .is_some_and(|room| {
+                room.level >= 2 && run.state.assignment.operators_in(&room.id).is_empty()
+            })
+    {
+        if let Some(operator) = offices.iter().find(|operator| {
+            operator.name == "絮雨"
+                && operator.elite >= 2
+                && !run.state.occupancy.is_blocked(
+                    &operator.name,
+                    Some(FacilityKind::Office),
+                    false,
+                )
+        }) {
+            run.state.nomination = Some(super::super::office_control::Nomination {
+                operator: Some(operator.clone()),
+                contact: previous_nomination
+                    .as_ref()
+                    .map_or(0, |nomination| nomination.contact),
+            });
+            return Ok(());
+        }
+    }
+    let Some(nomination) = previous_nomination else {
         return Ok(());
     };
+    let speculative_whisperain_lost = !production_has_perception_pair
+        && nomination
+            .operator
+            .as_ref()
+            .is_some_and(|operator| operator.name == "絮雨");
     let occupied = nomination.operator.as_ref().is_some_and(|op| {
         run.state
             .occupancy
@@ -361,7 +694,7 @@ pub(super) fn reconcile_peak_nomination(
                 .rooms_of_kind(run.blueprint, FacilityKind::Office)
                 .any(|r| r.operators.iter().any(|o| o.name == op.name))
     });
-    if !occupied && !control_changed {
+    if !occupied && !control_changed && !speculative_whisperain_lost {
         run.state.nomination = Some(nomination);
         return Ok(());
     }
@@ -401,7 +734,17 @@ pub(super) fn reconcile_peak_nomination(
         run.table,
         effective_mood,
     )?;
-    if let Some(choice) = super::super::office_control::choose_with_occupancy(
+    let prepared_offices = super::super::office_control::PreparedOffices::for_plan(
+        run.blueprint,
+        &trial_assignment,
+        plan,
+        pool,
+        &ctx,
+        run.options,
+        offices,
+        &trial_occupancy,
+    )?;
+    if let Some(choice) = super::super::office_control::choose_with_prepared_offices(
         run.blueprint,
         &trial_assignment,
         plan,
@@ -417,6 +760,7 @@ pub(super) fn reconcile_peak_nomination(
         &excluded.union(exclusions).cloned().collect(),
         &plan.control_candidate_requirements,
         true,
+        prepared_offices.as_ref(),
         |a, r, o| {
             Ok(crate::layout::plan_admits_workplace_candidate(
                 run.blueprint,

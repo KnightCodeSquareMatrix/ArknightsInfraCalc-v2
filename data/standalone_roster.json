@@ -168,19 +168,6 @@
         ]
       },
       {
-        "name": "黑键",
-        "order_types": [
-          "gold",
-          "originium"
-        ]
-      },
-      {
-        "name": "鸿雪",
-        "order_types": [
-          "gold"
-        ]
-      },
-      {
         "name": "齐尔查克",
         "order_types": [
           "gold",
@@ -192,26 +179,6 @@
         "order_types": [
           "gold",
           "originium"
-        ]
-      },
-      {
-        "name": "乌有",
-        "min_tier": "tier_up",
-        "order_types": [
-          "gold",
-          "originium"
-        ]
-      },
-      {
-        "name": "图耶",
-        "order_types": [
-          "gold"
-        ]
-      },
-      {
-        "name": "绮良",
-        "order_types": [
-          "gold"
         ]
       }
     ],

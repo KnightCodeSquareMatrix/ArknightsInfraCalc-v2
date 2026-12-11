@@ -36,7 +36,7 @@ pub use power::{
 pub(crate) use role_pick::resolve_role_pick_step;
 pub use role_pick::{
     hit_docus_syracusa_shortcut, pick_docus_trade_hit, pick_trade_role_hit,
-    pick_trade_role_hit_requiring,
+    pick_trade_role_hit_requiring, TradeHitFilterId,
 };
 pub use trade::{
     hit_blackkey_closure_shortcut, hit_closure_shortcut, hit_docus_solo_shortcut,

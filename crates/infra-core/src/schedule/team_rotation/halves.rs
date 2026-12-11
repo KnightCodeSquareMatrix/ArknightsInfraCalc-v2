@@ -147,15 +147,6 @@ pub(super) fn split_production_facilities(
             }
         }
     }
-    eprintln!(
-        "[rotation-debug] production halves H1 trade={:?} manu={:?} power={:?}; H2 trade={:?} manu={:?} power={:?}",
-        halves[0].trade.iter().map(|room| room.0.as_str()).collect::<Vec<_>>(),
-        halves[0].manu.iter().map(|room| room.0.as_str()).collect::<Vec<_>>(),
-        halves[0].power.iter().map(|room| room.0.as_str()).collect::<Vec<_>>(),
-        halves[1].trade.iter().map(|room| room.0.as_str()).collect::<Vec<_>>(),
-        halves[1].manu.iter().map(|room| room.0.as_str()).collect::<Vec<_>>(),
-        halves[1].power.iter().map(|room| room.0.as_str()).collect::<Vec<_>>(),
-    );
     Ok(halves)
 }
 
@@ -461,6 +452,11 @@ pub(super) fn production_half_from_peak(
 }
 
 pub(super) fn print_trade_rotation_debug(label: &str, assignment: &BaseAssignment) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("INFRA_ROTATION_DEBUG").is_some_and(|v| v == "1"))
+    {
+        return;
+    }
     let mut rooms: Vec<_> = assignment
         .iter_rooms()
         .filter(|room| room.room_id.0.starts_with("trade_"))

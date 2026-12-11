@@ -25,4 +25,4 @@ description: 改 solver/search、Plan admission、Team/Shift、rotation、MAA/ex
 - 跑一次真实 `plan --assert-invariants`，再跑两组批量。需要留痕时用 `scripts/codex/run_evidence.sh` 包一层。
 - 分开报告：检查数、不变量失败、求解无解、输入 / 解析失败、超时。
 - 批量全绿只证明这些运行满足所列不变量，不证明全局最优。
-- 中高风险改动做完后，按 `arknights-intent-review` 复审。
+- 中高风险候选冻结后，按 [AGENTS.md](../../../AGENTS.md) 与 [质量与验证规范](../../../docs/质量与验证规范.md#5-独立只读盲审与领域复审红线)，配合全局 `design-and-review` 执行独立只读双盲审与 `ASSERTION AUDIT`。

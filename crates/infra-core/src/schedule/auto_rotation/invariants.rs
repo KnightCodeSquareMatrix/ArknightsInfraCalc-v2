@@ -300,6 +300,27 @@ pub(crate) fn assert_auto_rotation_invariants_with_model_and_cancel(
             assignment,
             &report.assignment_plans[index],
         )?;
+        let plan = &report.assignment_plans[index];
+        if plan.perception_deferred_eligible {
+            return Err(Error::msg(
+                "assert-invariants auto_inactive_perception_consumer failed: perception cannot be eligible under auto_rotation",
+            ));
+        }
+        for room in &blueprint.rooms {
+            if room.kind == FacilityKind::Dormitory {
+                continue;
+            }
+            for operator in assignment.operators_in(&room.id) {
+                if crate::layout::deferred_support::is_perception_consumer_operator(&operator.name)
+                    && !plan.has_anchor(&operator.name)
+                {
+                    return Err(Error::msg(format!(
+                        "assert-invariants auto_inactive_perception_consumer failed in room {}: {} placed while perception inactive",
+                        room.id.0, operator.name
+                    )));
+                }
+            }
+        }
         super::super::shift_bind::validate_assignment_dependency_presence(
             blueprint,
             assignment,

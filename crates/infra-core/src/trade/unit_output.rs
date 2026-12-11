@@ -9,8 +9,8 @@ use crate::efficiency::Efficiency;
 use super::efficiency::{TradeEfficiency, GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY};
 use super::interpreter::{MechanicCaps, TradeEvaluationContext};
 use super::order_mechanic::{
-    eureka_unit_per_slot_per_day, unit_per_slot_per_day, GoldDistribution, OrderMechanicResult,
-    SpecialOrderKind, PEPE_ORDER_DURATION_MIN, PEPE_ORDER_LMD,
+    eureka_unit_per_slot_per_day, order_lmd_and_gold, unit_per_slot_per_day, GoldDistribution,
+    OrderMechanicResult, SpecialOrderKind, PEPE_ORDER_DURATION_MIN, PEPE_ORDER_LMD,
 };
 
 pub use super::order_mechanic::baseline_unit_trade_lv3_regular;
@@ -156,15 +156,28 @@ pub fn compute_unit_output(
             }
             SpecialOrderKind::NormalGold => {
                 let (t, g) = unit_per_slot_per_day(dist, caps, ctx.order_lmd_bonus);
-                (t, g, 0.0, 0.0)
+                let exp_dur: f64 = [(2u8, dist.p2), (3, dist.p3), (4, dist.p4)]
+                    .into_iter()
+                    .filter(|(_, p)| *p > 0.0)
+                    .map(|(tier, p)| {
+                        let (dur, _, _) = order_lmd_and_gold(tier, caps, ctx.order_lmd_bonus);
+                        p * dur
+                    })
+                    .sum();
+                let gsl_gold = if ctx.order_lmd_bonus > 0 && dist.p4 > 0.0 && exp_dur > 0.0 {
+                    (dist.p4 * ctx.order_lmd_bonus as f64 / exp_dur * MINUTES_PER_DAY)
+                        / GSL_GOLD_UNIT_SCALE
+                } else {
+                    0.0
+                };
+                (t, g, 0.0, gsl_gold)
             }
         };
 
     let baseline_lv3 = if mechanic.order_kind == crate::trade::input::TradeOrderKind::Originium {
         super::order_mechanic::baseline_unit_trade_lv3_originium()
     } else {
-        let vanilla = MechanicCaps::default();
-        unit_per_slot_per_day(&GoldDistribution::for_trade_level(3), &vanilla, 0).0
+        GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY
     };
     let multiplier = if baseline_lv3 > 0.0 {
         trade_per_slot_day / baseline_lv3

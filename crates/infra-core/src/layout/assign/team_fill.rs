@@ -246,41 +246,14 @@ fn assign_team_trade_meta_rooms(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let initial_used = occupancy.project_blocking_names(Some(FacilityKind::TradePost));
-    eprintln!(
-        "[rotation-debug] gamma trade input rooms={:?} used={:?} coexist={:?}",
-        rooms
-            .iter()
-            .map(|room| room.id.0.as_str())
-            .collect::<Vec<_>>(),
-        sorted_names(&initial_used),
-        sorted_names(&coexist_assignment.operator_names()),
-    );
     // heuristic：每间房在已经提交的占用下选人。
     while let Some(room) =
         take_next_trade_room_with_occupancy(&mut rooms, trade_pool, assignment, occupancy)
     {
         if !assignment.operators_in(&room.id).is_empty() {
-            eprintln!(
-                "[rotation-debug] gamma trade skip room={} already_assigned={:?}",
-                room.id.0,
-                assignment
-                    .operators_in(&room.id)
-                    .iter()
-                    .map(|operator| operator.name.as_str())
-                    .collect::<Vec<_>>(),
-            );
             continue;
         }
         let query = occupancy.query_for_room(Some(FacilityKind::TradePost));
-        let room_used = query.to_excluded_set();
-        eprintln!(
-            "[rotation-debug] gamma trade select room={} remaining_rooms={:?} used_before={:?} partial={:?}",
-            room.id.0,
-            rooms.iter().map(|candidate| candidate.id.0.as_str()).collect::<Vec<_>>(),
-            sorted_names(&room_used),
-            sorted_names(&assignment.operator_names()),
-        );
         let mut current_assignment = coexist_assignment.clone();
         for assigned_room in assignment.iter_rooms() {
             current_assignment.set_room_assignment(assigned_room.clone());
@@ -304,7 +277,7 @@ fn assign_team_trade_meta_rooms(
             room.level,
             &query,
             &[],
-            false,
+            true,
         );
         let hit = match hit {
             Ok(hit) => hit,
@@ -316,23 +289,9 @@ fn assign_team_trade_meta_rooms(
             }
             Err(error) => return Err(error),
         };
-        eprintln!(
-            "[rotation-debug] gamma trade hit room={} names={:?} rule={:?} efficiency={} used_after_search={:?}",
-            room.id.0,
-            &hit.names,
-            &hit.rule_id,
-            hit.final_efficiency,
-            sorted_names(&room_used),
-        );
         commit_trade_room_with_occupancy(assignment, &room.id, &hit, trade_pool, occupancy)?;
     }
     Ok(())
-}
-
-fn sorted_names(names: &HashSet<String>) -> Vec<&str> {
-    let mut names: Vec<_> = names.iter().map(String::as_str).collect();
-    names.sort_unstable();
-    names
 }
 
 #[allow(clippy::too_many_arguments)]

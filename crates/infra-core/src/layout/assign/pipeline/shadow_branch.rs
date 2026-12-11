@@ -178,7 +178,7 @@ fn probe_shadow_pair(
         trade_room.level,
         &trade_excluded,
         &[],
-        false,
+        true,
     ) {
         Ok(hit) => hit,
         Err(Error::NoCandidate(_)) => return Ok(None),

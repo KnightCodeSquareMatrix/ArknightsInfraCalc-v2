@@ -12,7 +12,7 @@ use crate::layout::{
     SystemConstraint,
 };
 use crate::operbox::OperBox;
-use crate::pool::{filter_trade_pool, TradePool};
+use crate::pool::{filter_trade_pool, ControlPool, TradePool};
 use crate::search::trade_allocation::{
     search_trade_allocation, TradeAllocationRequest, TradeAllocationRoom, TradeAllocationScore,
     TradeAllocationState,
@@ -317,6 +317,7 @@ fn allocate_trade_rooms(
         Err(error) => return Err(error),
     };
     for (room_index, (room, members)) in rooms.iter().zip(&winner.rooms).enumerate() {
+        options.cancel.check()?;
         if members.is_empty() {
             continue;
         }
@@ -368,6 +369,8 @@ pub(super) fn try_promote_four_gold_local(
     run: &mut super::run::AssignmentRun<'_>,
     plan: &mut crate::layout::orchestrate::AssignmentPlan,
     pool: &TradePool,
+    control_pool: &ControlPool,
+    control_exclusions: &HashSet<String>,
     optional_precision: bool,
 ) -> Result<()> {
     if run.options.auto_rotation
@@ -397,6 +400,7 @@ pub(super) fn try_promote_four_gold_local(
     {
         return Ok(());
     }
+    run.options.cancel.check()?;
 
     let gold_ids: Vec<_> = gold_rooms.iter().map(|room| room.id.clone()).collect();
     let ordinary_cores: HashSet<_> = plan
@@ -429,6 +433,7 @@ pub(super) fn try_promote_four_gold_local(
 
     let mut trial = run.clone();
     for room in &gold_rooms {
+        run.options.cancel.check()?;
         let members: Vec<_> = run
             .state
             .assignment
@@ -478,7 +483,6 @@ pub(super) fn try_promote_four_gold_local(
     } else {
         pool
     };
-    let score_ordinary = score_trade_assignment(run, false)?;
     let Some(_) = allocate_trade_rooms(
         run.blueprint,
         pool,
@@ -495,6 +499,18 @@ pub(super) fn try_promote_four_gold_local(
     else {
         return Ok(());
     };
+    let lost_precision_consumer = optional_precision
+        && crate::response_dependency::karlan_precision_consumer_rooms(
+            run.blueprint,
+            &trial.state.assignment,
+            run.instances,
+        )
+        .is_empty();
+    if lost_precision_consumer
+        && !replace_unconsumed_gnosis(&mut trial, plan, control_pool, control_exclusions)?
+    {
+        return Ok(());
+    }
     let preserves_plan_anchors = plan.anchors.iter().all(|anchor| {
         anchor.system_id == "trade_core"
             || anchor.room_id.as_ref().is_none_or(|room_id| {
@@ -507,14 +523,6 @@ pub(super) fn try_promote_four_gold_local(
             })
     });
     if !preserves_plan_anchors
-        || (optional_precision
-            && crate::response_dependency::karlan_precision_consumer_rooms(
-                run.blueprint,
-                &trial.state.assignment,
-                run.instances,
-            )
-            .is_empty())
-        || !super::pipeline::preserves_deferred_monster_consumption(run, &trial.state.assignment)
         || !super::office_control::saileach_office_is_legal(
             run.blueprint,
             &trial.state.assignment,
@@ -526,9 +534,7 @@ pub(super) fn try_promote_four_gold_local(
     {
         return Ok(());
     }
-    let mut trial_blocked = trial.state.occupancy.project_blocking_names(None);
-    trial_blocked.extend(plan.excluded_operators.iter().cloned());
-    trial_blocked.insert("菲亚梅塔".to_owned());
+    let trial_blocked = four_gold_support_exclusions(&trial, plan);
     let trial_occupied = trial.state.assignment.occupied_operator_names();
     let reserve_fiammetta = run.options.fiammetta_enable
         && run.operbox.owns("菲亚梅塔")
@@ -544,6 +550,7 @@ pub(super) fn try_promote_four_gold_local(
                 .is_in_normal_base(run.blueprint, ULPIANUS_NAME)
             && run.operbox.owns(ULPIANUS_NAME);
     let reserved_dorm_beds = usize::from(reserve_fiammetta) + usize::from(reserve_ulpianus);
+    run.options.cancel.check()?;
     if !crate::layout::deferred_support::can_materialize_four_durins(
         run.blueprint,
         &trial.state.assignment,
@@ -556,11 +563,18 @@ pub(super) fn try_promote_four_gold_local(
     ) {
         return Ok(());
     }
-    let score_four_gold = score_trade_assignment(&trial, true)?;
-    if score_four_gold <= score_ordinary {
+    run.options.cancel.check()?;
+    let wins = if lost_precision_consumer {
+        score_production_assignment(&trial, true, &trial_blocked)?
+            > score_production_assignment(run, false, &four_gold_support_exclusions(run, plan))?
+    } else {
+        score_trade_assignment(&trial, true)? > score_trade_assignment(run, false)?
+    };
+    if !wins {
         return Ok(());
     }
     trial.state.assignment.four_gold_active = true;
+    trial.downgrade_unconsumed_monster_claim();
     trial.state.production_dirty = true;
     record_four_gold_plan(
         plan,
@@ -571,6 +585,134 @@ pub(super) fn try_promote_four_gold_local(
     );
     run.state = trial.state;
     Ok(())
+}
+
+fn replace_unconsumed_gnosis(
+    trial: &mut super::run::AssignmentRun<'_>,
+    plan: &crate::layout::orchestrate::AssignmentPlan,
+    pool: &ControlPool,
+    control_exclusions: &HashSet<String>,
+) -> Result<bool> {
+    trial.options.cancel.check()?;
+    let room = RoomId::from("control");
+    let members = trial.state.assignment.operators_in(&room);
+    if members.len() != 5
+        || !members.iter().any(|op| op.name == "灵知")
+        || trial.control_prefix_names.contains("灵知")
+        || trial
+            .state
+            .resolved_deferred_control_claim
+            .iter()
+            .flat_map(|claim| &claim.anchors)
+            .any(|anchor| {
+                anchor.facility == FacilityKind::ControlCenter && anchor.operator == "灵知"
+            })
+    {
+        return Ok(false);
+    }
+    trial.state.assignment.set_room(
+        room.clone(),
+        members
+            .iter()
+            .filter(|op| op.name != "灵知")
+            .cloned()
+            .collect(),
+    );
+    trial.state.occupancy.revoke_seat_in_room("灵知", &room);
+    let (mut required, mut excluded) = trial
+        .state
+        .peak_control_dynamic_set
+        .clone()
+        .unwrap_or_default();
+    required.remove("灵知");
+    excluded.insert("灵知".into());
+    let saileach_required = super::office_control::required_saileach(plan);
+    if !saileach_required
+        && !super::office_control::allows_saileach(
+            trial.blueprint,
+            &trial.state.assignment,
+            plan,
+            trial.instances,
+            trial.table,
+        )
+    {
+        excluded.insert("琴柳".into());
+    }
+    let layout = crate::layout::resolve_control_input_layout(
+        trial.blueprint,
+        &trial.state.assignment,
+        trial.instances,
+        trial.table,
+        trial.options.effective_mood()?,
+    )?;
+    let filled = super::control_fill::assign_control_matching_dynamic_set_with_saileach_occupancy(
+        &mut trial.state.assignment,
+        pool,
+        trial.table,
+        &layout,
+        trial.options,
+        &plan.control_candidate_requirements,
+        &required,
+        &excluded,
+        control_exclusions,
+        trial.state.peak_control_saileach_best_office_pct,
+        saileach_required,
+        None,
+        &mut trial.state.occupancy,
+    )?;
+    Ok(filled && trial.state.assignment.operators_in(&room).len() == 5)
+}
+
+fn four_gold_support_exclusions(
+    run: &super::run::AssignmentRun<'_>,
+    plan: &crate::layout::orchestrate::AssignmentPlan,
+) -> HashSet<String> {
+    let mut blocked = run.state.occupancy.project_blocking_names(None);
+    blocked.extend(plan.excluded_operators.iter().cloned());
+    blocked.insert("菲亚梅塔".to_owned());
+    blocked
+}
+
+fn score_production_assignment(
+    run: &super::run::AssignmentRun<'_>,
+    four_gold: bool,
+    blocked: &HashSet<String>,
+) -> Result<i128> {
+    run.options.cancel.check()?;
+    let mut assignment = run.state.assignment.clone();
+    assignment.four_gold_active = four_gold;
+    crate::layout::deferred_support::materialize_linear_supports(
+        run.blueprint,
+        &mut assignment,
+        &run.operbox.excluding(blocked),
+        run.instances,
+        run.table,
+        run.options.support_combinations_enable,
+        run.options.auto_rotation,
+        &[],
+        Some(&|name, kind| !run.state.occupancy.is_blocked(name, Some(kind), false)),
+    );
+    super::refresh_production_efficiency_snapshots(
+        run.blueprint,
+        &mut assignment,
+        run.instances,
+        run.table,
+        run.options,
+    )?;
+    let (trade, manufacture) = assignment
+        .iter_rooms()
+        .filter_map(|room| room.efficiency.as_ref())
+        .fold((0i128, 0i128), |(trade, manufacture), snapshot| {
+            (
+                trade + i128::from(snapshot.trade_total_efficiency.millis()),
+                manufacture + i128::from(snapshot.manufacture_final_efficiency.millis()),
+            )
+        });
+    crate::scoring::evaluate_trade_manufacture_weighted_efficiency_millis(
+        trade,
+        manufacture,
+        run.options.trade_manufacture_weights,
+    )
 }
 
 fn score_trade_assignment(
@@ -594,22 +736,45 @@ fn score_trade_assignment(
         Some(run.table),
         &layout,
     );
-    let mut assignment = run.state.assignment.clone();
-    super::trade_fill::refresh_resolved_trade_efficiencies(
-        &mut assignment,
-        rooms,
-        run.blueprint.gold_manu_line_count(),
-        run.table,
-        run.options,
-    )?;
+    let gold_lines = run.blueprint.gold_manu_line_count();
+    let effective_mood = run.options.effective_mood()?;
     let mut score = TradeAllocationScore::default();
-    for room in run.blueprint.rooms_of(FacilityKind::TradePost) {
-        if let Some(snapshot) = assignment.efficiency_in(&room.id) {
-            score = score.add_room(
-                trade_order_from_room(room)?,
-                snapshot.trade_final_efficiency,
-            );
+    for room in rooms {
+        run.options.cancel.check()?;
+        if room.operators.is_empty() || run.state.assignment.operators_in(&room.id).is_empty() {
+            continue;
         }
+        let input = crate::trade::TradeRoomInput {
+            level: room.level,
+            operators: room.operators,
+            order_count: None,
+            mood: effective_mood,
+            gold_production_lines: Some(gold_lines),
+            durin_virtual_lines: None,
+            human_fireworks: None,
+            layout: Arc::new(room.layout),
+            active_order_kind: room.order,
+        };
+        let hours = input.layout.evaluation_hours(run.options.shift_hours)?;
+        let solved = crate::trade::solve_trade_with_shift(&input, run.table, hours)?;
+        let mut room_ranking = solved.efficiency.ranking_efficiency;
+        if crate::layout::deferred_support::perception_projection_is_eligible()
+            && room.order == crate::trade::input::TradeOrderKind::Gold
+            && input
+                .operators
+                .iter()
+                .any(|op| op.name == "黑键" && op.elite >= 2)
+        {
+            let bonus = crate::trade::efficiency::perception_rosemary_trade_ranking_bonus(
+                input.layout.dorm_occupant_count,
+                solved
+                    .efficiency
+                    .production_basis
+                    .reference_unit_output_per_day,
+            );
+            room_ranking = room_ranking.try_add(crate::Efficiency::try_from_decimal(bonus)?)?;
+        }
+        score = score.add_room(room.order, room_ranking);
     }
     Ok(score)
 }

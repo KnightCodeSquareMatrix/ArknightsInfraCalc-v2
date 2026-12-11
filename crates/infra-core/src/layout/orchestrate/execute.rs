@@ -11,6 +11,7 @@ use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
 use super::plan::{AssignmentPlan, SystemAnchor};
+use crate::layout::deferred_support::PERCEPTION_CONSUMER_OPERATORS;
 
 /// `execute_plan` 输出：编制结果 + 兼容旧接口的已占用干员集合。
 #[derive(Debug, Clone)]
@@ -137,6 +138,13 @@ pub(crate) fn execute_plan_with_occupancy(
     }
     for name in &plan.excluded_operators {
         occupancy.mark_plan_excluded(name.clone());
+    }
+    if !plan.perception_deferred_eligible {
+        for name in PERCEPTION_CONSUMER_OPERATORS {
+            if !plan.has_anchor(name) {
+                occupancy.mark_plan_excluded(name);
+            }
+        }
     }
     for name in plan
         .rotation_reserves

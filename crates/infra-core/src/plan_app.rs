@@ -44,6 +44,7 @@ use crate::skill_table::SkillTable;
 use crate::tier::PromotionTier;
 use crate::trade::input::TradeOrderKind;
 use crate::trade::unit_output::regular_trade_unit_output_per_day;
+use crate::trade::GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY;
 use crate::training_advice::{
     build_player_training_advice_from_room_lines, PlayerTrainingAdviceReport,
     TrainingAdviceKnowledge,
@@ -1038,8 +1039,18 @@ fn room_efficiency_detail(
                     used_manual_skill_override: None,
                 })
             } else {
+                let order_multiplier = match order {
+                    TradeOrderKind::Gold => {
+                        ((regular_trade_unit_output_per_day(bp_room.level)
+                            / GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY)
+                            * 1000.0)
+                            .round()
+                            / 1000.0
+                    }
+                    TradeOrderKind::Originium => 1.0,
+                };
                 Some(ContractRoomEfficiencyDetail {
-                    order_multiplier: 1.0,
+                    order_multiplier,
                     gold_output_multiplier: Some(0.0),
                     trade_equivalent_efficiency: Some(0.0),
                     daily_output: Some(0.0),
@@ -1085,13 +1096,12 @@ fn room_efficiency_detail(
             }
         }
         FacilityKind::PowerPlant => {
-            let skill_eff = line
-                .filter(|_| member_count > 0)
-                .map(|l| l.operator_efficiency.as_f64())
-                .unwrap_or(0.0);
-            let total_eff = ((1.0 + skill_eff) * 1000.0).round() / 1000.0;
+            let line = line.filter(|_| member_count > 0);
+            let base_eff = line.map(|l| l.base_efficiency.as_f64()).unwrap_or(0.0);
+            let skill_eff = line.map(|l| l.operator_efficiency.as_f64()).unwrap_or(0.0);
+            let total_eff = line.map(|l| l.power_efficiency.as_f64()).unwrap_or(0.0);
             Some(ContractRoomEfficiencyDetail {
-                base_efficiency: 1.0,
+                base_efficiency: base_eff,
                 skill_efficiency: skill_eff,
                 global_efficiency: 0.0,
                 total_efficiency: total_eff,
@@ -1144,26 +1154,7 @@ fn shift_drone_summary(
         .iter()
         .map(|l| (l.room_id.as_str(), l))
         .collect();
-    let power_charge = 1.0
-        + blueprint
-            .rooms
-            .iter()
-            .filter(|r| r.kind == FacilityKind::PowerPlant)
-            .map(|r| {
-                let members = assignment.operators_in(&r.id);
-                let equiv = lines_by_id
-                    .get(r.id.0.as_str())
-                    .filter(|_| !members.is_empty())
-                    .map(|l| l.operator_efficiency.as_f64().max(0.0))
-                    .unwrap_or(0.0);
-                let working_bonus = if !members.is_empty() && equiv > 0.0 {
-                    0.05
-                } else {
-                    0.0
-                };
-                working_bonus + equiv
-            })
-            .sum::<f64>();
+    let power_charge = efficiencies.power_efficiency.as_f64();
     let drones = power_charge / 6.0 * duration_hours * 60.0;
     let equiv_eff = drones / 480.0;
 
@@ -1185,6 +1176,7 @@ fn shift_drone_summary(
                     );
                     if is_gold_order {
                         let line = lines_by_id.get(room.id.0.as_str()).copied();
+                        let members_empty = assignment.operators_in(&room.id).is_empty();
                         let detail = room_efficiency_detail(
                             room,
                             line,
@@ -1195,10 +1187,11 @@ fn shift_drone_summary(
                             .as_ref()
                             .and_then(|d| d.gold_output_multiplier)
                             .unwrap_or(0.0);
-                        lmd = equiv_eff
-                            * regular_trade_unit_output_per_day(room.level)
-                            * order_mult
-                            * scale;
+                        lmd = if members_empty {
+                            equiv_eff * regular_trade_unit_output_per_day(room.level) * scale
+                        } else {
+                            equiv_eff * GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY * order_mult * scale
+                        };
                         pure_gold = equiv_eff * (gold_mult * GOLD_VALUE_BASE_DAILY) * scale;
                     }
                 }

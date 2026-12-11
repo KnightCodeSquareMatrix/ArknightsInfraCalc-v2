@@ -95,10 +95,19 @@ fn assign_shift_control_and_aux(
             )?;
         }
     } else {
+        let resting_members: HashSet<&str> = dirs
+            .teams
+            .iter()
+            .filter(|team| !active.contains(&team.label))
+            .flat_map(|team| team.operators.iter().map(String::as_str))
+            .collect();
         let office_pool: Vec<_> = dirs
             .office_ranked_pool
             .iter()
-            .filter(|o| !halves.bound_office_names.contains(&o.name))
+            .filter(|o| {
+                !halves.bound_office_names.contains(&o.name)
+                    && !resting_members.contains(o.name.as_str())
+            })
             .cloned()
             .collect();
         let accepts = |trial: &BaseAssignment,
@@ -267,6 +276,13 @@ fn assemble_abc_s2_abyssal_shift(
     // 路径 B: 有深海（S2 短班候选）
     let mut abyssal_perf = crate::profile::start_solver_stage("rotation_abc", "abyssal_backup");
     let alpha_blocked_ops: HashSet<String> = operators_of(&halves.alpha).into_iter().collect();
+    let s2_resting_ops: HashSet<String> = dirs
+        .teams
+        .iter()
+        .filter(|team| !active.contains(&team.label))
+        .flat_map(|team| team.operators.iter().cloned())
+        .collect();
+    let s2_mood = options.resolved_mood(&scaffold.mood_model)?;
     let forbid_same_room = super::forbid_same_room_pairs(&scaffold.peak_plan);
     let abyssal_candidates = build_abyssal_s2_candidates(&AbyssalBuildCtx {
         operbox,
@@ -286,6 +302,9 @@ fn assemble_abc_s2_abyssal_shift(
         required_manu_by_room: &halves.required_manu_by_room,
         forbid_same_room: &forbid_same_room,
         admitted_control_producer: dirs.branch_producer.as_deref(),
+        peak_plan: &scaffold.peak_plan,
+        mood: s2_mood,
+        resting_ops: &s2_resting_ops,
     })?;
     let mut best_abyssal: Option<(AbyssalCandidate, ShiftEfficiencies, HashMap<String, RoomId>)> =
         None;

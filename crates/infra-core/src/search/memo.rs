@@ -13,8 +13,10 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::global_resource::{GlobalInjectManifest, GlobalResourcePool};
-use crate::layout::{LayoutContext, SharedLayout, TAG_DURIN};
+use crate::global_resource::{
+    GlobalInjectManifest, GlobalResourceKey, GlobalResourcePool, TradeTaggedCountScope,
+};
+use crate::layout::{FacilityKind, LayoutContext, TAG_DURIN, TAG_RHINE};
 use crate::mood::{
     ControlFactionRecovery, ControlGlobalRecovery, ControlPairRecovery, ControlSmileyRecovery,
     DormRecoverySkill, MoodClearEntry, MoodModel, OperatorMoodSkill,
@@ -23,12 +25,13 @@ use crate::pool::{ManuPool, TradePool};
 use crate::skill_table::SkillTable;
 use crate::trade::input::{TradeOperatorRef, TradeOrderKind, TradeSearchOrderMode};
 use crate::trade::TradeOperator;
-use crate::types::{CompiledAtom, Condition, RecipeKind, Selector};
+use crate::types::{Action, AtomScope, CompiledAtom, Condition, EffectAtom, RecipeKind, Selector};
 
 use super::exact_key::encode;
 use super::trade_allocation::{TradeAllocationRequest, TradeAllocationResult};
 use super::{
-    ManuSearchOptions, ManuSearchReport, SearchTripleFilter, TradeSearchOptions, TradeSearchReport,
+    ManuSearchOptions, ManuSearchReport, SearchTripleFilter, TradeHitFilterId, TradeSearchOptions,
+    TradeSearchReport,
 };
 
 thread_local! {
@@ -89,7 +92,6 @@ struct MemoState {
     trade: HashMap<Vec<u8>, TradeSearchReport>,
     trade_allocation: HashMap<Vec<u8>, TradeAllocationResult>,
     manufacture: HashMap<Vec<u8>, ManuSearchReport>,
-    layouts: ExactIntern<LayoutContext>,
     atoms: ExactIntern<[CompiledAtom]>,
     mood_models: ExactIntern<MoodModel>,
 }
@@ -148,13 +150,6 @@ pub(crate) fn encode_deterministic_mood_model(model: &MoodModel) -> Result<Vec<u
 }
 
 impl MemoState {
-    fn layout_id(&mut self, layout: &SharedLayout) -> Result<usize> {
-        let pointer = Arc::as_ptr(layout) as usize;
-        self.layouts.intern(layout, (pointer, 0), |layout| {
-            encode_deterministic_layout(layout)
-        })
-    }
-
     fn atoms_id(&mut self, atoms: &Arc<[CompiledAtom]>) -> Result<usize> {
         // 空切片的地址可能相同；胖指针长度也是实例身份的一部分。
         let pointer = (
@@ -393,39 +388,228 @@ impl<'a> DeterministicLayoutKey<'a> {
     }
 }
 
-struct TradeGlobalInjectKey<'a>(&'a GlobalInjectManifest);
+struct TradeGlobalInjectKey<'a> {
+    inject: &'a GlobalInjectManifest,
+    active_producers: Vec<&'a String>,
+}
 
 impl Serialize for TradeGlobalInjectKey<'_> {
     fn serialize<S: serde::Serializer>(
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        let inject = self.0;
+        let inject = self.inject;
         (
             inject.trade_by_family(),
             inject.trade_tagged(),
             inject.karlan_precision(),
-            // Segment producer gates may reference any source buff from the registry.
-            inject.active_source_buff_set(),
+            &self.active_producers,
         )
             .serialize(serializer)
     }
 }
 
 #[derive(Default)]
+struct TradeScalarReads {
+    meeting_max_level: bool,
+    dorm_level_sum: bool,
+    manu_recipe_kinds: bool,
+    elite_facility_count: bool,
+    sui_facility_count: bool,
+    sui_non_dorm_operator_count: bool,
+    dorm_occupant_count: bool,
+    trade_station_count: bool,
+    power_station_count: bool,
+    platform_count_in_power: bool,
+    drone_cap: bool,
+    rhine_life_in_base: bool,
+    facility_level_sum_excl_meeting: bool,
+    training_room_level: bool,
+    other_power_has_platform: bool,
+    other_platform_in_power: bool,
+    other_laterano_in_power: bool,
+    momentum: bool,
+}
+
+impl TradeScalarReads {
+    fn collect(&mut self, atom: &EffectAtom, global_keys: &mut BTreeSet<GlobalResourceKey>) {
+        match &atom.condition {
+            Some(Condition::NoPlatformInOtherPower {}) => self.other_power_has_platform = true,
+            Some(Condition::OtherPlatformInPower {}) => self.other_platform_in_power = true,
+            Some(Condition::OtherLateranoInPower {}) => self.other_laterano_in_power = true,
+            Some(
+                Condition::ExternalMomentumGteField {} | Condition::FieldMomentumGtExternal {},
+            ) => {
+                self.momentum = true;
+            }
+            Some(Condition::PlatformCountGte { .. }) => self.platform_count_in_power = true,
+            _ => {}
+        }
+        match &atom.selector {
+            Some(Selector::MeetingMaxLevel) => self.meeting_max_level = true,
+            Some(Selector::DormLevelSum) => self.dorm_level_sum = true,
+            Some(Selector::ManuRecipeKinds) => self.manu_recipe_kinds = true,
+            Some(Selector::EliteFacilityCount) => self.elite_facility_count = true,
+            Some(Selector::SuiFacilityCount | Selector::CappedSuiFacilityCount { .. }) => {
+                self.sui_facility_count = true;
+            }
+            Some(
+                Selector::SuiNonDormOperatorCount | Selector::CappedSuiNonDormOperatorCount { .. },
+            ) => {
+                self.sui_non_dorm_operator_count = true;
+            }
+            Some(Selector::DormOccupantCount) => self.dorm_occupant_count = true,
+            Some(Selector::TradeStationCount) => self.trade_station_count = true,
+            Some(Selector::PowerStationCount) => {
+                self.power_station_count = true;
+                global_keys.insert(GlobalResourceKey::VirtualPower);
+            }
+            Some(Selector::PlatformCountInPower) => self.platform_count_in_power = true,
+            Some(Selector::DroneCap) => self.drone_cap = true,
+            Some(Selector::RhineLifeInBase) => self.rhine_life_in_base = true,
+            Some(Selector::FacilityLevelSumExclMeeting) => {
+                self.facility_level_sum_excl_meeting = true;
+            }
+            Some(Selector::TrainingRoomLevel) => self.training_room_level = true,
+            _ => {}
+        }
+    }
+
+    fn project(&self, layout: &LayoutContext) -> BTreeMap<&'static str, u64> {
+        let mut scalars = BTreeMap::new();
+        if self.meeting_max_level {
+            scalars.insert("meeting_max_level", u64::from(layout.meeting_max_level));
+        }
+        if self.dorm_level_sum {
+            scalars.insert("dorm_level_sum", u64::from(layout.dorm_level_sum));
+        }
+        if self.manu_recipe_kinds {
+            scalars.insert("manu_recipe_kinds", u64::from(layout.manu_recipe_kinds));
+        }
+        if self.elite_facility_count {
+            scalars.insert(
+                "elite_facility_count",
+                u64::from(layout.elite_facility_count),
+            );
+        }
+        if self.sui_facility_count {
+            scalars.insert("sui_facility_count", u64::from(layout.sui_facility_count));
+        }
+        if self.sui_non_dorm_operator_count {
+            scalars.insert(
+                "sui_non_dorm_operator_count",
+                u64::from(layout.sui_non_dorm_operator_count),
+            );
+        }
+        if self.dorm_occupant_count {
+            scalars.insert("dorm_occupant_count", u64::from(layout.dorm_occupant_count));
+        }
+        if self.trade_station_count {
+            scalars.insert("trade_station_count", u64::from(layout.trade_station_count));
+        }
+        if self.power_station_count {
+            scalars.insert("power_station_count", u64::from(layout.power_station_count));
+        }
+        if self.platform_count_in_power {
+            scalars.insert(
+                "platform_count_in_power",
+                u64::from(layout.platform_count_in_power),
+            );
+        }
+        if self.drone_cap {
+            scalars.insert("drone_cap", u64::from(layout.drone_cap));
+        }
+        if self.rhine_life_in_base {
+            scalars.insert("rhine_life_in_base", u64::from(layout.rhine_life_in_base));
+        }
+        if self.facility_level_sum_excl_meeting {
+            scalars.insert(
+                "facility_level_sum_excl_meeting",
+                u64::from(layout.facility_level_sum_excl_meeting.min(64)),
+            );
+        }
+        if self.training_room_level {
+            scalars.insert("training_room_level", u64::from(layout.training_room_level));
+        }
+        if self.other_power_has_platform {
+            scalars.insert(
+                "other_power_has_platform",
+                u64::from(layout.other_power_has_platform),
+            );
+        }
+        if self.other_platform_in_power {
+            scalars.insert(
+                "other_platform_in_power",
+                u64::from(layout.other_platform_in_power),
+            );
+        }
+        if self.other_laterano_in_power {
+            scalars.insert(
+                "other_laterano_in_power",
+                u64::from(layout.other_laterano_in_power),
+            );
+        }
+        if self.momentum {
+            scalars.insert(
+                "external_momentum_gte_field",
+                u64::from(layout.external_momentum() >= layout.field_momentum()),
+            );
+        }
+        scalars
+    }
+}
+
+#[derive(Default)]
 struct TradeLayoutReads {
+    candidate_buff_ids: BTreeSet<String>,
     base_names: BTreeSet<String>,
     power_names: BTreeSet<String>,
     manu_names: BTreeSet<String>,
+    trade_names: BTreeSet<String>,
     training_names: BTreeSet<String>,
     base_tags: BTreeSet<String>,
+    trade_tags: BTreeSet<String>,
     manu_tags: BTreeSet<String>,
+    trade_qualified_keys: BTreeSet<String>,
     durin_names: BTreeSet<String>,
+    global_producer_names: BTreeSet<String>,
+    gold_yield_names: BTreeSet<String>,
+    tag_to_candidates: HashMap<String, Vec<String>>,
+    global_keys: BTreeSet<GlobalResourceKey>,
+    scalars: TradeScalarReads,
+    reads_virtual_gold_lines: bool,
+    has_gold_line_producer: bool,
+    has_durin_line_skill: bool,
+    has_gold_flow_pair: bool,
+}
+
+fn collect_state_reads(keys: &mut BTreeSet<GlobalResourceKey>, atom: &EffectAtom) {
+    let key = match &atom.action {
+        Action::StateConsumeToEff { key, .. }
+        | Action::AddLimitFromState { key, .. }
+        | Action::MoodDrainPerStateStep { key, .. } => key,
+        Action::StateConvert { from, .. } => from,
+        _ => return,
+    };
+    keys.extend(GlobalResourceKey::parse(key));
+}
+
+fn project_global(
+    global: &GlobalResourcePool,
+    keys: &BTreeSet<GlobalResourceKey>,
+) -> Vec<(GlobalResourceKey, f64)> {
+    global
+        .iter()
+        .filter(|(key, _)| keys.contains(key))
+        .collect()
 }
 
 impl TradeLayoutReads {
     fn new(pool: &TradePool, table: &SkillTable, override_op: Option<&TradeOperator>) -> Self {
-        let mut reads = Self::default();
+        let mut reads = Self {
+            has_gold_flow_pair: pool.entry("鸿雪").is_some() && pool.entry("图耶").is_some(),
+            ..Self::default()
+        };
         let operators = pool
             .entries
             .iter()
@@ -439,13 +623,40 @@ impl TradeLayoutReads {
             ..
         } in operators
         {
-            if tags.iter().any(|tag| tag == TAG_DURIN) {
-                reads.durin_names.insert(name.to_owned());
+            reads.candidate_buff_ids.extend(buff_ids.iter().cloned());
+            for tag in tags {
+                if tag == TAG_DURIN {
+                    reads.durin_names.insert(name.to_owned());
+                }
+                reads
+                    .tag_to_candidates
+                    .entry(tag.clone())
+                    .or_default()
+                    .push(name.to_owned());
+            }
+            if crate::trade::gold_flow::reads_virtual_lines(buff_ids) {
+                reads.reads_virtual_gold_lines = true;
+            }
+            if crate::trade::gold_flow::virtual_line_yield(buff_ids, 4, 4) > 0 {
+                reads.has_gold_line_producer = true;
+                reads.gold_yield_names.insert(name.to_owned());
+            }
+            if buff_ids.iter().any(|id| id == "trade_ord_line_durin[010]") {
+                reads.has_durin_line_skill = true;
             }
             // Match the interpreter's fallback for operators without prepared atoms.
             let fallback = (compiled_atoms.is_empty() && !buff_ids.is_empty())
                 .then(|| table.compile_operator_atoms(buff_ids));
             for compiled in fallback.as_deref().unwrap_or(compiled_atoms) {
+                if compiled.atom.scope == AtomScope::Global
+                    && matches!(compiled.atom.action, Action::StateProduce { .. })
+                {
+                    reads.global_producer_names.insert(name.to_owned());
+                }
+                collect_state_reads(&mut reads.global_keys, &compiled.atom);
+                reads
+                    .scalars
+                    .collect(&compiled.atom, &mut reads.global_keys);
                 match &compiled.atom.condition {
                     Some(Condition::OperatorInBase { name }) => {
                         reads.base_names.insert(name.clone());
@@ -456,6 +667,9 @@ impl TradeLayoutReads {
                     Some(Condition::OperatorInManufacture { name }) => {
                         reads.manu_names.insert(name.clone());
                     }
+                    Some(Condition::OperatorInTrade { name }) => {
+                        reads.trade_names.insert(name.clone());
+                    }
                     Some(Condition::OperatorInTraining { name }) => {
                         reads.training_names.insert(name.clone());
                     }
@@ -464,6 +678,14 @@ impl TradeLayoutReads {
                 match &compiled.atom.selector {
                     Some(Selector::TaggedCountInBase { tag }) => {
                         reads.base_tags.insert(tag.clone());
+                    }
+                    Some(Selector::TaggedCountInTradeSum { tag }) => {
+                        reads.trade_tags.insert(tag.clone());
+                    }
+                    Some(Selector::TradeStationsWithTaggedGte { tag, min }) => {
+                        reads
+                            .trade_qualified_keys
+                            .insert(crate::layout::trade_station_tagged_gte_key(tag, *min));
                     }
                     Some(Selector::TaggedCountInManuSum { tag }) => {
                         reads.manu_tags.insert(tag.clone());
@@ -476,37 +698,30 @@ impl TradeLayoutReads {
     }
 }
 
-/// safe_reduction：保留贸易评分可观察的布局状态。
+/// safe_reduction：严格只编码 `reads` 与当前订单实际可观察的布局状态。
+///
+/// 精确性证明：
+/// - `auto_rotation` 控制候选投影开关与工时校验路径；`has_work_hours` 仅在 `auto_rotation`
+///   为真时由 `evaluation_hours` 检验是否缺失（成功报告中的所有效率/单位产出均不读取 `shift_hours`）。
+/// - `scalars` 仅编码池中原子实际读取的设施级标量与条件布尔；
+/// - `global` 仅保留池原子实际读取的状态键，`VirtualGoldLines` 仅在金单且存在 `spd&gold` 时编入；
+/// - `gold_manu_line_count` / `durin_in_base` / `trade_gold_line_sources` 仅在金单且存在对应读取时编入，
+///   源石订单完全忽略金单产线与杜林计数；
+/// - `trade_workforce` / `trade_tagged_count_sum` / `trade_stations_tagged_gte` 仅投影被条件、
+///   动态标签注入或候选投影实际读取到的成员与标签键。
 #[derive(Serialize)]
 struct TradeLayoutKey<'a> {
     auto_rotation: bool,
-    work_hours: Option<f64>,
-    meeting_max_level: u8,
-    dorm_level_sum: u16,
-    manu_recipe_kinds: u8,
-    elite_facility_count: u8,
-    sui_facility_count: u8,
-    sui_non_dorm_operator_count: u8,
-    dorm_occupant_count: u8,
-    trade_station_count: u8,
-    power_station_count: u8,
-    manufacture_station_count: u8,
-    global: &'a GlobalResourcePool,
+    has_work_hours: bool,
+    scalars: BTreeMap<&'static str, u64>,
+    global: Vec<(GlobalResourceKey, f64)>,
     global_inject: TradeGlobalInjectKey<'a>,
-    drone_cap: u32,
-    platform_count_in_power: u8,
-    rhine_life_in_base: u8,
-    durin_in_base: u8,
-    gold_manu_line_count: u32,
+    durin_in_base: Option<u8>,
+    gold_manu_line_count: Option<u32>,
     trade_gold_line_sources: &'a [(String, u32, bool)],
-    facility_level_sum_excl_meeting: u16,
-    other_power_has_platform: bool,
-    other_platform_in_power: bool,
-    other_laterano_in_power: bool,
-    trade_workforce: Vec<&'a str>,
+    trade_workforce: BTreeSet<&'a str>,
     trade_tagged_count_sum: BTreeMap<&'a str, u8>,
     trade_stations_tagged_gte: BTreeMap<&'a str, u8>,
-    training_room_level: u8,
     base_workforce: BTreeSet<&'a str>,
     power_workforce: BTreeSet<&'a str>,
     manu_workforce: BTreeSet<&'a str>,
@@ -516,7 +731,11 @@ struct TradeLayoutKey<'a> {
 }
 
 impl<'a> TradeLayoutKey<'a> {
-    fn new(layout: &'a LayoutContext, reads: &TradeLayoutReads) -> Self {
+    fn new(
+        layout: &'a LayoutContext,
+        reads: &TradeLayoutReads,
+        order_kind: TradeOrderKind,
+    ) -> Self {
         let project_workforce = |workforce: &'a [String], names: &BTreeSet<String>| {
             workforce
                 .iter()
@@ -524,41 +743,119 @@ impl<'a> TradeLayoutKey<'a> {
                 .map(String::as_str)
                 .collect()
         };
-        let sorted_counts = |counts: &'a HashMap<String, u8>| {
-            counts.iter().map(|(tag, &n)| (tag.as_str(), n)).collect()
-        };
+        let is_gold = order_kind.is_gold();
+        let needs_virtual_gold = is_gold && reads.reads_virtual_gold_lines;
+        let has_scaled_durin_source = !layout.auto_rotation
+            && needs_virtual_gold
+            && !reads.durin_names.is_empty()
+            && layout
+                .trade_gold_line_sources
+                .iter()
+                .any(|&(_, _, durin_scaled)| durin_scaled);
+        let needs_durin = is_gold && (reads.has_durin_line_skill || has_scaled_durin_source);
         // Candidate projection checks whether a Durin is already seated before
         // adding virtual gold lines, even without an OperatorInBase condition.
-        let count_candidate_durin = !layout.auto_rotation && layout.durin_in_base < 4;
+        let count_candidate_durin =
+            is_gold && !layout.auto_rotation && layout.durin_in_base < 4 && needs_durin;
+        // The gold shortcut resolver reads the registered segment predicates.
+        // Keep candidate-owned IDs as well, including any must-include override.
+        let active_producers = if is_gold {
+            let registry = crate::trade::segment::get_trade_registry_cache();
+            layout
+                .global_inject
+                .active_source_buff_set()
+                .iter()
+                .filter(|id| {
+                    registry.is_none_or(|registry| {
+                        registry.segments.required_source_buffs().contains(*id)
+                            || reads.candidate_buff_ids.contains(*id)
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut observed_trade_tags: BTreeSet<&str> =
+            reads.trade_tags.iter().map(String::as_str).collect();
+        let mut observed_qualified_keys: BTreeSet<String> = reads.trade_qualified_keys.clone();
+        for rule in layout.global_inject.trade_tagged() {
+            match rule.count_scope {
+                TradeTaggedCountScope::AllTradeRooms => {
+                    observed_trade_tags.insert(rule.target_tag.as_str());
+                }
+                TradeTaggedCountScope::QualifiedTradeRooms { min } if !layout.auto_rotation => {
+                    observed_qualified_keys.insert(crate::layout::trade_station_tagged_gte_key(
+                        &rule.target_tag,
+                        min,
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        let mut observed_trade_names: BTreeSet<&str> =
+            reads.trade_names.iter().map(String::as_str).collect();
+        if !layout.auto_rotation {
+            observed_trade_names.extend(reads.global_producer_names.iter().map(String::as_str));
+            if needs_virtual_gold {
+                observed_trade_names.extend(reads.gold_yield_names.iter().map(String::as_str));
+            }
+            for tag in &observed_trade_tags {
+                if let Some(names) = reads.tag_to_candidates.get(*tag) {
+                    observed_trade_names.extend(names.iter().map(String::as_str));
+                }
+            }
+        }
+
+        let global = layout
+            .global
+            .iter()
+            .filter(|(key, _)| {
+                reads.global_keys.contains(key)
+                    || (needs_virtual_gold && *key == GlobalResourceKey::VirtualGoldLines)
+            })
+            .collect();
+
+        let reads_gold_lines = is_gold
+            && (reads.has_gold_line_producer
+                || reads.reads_virtual_gold_lines
+                || reads.has_gold_flow_pair);
+
         Self {
             auto_rotation: layout.auto_rotation,
-            work_hours: layout.work_hours,
-            meeting_max_level: layout.meeting_max_level,
-            dorm_level_sum: layout.dorm_level_sum,
-            manu_recipe_kinds: layout.manu_recipe_kinds,
-            elite_facility_count: layout.elite_facility_count,
-            sui_facility_count: layout.sui_facility_count,
-            sui_non_dorm_operator_count: layout.sui_non_dorm_operator_count,
-            dorm_occupant_count: layout.dorm_occupant_count,
-            trade_station_count: layout.trade_station_count,
-            power_station_count: layout.power_station_count,
-            manufacture_station_count: layout.manufacture_station_count,
-            global: &layout.global,
-            global_inject: TradeGlobalInjectKey(&layout.global_inject),
-            drone_cap: layout.drone_cap,
-            platform_count_in_power: layout.platform_count_in_power,
-            rhine_life_in_base: layout.rhine_life_in_base,
-            durin_in_base: layout.durin_in_base,
-            gold_manu_line_count: layout.gold_manu_line_count,
-            trade_gold_line_sources: &layout.trade_gold_line_sources,
-            facility_level_sum_excl_meeting: layout.facility_level_sum_excl_meeting,
-            other_power_has_platform: layout.other_power_has_platform,
-            other_platform_in_power: layout.other_platform_in_power,
-            other_laterano_in_power: layout.other_laterano_in_power,
-            trade_workforce: DeterministicLayoutKey::sorted_strs(&layout.trade_workforce),
-            trade_tagged_count_sum: sorted_counts(&layout.trade_tagged_count_sum),
-            trade_stations_tagged_gte: sorted_counts(&layout.trade_stations_tagged_gte),
-            training_room_level: layout.training_room_level,
+            has_work_hours: layout.auto_rotation && layout.work_hours.is_some(),
+            scalars: reads.scalars.project(layout),
+            global,
+            global_inject: TradeGlobalInjectKey {
+                inject: &layout.global_inject,
+                active_producers,
+            },
+            durin_in_base: needs_durin.then_some(layout.durin_in_base.min(4)),
+            gold_manu_line_count: reads_gold_lines.then_some(layout.gold_manu_line_count),
+            trade_gold_line_sources: if needs_virtual_gold {
+                &layout.trade_gold_line_sources
+            } else {
+                &[]
+            },
+            trade_workforce: layout
+                .trade_workforce
+                .iter()
+                .filter(|name| observed_trade_names.contains(name.as_str()))
+                .map(String::as_str)
+                .collect(),
+            trade_tagged_count_sum: layout
+                .trade_tagged_count_sum
+                .iter()
+                .filter(|(tag, count)| observed_trade_tags.contains(tag.as_str()) && **count != 0)
+                .map(|(tag, &count)| (tag.as_str(), count))
+                .collect(),
+            trade_stations_tagged_gte: layout
+                .trade_stations_tagged_gte
+                .iter()
+                .filter(|(key, count)| observed_qualified_keys.contains(*key) && **count != 0)
+                .map(|(key, &count)| (key.as_str(), count))
+                .collect(),
             base_workforce: layout
                 .base_workforce
                 .iter()
@@ -646,9 +943,9 @@ struct TradeOptionsKey<'a> {
     top_k: usize,
     gold_production_lines: u32,
     layout: TradeLayoutKey<'a>,
-    shift_hours: f64,
     order_mode: TradeSearchOrderMode,
     full_pool: bool,
+    perception_rosemary_credit: bool,
 }
 
 #[derive(Serialize)]
@@ -656,6 +953,7 @@ struct TradeFilterKey<'a> {
     must_include_name: Option<&'a str>,
     must_include_names: &'a [String],
     must_operator_override: Option<TradeOperatorKey<'a>>,
+    hit_filter: Option<TradeHitFilterId>,
     forbidden_pairs: &'a [(String, String)],
 }
 
@@ -668,7 +966,7 @@ struct TradeKey<'a> {
     filter: TradeFilterKey<'a>,
 }
 
-/// 完整贸易叶键。任意 predicate 查询不缓存；无 scope 时不编码。
+/// 完整贸易叶键；无 scope 时不编码。
 pub(crate) fn trade_key(
     pool: &TradePool,
     table: &SkillTable,
@@ -676,9 +974,6 @@ pub(crate) fn trade_key(
     order_kind: TradeOrderKind,
     filter: &SearchTripleFilter,
 ) -> Result<Option<Vec<u8>>> {
-    if filter.hit_filter.is_some() {
-        return Ok(None);
-    }
     SEARCH_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
         let Some(memo) = memo.as_mut() else {
@@ -717,21 +1012,342 @@ pub(crate) fn trade_key(
                 mood: options.mood,
                 top_k: options.top_k,
                 gold_production_lines: options.gold_production_lines,
-                layout: TradeLayoutKey::new(&options.layout, &reads),
-                shift_hours: options.shift_hours,
+                layout: TradeLayoutKey::new(&options.layout, &reads, order_kind),
                 order_mode: options.order_mode,
                 full_pool: options.full_pool,
+                perception_rosemary_credit: options.perception_rosemary_credit,
             },
             order_kind,
             filter: TradeFilterKey {
                 must_include_name: filter.must_include_name.as_deref(),
                 must_include_names: &filter.must_include_names,
                 must_operator_override,
+                hit_filter: filter.hit_filter,
                 forbidden_pairs: &filter.forbidden_pairs,
             },
         })
         .map(Some)
     })
+}
+
+const TAG_ABYSSAL: &str = "cc.g.abyssal";
+const MANU_SOURCE_BUFFS: [&str; 2] = ["control_mp_aegir2[010]", "control_mp_aegir2[000]"];
+
+#[derive(Default)]
+struct ManuLayoutReads<'a> {
+    base_names: BTreeSet<&'a str>,
+    power_names: BTreeSet<&'a str>,
+    trade_names: BTreeSet<&'a str>,
+    training_names: BTreeSet<&'a str>,
+    base_tags: BTreeSet<String>,
+    global_keys: BTreeSet<GlobalResourceKey>,
+    rhine_count: bool,
+    mood_gap: bool,
+}
+
+impl<'a> ManuLayoutReads<'a> {
+    fn collect(
+        &mut self,
+        atom: &'a EffectAtom,
+        layout: &LayoutContext,
+        scalars: &mut BTreeMap<&'static str, u64>,
+    ) {
+        collect_state_reads(&mut self.global_keys, atom);
+        let condition = match &atom.condition {
+            Some(Condition::OperatorInBase { name }) => {
+                self.base_names.insert(name);
+                None
+            }
+            Some(Condition::OperatorInPower { name }) => {
+                self.power_names.insert(name);
+                None
+            }
+            Some(Condition::OperatorInTrade { name }) => {
+                self.trade_names.insert(name);
+                None
+            }
+            Some(Condition::OperatorInTraining { name }) => {
+                self.training_names.insert(name);
+                None
+            }
+            Some(Condition::OwnerMoodGapAbove { .. }) => {
+                self.mood_gap = true;
+                None
+            }
+            Some(Condition::NoPlatformInOtherPower {}) => Some((
+                "other_power_has_platform",
+                u64::from(layout.other_power_has_platform),
+            )),
+            Some(Condition::OtherPlatformInPower {}) => Some((
+                "other_platform_in_power",
+                u64::from(layout.other_platform_in_power),
+            )),
+            Some(Condition::OtherLateranoInPower {}) => Some((
+                "other_laterano_in_power",
+                u64::from(layout.other_laterano_in_power),
+            )),
+            Some(
+                Condition::ExternalMomentumGteField {} | Condition::FieldMomentumGtExternal {},
+            ) => Some((
+                "external_momentum_gte_field",
+                u64::from(layout.external_momentum() >= layout.field_momentum()),
+            )),
+            _ => None,
+        };
+        scalars.extend(condition);
+        let selector = match &atom.selector {
+            Some(Selector::MeetingMaxLevel) => {
+                ("meeting_max_level", u64::from(layout.meeting_max_level))
+            }
+            Some(Selector::DormLevelSum) => ("dorm_level_sum", u64::from(layout.dorm_level_sum)),
+            Some(Selector::ManuRecipeKinds) => {
+                ("manu_recipe_kinds", u64::from(layout.manu_recipe_kinds))
+            }
+            Some(Selector::EliteFacilityCount) => (
+                "elite_facility_count",
+                u64::from(layout.elite_facility_count),
+            ),
+            Some(Selector::SuiFacilityCount | Selector::CappedSuiFacilityCount { .. }) => {
+                ("sui_facility_count", u64::from(layout.sui_facility_count))
+            }
+            Some(
+                Selector::SuiNonDormOperatorCount | Selector::CappedSuiNonDormOperatorCount { .. },
+            ) => (
+                "sui_non_dorm_operator_count",
+                u64::from(layout.sui_non_dorm_operator_count),
+            ),
+            Some(Selector::DormOccupantCount) => {
+                ("dorm_occupant_count", u64::from(layout.dorm_occupant_count))
+            }
+            Some(Selector::TradeStationCount) => {
+                ("trade_station_count", u64::from(layout.trade_station_count))
+            }
+            Some(Selector::PowerStationCount) => (
+                "effective_power_station_count",
+                u64::from(layout.effective_power_station_count()),
+            ),
+            Some(Selector::PlatformCountInPower) => (
+                "platform_count_in_power",
+                u64::from(layout.platform_count_in_power),
+            ),
+            Some(Selector::DroneCap) => ("drone_cap", u64::from(layout.drone_cap)),
+            Some(Selector::FacilityLevelSumExclMeeting) => (
+                "facility_level_sum_excl_meeting",
+                u64::from(layout.facility_level_sum_excl_meeting.min(64)),
+            ),
+            Some(Selector::TrainingRoomLevel) => {
+                ("training_room_level", u64::from(layout.training_room_level))
+            }
+            Some(Selector::OwnerMoodGap) => {
+                self.mood_gap = true;
+                return;
+            }
+            Some(Selector::RhineLifeInBase) => {
+                self.rhine_count = true;
+                return;
+            }
+            Some(Selector::TaggedCountInBase { tag }) => {
+                self.base_tags.insert(tag.clone());
+                return;
+            }
+            _ => return,
+        };
+        scalars.insert(selector.0, selector.1);
+    }
+}
+
+#[derive(Serialize)]
+struct ManuLayoutKey<'a> {
+    auto_rotation: bool,
+    work_hours: Option<f64>,
+    scalars: BTreeMap<&'static str, u64>,
+    global: Vec<(GlobalResourceKey, f64)>,
+    control_recovery: Option<(bool, [f64; 3])>,
+    inject_efficiency: f64,
+    // Keep family inputs when candidate projection can refresh a max-of-family rule.
+    inject_static_families: Vec<BTreeMap<String, f64>>,
+    inject_tagged: Vec<(&'a str, Option<RecipeKind>, f64)>,
+    inject_count_scaled: Vec<(&'a str, &'a str, Option<RecipeKind>, f64, u8)>,
+    abyssal_source: [bool; 2],
+    rhine_life_in_base: Option<u8>,
+    base_workforce: BTreeSet<&'a str>,
+    power_workforce: BTreeSet<&'a str>,
+    trade_workforce: BTreeSet<&'a str>,
+    manu_workforce: BTreeSet<&'a str>,
+    training_assist: BTreeSet<&'a str>,
+    base_tagged_members: BTreeMap<String, (usize, BTreeSet<&'a str>)>,
+    manu_tagged_count_sum: BTreeMap<&'a str, u8>,
+}
+
+fn manu_static_families(
+    inject: &GlobalInjectManifest,
+    recipe: RecipeKind,
+) -> Result<Vec<BTreeMap<String, f64>>> {
+    let mut fields = serde_json::to_value(inject)?;
+    let recipe_field = match recipe {
+        RecipeKind::All => None,
+        RecipeKind::Gold => Some("manu_gold_by_family"),
+        RecipeKind::BattleRecord => Some("manu_battle_record_by_family"),
+        RecipeKind::Originium => Some("manu_originium_by_family"),
+    };
+    // Decode directly from Value without a JSON text round-trip. Non-finite family
+    // numbers cannot be represented there and disable memo via the typed decode error.
+    ["manu_all_by_family"]
+        .into_iter()
+        .chain(recipe_field)
+        .map(|field| serde_json::from_value(fields[field].take()).map_err(Into::into))
+        .collect()
+}
+
+fn project_workforce<'a>(workforce: &'a [String], names: &BTreeSet<&str>) -> BTreeSet<&'a str> {
+    workforce
+        .iter()
+        .map(String::as_str)
+        .filter(|name| names.contains(name))
+        .collect()
+}
+
+impl<'a> ManuLayoutKey<'a> {
+    fn new(
+        pool: &'a ManuPool,
+        table: &SkillTable,
+        options: &'a ManuSearchOptions,
+        recipe: RecipeKind,
+    ) -> Result<Self> {
+        let layout = &options.layout;
+        let inject = &layout.global_inject;
+        let mut scalars = BTreeMap::new();
+        let atoms: Vec<_> = pool
+            .entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .compiled_atoms
+                    .clone()
+                    .unwrap_or_else(|| table.compile_manufacture_atoms(&entry.buff_ids))
+            })
+            .collect();
+        let mut reads = ManuLayoutReads::default();
+        for atom in atoms.iter().flat_map(|atoms| atoms.iter()) {
+            reads.collect(&atom.atom, layout, &mut scalars);
+        }
+        let pool_names: BTreeSet<_> = pool
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        let pool_tags: BTreeSet<_> = pool
+            .entries
+            .iter()
+            .flat_map(|entry| entry.tags.iter().map(String::as_str))
+            .collect();
+        for entry in &pool.entries {
+            if reads.rhine_count && entry.tags.iter().any(|tag| tag == TAG_RHINE) {
+                reads.base_names.insert(&entry.name);
+            }
+        }
+        let dynamic_rules = inject.manu_count_scaled();
+        let projects_candidates = dynamic_rules
+            .iter()
+            .any(|rule| pool_tags.contains(rule.target_tag.as_str()));
+        let abyssal_source = MANU_SOURCE_BUFFS
+            .map(|id| pool_tags.contains(TAG_ABYSSAL) && inject.has_active_source_buff(id));
+        let mut manu_tags = BTreeSet::new();
+        if projects_candidates {
+            manu_tags.extend(dynamic_rules.iter().map(|rule| rule.target_tag.as_str()));
+        }
+        if abyssal_source.into_iter().any(|active| active) {
+            manu_tags.insert(TAG_ABYSSAL);
+        }
+        let hours = if layout.auto_rotation {
+            layout.work_hours
+        } else {
+            options.shift_hours
+        };
+        let control_recovery = if reads.mood_gap && hours.is_some_and(|hours| hours > 0.0) {
+            let model = crate::mood::resolve_mood_model(options.mood_model.as_deref())?;
+            let control_ops: smallvec::SmallVec<[(&str, u8); 5]> = layout
+                .control_operators
+                .iter()
+                .map(|(name, elite)| (name.as_str(), *elite))
+                .collect();
+            let full_control = control_ops.len().max(layout.control_workforce.len()) >= 5;
+            let terms = model.try_control_uniform_recovery_terms_for_facility_refs(
+                FacilityKind::Factory,
+                &control_ops,
+                layout.global.get_u32(GlobalResourceKey::HumanFireworks),
+            )?;
+            Some((full_control, terms))
+        } else {
+            None
+        };
+        let base_tagged_members = reads
+            .base_tags
+            .into_iter()
+            .filter_map(|tag| {
+                let members = layout.base_tagged_members.get(&tag)?;
+                let present = members
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| pool_names.contains(name))
+                    .collect();
+                Some((tag, (members.len(), present)))
+            })
+            .collect();
+        Ok(Self {
+            auto_rotation: layout.auto_rotation,
+            work_hours: layout.auto_rotation.then_some(layout.work_hours).flatten(),
+            scalars,
+            global: project_global(&layout.global, &reads.global_keys),
+            control_recovery,
+            inject_efficiency: inject.manu_eff_for(recipe),
+            inject_static_families: if projects_candidates {
+                manu_static_families(inject, recipe)?
+            } else {
+                Vec::new()
+            },
+            inject_tagged: inject
+                .manu_tagged()
+                .iter()
+                .filter(|rule| {
+                    rule.recipe.is_none_or(|target| target == recipe)
+                        && pool_tags.contains(rule.target_tag.as_str())
+                })
+                .map(|rule| (rule.target_tag.as_str(), rule.recipe, rule.value))
+                .collect(),
+            inject_count_scaled: dynamic_rules
+                .iter()
+                .filter(|_| projects_candidates)
+                .map(|rule| {
+                    (
+                        rule.family.as_str(),
+                        rule.target_tag.as_str(),
+                        rule.recipe,
+                        rule.value_per_operator,
+                        rule.resolved_count,
+                    )
+                })
+                .collect(),
+            abyssal_source,
+            rhine_life_in_base: reads.rhine_count.then_some(layout.rhine_life_in_base),
+            base_workforce: project_workforce(&layout.base_workforce, &reads.base_names),
+            power_workforce: project_workforce(&layout.power_workforce, &reads.power_names),
+            trade_workforce: project_workforce(&layout.trade_workforce, &reads.trade_names),
+            manu_workforce: if projects_candidates {
+                project_workforce(&layout.manu_workforce, &pool_names)
+            } else {
+                BTreeSet::new()
+            },
+            training_assist: project_workforce(&layout.training_assist, &reads.training_names),
+            base_tagged_members,
+            manu_tagged_count_sum: layout
+                .manu_tagged_count_sum
+                .iter()
+                .filter(|(tag, count)| manu_tags.contains(tag.as_str()) && **count != 0)
+                .map(|(tag, &count)| (tag.as_str(), count))
+                .collect(),
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -754,7 +1370,7 @@ struct ManuOptionsKey<'a> {
     recipe_mode: crate::manufacture::ManuSearchRecipeMode,
     mood: f64,
     top_k: usize,
-    layout: usize,
+    layout: ManuLayoutKey<'a>,
     shift_hours: Option<f64>,
     must_include_name: Option<&'a str>,
     forbid_same_room: Vec<(&'a str, &'a str)>,
@@ -782,6 +1398,7 @@ pub(crate) fn manu_key(
         let Some(memo) = memo.as_mut() else {
             return Ok(None);
         };
+        let layout = ManuLayoutKey::new(pool, table, options, recipe)?;
         let pool = pool
             .entries
             .iter()
@@ -803,7 +1420,6 @@ pub(crate) fn manu_key(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let layout = memo.layout_id(&options.layout)?;
         let mood_model_id = options
             .mood_model
             .as_ref()
@@ -928,10 +1544,10 @@ pub(crate) fn trade_allocation_key(
                     mood: room.options.mood,
                     top_k: room.options.top_k,
                     gold_production_lines: room.options.gold_production_lines,
-                    layout: TradeLayoutKey::new(&room.options.layout, &reads),
-                    shift_hours: room.options.shift_hours,
+                    layout: TradeLayoutKey::new(&room.options.layout, &reads, room.order),
                     order_mode: room.options.order_mode,
                     full_pool: room.options.full_pool,
+                    perception_rosemary_credit: room.options.perception_rosemary_credit,
                 },
                 order: room.order,
                 allowed: &room.allowed,
@@ -942,7 +1558,7 @@ pub(crate) fn trade_allocation_key(
             .states
             .iter()
             .map(|state| TradeAllocationStateKey {
-                layout: TradeLayoutKey::new(&state.layout, &reads),
+                layout: TradeLayoutKey::new(&state.layout, &reads, TradeOrderKind::Gold),
                 allowed: &state.allowed,
                 required: &state.required,
             })

@@ -476,6 +476,7 @@ fn empty_trade_hit() -> TradeSearchHit {
         gold_names: vec![],
         originium_names: vec![],
         final_efficiency: Efficiency::ZERO,
+        ranking_efficiency: Efficiency::ZERO,
         mechanic_equivalent_efficiency: Efficiency::ZERO,
         rule_id: None,
         unit_trade_per_day: 0.0,
@@ -555,11 +556,16 @@ fn trade_hit_from_single_sample(
     } else {
         (vec![], names.clone())
     };
+    let ranking_efficiency = crate::trade::efficiency::ranking_efficiency_from_parts(
+        sample.line.trade_efficiency,
+        sample.line.gold_equivalent_efficiency,
+    )?;
     Ok(TradeSearchHit {
         names,
         gold_names,
         originium_names,
         final_efficiency: sample.line.trade_efficiency,
+        ranking_efficiency,
         mechanic_equivalent_efficiency: sample.line.mechanic_equivalent_efficiency,
         rule_id: sample.line.trade_rule_id.clone(),
         unit_trade_per_day: sample.line.unit_trade_per_day,
@@ -628,11 +634,16 @@ fn aggregate_trade_hits(
     } else {
         (vec![], names.clone())
     };
+    let ranking_efficiency = crate::trade::efficiency::ranking_efficiency_from_parts(
+        breakdown.final_efficiency,
+        breakdown.gold_equivalent_efficiency,
+    )?;
     Ok(Some(TradeSearchHit {
         names,
         gold_names,
         originium_names,
         final_efficiency: breakdown.final_efficiency,
+        ranking_efficiency,
         mechanic_equivalent_efficiency: breakdown.mechanic_equivalent_efficiency,
         rule_id,
         unit_trade_per_day: breakdown.unit_trade_per_day,

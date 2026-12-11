@@ -321,8 +321,9 @@ fn condition_met(
         }
         Condition::GoldOrderInvestEligible {} => {
             ctx.active_order_kind.is_gold()
-                && default_gold_delivery(ctx) > 3.0
-                && !ctx.order_tags.iter().any(|t| t == "breach")
+                && !order_has_tag(ctx, "closure_special")
+                && !order_has_tag(ctx, "eureka")
+                && !order_has_tag(ctx, "pepe_exclusive")
         }
         Condition::OrderHasTag { tag } => ctx.order_tags.iter().any(|t| t == tag),
         Condition::OrderNotHasTag { tag } => !ctx.order_tags.iter().any(|t| t == tag),

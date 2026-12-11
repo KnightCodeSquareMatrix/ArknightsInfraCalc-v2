@@ -342,21 +342,39 @@ pub(super) fn collect_mechanism_issues(
             }
         });
         check!("power", {
-            if shift
-                .efficiencies
-                .room_lines
-                .iter()
-                .filter(|line| {
-                    blueprint
-                        .room(&RoomId::new(line.room_id.clone()))
-                        .is_some_and(|room| room.kind == FacilityKind::PowerPlant)
-                })
-                .any(|line| line.base_efficiency != Efficiency::ZERO)
-            {
-                return Err(Error::msg(format!(
-                    "assert-invariants power_station_base_zero failed in shift {}",
-                    shift.index + 1
-                )));
+            let expected_station_base = Efficiency::try_from_percent_points(5.0)?;
+            for line in shift.efficiencies.room_lines.iter().filter(|line| {
+                blueprint
+                    .room(&RoomId::new(line.room_id.clone()))
+                    .is_some_and(|room| room.kind == FacilityKind::PowerPlant)
+            }) {
+                let room_id = RoomId::new(line.room_id.clone());
+                let ops = shift.assignment.operators_in(&room_id);
+                let expected_base =
+                    if ops.is_empty() || ops.iter().any(|op| op.work_mood == Some(0)) {
+                        Efficiency::ZERO
+                    } else {
+                        expected_station_base
+                    };
+                if line.base_efficiency != expected_base {
+                    return Err(Error::msg(format!(
+                        "assert-invariants power_station_base_efficiency failed in shift {} room {}: expected {}, got {}",
+                        shift.index + 1,
+                        line.room_id,
+                        expected_base,
+                        line.base_efficiency,
+                    )));
+                }
+                let expected_power = line.base_efficiency.try_add(line.operator_efficiency)?;
+                if line.power_efficiency != expected_power {
+                    return Err(Error::msg(format!(
+                        "assert-invariants power_station_total_efficiency failed in shift {} room {}: expected {}, got {}",
+                        shift.index + 1,
+                        line.room_id,
+                        expected_power,
+                        line.power_efficiency,
+                    )));
+                }
             }
         });
         let power_increments = shift

@@ -6,7 +6,9 @@ use crate::layout::{AssignBaseOptions, BaseBlueprint};
 use crate::operbox::OperBox;
 use crate::skill_table::SkillTable;
 
-use super::rotation_types::{TeamRotationReport, TeamShiftResult, TimedRotationProfile};
+use super::rotation_types::{
+    TeamAssignment, TeamRotationReport, TeamShiftResult, TimedRotationProfile,
+};
 
 mod abc;
 mod abc_candidates;
@@ -84,6 +86,44 @@ pub(super) const FINAL_INVARIANT_WARNING_PREFIX: &str = "rotation_final_invarian
 pub(super) const ORIGINIUM_PAIR_SYSTEM_ID: &str = "rotation_originium_pair";
 pub(super) const ORIGINIUM_PAIR_WARNING: &str = "originium pair preclaim failed";
 pub(super) const ORIGINIUM_PAIR_OPERATORS: [&str; 2] = ["泡泡", "火神"];
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn shift_allows_perception_consumers(
+    blueprint: &BaseBlueprint,
+    operbox: &OperBox,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    plan: &crate::layout::AssignmentPlan,
+    teams: &[TeamAssignment],
+    shifts: &[TeamShiftResult],
+    shift: &TeamShiftResult,
+    mood: f64,
+) -> bool {
+    let shared_across_teams = shifts.iter().any(|other| {
+        other.plan_index == shift.plan_index && other.active_teams != shift.active_teams
+    });
+    if !shared_across_teams {
+        return crate::layout::deferred_support::plan_allows_perception_consumers(
+            plan, blueprint, operbox, instances, table, mood, None,
+        );
+    }
+    let mut excluded: std::collections::HashSet<String> =
+        plan.excluded_operators.iter().cloned().collect();
+    for team in teams {
+        if !shift.active_teams.contains(&team.label) {
+            excluded.extend(team.operators.iter().cloned());
+        }
+    }
+    crate::layout::deferred_support::plan_allows_perception_consumers(
+        plan,
+        blueprint,
+        operbox,
+        instances,
+        table,
+        mood,
+        Some(&excluded),
+    )
+}
 
 /// 全基建 αβγ 三队均衡轮休排班（公孙长乐替补池模型）。
 ///

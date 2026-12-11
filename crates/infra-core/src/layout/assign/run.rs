@@ -229,7 +229,8 @@ fn resolve_work_layout_with_projection(
         options.auto_rotation,
         &occupancy.project_blocking_names(None),
         assume_four_durin,
-        project_rosemary_for_trade,
+        project_rosemary_for_trade
+            && crate::layout::deferred_support::perception_projection_is_eligible(),
     )
 }
 

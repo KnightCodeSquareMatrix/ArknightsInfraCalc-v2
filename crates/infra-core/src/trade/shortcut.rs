@@ -9,10 +9,7 @@ use crate::trade::input::TradeOrderKind;
 use crate::trade::order_mechanic::{OrderMechanicResult, SpecialOrderKind};
 
 pub use cache::{default_shortcuts_path, load_trade_shortcuts};
-pub(crate) use cache::{
-    parse_trade_shortcuts_cache_from_bytes, required_community_unit_trade_per_day_by_id,
-    TradeShortcutCache,
-};
+pub(crate) use cache::{parse_trade_shortcuts_cache_from_bytes, TradeShortcutCache};
 
 pub(crate) use exclusivity::trade_station_exclusive_violation_refs;
 pub use exclusivity::{
@@ -196,7 +193,14 @@ impl TradeShortcutMatch {
             (SpecialOrderKind::ClosureSpecial, 2.0, 144.0 / 2.0)
         } else {
             let long_avg = matchers::long_invest_bonus_avg(self.entry.tailor_tier, &dist);
-            let (gold_avg, mpg) = matchers::expected_from_dist(&dist, long_avg);
+            let breach_add = if self.entry.id == "gsl_docus_solo_e0" {
+                1
+            } else if self.entry.tailor_tier == ShortcutTailorTier::Docus {
+                2
+            } else {
+                0
+            };
+            let (gold_avg, mpg) = matchers::expected_from_dist(&dist, long_avg, breach_add);
             (SpecialOrderKind::NormalGold, gold_avg, mpg)
         };
 

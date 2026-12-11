@@ -389,6 +389,10 @@ impl AssignmentPlan {
         self.auto_rotation || self.skipped_system_ids.contains(system_id)
     }
 
+    pub(crate) fn has_anchor(&self, name: &str) -> bool {
+        self.anchors.iter().any(|anchor| anchor.operator == name)
+    }
+
     /// 空 Peak 计划：无体系、无 anchor、无约束。
     pub(crate) fn empty() -> Self {
         Self {
@@ -604,7 +608,13 @@ impl AssignmentPlan {
             let mut members = matching_members(FacilityKind::Factory, &["迷迭香"], 0);
             members.extend(matching_members(FacilityKind::TradePost, &["黑键"], 0));
             if !members.is_empty() {
-                members.extend(matching_members(FacilityKind::Office, &["絮雨"], 2));
+                let has_rosemary =
+                    !matching_members(FacilityKind::Factory, &["迷迭香"], 2).is_empty();
+                let has_black_key =
+                    !matching_members(FacilityKind::TradePost, &["黑键"], 2).is_empty();
+                if has_rosemary && has_black_key {
+                    members.extend(matching_members(FacilityKind::Office, &["絮雨"], 2));
+                }
                 members.extend(matching_members(
                     FacilityKind::ControlCenter,
                     &["夕", "令"],

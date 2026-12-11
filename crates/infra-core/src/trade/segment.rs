@@ -3,7 +3,7 @@
 //! 数据：`data/trade_segments.json`；求解命中见 `match_registered_trade_segment`；
 //! meta 落位见 `search/role_pick.rs`。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -83,6 +83,7 @@ pub(crate) struct TradeSegmentCache {
     priority_order: Vec<usize>,
     by_id: HashMap<String, usize>,
     roles: HashMap<String, TradeRoleDef>,
+    required_source_buffs: HashSet<String>,
 }
 
 impl TradeSegmentCache {
@@ -106,12 +107,22 @@ impl TradeSegmentCache {
             }
             roles.insert(role.id.clone(), role);
         }
+        let required_source_buffs = file
+            .segments
+            .iter()
+            .filter_map(|segment| segment.producer.required_control_buff_id.clone())
+            .collect();
         Ok(Self {
             segments: file.segments,
             priority_order,
             by_id,
             roles,
+            required_source_buffs,
         })
+    }
+
+    pub(crate) fn required_source_buffs(&self) -> &HashSet<String> {
+        &self.required_source_buffs
     }
 
     pub(crate) fn segment(&self, id: &str) -> Option<&TradeSegmentDef> {

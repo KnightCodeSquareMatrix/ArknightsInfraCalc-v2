@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::instances::OperatorInstances;
 use crate::layout::{
-    assign_manu_room_with_anchors, AssignBaseOptions, BaseAssignment, BaseBlueprint, FacilityKind,
-    LayoutContext, RoomId, RoomProduct,
+    assign_manu_room_with_anchors, AssignBaseOptions, AssignmentPlan, BaseAssignment,
+    BaseBlueprint, FacilityKind, LayoutContext, RoomId, RoomProduct,
 };
 use crate::operbox::OperBox;
 use crate::pool::{ManuPool, ManuPoolEntry};
@@ -206,6 +206,9 @@ pub(super) struct AbyssalBuildCtx<'a> {
     pub(super) required_manu_by_room: &'a HashMap<RoomId, Vec<String>>,
     pub(super) forbid_same_room: &'a [(String, String)],
     pub(super) admitted_control_producer: Option<&'a str>,
+    pub(super) peak_plan: &'a AssignmentPlan,
+    pub(super) mood: f64,
+    pub(super) resting_ops: &'a HashSet<String>,
 }
 
 pub(super) fn abyssal_control_producer(
@@ -341,6 +344,19 @@ pub(super) fn build_abyssal_s2_candidates(
         &ctx.options.cancel,
     )?;
 
+    let mut perception_excluded: HashSet<String> =
+        ctx.peak_plan.excluded_operators.iter().cloned().collect();
+    perception_excluded.extend(ctx.resting_ops.iter().cloned());
+    let perception_active = crate::layout::deferred_support::plan_allows_perception_consumers(
+        ctx.peak_plan,
+        ctx.blueprint,
+        ctx.operbox,
+        ctx.instances,
+        ctx.table,
+        ctx.mood,
+        Some(&perception_excluded),
+    );
+
     let mut out = Vec::new();
     for counts in count_vectors {
         ctx.options.cancel.check()?;
@@ -350,6 +366,13 @@ pub(super) fn build_abyssal_s2_candidates(
         }
         let mut used = candidate.operator_names();
         used.extend(ctx.blocked_ops.iter().cloned());
+        if !perception_active {
+            for name in crate::layout::deferred_support::PERCEPTION_CONSUMER_OPERATORS {
+                if !ctx.peak_plan.has_anchor(name) {
+                    used.insert(name.to_string());
+                }
+            }
+        }
         let mut next_hunter = 0;
         let mut ok = true;
         for (room_idx, count) in counts.iter().copied().enumerate() {

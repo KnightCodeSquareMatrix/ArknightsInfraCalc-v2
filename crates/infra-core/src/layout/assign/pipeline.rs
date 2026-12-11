@@ -70,6 +70,9 @@ pub(super) fn run_shift_pipeline_with_shared(
     // 编排落位（execute_plan_with_occupancy：fixed/anchor core → assignment + occupancy，跳过无用投影）。
     let (assignment, occupancy) =
         execute_plan_with_occupancy(blueprint, operbox, table, plan, seed)?;
+    let _perception_projection = crate::layout::deferred_support::enter_perception_projection(
+        plan.perception_deferred_eligible,
+    );
     let mut run = AssignmentRun::new(
         blueprint, operbox, instances, table, options, assignment, occupancy,
     );
@@ -117,6 +120,8 @@ pub(super) fn run_shift_pipeline_with_shared(
         &mut run,
         plan,
         &pools.trade_pool,
+        &pools.control_pool,
+        &control_exclusions,
         optional_precision,
     )?;
     timer.mark("four_gold_local");
@@ -361,8 +366,7 @@ fn apply_winner_shadow_and_nomination(
             run.state = candidate_state;
         }
     }
-    if run.state.nomination.is_some() {
-        let offices = offices.unwrap_or(&[]);
+    if let Some(offices) = offices {
         reconcile_peak_nomination(
             run,
             plan,

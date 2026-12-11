@@ -455,22 +455,6 @@ impl TradeShortcutCache {
     }
 }
 
-pub(crate) fn required_community_unit_trade_per_day_by_id(
-    id: &str,
-    level: u8,
-    reference: f64,
-) -> Result<f64> {
-    let cache = trade_shortcut_cache_result()?;
-    let entry = cache
-        .get_by_id(id)
-        .ok_or_else(|| crate::error::Error::msg(format!("missing trade shortcut {id}")))?;
-    entry
-        .unit_output
-        .as_ref()
-        .map(|rule| rule.unit_trade_per_day(level, reference))
-        .ok_or_else(|| crate::error::Error::msg(format!("{id} has no community unit_output")))
-}
-
 pub(crate) fn parse_trade_shortcuts_cache_from_bytes(bytes: &[u8]) -> Result<TradeShortcutCache> {
     let raw = std::str::from_utf8(bytes)
         .map_err(|err| crate::error::Error::msg(format!("trade_shortcuts utf8: {err}")))?;

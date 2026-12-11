@@ -16,6 +16,7 @@ use crate::recycle::evaluate_recycle;
 use crate::skill_table::SkillTable;
 use crate::trade::input::TradeRoomInput;
 use crate::trade::solve_trade_with_shift;
+use crate::trade::solver::solve_trade_with_shift_allow_exclusivity_overlap;
 
 use super::rotation_types::{DailyProduction, RoomEfficiencyLine, ShiftEfficiencies};
 
@@ -65,6 +66,48 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model_and_cancel(
     shift_hours: f64,
     mood_model: Option<&MoodModel>,
     cancel: &CancelToken,
+) -> Result<ShiftEfficiencies> {
+    evaluate_base_assignment_efficiencies_inner(
+        blueprint,
+        assignment,
+        instances,
+        table,
+        shift_hours,
+        mood_model,
+        cancel,
+        false,
+    )
+}
+
+pub(crate) fn evaluate_base_assignment_efficiencies_for_manual(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    shift_hours: f64,
+) -> Result<ShiftEfficiencies> {
+    evaluate_base_assignment_efficiencies_inner(
+        blueprint,
+        assignment,
+        instances,
+        table,
+        shift_hours,
+        None,
+        &CancelToken::none(),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_base_assignment_efficiencies_inner(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    shift_hours: f64,
+    mood_model: Option<&MoodModel>,
+    cancel: &CancelToken,
+    allow_trade_exclusivity_overlap: bool,
 ) -> Result<ShiftEfficiencies> {
     cancel.check()?;
     if let Some(model) = mood_model {
@@ -153,7 +196,11 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model_and_cancel(
                 layout: Arc::new(room.layout.clone()),
                 active_order_kind: room.order,
             };
-            let result = solve_trade_with_shift(&input, table, shift_hours)?;
+            let result = if allow_trade_exclusivity_overlap {
+                solve_trade_with_shift_allow_exclusivity_overlap(&input, table, shift_hours)?
+            } else {
+                solve_trade_with_shift(&input, table, shift_hours)?
+            };
             trade_efficiency = trade_efficiency.try_add(result.efficiency.final_efficiency)?;
             line.trade_efficiency = result.efficiency.final_efficiency;
             line.trade_skill_efficiency = result.efficiency.paper.skill_efficiency;
@@ -298,6 +345,7 @@ pub(crate) fn evaluate_base_assignment_efficiencies_with_model_and_cancel(
         let result = solve_power(&input, table)?;
         let efficiency = result.final_efficiency;
         power_increments.push(efficiency);
+        line.base_efficiency = result.base_efficiency;
         line.power_efficiency = efficiency;
         line.power_skill_efficiency = result.skill_efficiency;
         let op_eff_millis = i128::from(result.skill_efficiency.millis())

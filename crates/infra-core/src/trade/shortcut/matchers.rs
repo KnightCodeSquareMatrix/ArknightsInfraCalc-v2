@@ -616,7 +616,7 @@ fn station_bonus_efficiency_anchor(entry: &TradeShortcutEntry) -> Efficiency {
 
 pub(super) fn distribution_for_tier(tier: ShortcutTailorTier, level: u8) -> GoldDistribution {
     if level < 3 {
-        return GoldDistribution::regular_lv3();
+        return GoldDistribution::for_trade_level(level);
     }
     match tier {
         ShortcutTailorTier::Beta => GoldDistribution::beta_peak_lv3(),
@@ -642,15 +642,24 @@ pub(super) fn long_invest_bonus_avg(tier: ShortcutTailorTier, dist: &GoldDistrib
     }
 }
 
-pub(super) fn expected_from_dist(dist: &GoldDistribution, long_bonus: f64) -> (f64, f64) {
+pub(super) fn expected_from_dist(
+    dist: &GoldDistribution,
+    long_bonus: f64,
+    breach_add: i32,
+) -> (f64, f64) {
     let mut gold = 0.0;
-    let mut mpg_weighted = 0.0;
+    let mut exp_dur = 0.0;
     for (g, p) in [(2u8, dist.p2), (3, dist.p3), (4, dist.p4)] {
         let (dur, lmd) = tier_params(g);
         let lmd_adj = lmd + if g == 4 { long_bonus } else { 0.0 };
-        gold += p * g as f64;
-        mpg_weighted += p * (dur / g as f64);
+        let delivered_gold = if breach_add > 0 && g < 4 {
+            (g as i32 + breach_add) as f64
+        } else {
+            g as f64
+        };
+        gold += p * delivered_gold;
+        exp_dur += p * dur;
         let _ = lmd_adj;
     }
-    (gold, mpg_weighted)
+    (gold, if gold > 0.0 { exp_dur / gold } else { 0.0 })
 }

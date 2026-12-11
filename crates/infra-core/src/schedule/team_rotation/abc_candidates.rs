@@ -7,20 +7,117 @@ use crate::mood::{resolve_mood_model, MoodModel};
 use crate::operbox::OperBox;
 use crate::pool::build_trade_pool;
 use crate::skill_table::SkillTable;
+use crate::trade::efficiency::{RIIC_GOLD_VALUE_WEIGHT, RIIC_TRADE_LMD_WEIGHT};
 use crate::trade::legality::witch_core_station_ok;
 use crate::trade::shortcut::match_witch_group_shortcut;
 
 use super::super::fiammetta_events;
-use super::super::rotation_types::{TeamRotationReport, TeamShiftResult, TimedRotationProfile};
+use super::super::rotation_types::{
+    DailyProduction, ShiftEfficiencies, ShiftTransition, TeamRotationReport, TeamShiftResult,
+    TimedRotationProfile,
+};
 use super::*;
+
+fn daily_trade_saved_gold_for_efficiencies<'a>(
+    shifts: impl IntoIterator<Item = (f64, &'a ShiftEfficiencies)>,
+) -> f64 {
+    let shifts: Vec<_> = shifts.into_iter().collect();
+    let total_hours: f64 = shifts.iter().map(|(hours, _)| *hours).sum();
+    if total_hours <= 0.0 {
+        return 0.0;
+    }
+    shifts
+        .into_iter()
+        .map(|(hours, efficiencies)| {
+            let weight = hours / total_hours;
+            let shift_saved_gold: f64 = efficiencies
+                .room_lines
+                .iter()
+                .map(|line| line.gold_equivalent_efficiency.as_f64().max(0.0) * 10_000.0)
+                .sum();
+            shift_saved_gold * weight
+        })
+        .sum()
+}
+
+/// 计算贸易站等效省赤金的 24h 日均当量（仅用于菲亚 N/A/B 候选终评比较）。
+///
+/// 不修改 `report.daily.production.pure_gold` 或任何对外 DTO 字段。
+/// `finalize_timed_rotation` 完成后，各班 `room_lines` 中的 `gold_equivalent_efficiency`
+/// 已含菲亚续段修正；乘以 `10_000.0` 再按班次时长加权得到日均省赤金。
+pub(super) fn daily_trade_saved_gold(report: &TeamRotationReport) -> f64 {
+    daily_trade_saved_gold_for_efficiencies(
+        report
+            .shifts
+            .iter()
+            .map(|shift| (shift.duration_hours, &shift.efficiencies)),
+    )
+}
+
+/// 知识库改良无人机 `0.5 : 0.8 : 1` 经验当量综合价值公式（含贸易省赤金 `saved_gold`）。
+pub(super) fn daily_production_kb_value(prod: &DailyProduction, saved_gold: f64) -> f64 {
+    RIIC_TRADE_LMD_WEIGHT * prod.lmd
+        + RIIC_GOLD_VALUE_WEIGHT * (prod.pure_gold + saved_gold)
+        + prod.battle_records
+        + 33.33 * prod.orundum
+        + 333.33 * prod.originium_shards
+}
 
 /// N/A/B 三候选各自独立完整求解后的唯一策略价值。
 ///
-/// 三项产物先按完整轮换周期归一为 daily.production，再按用户裁决的策略权重
-/// 统一为可比较的值。该值只用于菲亚候选比较，不改变报告中的原始产物字段。
+/// 按知识库改良无人机 `0.5 : 0.8 : 1` 经验当量口径统一折算（含贸易省赤金 `saved_gold`），
+/// 并在比较前先按完整轮换周期归一到 24h。该值只用于菲亚候选比较，不改变报告中的原始产物字段。
 pub(super) fn fiammetta_candidate_value(report: &TeamRotationReport) -> f64 {
-    let production = &report.daily.production;
-    production.lmd + production.pure_gold + production.battle_records * 1.25
+    daily_production_kb_value(&report.daily.production, daily_trade_saved_gold(report))
+}
+
+/// 在 `finalize_timed_rotation` 之前基于各班 `assignment` 与菲亚续段标记重算完整 `kb_value`。
+/// 严格复用与 `finalize_timed_rotation` 一致的效率与续段评分函数。
+pub(super) fn shifts_kb_value(
+    blueprint: &BaseBlueprint,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    shifts: &[TeamShiftResult],
+    mood_model: Option<&MoodModel>,
+    cancel: &crate::cancel::CancelToken,
+) -> Result<f64> {
+    cancel.check()?;
+    let mut scored_efficiencies = Vec::with_capacity(shifts.len());
+    for shift in shifts {
+        cancel.check()?;
+        let mut assignment = shift.assignment.clone();
+        assignment.sort_trade_gold_flow_operators(blueprint);
+        let efficiencies = if shift.transition == ShiftTransition::FiammettaOnly {
+            let target_room = shift.fiammetta.as_ref().map(|action| &action.room_id);
+            score_fiammetta_continuation(
+                blueprint,
+                &assignment,
+                instances,
+                table,
+                target_room,
+                mood_model,
+                cancel,
+            )?
+        } else {
+            super::super::base_rotation::evaluate_base_assignment_efficiencies_with_model_and_cancel(
+                blueprint,
+                &assignment,
+                instances,
+                table,
+                shift.duration_hours,
+                mood_model,
+                cancel,
+            )?
+        };
+        scored_efficiencies.push((shift.duration_hours, efficiencies));
+    }
+    let refs: Vec<(f64, &ShiftEfficiencies)> = scored_efficiencies
+        .iter()
+        .map(|(hours, efficiencies)| (*hours, efficiencies))
+        .collect();
+    let production = super::super::average_assignment_production(blueprint, &refs);
+    let saved_gold = daily_trade_saved_gold_for_efficiencies(refs);
+    Ok(daily_production_kb_value(&production, saved_gold))
 }
 
 /// A 分支 trade_core 偏好的 alternative id。按 D4 降级：单金单贸易站 153 布局优先
@@ -517,7 +614,8 @@ pub(super) fn candidate_target_names(report: &TeamRotationReport) -> Vec<String>
 }
 
 /// 把最终化后的候选排班报告写入指定目录（N.json / A.json / B.json）。
-/// 仅用于调试与对比；目录不存在时创建，写入失败不阻断主流程。
+/// 仅用于调试与对比；`value_policy` 记为 `saved_gold` 计入且按知识库 `0.5 : 0.8 : 1` 经验当量口径。
+/// 目录不存在时创建，写入失败不阻断主流程。
 pub(super) fn write_candidate_report(
     directory: Option<&std::path::Path>,
     name: &str,
@@ -530,14 +628,20 @@ pub(super) fn write_candidate_report(
         return;
     };
     let value = fiammetta_candidate_value(report);
+    let saved_gold = daily_trade_saved_gold(report);
     let payload = serde_json::json!({
         "schema_version": 1,
         "candidate": name,
         "value_policy": {
-            "lmd": 1.0,
-            "pure_gold": 1.0,
-            "battle_records": 1.25
+            "policy": "0.5 : 0.8 : 1 empirical equivalent with saved_gold",
+            "lmd": RIIC_TRADE_LMD_WEIGHT,
+            "pure_gold": RIIC_GOLD_VALUE_WEIGHT,
+            "saved_gold": RIIC_GOLD_VALUE_WEIGHT,
+            "battle_records": 1.0,
+            "orundum": 33.33,
+            "originium_shards": 333.33
         },
+        "saved_gold": saved_gold,
         "value": value,
         "daily_production": report.daily.production,
         "report": report
@@ -574,21 +678,27 @@ pub(super) fn attach_fiammetta_target_actions(
     }
     let mood_model = resolve_mood_model(mood_model)?;
     let action_budget = slots.len();
-    let action_indices = if matches!(
+    let requires_continuous_target = matches!(
         profile,
-        TimedRotationProfile::GenericMainBackup | TimedRotationProfile::GenericAbc
-    ) {
-        slots
-    } else {
-        (0..shifts.len()).collect()
-    };
+        TimedRotationProfile::Abc12_6_6
+            | TimedRotationProfile::Abc12_12_12
+            | TimedRotationProfile::GenericAbc
+            | TimedRotationProfile::Fiammetta8_8_4_4
+    );
     let mut used_slots = 0usize;
     let mut consumed_shifts = HashSet::new();
     for target in targets {
         if used_slots >= action_budget {
             break;
         }
-        let Some(slot) = action_indices.iter().copied().find(|slot| {
+        if requires_continuous_target
+            && shifts.iter().any(|shift| {
+                fiammetta_assignment_target_room(blueprint, &shift.assignment, target).is_none()
+            })
+        {
+            continue;
+        }
+        let Some(slot) = slots.iter().copied().find(|slot| {
             !consumed_shifts.contains(slot)
                 && shifts[*slot].assignment.iter_rooms().any(|room| {
                     blueprint.room(&room.room_id).is_some_and(|spec| {

@@ -58,7 +58,11 @@ pub(super) fn control_prefix_is_legal(
     Ok(!result.effect_ledger.has_conflicting_effect_sources())
 }
 
-pub(super) fn static_gates_match(gates: &[GateSpec], ctx: &RuleCompileContext<'_>) -> bool {
+pub(super) fn static_gates_match(
+    gates: &[GateSpec],
+    ctx: &RuleCompileContext<'_>,
+    excluded: &HashSet<String>,
+) -> bool {
     gates.iter().all(|gate| match gate {
         GateSpec::FacilityCount { facility, min, max } => {
             in_range(ctx.blueprint.count_facility(*facility), *min, *max)
@@ -88,10 +92,18 @@ pub(super) fn static_gates_match(gates: &[GateSpec], ctx: &RuleCompileContext<'_
             in_range(count, *min, *max)
         }
         GateSpec::ResourceAtLeast { .. } | GateSpec::TradeRoleFeasible { .. } => true,
-        GateSpec::OperatorAvailable { name, elite } => ctx
-            .operbox
-            .progress_of(name)
-            .is_some_and(|progress| progress.elite >= *elite),
+        GateSpec::OperatorAvailable {
+            name,
+            elite,
+            facility,
+        } => {
+            ctx.operbox
+                .progress_of(name)
+                .is_some_and(|progress| progress.elite >= *elite)
+                && facility.is_none_or(|kind| {
+                    !excluded.contains(name) && ctx.operbox.admits_facility(name, kind)
+                })
+        }
         GateSpec::OperatorUnavailable { name, elite } => ctx
             .operbox
             .progress_of(name)

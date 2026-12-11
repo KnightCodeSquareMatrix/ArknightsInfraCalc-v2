@@ -151,7 +151,7 @@ fn try_admit_rule_with_skipped<'a>(
         if alternative.explicit_only && ctx.preferences.get(&rule.id) != Some(&alternative.id) {
             continue;
         }
-        if !static_gates_match(&alternative.gates, ctx) {
+        if !static_gates_match(&alternative.gates, ctx, excluded) {
             continue;
         }
         if alternative
@@ -171,7 +171,7 @@ fn try_admit_rule_with_skipped<'a>(
             .filter(|pack| {
                 !disabled_conditional_packs.contains(&format!("{}:{}", rule.id, pack.id))
             })
-            .filter(|pack| static_gates_match(&pack.gates, ctx))
+            .filter(|pack| static_gates_match(&pack.gates, ctx, excluded))
             .map(|pack| {
                 (
                     roles_with_conditional_pack(&alternative.roles, pack),

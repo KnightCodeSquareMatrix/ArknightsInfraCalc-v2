@@ -4,6 +4,44 @@ use crate::efficiency::Efficiency;
 
 /// 三级普通赤金贸易站在 100% 效率、24h 下的社区基准龙门币产出。
 pub const GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY: f64 = 10_265.0;
+/// 知识库 `0.5 : 0.8 : 1` 口径下的贸易龙门币权重。
+pub const RIIC_TRADE_LMD_WEIGHT: f64 = 0.5;
+/// 知识库 `0.5 : 0.8 : 1` 口径下的赤金权重。
+pub const RIIC_GOLD_VALUE_WEIGHT: f64 = 0.8;
+/// 单位等效赤金产出折算为贸易龙门币产出的倍率（`0.8 / 0.5 = 1.6`）。
+pub const RIIC_GOLD_TO_TRADE_LMD_RATIO: f64 = RIIC_GOLD_VALUE_WEIGHT / RIIC_TRADE_LMD_WEIGHT;
+
+/// 由 `final_efficiency` 与 `gold_equivalent_efficiency` 按 `0.5 : 0.8` 口径推导搜索竞争分。
+pub fn ranking_efficiency_from_parts(
+    final_efficiency: Efficiency,
+    gold_equivalent_efficiency: Efficiency,
+) -> crate::error::Result<Efficiency> {
+    if gold_equivalent_efficiency == Efficiency::ZERO {
+        return Ok(final_efficiency);
+    }
+    let gold_bonus = Efficiency::try_from_decimal(
+        gold_equivalent_efficiency.as_f64()
+            * ((RIIC_GOLD_TO_TRADE_LMD_RATIO * 10_000.0) / GOLD_TRADE_REFERENCE_OUTPUT_PER_DAY),
+    )?;
+    final_efficiency.try_add(gold_bonus)
+}
+
+/// 感知链中`黑键 E2`「乐感」在制造站`迷迭香 E2`上带来的纯金制造效率增益，
+/// 按 RIIC-knowledge `0.5 : 0.8 : 1` 权重折算为贸易站内部排序竞争分增量。
+pub(crate) fn perception_rosemary_trade_ranking_bonus(
+    dorm_occupant_count: u8,
+    reference_unit_output_per_day: f64,
+) -> f64 {
+    if dorm_occupant_count == 0
+        || !reference_unit_output_per_day.is_finite()
+        || reference_unit_output_per_day <= 0.0
+    {
+        return 0.0;
+    }
+    let delta_factory_eff = f64::from(dorm_occupant_count) / 100.0;
+    delta_factory_eff * (RIIC_GOLD_VALUE_WEIGHT * 10_000.0)
+        / (RIIC_TRADE_LMD_WEIGHT * reference_unit_output_per_day)
+}
 
 /// 纸面效率。内部统一使用无量纲小数，`1.0` 表示基础 100%。
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -58,9 +96,12 @@ pub struct TradeProductionBasis {
 pub struct TradeEfficiency {
     pub paper: PaperTradeEfficiency,
     pub production_basis: TradeProductionBasis,
-    /// 可直接用于产出预估和贸易搜索排序的最终效率。
+    /// 可直接用于产出预估的最终效率。
     #[serde(skip_serializing)]
     pub final_efficiency: Efficiency,
+    /// 仅用于内部搜索排序、剪枝与多房选组的竞争分（按 `0.5 : 0.8` 折算省赤金收益）。
+    #[serde(skip_serializing)]
+    pub ranking_efficiency: Efficiency,
     /// 新统一口径的总效率；不包含特殊组合的单位产出倍率。
     pub total_efficiency: Efficiency,
     /// 报表展示用：扣除基础、中枢与人头后的等效技能加成（无量纲）。
@@ -116,6 +157,17 @@ impl TradeEfficiency {
         };
         let total_efficiency = paper_factor;
         let final_efficiency = total_efficiency.try_multiply(unit_output_multiplier)?;
+        let ranking_efficiency =
+            if reference_unit_output_per_day > 0.0 && gold_unit_output_per_day > 0.0 {
+                let ranking_unit_output_per_day = enhanced_unit_output_per_day
+                    + RIIC_GOLD_TO_TRADE_LMD_RATIO * gold_unit_output_per_day;
+                let ranking_output_multiplier = Efficiency::try_from_decimal(
+                    ranking_unit_output_per_day / reference_unit_output_per_day,
+                )?;
+                total_efficiency.try_multiply(ranking_output_multiplier)?
+            } else {
+                final_efficiency
+            };
         let non_skill_efficiency = paper.base_efficiency.try_add(paper.control_efficiency)?;
         let equivalent_skill_efficiency = final_efficiency.try_sub(non_skill_efficiency)?;
         let gold_term = total_efficiency.try_multiply(gold_output_multiplier)?;
@@ -138,6 +190,7 @@ impl TradeEfficiency {
                 gold_unit_output_per_day,
             },
             final_efficiency,
+            ranking_efficiency,
             total_efficiency,
             equivalent_skill_efficiency,
             trade_equivalent_efficiency: equivalent_skill_efficiency,

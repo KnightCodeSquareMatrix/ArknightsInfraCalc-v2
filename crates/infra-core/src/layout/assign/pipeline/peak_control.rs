@@ -114,6 +114,34 @@ pub(super) fn prepare_peak_control_groups<'a>(
     } else {
         // Only the original dynamic-producer masks may reach production.
         let mut built_groups = BTreeMap::<usize, Vec<PreparedPeakControlCandidate<'_>>>::new();
+        let prepared_offices = super::super::office_control::PreparedOffices::for_plan(
+            blueprint,
+            &run.state.assignment,
+            plan,
+            control_pool,
+            &producer_layout,
+            options,
+            &offices,
+            &run.state.occupancy,
+        )?;
+        let paper_context = if joint {
+            super::super::office_control::PaperSharedContext::for_plan(
+                blueprint,
+                &run.state.assignment,
+                plan,
+                operbox,
+                instances,
+                table,
+                &producer_layout,
+                options,
+                &offices,
+                &run.state.occupancy,
+                false,
+                prepared_offices.as_ref(),
+            )?
+        } else {
+            None
+        };
         for mask in 0..(1usize << dynamic_producers.len()) {
             options.cancel.check()?;
             let required: HashSet<_> = dynamic_producers
@@ -145,7 +173,7 @@ pub(super) fn prepare_peak_control_groups<'a>(
             let candidate = if joint {
                 let all_excluded: HashSet<String> =
                     excluded.union(control_exclusions).cloned().collect();
-                super::super::office_control::choose_with_occupancy(
+                super::super::office_control::choose_with_paper_context(
                     blueprint,
                     &run.state.assignment,
                     plan,
@@ -161,6 +189,8 @@ pub(super) fn prepare_peak_control_groups<'a>(
                     &all_excluded,
                     &plan.control_candidate_requirements,
                     false,
+                    prepared_offices.as_ref(),
+                    paper_context.as_ref(),
                     |a, r, o| {
                         Ok(crate::layout::plan_admits_workplace_candidate(
                             blueprint, plan, a, r, o, instances, table,
