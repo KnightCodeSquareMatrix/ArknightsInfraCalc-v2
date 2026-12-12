@@ -16,6 +16,7 @@
     "mood_rates_snapshot_response",
     "mood_simulate_request",
     "mood_simulate_response",
+    "mood_simulate_v2_response",
     "schedule_export_request",
     "schedule_export_response",
     "schedule_import_request",
@@ -59,6 +60,9 @@
     },
     "mood_simulate_response": {
       "$ref": "#/definitions/MoodSimulateResponse"
+    },
+    "mood_simulate_v2_response": {
+      "$ref": "#/definitions/MoodSimulateV2Response"
     },
     "schedule_export_request": {
       "$ref": "#/definitions/ScheduleExportRequest"
@@ -2979,6 +2983,38 @@
         }
       }
     },
+    "DormSlotLockInput": {
+      "description": "Typed dormitory bed lock input (`{ room_id, slot_index, from_shift, operator }`).\n\n`operator: None` (serialized explicitly as `null`) represents an empty-bed lock that blocks autofill and idle rest placement.",
+      "type": "object",
+      "required": [
+        "from_shift",
+        "room_id",
+        "slot_index"
+      ],
+      "properties": {
+        "from_shift": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "operator": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "room_id": {
+          "type": "string"
+        },
+        "slot_index": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
     "Efficiency": {
       "type": "number"
     },
@@ -3345,6 +3381,12 @@
             "type": "string"
           }
         },
+        "dorm_slot_locks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DormSlotLockInput"
+          }
+        },
         "external_operator_names": {
           "default": [],
           "type": "array",
@@ -3570,8 +3612,7 @@
       "type": "object",
       "required": [
         "enabled",
-        "mode",
-        "wait"
+        "mode"
       ],
       "properties": {
         "enabled": {
@@ -3581,6 +3622,7 @@
           "$ref": "#/definitions/MoodFiammettaMode"
         },
         "wait": {
+          "default": false,
           "type": "boolean"
         }
       },
@@ -3628,6 +3670,52 @@
         }
       }
     },
+    "MoodIdleCandidateV2": {
+      "description": "Indexed idle candidate entry in `MoodSimulateV2Response`.",
+      "type": "object",
+      "required": [
+        "cycle",
+        "mood",
+        "op",
+        "options",
+        "shift"
+      ],
+      "properties": {
+        "cycle": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "mood": {
+          "type": "number",
+          "format": "double"
+        },
+        "op": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MoodIdleDormOptionV2"
+          }
+        },
+        "room": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "shift": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
     "MoodIdleDormOperator": {
       "description": "Candidate dorm placement option for an idle operator.",
       "type": "object",
@@ -3665,6 +3753,44 @@
         },
         "room": {
           "type": "string"
+        }
+      }
+    },
+    "MoodIdleDormOptionV2": {
+      "description": "Compact dormitory placement option for an idle candidate in `MoodSimulateV2Response`.",
+      "type": "object",
+      "required": [
+        "free",
+        "ops",
+        "room"
+      ],
+      "properties": {
+        "free": {
+          "type": "boolean"
+        },
+        "ops": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": [
+              {
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0.0
+              },
+              {
+                "type": "number",
+                "format": "double"
+              }
+            ],
+            "maxItems": 2,
+            "minItems": 2
+          }
+        },
+        "room": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
         }
       }
     },
@@ -3723,6 +3849,75 @@
         }
       }
     },
+    "MoodOperatorTrackV2": {
+      "description": "Per-operator compact mood trajectory track for `MoodSimulateV2Response`.",
+      "type": "object",
+      "required": [
+        "op",
+        "pieces"
+      ],
+      "properties": {
+        "end_mood": {
+          "type": "number",
+          "format": "double"
+        },
+        "op": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "pieces": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": [
+              {
+                "type": "number",
+                "format": "double"
+              },
+              {
+                "type": "number",
+                "format": "double"
+              },
+              {
+                "type": "number",
+                "format": "double"
+              },
+              {
+                "type": "number",
+                "format": "double"
+              },
+              {
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0.0
+              }
+            ],
+            "maxItems": 5,
+            "minItems": 5
+          }
+        },
+        "point_rate_overrides": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": [
+              {
+                "type": "number",
+                "format": "double"
+              },
+              {
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0.0
+              }
+            ],
+            "maxItems": 2,
+            "minItems": 2
+          }
+        }
+      }
+    },
     "MoodRateItem": {
       "description": "Single rule contribution in a mood rate ledger.",
       "type": "object",
@@ -3765,6 +3960,77 @@
             "string",
             "null"
           ]
+        }
+      }
+    },
+    "MoodRateItemV2": {
+      "description": "Indexed single rule contribution in a v2 mood rate ledger (`POST /v1/mood/simulate-v2`).",
+      "type": "object",
+      "required": [
+        "applied",
+        "delta",
+        "label",
+        "rule_id",
+        "scope",
+        "side"
+      ],
+      "properties": {
+        "applied": {
+          "type": "boolean"
+        },
+        "delta": {
+          "type": "number",
+          "format": "double"
+        },
+        "label": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "rule_id": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "side": {
+          "$ref": "#/definitions/MoodRateSide"
+        },
+        "skill": {
+          "type": "string"
+        }
+      }
+    },
+    "MoodRateLedgerV2": {
+      "description": "Compact interned rate ledger (`c` consume, `r` recover, `n` net, `items` breakdown).\n\n`rate_ledgers[0]` is always the canonical zero/empty ledger `{ c: 0, r: 0, n: 0, items: [] }`.",
+      "type": "object",
+      "required": [
+        "c",
+        "items",
+        "n",
+        "r"
+      ],
+      "properties": {
+        "c": {
+          "type": "number",
+          "format": "double"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MoodRateItemV2"
+          }
+        },
+        "n": {
+          "type": "number",
+          "format": "double"
+        },
+        "r": {
+          "type": "number",
+          "format": "double"
         }
       }
     },
@@ -3836,6 +4102,60 @@
         }
       }
     },
+    "MoodRoomSegmentV2": {
+      "description": "Compact room occupancy segment covering `[start, end)` for `(cycle, shift)`.",
+      "type": "object",
+      "required": [
+        "cycle",
+        "end",
+        "rooms",
+        "shift",
+        "start"
+      ],
+      "properties": {
+        "cycle": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "end": {
+          "type": "number",
+          "format": "double"
+        },
+        "rooms": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": [
+              {
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0.0
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0.0
+                }
+              }
+            ],
+            "maxItems": 2,
+            "minItems": 2
+          }
+        },
+        "shift": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "start": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
     "MoodSimulateRequest": {
       "description": "Mood trajectory simulation request for `POST /v1/mood/simulate`.",
       "type": "object",
@@ -3862,6 +4182,12 @@
           "type": "array",
           "items": {
             "type": "string"
+          }
+        },
+        "dorm_slot_locks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DormSlotLockInput"
           }
         },
         "fiammetta_enabled": {
@@ -3900,6 +4226,16 @@
           "items": {
             "$ref": "#/definitions/ContractOperBoxEntry"
           }
+        },
+        "schedule_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ManualScheduleMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "shifts": {
           "type": "array",
@@ -4001,6 +4337,120 @@
         }
       }
     },
+    "MoodSimulateV2Response": {
+      "description": "Compact indexed mood trajectory simulation response for `POST /v1/mood/simulate-v2`.",
+      "type": "object",
+      "required": [
+        "cycle_ends",
+        "effective_dorm_locks",
+        "elapsed_ms",
+        "events",
+        "idle_candidates",
+        "input_version",
+        "operators",
+        "rate_ledgers",
+        "room_segments",
+        "rooms",
+        "schema_version",
+        "total_hours",
+        "tracks",
+        "warnings"
+      ],
+      "properties": {
+        "cycle_ends": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": [
+                {
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0.0
+                },
+                {
+                  "type": "number",
+                  "format": "double"
+                }
+              ],
+              "maxItems": 2,
+              "minItems": 2
+            }
+          }
+        },
+        "effective_dorm_locks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MoodTimelineEventV2"
+          }
+        },
+        "idle_candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MoodIdleCandidateV2"
+          }
+        },
+        "input_version": {
+          "type": "string"
+        },
+        "operators": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rate_ledgers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MoodRateLedgerV2"
+          }
+        },
+        "room_segments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MoodRoomSegmentV2"
+          }
+        },
+        "rooms": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 2
+        },
+        "total_hours": {
+          "type": "number",
+          "format": "double"
+        },
+        "tracks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MoodOperatorTrackV2"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "MoodTimelineEvent": {
       "description": "Deterministic timeline event with exact left/right mood and room limits.",
       "type": "object",
@@ -4071,6 +4521,70 @@
               "type": "string"
             }
           }
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "shift": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "target": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "time": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "MoodTimelineEventV2": {
+      "description": "Indexed timeline event for `MoodSimulateV2Response`.\n\n`op` is intentionally serialized explicitly (`null` when absent, never omitted) to satisfy strict consumer validation (`event.op === null`).",
+      "type": "object",
+      "required": [
+        "cycle",
+        "kind",
+        "op",
+        "seq",
+        "shift",
+        "time"
+      ],
+      "properties": {
+        "cycle": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "kind": {
+          "$ref": "#/definitions/MoodEventKind"
+        },
+        "op": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "room": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
         },
         "seq": {
           "type": "integer",
@@ -4615,6 +5129,12 @@
           "type": "array",
           "items": {
             "type": "string"
+          }
+        },
+        "dorm_slot_locks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DormSlotLockInput"
           }
         },
         "execution_complete": {

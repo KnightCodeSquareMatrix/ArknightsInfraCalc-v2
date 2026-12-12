@@ -282,7 +282,29 @@ fn build_openapi_document() -> Result<Value, Error> {
                     "408": json_response("Request timed out or cancelled", "ApiErrorResponse"),
                     "413": payload_too_large_response(),
                     "415": json_response("Unsupported Media Type (expected application/json)", "ApiErrorResponse"),
-                    "422": json_response("Domain validation failed", "ApiErrorResponse"),
+                    "422": json_response("Domain validation or response size limit failed", "ApiErrorResponse"),
+                    "429": json_response("Fast lane queue limit exceeded", "ApiErrorResponse"),
+                    "500": json_response("Internal solver error", "ApiErrorResponse"),
+                    "501": json_response("Mood simulation unsupported (`UNSUPPORTED`)", "ApiErrorResponse"),
+                    "503": json_response("Solver overloaded or shutting down", "ApiErrorResponse")
+                }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/mood/simulate-v2".to_string(),
+        json!({
+            "post": {
+                "operationId": "postMoodSimulateV2",
+                "summary": "Simulate multi-cycle mood trajectory returning compact indexed v2 response",
+                "requestBody": json_request_body("MoodSimulateRequest"),
+                "responses": {
+                    "200": json_response("Mood v2 simulation completed", "MoodSimulateV2Response"),
+                    "400": json_response("Invalid JSON or protocol envelope", "ApiErrorResponse"),
+                    "408": json_response("Request timed out or cancelled", "ApiErrorResponse"),
+                    "413": payload_too_large_response(),
+                    "415": json_response("Unsupported Media Type (expected application/json)", "ApiErrorResponse"),
+                    "422": json_response("Domain validation or response size limit failed", "ApiErrorResponse"),
                     "429": json_response("Fast lane queue limit exceeded", "ApiErrorResponse"),
                     "500": json_response("Internal solver error", "ApiErrorResponse"),
                     "501": json_response("Mood simulation unsupported (`UNSUPPORTED`)", "ApiErrorResponse"),

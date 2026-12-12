@@ -26,7 +26,35 @@ use crate::types::RecipeKind;
 
 pub const HTTP_API_VERSION: &str = "v1";
 pub const HTTP_CONTRACT_VERSION: u32 = 2;
+pub const MOOD_SIMULATE_V2_SCHEMA_VERSION: u32 = 2;
 pub const SCHEDULE_MODEL_ID: &str = "isomorphic_shifts_v1";
+
+fn mood_v2_schema_version_schema(
+    _gen: &mut schemars::gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    schemars::schema::Schema::Object(schemars::schema::SchemaObject {
+        instance_type: Some(schemars::schema::InstanceType::Integer.into()),
+        const_value: Some(serde_json::json!(MOOD_SIMULATE_V2_SCHEMA_VERSION)),
+        ..Default::default()
+    })
+}
+
+fn required_nullable_usize_schema(
+    _gen: &mut schemars::gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    schemars::schema::Schema::Object(schemars::schema::SchemaObject {
+        instance_type: Some(schemars::schema::SingleOrVec::Vec(vec![
+            schemars::schema::InstanceType::Integer,
+            schemars::schema::InstanceType::Null,
+        ])),
+        format: Some("uint".to_string()),
+        number: Some(Box::new(schemars::schema::NumberValidation {
+            minimum: Some(0.0),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+}
 
 pub const fn default_contract_version() -> u32 {
     HTTP_CONTRACT_VERSION
@@ -1497,6 +1525,130 @@ pub struct MoodSimulateResponse {
     pub elapsed_ms: u64,
 }
 
+/// Indexed single rule contribution in a v2 mood rate ledger (`POST /v1/mood/simulate-v2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MoodRateItemV2 {
+    pub rule_id: String,
+    pub side: MoodRateSide,
+    pub label: String,
+    pub delta: f64,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "usize")]
+    pub owner: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub skill: Option<String>,
+    pub applied: bool,
+}
+
+/// Compact interned rate ledger (`c` consume, `r` recover, `n` net, `items` breakdown).
+///
+/// `rate_ledgers[0]` is always the canonical zero/empty ledger `{ c: 0, r: 0, n: 0, items: [] }`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MoodRateLedgerV2 {
+    pub c: f64,
+    pub r: f64,
+    pub n: f64,
+    pub items: Vec<MoodRateItemV2>,
+}
+
+/// Compact mood track piece tuple `[t0, t1, m0, m1, ledgerId]`.
+pub type MoodTrackPieceV2 = (f64, f64, f64, f64, usize);
+
+/// Compact single-timestamp rate ledger override `[time, ledgerId]`.
+pub type MoodPointRateOverrideV2 = (f64, usize);
+
+/// Compact room occupancy entry `[roomId, operatorIds]`.
+pub type MoodRoomAssignmentV2 = (usize, Vec<usize>);
+
+/// Compact operator-mood pair `[operatorId, mood]`.
+pub type MoodOperatorMoodPairV2 = (usize, f64);
+
+/// Per-operator compact mood trajectory track for `MoodSimulateV2Response`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MoodOperatorTrackV2 {
+    pub op: usize,
+    pub pieces: Vec<MoodTrackPieceV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub end_mood: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<MoodPointRateOverrideV2>")]
+    pub point_rate_overrides: Option<Vec<MoodPointRateOverrideV2>>,
+}
+
+/// Compact room occupancy segment covering `[start, end)` for `(cycle, shift)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MoodRoomSegmentV2 {
+    pub start: f64,
+    pub end: f64,
+    pub cycle: u8,
+    pub shift: usize,
+    pub rooms: Vec<MoodRoomAssignmentV2>,
+}
+
+/// Indexed timeline event for `MoodSimulateV2Response`.
+///
+/// `op` is intentionally serialized explicitly (`null` when absent, never omitted) to satisfy
+/// strict consumer validation (`event.op === null`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MoodTimelineEventV2 {
+    pub seq: usize,
+    pub time: f64,
+    pub cycle: u8,
+    pub shift: usize,
+    pub kind: MoodEventKind,
+    #[schemars(required, schema_with = "required_nullable_usize_schema")]
+    pub op: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Compact dormitory placement option for an idle candidate in `MoodSimulateV2Response`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MoodIdleDormOptionV2 {
+    pub room: usize,
+    pub free: bool,
+    pub ops: Vec<MoodOperatorMoodPairV2>,
+}
+
+/// Indexed idle candidate entry in `MoodSimulateV2Response`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MoodIdleCandidateV2 {
+    pub cycle: u8,
+    pub shift: usize,
+    pub op: usize,
+    pub mood: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<usize>,
+    pub options: Vec<MoodIdleDormOptionV2>,
+}
+
+/// Compact indexed mood trajectory simulation response for `POST /v1/mood/simulate-v2`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MoodSimulateV2Response {
+    #[schemars(schema_with = "mood_v2_schema_version_schema")]
+    pub schema_version: u32,
+    pub input_version: String,
+    pub total_hours: f64,
+    pub operators: Vec<String>,
+    pub rooms: Vec<String>,
+    pub rate_ledgers: Vec<MoodRateLedgerV2>,
+    pub tracks: Vec<MoodOperatorTrackV2>,
+    pub room_segments: Vec<MoodRoomSegmentV2>,
+    pub events: Vec<MoodTimelineEventV2>,
+    pub cycle_ends: Vec<Vec<MoodOperatorMoodPairV2>>,
+    pub idle_candidates: Vec<MoodIdleCandidateV2>,
+    pub effective_dorm_locks: Vec<String>,
+    pub warnings: Vec<String>,
+    pub elapsed_ms: u64,
+}
+
 /// Static room mood rate snapshot request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1833,6 +1985,7 @@ pub struct HttpV1ContractBundle {
     pub manual_evaluate_response: ManualEvaluateResponse,
     pub mood_simulate_request: MoodSimulateRequest,
     pub mood_simulate_response: MoodSimulateResponse,
+    pub mood_simulate_v2_response: MoodSimulateV2Response,
     pub mood_rates_snapshot_request: MoodRatesSnapshotRequest,
     pub mood_rates_snapshot_response: MoodRatesSnapshotResponse,
     pub schedule_import_request: ScheduleImportRequest,

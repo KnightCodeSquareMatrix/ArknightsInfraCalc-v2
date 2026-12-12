@@ -2758,6 +2758,36 @@
         ],
         "type": "object"
       },
+      "DormSlotLockInput": {
+        "additionalProperties": false,
+        "description": "Typed dormitory bed lock input (`{ room_id, slot_index, from_shift, operator }`).\n\n`operator: None` (serialized explicitly as `null`) represents an empty-bed lock that blocks autofill and idle rest placement.",
+        "properties": {
+          "from_shift": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "operator": {
+            "default": null,
+            "nullable": true,
+            "type": "string"
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "slot_index": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from_shift",
+          "room_id",
+          "slot_index"
+        ],
+        "type": "object"
+      },
       "Efficiency": {
         "type": "number"
       },
@@ -2856,6 +2886,9 @@
           "mood_simulate_response": {
             "$ref": "#/components/schemas/MoodSimulateResponse"
           },
+          "mood_simulate_v2_response": {
+            "$ref": "#/components/schemas/MoodSimulateV2Response"
+          },
           "schedule_export_request": {
             "$ref": "#/components/schemas/ScheduleExportRequest"
           },
@@ -2888,6 +2921,7 @@
           "mood_rates_snapshot_response",
           "mood_simulate_request",
           "mood_simulate_response",
+          "mood_simulate_v2_response",
           "schedule_export_request",
           "schedule_export_response",
           "schedule_import_request",
@@ -3200,6 +3234,12 @@
             },
             "type": "array"
           },
+          "dorm_slot_locks": {
+            "items": {
+              "$ref": "#/components/schemas/DormSlotLockInput"
+            },
+            "type": "array"
+          },
           "external_operator_names": {
             "default": [],
             "items": {
@@ -3436,13 +3476,13 @@
             "$ref": "#/components/schemas/MoodFiammettaMode"
           },
           "wait": {
+            "default": false,
             "type": "boolean"
           }
         },
         "required": [
           "enabled",
-          "mode",
-          "wait"
+          "mode"
         ],
         "type": "object"
       },
@@ -3486,6 +3526,50 @@
         ],
         "type": "object"
       },
+      "MoodIdleCandidateV2": {
+        "description": "Indexed idle candidate entry in `MoodSimulateV2Response`.",
+        "properties": {
+          "cycle": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "mood": {
+            "format": "double",
+            "type": "number"
+          },
+          "op": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/MoodIdleDormOptionV2"
+            },
+            "type": "array"
+          },
+          "room": {
+            "format": "uint",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "shift": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cycle",
+          "mood",
+          "op",
+          "options",
+          "shift"
+        ],
+        "type": "object"
+      },
       "MoodIdleDormOperator": {
         "description": "Candidate dorm placement option for an idle operator.",
         "properties": {
@@ -3522,6 +3606,46 @@
         "required": [
           "free",
           "operators",
+          "room"
+        ],
+        "type": "object"
+      },
+      "MoodIdleDormOptionV2": {
+        "description": "Compact dormitory placement option for an idle candidate in `MoodSimulateV2Response`.",
+        "properties": {
+          "free": {
+            "type": "boolean"
+          },
+          "ops": {
+            "items": {
+              "items": {
+                "anyOf": [
+                  {
+                    "format": "uint",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  {
+                    "format": "double",
+                    "type": "number"
+                  }
+                ]
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "room": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "free",
+          "ops",
           "room"
         ],
         "type": "object"
@@ -3577,6 +3701,67 @@
         ],
         "type": "object"
       },
+      "MoodOperatorTrackV2": {
+        "description": "Per-operator compact mood trajectory track for `MoodSimulateV2Response`.",
+        "properties": {
+          "end_mood": {
+            "format": "double",
+            "type": "number"
+          },
+          "op": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "pieces": {
+            "items": {
+              "items": {
+                "anyOf": [
+                  {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  {
+                    "format": "uint",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  }
+                ]
+              },
+              "maxItems": 5,
+              "minItems": 5,
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "point_rate_overrides": {
+            "items": {
+              "items": {
+                "anyOf": [
+                  {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  {
+                    "format": "uint",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  }
+                ]
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "op",
+          "pieces"
+        ],
+        "type": "object"
+      },
       "MoodRateItem": {
         "description": "Single rule contribution in a mood rate ledger.",
         "properties": {
@@ -3615,6 +3800,77 @@
           "rule_id",
           "scope",
           "side"
+        ],
+        "type": "object"
+      },
+      "MoodRateItemV2": {
+        "description": "Indexed single rule contribution in a v2 mood rate ledger (`POST /v1/mood/simulate-v2`).",
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "delta": {
+            "format": "double",
+            "type": "number"
+          },
+          "label": {
+            "type": "string"
+          },
+          "owner": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "rule_id": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "side": {
+            "$ref": "#/components/schemas/MoodRateSide"
+          },
+          "skill": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "applied",
+          "delta",
+          "label",
+          "rule_id",
+          "scope",
+          "side"
+        ],
+        "type": "object"
+      },
+      "MoodRateLedgerV2": {
+        "description": "Compact interned rate ledger (`c` consume, `r` recover, `n` net, `items` breakdown).\n\n`rate_ledgers[0]` is always the canonical zero/empty ledger `{ c: 0, r: 0, n: 0, items: [] }`.",
+        "properties": {
+          "c": {
+            "format": "double",
+            "type": "number"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MoodRateItemV2"
+            },
+            "type": "array"
+          },
+          "n": {
+            "format": "double",
+            "type": "number"
+          },
+          "r": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "c",
+          "items",
+          "n",
+          "r"
         ],
         "type": "object"
       },
@@ -3686,6 +3942,62 @@
         ],
         "type": "object"
       },
+      "MoodRoomSegmentV2": {
+        "description": "Compact room occupancy segment covering `[start, end)` for `(cycle, shift)`.",
+        "properties": {
+          "cycle": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "end": {
+            "format": "double",
+            "type": "number"
+          },
+          "rooms": {
+            "items": {
+              "items": {
+                "anyOf": [
+                  {
+                    "format": "uint",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  {
+                    "items": {
+                      "format": "uint",
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    "type": "array"
+                  }
+                ]
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "shift": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "start": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "cycle",
+          "end",
+          "rooms",
+          "shift",
+          "start"
+        ],
+        "type": "object"
+      },
       "MoodSimulateRequest": {
         "additionalProperties": false,
         "description": "Mood trajectory simulation request for `POST /v1/mood/simulate`.",
@@ -3705,6 +4017,12 @@
             "default": [],
             "items": {
               "type": "string"
+            },
+            "type": "array"
+          },
+          "dorm_slot_locks": {
+            "items": {
+              "$ref": "#/components/schemas/DormSlotLockInput"
             },
             "type": "array"
           },
@@ -3742,6 +4060,20 @@
               "$ref": "#/components/schemas/ContractOperBoxEntry"
             },
             "type": "array"
+          },
+          "schedule_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ManualScheduleMode"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              }
+            ]
           },
           "shifts": {
             "items": {
@@ -3849,6 +4181,124 @@
         ],
         "type": "object"
       },
+      "MoodSimulateV2Response": {
+        "description": "Compact indexed mood trajectory simulation response for `POST /v1/mood/simulate-v2`.",
+        "properties": {
+          "cycle_ends": {
+            "items": {
+              "items": {
+                "items": {
+                  "anyOf": [
+                    {
+                      "format": "uint",
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    {
+                      "format": "double",
+                      "type": "number"
+                    }
+                  ]
+                },
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "effective_dorm_locks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "elapsed_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/MoodTimelineEventV2"
+            },
+            "type": "array"
+          },
+          "idle_candidates": {
+            "items": {
+              "$ref": "#/components/schemas/MoodIdleCandidateV2"
+            },
+            "type": "array"
+          },
+          "input_version": {
+            "type": "string"
+          },
+          "operators": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rate_ledgers": {
+            "items": {
+              "$ref": "#/components/schemas/MoodRateLedgerV2"
+            },
+            "type": "array"
+          },
+          "room_segments": {
+            "items": {
+              "$ref": "#/components/schemas/MoodRoomSegmentV2"
+            },
+            "type": "array"
+          },
+          "rooms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "schema_version": {
+            "enum": [
+              2
+            ],
+            "type": "integer"
+          },
+          "total_hours": {
+            "format": "double",
+            "type": "number"
+          },
+          "tracks": {
+            "items": {
+              "$ref": "#/components/schemas/MoodOperatorTrackV2"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "cycle_ends",
+          "effective_dorm_locks",
+          "elapsed_ms",
+          "events",
+          "idle_candidates",
+          "input_version",
+          "operators",
+          "rate_ledgers",
+          "room_segments",
+          "rooms",
+          "schema_version",
+          "total_hours",
+          "tracks",
+          "warnings"
+        ],
+        "type": "object"
+      },
       "MoodTimelineEvent": {
         "description": "Deterministic timeline event with exact left/right mood and room limits.",
         "properties": {
@@ -3930,6 +4380,62 @@
           "operator",
           "rooms_after",
           "rooms_before",
+          "seq",
+          "shift",
+          "time"
+        ],
+        "type": "object"
+      },
+      "MoodTimelineEventV2": {
+        "description": "Indexed timeline event for `MoodSimulateV2Response`.\n\n`op` is intentionally serialized explicitly (`null` when absent, never omitted) to satisfy strict consumer validation (`event.op === null`).",
+        "properties": {
+          "cycle": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MoodEventKind"
+          },
+          "op": {
+            "format": "uint",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "reason": {
+            "nullable": true,
+            "type": "string"
+          },
+          "room": {
+            "format": "uint",
+            "minimum": 0.0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "seq": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "shift": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "target": {
+            "nullable": true,
+            "type": "string"
+          },
+          "time": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "cycle",
+          "kind",
+          "op",
           "seq",
           "shift",
           "time"
@@ -4448,6 +4954,12 @@
             "default": [],
             "items": {
               "type": "string"
+            },
+            "type": "array"
+          },
+          "dorm_slot_locks": {
+            "items": {
+              "$ref": "#/components/schemas/DormSlotLockInput"
             },
             "type": "array"
           },
@@ -6418,7 +6930,7 @@
                 }
               }
             },
-            "description": "Domain validation failed",
+            "description": "Domain validation or response size limit failed",
             "headers": {
               "x-solver-data-fingerprint": {
                 "description": "SHA-256 fingerprint of the active solver runtime datasets",
@@ -6577,6 +7089,347 @@
           }
         },
         "summary": "Simulate multi-cycle mood trajectory and rate ledgers"
+      }
+    },
+    "/v1/mood/simulate-v2": {
+      "post": {
+        "operationId": "postMoodSimulateV2",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoodSimulateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoodSimulateV2Response"
+                }
+              }
+            },
+            "description": "Mood v2 simulation completed",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid JSON or protocol envelope",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Request timed out or cancelled",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeded the 8 MiB limit",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type (expected application/json)",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Domain validation or response size limit failed",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Fast lane queue limit exceeded",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Internal solver error",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Mood simulation unsupported (`UNSUPPORTED`)",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Solver overloaded or shutting down",
+            "headers": {
+              "x-solver-data-fingerprint": {
+                "description": "SHA-256 fingerprint of the active solver runtime datasets",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-executable-sha256": {
+                "description": "SHA-256 hex digest of the running solver executable",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-solver-git-commit": {
+                "description": "Git commit SHA compiled into the solver binary",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Simulate multi-cycle mood trajectory returning compact indexed v2 response"
       }
     },
     "/v1/schedule/export": {

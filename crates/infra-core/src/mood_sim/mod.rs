@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::cancel::CancelToken;
 use crate::contracts::{
     ContractGlobalResourceKey, MoodRatesSnapshotRequest, MoodRatesSnapshotResponse,
-    MoodSimulateRequest, MoodSimulateResponse, HTTP_CONTRACT_VERSION,
+    MoodSimulateRequest, MoodSimulateResponse, MoodSimulateV2Response, HTTP_CONTRACT_VERSION,
 };
 use crate::error::{Error, Result};
 use crate::layout::BaseBlueprint;
@@ -15,6 +15,7 @@ use crate::runtime::SolverCoreData;
 pub(crate) mod catalog;
 mod engine;
 pub(crate) mod expansion;
+mod sink;
 
 use catalog::{
     compute_ledger_with_mode_exact, compute_variables, contract_room_product_to_recipe,
@@ -22,12 +23,11 @@ use catalog::{
 };
 use expansion::SimBudget;
 
-/// Simulate full multi-cycle mood trajectory with deterministic event ordering and rate ledgers.
-pub fn simulate_mood_trajectory(
+fn prepare_mood_simulation_inputs(
     core: &SolverCoreData,
     request: &MoodSimulateRequest,
     cancel: &CancelToken,
-) -> Result<MoodSimulateResponse> {
+) -> Result<(BaseBlueprint, NormalizedDormLocks)> {
     cancel.check()?;
     core.warmup_once_locks()?;
     if request.contract_version != HTTP_CONTRACT_VERSION {
@@ -53,7 +53,34 @@ pub fn simulate_mood_trajectory(
         request.schedule_mode,
         cancel,
     )?;
+    Ok((blueprint, normalized_dorm_locks))
+}
+
+/// Simulate full multi-cycle mood trajectory with deterministic event ordering and rate ledgers.
+pub fn simulate_mood_trajectory(
+    core: &SolverCoreData,
+    request: &MoodSimulateRequest,
+    cancel: &CancelToken,
+) -> Result<MoodSimulateResponse> {
+    let (blueprint, normalized_dorm_locks) = prepare_mood_simulation_inputs(core, request, cancel)?;
     engine::simulate_mood_trajectory_impl(core, request, &blueprint, &normalized_dorm_locks, cancel)
+}
+
+/// Simulate full multi-cycle mood trajectory returning compact indexed v2 response directly
+/// from the pure event-driven kernel (without materializing intermediate v1 points/segments).
+pub fn simulate_mood_trajectory_v2(
+    core: &SolverCoreData,
+    request: &MoodSimulateRequest,
+    cancel: &CancelToken,
+) -> Result<MoodSimulateV2Response> {
+    let (blueprint, normalized_dorm_locks) = prepare_mood_simulation_inputs(core, request, cancel)?;
+    engine::simulate_mood_trajectory_v2_impl(
+        core,
+        request,
+        &blueprint,
+        &normalized_dorm_locks,
+        cancel,
+    )
 }
 
 /// Evaluate exact per-operator mood rates for a single static room/mood snapshot.

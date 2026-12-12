@@ -11,11 +11,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::rejection::{BytesRejection, JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use infra_core::cancel::CancelToken;
 use infra_core::contracts::{
     ApiErrorResponse, CapabilitiesResponse, ContractJobState, HealthResponse, JobStatusResponse,
@@ -27,16 +29,19 @@ use infra_core::contracts::{
 use infra_core::export::maa::MAX_RAW_SCHEDULE_IMPORT_BYTES;
 use infra_core::export::{export_schedule, import_schedule_from_raw};
 use infra_core::manual_eval::evaluate_manual_schedule;
-use infra_core::mood_sim::simulate_mood_trajectory;
+use infra_core::mood_sim::{simulate_mood_trajectory, simulate_mood_trajectory_v2};
 use infra_core::plan_app::{execute_validated_solve, validate_solve_request};
 use infra_core::runtime::{IsolatedLanePool, SolverCoreData};
 use infra_core::Error;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tower_http::limit::RequestBodyLimitLayer;
 
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MOOD_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+const MIN_GZIP_COMPRESS_BYTES: usize = 1024;
 const MAX_CLIENT_JOB_KEY_BYTES: usize = 256;
 const MAX_TASK_ID_BYTES: usize = 128;
 const DEFAULT_MAX_RETAINED_JOBS: usize = 16_384;
@@ -423,6 +428,123 @@ async fn attach_solver_identity_headers(
     response
 }
 
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut gzip_q: Option<f32> = None;
+    let mut wildcard_q: Option<f32> = None;
+    for raw in headers.get_all(header::ACCEPT_ENCODING).iter() {
+        let Ok(value) = raw.to_str() else {
+            continue;
+        };
+        for item in value.split(',') {
+            let mut parts = item.split(';');
+            let Some(coding) = parts.next().map(str::trim) else {
+                continue;
+            };
+            if coding.is_empty() {
+                continue;
+            }
+            let mut q: f32 = 1.0;
+            let mut valid_q = true;
+            for param in parts {
+                let Some((k, v)) = param.split_once('=') else {
+                    continue;
+                };
+                if k.trim().eq_ignore_ascii_case("q") {
+                    match v.trim().parse::<f32>() {
+                        Ok(parsed) if parsed.is_finite() && (0.0..=1.0).contains(&parsed) => {
+                            q = parsed;
+                        }
+                        _ => {
+                            valid_q = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !valid_q {
+                continue;
+            }
+            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                gzip_q = Some(gzip_q.map_or(q, |prev| prev.max(q)));
+            } else if coding == "*" {
+                wildcard_q = Some(wildcard_q.map_or(q, |prev| prev.max(q)));
+            }
+        }
+    }
+    match gzip_q {
+        Some(q) => q > 0.0,
+        None => wildcard_q.is_some_and(|q| q > 0.0),
+    }
+}
+
+fn append_vary_accept_encoding(headers: &mut HeaderMap) {
+    let already_present = headers.get_all(header::VARY).iter().any(|val| {
+        val.to_str().is_ok_and(|s| {
+            s.split(',').any(|part| {
+                part.trim().eq_ignore_ascii_case("accept-encoding") || part.trim() == "*"
+            })
+        })
+    });
+    if !already_present {
+        headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
+    }
+}
+
+fn gzip_compress_slice_checked(
+    raw: &[u8],
+    cancel: Option<&CancelToken>,
+) -> std::result::Result<Vec<u8>, Error> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    const CHUNK_BYTES: usize = 64 * 1024;
+    for chunk in raw.chunks(CHUNK_BYTES) {
+        if let Some(tok) = cancel {
+            tok.check()?;
+        }
+        std::io::Write::write_all(&mut encoder, chunk)?;
+    }
+    if let Some(tok) = cancel {
+        tok.check()?;
+    }
+    encoder.finish().map_err(Error::from)
+}
+
+async fn gzip_response_compression(request: Request, next: Next) -> Response {
+    let client_accepts_gzip = accepts_gzip(request.headers());
+    let mut response = next.run(request).await;
+    if !response.status().is_success() || response.headers().contains_key(header::CONTENT_ENCODING)
+    {
+        return response;
+    }
+    append_vary_accept_encoding(response.headers_mut());
+    if !client_accepts_gzip {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(raw_bytes) = axum::body::to_bytes(body, MAX_MOOD_RESPONSE_BYTES).await else {
+        return Response::from_parts(parts, axum::body::Body::empty());
+    };
+    if raw_bytes.len() < MIN_GZIP_COMPRESS_BYTES {
+        return Response::from_parts(parts, axum::body::Body::from(raw_bytes));
+    }
+    let raw_for_compress = raw_bytes.clone();
+    let compressed =
+        tokio::task::spawn_blocking(move || gzip_compress_slice_checked(&raw_for_compress, None))
+            .await;
+    match compressed {
+        Ok(Ok(gz)) if gz.len() < raw_bytes.len() => {
+            parts
+                .headers
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            parts.headers.remove(header::CONTENT_LENGTH);
+            if let Ok(len_val) = HeaderValue::from_str(&gz.len().to_string()) {
+                parts.headers.insert(header::CONTENT_LENGTH, len_val);
+            }
+            Response::from_parts(parts, axum::body::Body::from(gz))
+        }
+        _ => Response::from_parts(parts, axum::body::Body::from(raw_bytes)),
+    }
+}
+
 fn build_router(state: Arc<HttpAppState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz_handler))
@@ -435,8 +557,10 @@ fn build_router(state: Arc<HttpAppState>) -> Router {
         )
         .route("/v1/manual/evaluate", post(manual_evaluate_handler))
         .route("/v1/mood/simulate", post(mood_simulate_handler))
+        .route("/v1/mood/simulate-v2", post(mood_simulate_v2_handler))
         .route("/v1/schedule/import", post(schedule_import_handler))
         .route("/v1/schedule/export", post(schedule_export_handler))
+        .layer(middleware::from_fn(gzip_response_compression))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -1355,6 +1479,7 @@ async fn capabilities_handler(
             "jobs".to_string(),
             "manual_evaluate".to_string(),
             "mood_simulate".to_string(),
+            "mood_v2".to_string(),
             "schedule_export".to_string(),
             "schedule_import".to_string(),
             "solve".to_string(),
@@ -2361,10 +2486,138 @@ async fn manual_evaluate_handler(
     }
 }
 
-async fn mood_simulate_handler(
-    State(state): State<Arc<HttpAppState>>,
+struct BoundedCancelWriter<'a> {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    cancel: &'a CancelToken,
+    writes: usize,
+    cancelled: bool,
+    limit_exceeded: bool,
+}
+
+impl<'a> BoundedCancelWriter<'a> {
+    fn new(max_bytes: usize, cancel: &'a CancelToken) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+            cancel,
+            writes: 0,
+            cancelled: false,
+            limit_exceeded: false,
+        }
+    }
+}
+
+impl std::io::Write for BoundedCancelWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.writes = self.writes.wrapping_add(1);
+        if (self.writes & 63) == 0 && self.cancel.is_cancelled() {
+            self.cancelled = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        if self.buf.len().saturating_add(data.len()) > self.max_bytes {
+            self.limit_exceeded = true;
+            return Err(std::io::Error::other("response byte budget exceeded"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+enum MoodEncodeError {
+    Core(Error),
+    Cancelled,
+    ResponseTooLarge(usize),
+    Serialize(String),
+}
+
+struct PreEncodedJsonResponse {
+    bytes: Vec<u8>,
+    gzipped: bool,
+}
+
+impl IntoResponse for PreEncodedJsonResponse {
+    fn into_response(self) -> Response {
+        let mut response = Response::new(axum::body::Body::from(self.bytes));
+        *response.status_mut() = StatusCode::OK;
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        append_vary_accept_encoding(headers);
+        if self.gzipped {
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+        response
+    }
+}
+
+fn serialize_json_response_bounded<T: Serialize>(
+    value: &T,
+    max_bytes: usize,
+    client_accepts_gzip: bool,
+    cancel: &CancelToken,
+) -> std::result::Result<PreEncodedJsonResponse, MoodEncodeError> {
+    if cancel.is_cancelled() {
+        return Err(MoodEncodeError::Cancelled);
+    }
+    let mut writer = BoundedCancelWriter::new(max_bytes, cancel);
+    if let Err(err) = serde_json::to_writer(&mut writer, value) {
+        if writer.cancelled || cancel.is_cancelled() {
+            return Err(MoodEncodeError::Cancelled);
+        }
+        if writer.limit_exceeded {
+            return Err(MoodEncodeError::ResponseTooLarge(max_bytes));
+        }
+        return Err(MoodEncodeError::Serialize(err.to_string()));
+    }
+    if cancel.is_cancelled() {
+        return Err(MoodEncodeError::Cancelled);
+    }
+    let json_bytes = writer.buf;
+    if client_accepts_gzip && json_bytes.len() >= MIN_GZIP_COMPRESS_BYTES {
+        match gzip_compress_slice_checked(&json_bytes, Some(cancel)) {
+            Ok(gz) if gz.len() < json_bytes.len() => {
+                return Ok(PreEncodedJsonResponse {
+                    bytes: gz,
+                    gzipped: true,
+                });
+            }
+            Err(Error::Cancelled) => return Err(MoodEncodeError::Cancelled),
+            _ => {}
+        }
+    }
+    Ok(PreEncodedJsonResponse {
+        bytes: json_bytes,
+        gzipped: false,
+    })
+}
+
+async fn run_mood_simulate_fast_lane<F>(
+    state: Arc<HttpAppState>,
     request: Request,
-) -> std::result::Result<Json<infra_core::contracts::MoodSimulateResponse>, ApiFailure> {
+    tag: &'static str,
+    simulate_and_encode: F,
+) -> std::result::Result<Response, ApiFailure>
+where
+    F: FnOnce(
+            &SolverCoreData,
+            &MoodSimulateRequest,
+            bool,
+            &CancelToken,
+        ) -> std::result::Result<PreEncodedJsonResponse, MoodEncodeError>
+        + Send
+        + 'static,
+{
+    let client_accepts_gzip = accepts_gzip(request.headers());
     let request: MoodSimulateRequest = read_json_body_bounded(&state, request).await?;
     if state.shutting_down.load(Ordering::Acquire) {
         return Err(api_error(
@@ -2377,12 +2630,12 @@ async fn mood_simulate_handler(
     let lease = state.fast.acquire_permit(None, None).await?;
     let cancel = CancelToken::new();
     let _sync_cancel_guard = register_sync_cancel(&state, &cancel)?;
-    let tag = "mood:simulate".to_string();
+    let tag_owned = tag.to_string();
     let mut drop_guard = CancelOnDrop {
         cancel: cancel.clone(),
         armed: true,
         state: Arc::clone(&state),
-        tag: tag.clone(),
+        tag: tag_owned.clone(),
     };
     let core = Arc::clone(&state.core);
     let mut rx = run_isolated_with_supervisor(
@@ -2390,17 +2643,19 @@ async fn mood_simulate_handler(
         &state.fast,
         lease,
         cancel.clone(),
-        tag.clone(),
-        move |tok| simulate_mood_trajectory(&core, &request, &tok),
+        tag_owned.clone(),
+        move |tok| simulate_and_encode(&core, &request, client_accepts_gzip, &tok),
     )
     .await;
 
     match tokio::time::timeout(state.fast_timeout, &mut rx).await {
-        Ok(Ok(Ok(Ok(resp)))) => {
+        Ok(Ok(Ok(Ok(encoded)))) => {
             drop_guard.disarm();
-            Ok(Json(resp))
+            Ok(encoded.into_response())
         }
-        Ok(Ok(Ok(Err(Error::Cancelled)))) if state.shutting_down.load(Ordering::Acquire) => {
+        Ok(Ok(Ok(Err(MoodEncodeError::Cancelled | MoodEncodeError::Core(Error::Cancelled)))))
+            if state.shutting_down.load(Ordering::Acquire) =>
+        {
             drop_guard.disarm();
             Err(api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2409,7 +2664,34 @@ async fn mood_simulate_handler(
                 true,
             ))
         }
-        Ok(Ok(Ok(Err(error)))) => {
+        Ok(Ok(Ok(Err(MoodEncodeError::Cancelled)))) => {
+            drop_guard.disarm();
+            Err(api_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "CANCELLED",
+                "request cancelled",
+                true,
+            ))
+        }
+        Ok(Ok(Ok(Err(MoodEncodeError::ResponseTooLarge(limit))))) => {
+            drop_guard.disarm();
+            Err(api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "RESPONSE_TOO_LARGE",
+                format!("mood simulation response exceeded {limit} byte serialization limit"),
+                false,
+            ))
+        }
+        Ok(Ok(Ok(Err(MoodEncodeError::Serialize(msg))))) => {
+            drop_guard.disarm();
+            Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "SERIALIZATION_ERROR",
+                format!("failed to serialize mood simulation response: {msg}"),
+                false,
+            ))
+        }
+        Ok(Ok(Ok(Err(MoodEncodeError::Core(error))))) => {
             drop_guard.disarm();
             Err(map_core_error_to_api(error))
         }
@@ -2433,7 +2715,7 @@ async fn mood_simulate_handler(
         }
         Err(_elapsed) => {
             cancel.cancel();
-            state.log_lifecycle("cancel_set", &tag);
+            state.log_lifecycle("cancel_set", &tag_owned);
             drop_guard.disarm();
             Err(api_error(
                 StatusCode::REQUEST_TIMEOUT,
@@ -2446,6 +2728,39 @@ async fn mood_simulate_handler(
             ))
         }
     }
+}
+
+async fn mood_simulate_handler(
+    State(state): State<Arc<HttpAppState>>,
+    request: Request,
+) -> std::result::Result<Response, ApiFailure> {
+    run_mood_simulate_fast_lane(
+        state,
+        request,
+        "mood:simulate",
+        |core, req, accept_gzip, tok| {
+            let resp = simulate_mood_trajectory(core, req, tok).map_err(MoodEncodeError::Core)?;
+            serialize_json_response_bounded(&resp, MAX_MOOD_RESPONSE_BYTES, accept_gzip, tok)
+        },
+    )
+    .await
+}
+
+async fn mood_simulate_v2_handler(
+    State(state): State<Arc<HttpAppState>>,
+    request: Request,
+) -> std::result::Result<Response, ApiFailure> {
+    run_mood_simulate_fast_lane(
+        state,
+        request,
+        "mood:simulate-v2",
+        |core, req, accept_gzip, tok| {
+            let resp =
+                simulate_mood_trajectory_v2(core, req, tok).map_err(MoodEncodeError::Core)?;
+            serialize_json_response_bounded(&resp, MAX_MOOD_RESPONSE_BYTES, accept_gzip, tok)
+        },
+    )
+    .await
 }
 
 async fn schedule_import_handler(

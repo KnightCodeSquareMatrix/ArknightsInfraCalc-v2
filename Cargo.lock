@@ -667,6 +667,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "csv",
+ "flate2",
  "infra-core",
  "jsonschema",
  "schemars",
