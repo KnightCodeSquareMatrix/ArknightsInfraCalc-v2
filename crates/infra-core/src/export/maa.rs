@@ -21,11 +21,15 @@ use crate::contracts::{
 use crate::error::{Error, Result};
 use crate::layout::{AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomProduct};
 use crate::manual_eval::{
-    find_shift_room, normalize_dorm_locks, resolve_training_room_slots,
-    shift_blueprint_with_overrides, validate_training_assist_presence, MAX_SHIFT_DURATION_HOURS,
-    MIN_SHIFT_DURATION_HOURS,
+    find_shift_room, shift_blueprint_with_overrides, validate_training_assist_presence,
+    MAX_SHIFT_DURATION_HOURS, MIN_SHIFT_DURATION_HOURS,
 };
 use crate::operbox::OperBox;
+use crate::resolved_shift::{
+    resolve_shift_occupancy, CanonicalDormLockTarget, DormLockSource, EffectiveDormBedLock,
+    NormalizedDormLocks, ResolveShiftOptions, ResolvedDormRoom, ResolvedDormSlot, ResolvedShift,
+    ResolvedWorkRoom,
+};
 use crate::runtime::SolverCoreData;
 use crate::schedule::{DroneAction, TeamLabel, TeamRotationReport, TimedRotationProfile};
 use crate::trade::input::TradeOrderKind;
@@ -783,11 +787,13 @@ pub fn export_schedule(
         shift_blueprints.push(bp);
     }
 
-    let (effective_locks, _) = normalize_dorm_locks(
+    let normalized_dorm_locks = NormalizedDormLocks::build(
         &request.dorm_locks,
+        &request.dorm_slot_locks,
         cycles,
         &request.shifts,
         &base_blueprint,
+        request.schedule_mode,
         cancel,
     )?;
 
@@ -817,7 +823,8 @@ pub fn export_schedule(
                     &shift_blueprints[active_shift],
                     &request.shifts[active_shift],
                     request,
-                    &effective_locks,
+                    &normalized_dorm_locks,
+                    None,
                     export_cycle,
                 )?;
                 notes.extend(mower_notes);
@@ -832,21 +839,26 @@ pub fn export_schedule(
         };
     }
 
+    let enforce_maa_dorm_lock_fidelity = request.target_format == ScheduleExternalFormat::Maa;
     let mut per_cycle_schedules = Vec::with_capacity(cycles as usize);
     let mut per_cycle_notes = Vec::with_capacity(cycles as usize);
     let mut per_cycle_shift_plan_indexes = Vec::with_capacity(cycles as usize);
+    let mut per_cycle_resolved_shifts = Vec::with_capacity(cycles as usize);
     for cycle in 0..cycles {
         cancel.check()?;
-        let (schedule, notes, shift_plan_indexes) = build_schedule_export_maa_for_cycle(
-            request,
-            &shift_blueprints,
-            &effective_locks,
-            cycle,
-            cancel,
-        )?;
+        let (schedule, notes, shift_plan_indexes, resolved_shifts) =
+            build_schedule_export_maa_for_cycle_with_locks(
+                request,
+                &shift_blueprints,
+                &normalized_dorm_locks,
+                cycle,
+                enforce_maa_dorm_lock_fidelity,
+                cancel,
+            )?;
         per_cycle_schedules.push(schedule);
         per_cycle_notes.push(notes);
         per_cycle_shift_plan_indexes.push(shift_plan_indexes);
+        per_cycle_resolved_shifts.push(resolved_shifts);
     }
 
     let mut lossy_notes = Vec::new();
@@ -920,6 +932,9 @@ pub fn export_schedule(
                 .get(active_shift)
                 .copied()
                 .unwrap_or(active_shift);
+            let active_resolved_shift = per_cycle_resolved_shifts
+                .get(export_cycle as usize)
+                .and_then(|shifts| shifts.get(active_shift));
             let (mower_doc, mower_notes) = super::mower::export_maa_plan_to_mower(
                 selected_maa,
                 plan_idx,
@@ -927,7 +942,8 @@ pub fn export_schedule(
                 &shift_blueprints[active_shift],
                 &request.shifts[active_shift],
                 request,
-                &effective_locks,
+                &normalized_dorm_locks,
+                active_resolved_shift,
                 export_cycle,
             )?;
             for note in mower_notes {
@@ -1055,7 +1071,7 @@ fn build_auto_mode_contract_maa(
         "自动轮换非完整同步执行计划：已按静态主力/替补 2 套配置投影并关闭普通宿舍 autofill 与 Fiammetta 单目标指令。"
             .to_string(),
     ];
-    if !request.dorm_locks.is_empty() {
+    if !request.dorm_locks.is_empty() || !request.dorm_slot_locks.is_empty() {
         notes.push("自动模式不完整投影已保持固定宿舍辅助，未应用手排宿舍锁。".to_string());
     }
     Ok((
@@ -1088,6 +1104,57 @@ pub fn build_schedule_export_maa_for_cycle(
     cycle: u8,
     cancel: &CancelToken,
 ) -> Result<(ContractMaaSchedule, Vec<String>, Vec<usize>)> {
+    if request.shifts.is_empty() {
+        return Err(Error::msg("manual schedule requires at least one shift"));
+    }
+    if shift_blueprints.len() != request.shifts.len() {
+        return Err(Error::msg(format!(
+            "shift_blueprints length {} does not match shifts length {}",
+            shift_blueprints.len(),
+            request.shifts.len()
+        )));
+    }
+    let cycles = request.cycles.unwrap_or(1).max(cycle.saturating_add(1));
+    let mut legacy_locks = request.dorm_locks.clone();
+    for (c, s, op) in effective_locks {
+        if *c < cycles {
+            legacy_locks.push(format!("{c}:{s}:{op}"));
+        }
+    }
+    let normalized_dorm_locks = NormalizedDormLocks::build(
+        &legacy_locks,
+        &request.dorm_slot_locks,
+        cycles,
+        &request.shifts,
+        &shift_blueprints[0],
+        request.schedule_mode,
+        cancel,
+    )?;
+    let (schedule, lossy_notes, shift_to_plan_index, _) =
+        build_schedule_export_maa_for_cycle_with_locks(
+            request,
+            shift_blueprints,
+            &normalized_dorm_locks,
+            cycle,
+            true,
+            cancel,
+        )?;
+    Ok((schedule, lossy_notes, shift_to_plan_index))
+}
+
+pub(crate) fn build_schedule_export_maa_for_cycle_with_locks(
+    request: &ScheduleExportRequest,
+    shift_blueprints: &[BaseBlueprint],
+    dorm_locks: &NormalizedDormLocks,
+    cycle: u8,
+    enforce_maa_dorm_lock_fidelity: bool,
+    cancel: &CancelToken,
+) -> Result<(
+    ContractMaaSchedule,
+    Vec<String>,
+    Vec<usize>,
+    Vec<ResolvedShift>,
+)> {
     cancel.check()?;
 
     let shift_count = request.shifts.len();
@@ -1293,7 +1360,8 @@ pub fn build_schedule_export_maa_for_cycle(
         };
 
     let mut locks_by_shift: HashMap<usize, BTreeSet<String>> = HashMap::new();
-    for (idx, (c, s, op)) in effective_locks
+    for (idx, (c, s, op)) in dorm_locks
+        .effective_lock_set()
         .range((cycle, 0, String::new())..)
         .enumerate()
     {
@@ -1306,6 +1374,11 @@ pub fn build_schedule_export_maa_for_cycle(
         locks_by_shift.entry(*s).or_default().insert(op.clone());
     }
     let empty_locks = BTreeSet::new();
+    let resolve_opts = ResolveShiftOptions {
+        default_dorm_autofill: request.source_kind == ScheduleExportSourceKind::Manual
+            && imported_schedule.is_none(),
+    };
+    let mut resolved_shifts = Vec::with_capacity(shift_count);
 
     for (shift_index, shift) in request.shifts.iter().enumerate() {
         cancel.check()?;
@@ -1391,10 +1464,26 @@ pub fn build_schedule_export_maa_for_cycle(
             },
         };
 
+        let resolved_shift = resolve_shift_occupancy(
+            bp,
+            shift,
+            dorm_locks,
+            cycle,
+            shift_index,
+            resolve_opts,
+            cancel,
+        )?;
+        for warning in &resolved_shift.warnings {
+            lossy_notes.push(warning.message.clone());
+        }
+        let active_bed_locks = dorm_locks.active_locks_at(cycle, shift_index);
         let locked_in_shift = locks_by_shift.get(&shift_index).unwrap_or(&empty_locks);
         let (mut rooms, shift_had_lock) = build_manual_maa_rooms(
             bp,
             shift,
+            &resolved_shift,
+            active_bed_locks,
+            cycle,
             shift_index,
             locked_in_shift,
             imported_plan,
@@ -1404,9 +1493,11 @@ pub fn build_schedule_export_maa_for_cycle(
             request.preserve_fresh_candidates,
             request.options.strict_operator_order,
             request.options.allow_replacement_sort,
+            enforce_maa_dorm_lock_fidelity,
             &mut lossy_notes,
             cancel,
         )?;
+        resolved_shifts.push(resolved_shift);
         if request.options.strict_operator_order || !request.options.allow_replacement_sort {
             for slot_vec in [
                 rooms.trading.as_mut(),
@@ -1508,6 +1599,17 @@ pub fn build_schedule_export_maa_for_cycle(
             }
 
             let shift_unchanged = |s_idx: usize, orig_plan: &ContractMaaPlan| -> bool {
+                // Fast-path 2 guard (Counterexample #8): any active dorm lock (including
+                // `LockedEmpty` bed locks) or D9 displacement forbids reusing `orig_plan.clone()`.
+                let has_active_dorm_locks = dorm_locks
+                    .active_locks_at(cycle, s_idx)
+                    .is_some_and(|locks| !locks.is_empty());
+                let has_displacements = resolved_shifts
+                    .get(s_idx)
+                    .is_some_and(|rs| !rs.displaced_assignments.is_empty());
+                if has_active_dorm_locks || has_displacements {
+                    return false;
+                }
                 let drones_unchanged = match request.source_kind {
                     ScheduleExportSourceKind::Calculator => plans[s_idx].drones == orig_plan.drones,
                     ScheduleExportSourceKind::Manual => {
@@ -1716,6 +1818,7 @@ pub fn build_schedule_export_maa_for_cycle(
         },
         lossy_notes,
         shift_to_plan_index,
+        resolved_shifts,
     ))
 }
 
@@ -1905,39 +2008,6 @@ fn trimmed_slot_slice_checked<'a>(
     Ok(out)
 }
 
-fn scan_occupied_slots(
-    raw_slots: &[ContractShiftSlotAssignment],
-    capacity: usize,
-    room_id: &str,
-    shift_index: usize,
-    cancel: &CancelToken,
-) -> Result<Vec<(usize, String)>> {
-    let mut occupied_entries: Vec<(usize, String)> = Vec::with_capacity(capacity);
-    for (idx, slot) in raw_slots.iter().enumerate() {
-        if (idx & 255) == 0 {
-            cancel.check()?;
-        }
-        if let Some(trimmed) = slot
-            .operator
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if occupied_entries.len() >= capacity {
-                return Err(Error::msg(format!(
-                    "shift {} room {} capacity {} exceeded: got >= {}",
-                    shift_index + 1,
-                    room_id,
-                    capacity,
-                    capacity + 1
-                )));
-            }
-            occupied_entries.push((idx, trimmed.to_string()));
-        }
-    }
-    Ok(occupied_entries)
-}
-
 fn occupied_entries_equal_trimmed(
     occupied: &[(usize, String)],
     trimmed: &[Option<&str>],
@@ -2112,6 +2182,9 @@ fn match_imported_group<'a>(
 fn build_manual_maa_rooms(
     blueprint: &BaseBlueprint,
     shift: &ContractScheduleExportShiftInput,
+    resolved_shift: &ResolvedShift,
+    active_bed_locks: Option<&BTreeMap<(String, usize), EffectiveDormBedLock>>,
+    cycle: u8,
     shift_index: usize,
     locked_in_shift: &BTreeSet<String>,
     imported_plan: Option<&ImportedMaaPlan>,
@@ -2121,6 +2194,7 @@ fn build_manual_maa_rooms(
     preserve_fresh_candidates: bool,
     strict_operator_order: bool,
     allow_replacement_sort: bool,
+    enforce_maa_dorm_lock_fidelity: bool,
     lossy_notes: &mut Vec<String>,
     cancel: &CancelToken,
 ) -> Result<(ContractMaaRooms, bool)> {
@@ -2128,35 +2202,16 @@ fn build_manual_maa_rooms(
     let mut had_lock = false;
     let imported_groups = extract_shift_groups(shift.maa_groups.as_deref(), cancel)?;
     let mut locked_dorm_by_op: HashMap<String, String> = HashMap::new();
-    if !locked_in_shift.is_empty() {
-        let mut scan = 0usize;
-        for (room_idx, room) in blueprint.rooms.iter().enumerate() {
-            if (room_idx & 63) == 0 {
-                cancel.check()?;
-            }
-            if room.kind != FacilityKind::Dormitory {
-                continue;
-            }
-            if let Some(assignment) = find_shift_room(shift, &room.id.0) {
-                for slot in &assignment.slots {
-                    if (scan & 255) == 0 {
-                        cancel.check()?;
-                    }
-                    scan += 1;
-                    if let Some(name) = slot
-                        .operator
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if locked_in_shift.contains(name) {
-                            locked_dorm_by_op.insert(name.to_string(), room.id.0.clone());
-                        }
-                    }
-                }
-            }
+    for dorm in &resolved_shift.dorm_rooms {
+        for (_, op) in dorm.locked_operator_slots() {
+            locked_dorm_by_op.insert(op.to_string(), dorm.room_id.clone());
         }
     }
+    let displaced_room_ids: HashSet<&str> = resolved_shift
+        .displaced_assignments
+        .iter()
+        .map(|d| d.from_room_id.as_str())
+        .collect();
 
     let mut group_indices: BTreeMap<&'static str, usize> = BTreeMap::new();
 
@@ -2168,12 +2223,16 @@ fn build_manual_maa_rooms(
             let recycle_idx = *group_indices.get("recycle").unwrap_or(&0);
             group_indices.insert("recycle", recycle_idx + 1);
             let capacity = room.operator_capacity();
-            let occupied_entries = match assignment {
-                Some(a) => {
-                    scan_occupied_slots(&a.slots, capacity, &room.id.0, shift_index, cancel)?
-                }
-                None => Vec::new(),
-            };
+            let occupied_entries: Vec<(usize, String)> = resolved_shift
+                .work_room(&room.id.0)
+                .map(|rw| {
+                    rw.slots
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, op)| op.as_ref().map(|name| (idx, name.clone())))
+                        .collect()
+                })
+                .unwrap_or_default();
             let has_ops = !occupied_entries.is_empty();
             let has_meta = assignment.is_some_and(|a| {
                 a.autofill == Some(true)
@@ -2238,8 +2297,9 @@ fn build_manual_maa_rooms(
         }
 
         if room.kind == FacilityKind::TrainingRoom {
-            let resolved =
-                resolve_training_room_slots(assignment, shift, shift_index, &room.id.0, cancel)?;
+            let resolved_work = resolved_shift.work_room(&room.id.0);
+            let trainee = resolved_work.and_then(|rw| rw.slots.first().and_then(|o| o.clone()));
+            let trainer = resolved_work.and_then(|rw| rw.slots.get(1).and_then(|o| o.clone()));
             let imported_training = imported_plan
                 .and_then(|p| p.rooms.training.as_ref())
                 .and_then(|v| v.first());
@@ -2247,8 +2307,8 @@ fn build_manual_maa_rooms(
             let effective_skip = explicit_skip
                 .filter(|&s| s)
                 .or_else(|| imported_training.and_then(|t| t.skip));
-            if resolved.trainee.is_some()
-                || resolved.trainer.is_some()
+            if trainee.is_some()
+                || trainer.is_some()
                 || explicit_skip == Some(true)
                 || imported_training.and_then(|t| t.skip) == Some(true)
             {
@@ -2278,14 +2338,14 @@ fn build_manual_maa_rooms(
                         }
                         None => Some(Vec::new()),
                     };
-                let trainer_empty = resolved.trainer.is_none();
-                let trainee_empty = resolved.trainee.is_none();
+                let trainer_empty = trainer.is_none();
+                let trainee_empty = trainee.is_none();
                 let operators_a = merge_candidates(
-                    resolved.trainer,
+                    trainer,
                     imported_training.and_then(|t| t.operators_a.as_deref()),
                 );
                 let operators_b = merge_candidates(
-                    resolved.trainee,
+                    trainee,
                     imported_training.and_then(|t| t.operators_b.as_deref()),
                 );
                 if let Some(imp) = imported_training {
@@ -2360,6 +2420,11 @@ fn build_manual_maa_rooms(
         let (slot, room_locked) = build_standard_room_slot(
             room,
             assignment,
+            resolved_shift.work_room(&room.id.0),
+            resolved_shift.dorm_room(&room.id.0),
+            active_bed_locks,
+            displaced_room_ids.contains(room.id.0.as_str()),
+            cycle,
             shift_index,
             locked_in_shift,
             &locked_dorm_by_op,
@@ -2370,6 +2435,7 @@ fn build_manual_maa_rooms(
             preserve_fresh_candidates,
             strict_operator_order,
             allow_replacement_sort,
+            enforce_maa_dorm_lock_fidelity,
             &imported_groups,
             lossy_notes,
             cancel,
@@ -2861,6 +2927,11 @@ fn resolve_non_group_entries(
 fn build_standard_room_slot(
     room: &crate::layout::RoomBlueprint,
     assignment: Option<&ContractScheduleExportRoomInput>,
+    resolved_work: Option<&ResolvedWorkRoom>,
+    resolved_dorm: Option<&ResolvedDormRoom>,
+    active_bed_locks: Option<&BTreeMap<(String, usize), EffectiveDormBedLock>>,
+    room_was_displaced: bool,
+    cycle: u8,
     shift_index: usize,
     locked_in_shift: &BTreeSet<String>,
     locked_dorm_by_op: &HashMap<String, String>,
@@ -2871,20 +2942,71 @@ fn build_standard_room_slot(
     preserve_fresh_candidates: bool,
     strict_operator_order: bool,
     allow_replacement_sort: bool,
+    enforce_maa_dorm_lock_fidelity: bool,
     imported_groups: &HashMap<String, ImportedGroup>,
     lossy_notes: &mut Vec<String>,
     cancel: &CancelToken,
 ) -> Result<(ContractMaaRoomSlot, bool)> {
     let capacity = manual_room_capacity(room);
     let raw_slots = assignment.map(|a| a.slots.as_slice()).unwrap_or(&[]);
-    let occupied_entries =
-        scan_occupied_slots(raw_slots, capacity, &room.id.0, shift_index, cancel)?;
+    let is_dorm = room.kind == FacilityKind::Dormitory;
+    let occupied_entries: Vec<(usize, String)> = if is_dorm {
+        resolved_dorm
+            .map(|rd| {
+                rd.slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, slot)| slot.operator().map(|op| (idx, op.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        resolved_work
+            .map(|rw| {
+                rw.slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, opt)| opt.as_ref().map(|op| (idx, op.clone())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let primary_names: Vec<String> = occupied_entries
         .iter()
         .map(|(_, name)| name.clone())
         .collect();
 
-    let is_dorm = room.kind == FacilityKind::Dormitory;
+    let locked_empty_slots: Vec<usize> = if is_dorm {
+        resolved_dorm
+            .map(ResolvedDormRoom::locked_empty_slots)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let typed_locked_occupied_slots: Vec<(usize, &str)> = if is_dorm {
+        active_bed_locks
+            .map(|locks| {
+                locks
+                    .iter()
+                    .filter_map(|((lock_room, slot_idx), bed_lock)| {
+                        if lock_room != &room.id.0
+                            || bed_lock.source == DormLockSource::LegacyStringLock
+                        {
+                            return None;
+                        }
+                        match &bed_lock.target {
+                            CanonicalDormLockTarget::Operator(op) => Some((*slot_idx, op.as_str())),
+                            CanonicalDormLockTarget::Empty => None,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let has_any_typed_lock =
+        is_dorm && (!locked_empty_slots.is_empty() || !typed_locked_occupied_slots.is_empty());
     let locked_in_room: Vec<&str> = if is_dorm {
         primary_names
             .iter()
@@ -2894,7 +3016,7 @@ fn build_standard_room_slot(
     } else {
         Vec::new()
     };
-    let has_locked = !locked_in_room.is_empty();
+    let has_locked = is_dorm && resolved_dorm.is_some_and(ResolvedDormRoom::has_any_lock);
 
     let imp_uses_groups = imported_slot.is_some_and(|imp| imp.use_operator_groups == Some(true));
     let want_groups = assignment
@@ -2928,7 +3050,38 @@ fn build_standard_room_slot(
         false
     };
 
-    let raw_autofill_slots: Vec<usize> = {
+    let mut had_imported_explicit_autofill_slots = false;
+    let raw_autofill_slots: Vec<usize> = if let Some(rd) = resolved_dorm.filter(|_| is_dorm) {
+        if rd.had_explicit_autofill_slots {
+            rd.effective_autofill_slots.clone()
+        } else if baseline_room.is_none()
+            && assignment.is_none_or(|a| a.autofill != Some(false))
+            && !preserve_fresh_candidates
+        {
+            let imp_slots = imported_slot
+                .and_then(|s| s.autofill_slots.as_ref())
+                .cloned()
+                .unwrap_or_default();
+            if !imp_slots.is_empty() {
+                had_imported_explicit_autofill_slots = true;
+            }
+            let mut valid: Vec<usize> = imp_slots
+                .into_iter()
+                .filter(|&raw_idx| {
+                    raw_idx < rd.capacity
+                        && matches!(
+                            rd.slots[raw_idx],
+                            ResolvedDormSlot::Empty | ResolvedDormSlot::AutofillOpen
+                        )
+                })
+                .collect();
+            valid.sort_unstable();
+            valid.dedup();
+            valid
+        } else {
+            Vec::new()
+        }
+    } else {
         let source_slots: Vec<usize> = if let Some(a) = assignment {
             if !a.autofill_slots.is_empty() {
                 a.autofill_slots.clone()
@@ -2956,13 +3109,11 @@ fn build_standard_room_slot(
             if (idx & 255) == 0 {
                 cancel.check()?;
             }
-            if raw_idx < capacity
-                && raw_slots
-                    .get(raw_idx)
-                    .and_then(|s| s.operator.as_deref())
-                    .map(str::trim)
-                    .is_none_or(str::is_empty)
-            {
+            let slot_empty = resolved_work
+                .and_then(|rw| rw.slots.get(raw_idx))
+                .map(|o| o.is_none())
+                .unwrap_or(true);
+            if raw_idx < capacity && slot_empty {
                 valid.push(raw_idx);
             }
         }
@@ -2977,7 +3128,7 @@ fn build_standard_room_slot(
             .any(|idx| m.candidate_occupied_slots.contains(idx))
     });
     let mut group_dorm_lock_conflict = false;
-    if !locked_in_shift.is_empty() {
+    if !locked_in_shift.is_empty() || has_any_typed_lock {
         if let Some(ref m) = matched_group {
             if m.has_unknown_group {
                 group_dorm_lock_conflict = true;
@@ -2994,7 +3145,27 @@ fn build_standard_room_slot(
                                 .take(capacity)
                                 .any(|opt| opt.as_deref().map(str::trim) == Some(*locked))
                         });
-                    if missing_room_lock {
+                    let violates_empty_lock = is_dorm
+                        && locked_empty_slots.iter().any(|&empty_idx| {
+                            group
+                                .slots
+                                .get(empty_idx)
+                                .and_then(|opt| opt.as_deref())
+                                .map(str::trim)
+                                .is_some_and(|s| !s.is_empty())
+                        });
+                    let violates_typed_slot_lock = is_dorm
+                        && typed_locked_occupied_slots
+                            .iter()
+                            .any(|&(lock_idx, op_name)| {
+                                group
+                                    .slots
+                                    .get(lock_idx)
+                                    .and_then(|opt| opt.as_deref())
+                                    .map(str::trim)
+                                    != Some(op_name)
+                            });
+                    if missing_room_lock || violates_empty_lock || violates_typed_slot_lock {
                         group_dorm_lock_conflict = true;
                         break;
                     }
@@ -3146,6 +3317,11 @@ fn build_standard_room_slot(
                         .get(mapped_idx)
                         .and_then(Option::as_ref)
                         .is_none()
+                    && !resolved_dorm.is_some_and(|rd| {
+                        rd.slots
+                            .get(mapped_idx)
+                            .is_some_and(ResolvedDormSlot::is_locked_empty)
+                    })
             })
             .collect();
         valid.sort_unstable();
@@ -3179,6 +3355,8 @@ fn build_standard_room_slot(
     );
 
     let room_unchanged = !preserve_fresh_candidates
+        && !has_locked
+        && !room_was_displaced
         && baseline_room.is_some_and(|b| {
             let cur_pairs: Vec<(Option<String>, Option<u8>)> = raw_slots
                 .iter()
@@ -3230,10 +3408,44 @@ fn build_standard_room_slot(
     let free_beds = capacity.saturating_sub(primary_names.len());
     let has_non_empty_candidates = candidates.as_ref().is_some_and(|c| !c.is_empty());
 
-    // Bug #2 four-branch autofill policy (no contradiction between `autofill` and `autofill_slots`):
-    let (autofill, autofill_slots) = if has_locked && free_beds == 0 {
-        // 4) Full-locked dorm -> force `Some(false)` and clear `autofill_slots`.
-        (Some(false), None)
+    // Autofill policy (seals Counterexample #8 fast-path 1 for dormitories using `ResolvedDormRoom`):
+    let (autofill, autofill_slots) = if let Some(rd) = resolved_dorm.filter(|_| is_dorm) {
+        if rd.raw_autofill == Some(false) {
+            (Some(false), None)
+        } else if rd.had_explicit_autofill_slots || had_imported_explicit_autofill_slots {
+            // Explicit `autofill_slots` filtered to empty (e.g. by `LockedEmpty` or occupied beds)
+            // MUST force `autofill = false`, never falling back to whole-room `autofill = true`.
+            if filtered_autofill_slots.is_empty() {
+                (Some(false), None)
+            } else if has_non_empty_candidates {
+                lossy_notes.push(format!(
+                    "班次 {} {} 同时存在 candidates 与 autofill_slots；按互斥规则优先保留 candidates 并清空 autofill_slots（autofill=false）。",
+                    shift_index + 1,
+                    room.id.0
+                ));
+                (Some(false), None)
+            } else {
+                (Some(true), Some(filtered_autofill_slots))
+            }
+        } else if rd.effective_autofill {
+            (Some(true), None)
+        } else if rd.raw_autofill == Some(true) || (has_locked && free_beds == 0) {
+            (Some(false), None)
+        } else if imported_slot.is_some_and(|s| s.autofill.is_none()) && room_unchanged {
+            (None, None)
+        } else if let Some(orig_af) = imported_slot
+            .and_then(|s| s.autofill)
+            .filter(|_| room_unchanged)
+        {
+            (Some(orig_af), None)
+        } else if !has_locked
+            && imported_slot.is_some_and(|s| s.autofill.is_none())
+            && assignment.is_some_and(|a| a.autofill.is_none())
+        {
+            (None, None)
+        } else {
+            (Some(false), None)
+        }
     } else if assignment.is_some_and(|a| a.autofill == Some(false)) {
         // 2) Explicit close -> `Some(false)` and clear `autofill_slots`.
         (Some(false), None)
@@ -3262,11 +3474,6 @@ fn build_standard_room_slot(
     } else if source_kind == ScheduleExportSourceKind::Calculator && imported_slot.is_none() {
         // Calculator timed export preserves explicit solver intent (`autofill: false` unless explicitly enabled).
         (Some(false), None)
-    } else if is_dorm
-        && assignment.is_none_or(|a| a.autofill != Some(false))
-        && imported_slot.is_none_or(|s| s.autofill.is_some())
-    {
-        (Some(true), None)
     } else if imported_slot.is_some_and(|s| s.autofill.is_none())
         && assignment.is_some_and(|a| a.autofill.is_none())
     {
@@ -3275,10 +3482,63 @@ fn build_standard_room_slot(
         (Some(false), None)
     };
 
-    // Final invariant check on exported MAA slot: locked operators and `autofill_slots`
-    // must never share a coordinate.
+    // D11 fail-closed fidelity checks for MAA dormitory export:
+    // MAA dormitory JSON only supports `operators` list + boolean `autofill` (no per-slot empty-bed mask).
+    if is_dorm && enforce_maa_dorm_lock_fidelity {
+        if let Some(rd) = resolved_dorm {
+            if !locked_empty_slots.is_empty() && autofill == Some(true) {
+                let slot_labels: Vec<String> = locked_empty_slots
+                    .iter()
+                    .map(|idx| (idx + 1).to_string())
+                    .collect();
+                return Err(Error::msg(format!(
+                    "无法无损导出 MAA：周期 {} 班次 {} 宿舍 {} 存在显式空床锁（槽位 {}）且同时开启了自动补位（autofill=true）；MAA 协议不支持按槽位屏蔽自动补位，会填满被锁空床，请关闭该宿舍 autofill 或移除空床锁。",
+                    cycle + 1,
+                    shift_index + 1,
+                    room.id.0,
+                    slot_labels.join("、")
+                )));
+            }
+            if !locked_empty_slots.is_empty() {
+                if let Some(last_occ) = rd.slots.iter().rposition(ResolvedDormSlot::is_occupied) {
+                    if let Some(&empty_idx) = locked_empty_slots.iter().find(|&&i| i < last_occ) {
+                        return Err(Error::msg(format!(
+                            "无法无损导出 MAA：周期 {} 班次 {} 宿舍 {} 槽位 {} 为中间显式空床锁（其后槽位 {} 存在入驻干员），MAA 协议不支持宿舍空槽占位，无法保真该空床锁。",
+                            cycle + 1,
+                            shift_index + 1,
+                            room.id.0,
+                            empty_idx + 1,
+                            last_occ + 1
+                        )));
+                    }
+                }
+            }
+            for &(lock_idx, op_name) in &typed_locked_occupied_slots {
+                if let Some(gap_idx) = (0..lock_idx).find(|&i| !rd.slots[i].is_occupied()) {
+                    return Err(Error::msg(format!(
+                        "无法无损导出 MAA：周期 {} 班次 {} 宿舍 {} 槽位 {} 显式锁定了干员 {}，但其前方槽位 {} 未入驻；MAA 协议不支持宿舍空槽占位，会前移压缩槽位，无法保真该精确槽位锁。",
+                        cycle + 1,
+                        shift_index + 1,
+                        room.id.0,
+                        lock_idx + 1,
+                        op_name,
+                        gap_idx + 1
+                    )));
+                }
+            }
+        }
+    }
+
+    // Final invariant check on exported MAA slot: locked operators, locked-empty beds,
+    // and `autofill_slots` must never share a coordinate.
     if let Some(ref af_slots) = autofill_slots {
         for &af_idx in af_slots {
+            if is_dorm && locked_empty_slots.contains(&af_idx) {
+                return Err(Error::msg(format!(
+                    "internal error: locked-empty bed {af_idx} overlaps autofill_slot in {}",
+                    room.id.0
+                )));
+            }
             if let Some(Some(entry)) = physical_slots.get(af_idx) {
                 let name = entry_name(entry);
                 if is_dorm && locked_in_shift.contains(name) {
@@ -3306,7 +3566,7 @@ fn build_standard_room_slot(
         });
     let default_sort = !strict_operator_order && allow_replacement_sort;
     let preserve_imported_sort = imported_matches && (!imp_uses_groups || preserve_group_refs);
-    let sort = if strict_operator_order || !allow_replacement_sort {
+    let sort = if strict_operator_order || !allow_replacement_sort || has_any_typed_lock {
         false
     } else if preserve_imported_sort {
         imported_slot.and_then(|s| s.sort).unwrap_or(default_sort)

@@ -14,6 +14,7 @@ use crate::contracts::{
     SCHEDULE_MODEL_ID,
 };
 use crate::error::{Error, Result};
+use crate::resolved_shift::NormalizedDormLocks;
 use crate::runtime::SolverCoreData;
 
 use super::catalog::{
@@ -410,22 +411,6 @@ fn world_for_shift(
     initial.insert(MONSTER_CUISINE.to_string(), monster_cuisine);
 
     Ok(SimWorld { rooms, initial })
-}
-
-fn normalize_sim_dorm_locks(
-    raw_locks: &[String],
-    cycles: u8,
-    shifts: &[ContractScheduleExportShiftInput],
-    layout: &ContractBaseBlueprint,
-    cancel: &CancelToken,
-) -> Result<(BTreeSet<(u8, usize, String)>, Vec<String>)> {
-    let dorm_ids: BTreeSet<&str> = layout
-        .rooms
-        .iter()
-        .filter(|r| r.kind == ContractFacilityKind::Dormitory)
-        .map(|r| r.id.as_str())
-        .collect();
-    crate::manual_eval::normalize_dorm_locks_for_rooms(raw_locks, cycles, shifts, &dorm_ids, cancel)
 }
 
 #[inline]
@@ -1655,6 +1640,7 @@ fn advance_ops_with_snaps(
 pub(crate) fn simulate_mood_trajectory_impl(
     core: &SolverCoreData,
     request: &MoodSimulateRequest,
+    normalized_dorm_locks: &NormalizedDormLocks,
     cancel: &CancelToken,
 ) -> Result<MoodSimulateResponse> {
     let started = Instant::now();
@@ -1782,13 +1768,8 @@ pub(crate) fn simulate_mood_trajectory_impl(
     let total_hours = cursor_acc.to_f64_checked(cancel, &mut budget)?;
 
     cancel.check()?;
-    let (effective_lock_set, effective_dorm_locks) = normalize_sim_dorm_locks(
-        &request.dorm_locks,
-        request.cycles,
-        &request.shifts,
-        &request.layout,
-        cancel,
-    )?;
+    let effective_lock_set = normalized_dorm_locks.effective_lock_set();
+    let effective_dorm_locks = normalized_dorm_locks.effective_formatted_locks().to_vec();
     let locks_bytes: u64 = effective_dorm_locks
         .iter()
         .map(|s| (std::mem::size_of::<String>() as u64).saturating_add(s.len() as u64))
@@ -1981,7 +1962,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     &mut world,
                     &ops,
                     request,
-                    &effective_lock_set,
+                    effective_lock_set,
                     &mut dorm_tracker,
                     cycle,
                     shift_idx,

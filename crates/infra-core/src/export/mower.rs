@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use serde::Deserialize;
 
@@ -17,6 +17,10 @@ use crate::contracts::{
 use crate::error::{Error, Result};
 use crate::layout::{BaseBlueprint, FacilityKind};
 use crate::manual_eval::find_shift_room;
+use crate::resolved_shift::{
+    CanonicalDormLockTarget, DormLockSource, EffectiveDormBedLock, NormalizedDormLocks,
+    ResolvedDormRoom, ResolvedShift, ResolvedWorkRoom,
+};
 
 use super::maa::{
     contract_maa_schedule_to_import_response, deserialize_jsonc_value, ParsedScheduleMetadata,
@@ -657,6 +661,7 @@ fn push_mower_entry(entries: &mut Vec<ContractMowerPlanEntry>, agent: String) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mower_facility(
     room_id: &str,
     label: &str,
@@ -664,14 +669,178 @@ fn mower_facility(
     is_dorm: bool,
     maa_room: &ContractMaaRoomSlot,
     shift_room: Option<&ContractScheduleExportRoomInput>,
+    resolved_dorm: Option<&ResolvedDormRoom>,
+    resolved_work: Option<&ResolvedWorkRoom>,
+    active_bed_locks: Option<&BTreeMap<(String, usize), EffectiveDormBedLock>>,
+    export_cycle: u8,
+    active_shift: usize,
     lossy_notes: &mut Vec<String>,
-) -> ContractMowerFacility {
+) -> Result<ContractMowerFacility> {
     if maa_room.use_operator_groups == Some(true) {
         lossy_notes.push(format!(
             "Mower plan1 不支持 MAA 干员分组（{room_id}）；已展开为当前班次的实际干员名单。"
         ));
     }
     let mut plans = Vec::new();
+    if is_dorm {
+        if let Some(rd) = resolved_dorm {
+            let cap = rd.capacity.min(5);
+            let af_enabled = maa_room.autofill != Some(false);
+            let effective_af_slots: Vec<usize> = if af_enabled {
+                rd.effective_autofill_slots
+                    .iter()
+                    .copied()
+                    .filter(|&i| i < cap)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let locked_empty_slots: Vec<usize> = rd
+                .locked_empty_slots()
+                .into_iter()
+                .filter(|&i| i < cap)
+                .collect();
+            let typed_locked_occupied: Vec<(usize, &str)> = active_bed_locks
+                .map(|locks| {
+                    locks
+                        .iter()
+                        .filter_map(|((lock_room, slot_idx), bed_lock)| {
+                            if lock_room != room_id
+                                || *slot_idx >= cap
+                                || bed_lock.source == DormLockSource::LegacyStringLock
+                            {
+                                return None;
+                            }
+                            match &bed_lock.target {
+                                CanonicalDormLockTarget::Operator(op) => {
+                                    Some((*slot_idx, op.as_str()))
+                                }
+                                CanonicalDormLockTarget::Empty => None,
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            // D11 fail-closed checks for Mower plan1 dormitory projection:
+            if !locked_empty_slots.is_empty() && !effective_af_slots.is_empty() {
+                let empty_labels: Vec<String> = locked_empty_slots
+                    .iter()
+                    .map(|idx| (idx + 1).to_string())
+                    .collect();
+                let af_labels: Vec<String> = effective_af_slots
+                    .iter()
+                    .map(|idx| (idx + 1).to_string())
+                    .collect();
+                return Err(Error::msg(format!(
+                    "无法无损导出 Mower：周期 {} 班次 {} 宿舍 {} 存在显式空床锁（槽位 {}）且同时包含 Free 自动补位槽位（槽位 {}）；Mower plan1 无法阻止 Free 补位占用被锁空床，请关闭该宿舍自动补位或移除空床锁。",
+                    export_cycle + 1,
+                    active_shift + 1,
+                    room_id,
+                    empty_labels.join("、"),
+                    af_labels.join("、")
+                )));
+            }
+            let last_active = (0..cap).rev().find(|&i| {
+                rd.slots[i].is_occupied() || (af_enabled && rd.slots[i].is_autofill_open())
+            });
+            if !locked_empty_slots.is_empty() {
+                if let Some(last) = last_active {
+                    if let Some(&empty_idx) = locked_empty_slots.iter().find(|&&i| i < last) {
+                        return Err(Error::msg(format!(
+                            "无法无损导出 Mower：周期 {} 班次 {} 宿舍 {} 槽位 {} 为中间显式空床锁（其后槽位 {} 存在入驻或补位），Mower plan1 不支持空槽占位，无法保真该空床锁。",
+                            export_cycle + 1,
+                            active_shift + 1,
+                            room_id,
+                            empty_idx + 1,
+                            last + 1
+                        )));
+                    }
+                }
+            }
+            for &(lock_idx, op_name) in &typed_locked_occupied {
+                if let Some(gap_idx) = (0..lock_idx).find(|&i| {
+                    !rd.slots[i].is_occupied() && !(af_enabled && rd.slots[i].is_autofill_open())
+                }) {
+                    return Err(Error::msg(format!(
+                        "无法无损导出 Mower：周期 {} 班次 {} 宿舍 {} 槽位 {} 显式锁定了干员 {}，但其前方槽位 {} 为空槽，Mower plan1 会紧缩空槽导致锁定位移，无法保真该槽位锁。",
+                        export_cycle + 1,
+                        active_shift + 1,
+                        room_id,
+                        lock_idx + 1,
+                        op_name,
+                        gap_idx + 1
+                    )));
+                }
+            }
+
+            let last_occupied = (0..cap).rev().find(|&i| rd.slots[i].is_occupied());
+            let limit = last_active.map_or(0, |last| last + 1);
+            let mut reported_interior_gap = false;
+            for idx in 0..limit {
+                if let Some(name) = rd.slots[idx].operator() {
+                    push_mower_entry(&mut plans, name.to_string());
+                } else if af_enabled && rd.slots[idx].is_autofill_open() {
+                    push_mower_entry(&mut plans, "Free".to_string());
+                } else if last_occupied.is_some_and(|last| idx < last) && !reported_interior_gap {
+                    reported_interior_gap = true;
+                    lossy_notes.push(format!(
+                        "Mower plan1 不支持非 autofill 的中间空槽位（{room_id} 槽位 {}），已紧缩后续干员位置。",
+                        idx + 1
+                    ));
+                }
+            }
+            return Ok(ContractMowerFacility {
+                name: Some(label.to_string()),
+                plans: Some(plans),
+                product: None,
+            });
+        }
+    } else if let Some(rw) = resolved_work {
+        let cap = rw.capacity.min(5);
+        let af_enabled = maa_room.autofill != Some(false);
+        let af_set: HashSet<usize> = if af_enabled {
+            shift_room
+                .map(|sr| {
+                    sr.autofill_slots
+                        .iter()
+                        .copied()
+                        .filter(|&i| i < cap && rw.slots.get(i).is_some_and(Option::is_none))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+        let last_occupied = rw.slots.iter().take(cap).rposition(Option::is_some);
+        let max_af = af_set.iter().copied().max();
+        let limit = match (last_occupied, max_af) {
+            (Some(a), Some(b)) => a.max(b) + 1,
+            (Some(a), None) => a + 1,
+            (None, Some(b)) => b + 1,
+            (None, None) => 0,
+        };
+        let mut reported_interior_gap = false;
+        for idx in 0..limit {
+            if let Some(name) = rw.slots.get(idx).and_then(|o| o.as_deref()) {
+                push_mower_entry(&mut plans, name.to_string());
+            } else if af_set.contains(&idx) {
+                push_mower_entry(&mut plans, "Free".to_string());
+            } else if last_occupied.is_some_and(|last| idx < last) && !reported_interior_gap {
+                reported_interior_gap = true;
+                lossy_notes.push(format!(
+                    "Mower plan1 不支持非 autofill 的中间空槽位（{room_id} 槽位 {}），已紧缩后续干员位置。",
+                    idx + 1
+                ));
+            }
+        }
+        return Ok(ContractMowerFacility {
+            name: Some(label.to_string()),
+            plans: Some(plans),
+            product: None,
+        });
+    }
+
     if let Some(sr) = shift_room {
         let cap = capacity.min(5);
         let af_enabled = maa_room.autofill != Some(false);
@@ -745,11 +914,11 @@ fn mower_facility(
             }
         }
     }
-    ContractMowerFacility {
+    Ok(ContractMowerFacility {
         name: Some(label.to_string()),
         plans: Some(plans),
         product: None,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -760,7 +929,8 @@ pub(crate) fn export_maa_plan_to_mower(
     blueprint: &BaseBlueprint,
     active_shift_input: &ContractScheduleExportShiftInput,
     request: &ScheduleExportRequest,
-    effective_locks: &BTreeSet<(u8, usize, String)>,
+    dorm_locks: &NormalizedDormLocks,
+    resolved_shift: Option<&ResolvedShift>,
     export_cycle: u8,
 ) -> Result<(ContractMowerPlanDocument, Vec<String>)> {
     let plan = maa_schedule.plans.get(maa_plan_index).ok_or_else(|| {
@@ -792,7 +962,7 @@ pub(crate) fn export_maa_plan_to_mower(
             "自动轮换仅投影当前选定状态（班次 {}）至 Mower plan1，不包含动态轮换队列或菲亚连续交换指令。",
             active_shift + 1
         ));
-        if !request.dorm_locks.is_empty() {
+        if !request.dorm_locks.is_empty() || !request.dorm_slot_locks.is_empty() {
             lossy_notes
                 .push("自动模式不完整投影已保持固定宿舍辅助，未应用手排宿舍锁。".to_string());
         }
@@ -808,26 +978,21 @@ pub(crate) fn export_maa_plan_to_mower(
     if !(request.rotation_mode == ContractRotationMode::AutoRotation && !execution_complete)
         && (cycles > 1 || request.shifts.len() > 1)
     {
-        let selected_locks: BTreeSet<&str> = effective_locks
-            .iter()
-            .filter(|(c, s, _)| *c == export_cycle && *s == active_shift)
-            .map(|(_, _, op)| op.as_str())
-            .collect();
+        let empty_step_locks = BTreeMap::new();
+        let selected_locks = dorm_locks
+            .active_locks_at(export_cycle, active_shift)
+            .unwrap_or(&empty_step_locks);
         let has_cross_cycle_diff = (0..cycles).any(|c| {
-            let cycle_locks: BTreeSet<&str> = effective_locks
-                .iter()
-                .filter(|(cc, s, _)| *cc == c && *s == active_shift)
-                .map(|(_, _, op)| op.as_str())
-                .collect();
-            cycle_locks != selected_locks
+            dorm_locks
+                .active_locks_at(c, active_shift)
+                .unwrap_or(&empty_step_locks)
+                != selected_locks
         });
         let has_cross_shift_diff = (0..request.shifts.len()).any(|s| {
-            let shift_locks: BTreeSet<&str> = effective_locks
-                .iter()
-                .filter(|(c, ss, _)| *c == export_cycle && *ss == s)
-                .map(|(_, _, op)| op.as_str())
-                .collect();
-            shift_locks != selected_locks
+            dorm_locks
+                .active_locks_at(export_cycle, s)
+                .unwrap_or(&empty_step_locks)
+                != selected_locks
         });
         if has_cross_cycle_diff || has_cross_shift_diff {
             lossy_notes.push(format!(
@@ -870,11 +1035,14 @@ pub(crate) fn export_maa_plan_to_mower(
         })
         .map(|r| r.id.0.as_str())
         .collect();
+    let active_bed_locks = dorm_locks.active_locks_at(export_cycle, active_shift);
     let mut prod_idx = 0usize;
 
     for room in &blueprint.rooms {
         let cap = room.operator_capacity();
         let sr = find_shift_room(active_shift_input, &room.id.0);
+        let resolved_dorm = resolved_shift.and_then(|rs| rs.dorm_room(&room.id.0));
+        let resolved_work = resolved_shift.and_then(|rs| rs.work_room(&room.id.0));
         match room.kind {
             FacilityKind::ControlCenter => {
                 if let Some(slot) = plan
@@ -894,8 +1062,13 @@ pub(crate) fn export_maa_plan_to_mower(
                                 false,
                                 slot,
                                 sr,
+                                None,
+                                resolved_work,
+                                active_bed_locks,
+                                export_cycle,
+                                active_shift,
                                 &mut lossy_notes,
-                            )),
+                            )?),
                         );
                     }
                 }
@@ -918,8 +1091,13 @@ pub(crate) fn export_maa_plan_to_mower(
                                 false,
                                 slot,
                                 sr,
+                                None,
+                                resolved_work,
+                                active_bed_locks,
+                                export_cycle,
+                                active_shift,
                                 &mut lossy_notes,
-                            )),
+                            )?),
                         );
                     }
                 }
@@ -937,8 +1115,13 @@ pub(crate) fn export_maa_plan_to_mower(
                                 false,
                                 slot,
                                 sr,
+                                None,
+                                resolved_work,
+                                active_bed_locks,
+                                export_cycle,
+                                active_shift,
                                 &mut lossy_notes,
-                            )),
+                            )?),
                         );
                     }
                 }
@@ -961,8 +1144,13 @@ pub(crate) fn export_maa_plan_to_mower(
                                 false,
                                 slot,
                                 sr,
+                                None,
+                                resolved_work,
+                                active_bed_locks,
+                                export_cycle,
+                                active_shift,
                                 &mut lossy_notes,
-                            )),
+                            )?),
                         );
                     }
                 }
@@ -979,8 +1167,13 @@ pub(crate) fn export_maa_plan_to_mower(
                             true,
                             slot,
                             sr,
+                            resolved_dorm,
+                            None,
+                            active_bed_locks,
+                            export_cycle,
+                            active_shift,
                             &mut lossy_notes,
-                        )),
+                        )?),
                     );
                 }
             }
@@ -1007,8 +1200,13 @@ pub(crate) fn export_maa_plan_to_mower(
                         false,
                         slot,
                         sr,
+                        None,
+                        resolved_work,
+                        active_bed_locks,
+                        export_cycle,
+                        active_shift,
                         &mut lossy_notes,
-                    );
+                    )?;
                     fac.product = product;
                     plan1.insert(key.to_string(), Some(fac));
                 }
@@ -1036,8 +1234,13 @@ pub(crate) fn export_maa_plan_to_mower(
                         false,
                         slot,
                         sr,
+                        None,
+                        resolved_work,
+                        active_bed_locks,
+                        export_cycle,
+                        active_shift,
                         &mut lossy_notes,
-                    );
+                    )?;
                     fac.product = product;
                     plan1.insert(key.to_string(), Some(fac));
                 }
@@ -1064,8 +1267,13 @@ pub(crate) fn export_maa_plan_to_mower(
                         false,
                         slot,
                         sr,
+                        None,
+                        resolved_work,
+                        active_bed_locks,
+                        export_cycle,
+                        active_shift,
                         &mut lossy_notes,
-                    );
+                    )?;
                     fac.product = None;
                     plan1.insert(key.to_string(), Some(fac));
                 }

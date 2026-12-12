@@ -1,6 +1,6 @@
 //! Manual schedule evaluation (`schedule` and `efficiency` dual modes).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crate::cancel::CancelToken;
@@ -18,6 +18,10 @@ use crate::instances::OperatorInstances;
 use crate::layout::{
     AssignedOperator, BaseAssignment, BaseBlueprint, FacilityKind, RoomBlueprint, RoomId,
     RoomProduct,
+};
+use crate::resolved_shift::{
+    resolve_shift_occupancy, NormalizedDormLocks, ResolveShiftOptions, ResolvedDormRoom,
+    ResolvedShift, ResolvedWorkRoom,
 };
 use crate::roster::OperatorProgress;
 use crate::runtime::SolverCoreData;
@@ -39,17 +43,6 @@ const MAX_MANUAL_SKILL_EFFICIENCY_PCT: f64 = 10_000.0;
 
 fn round3(value: f64) -> f64 {
     (value * 1_000.0).round() / 1_000.0
-}
-
-fn room_capacity(room: &RoomBlueprint) -> usize {
-    match room.kind {
-        FacilityKind::Dormitory => room.dorm_bed_count().clamp(1, 5) as usize,
-        FacilityKind::ControlCenter => room.level.clamp(1, 5) as usize,
-        FacilityKind::TradePost | FacilityKind::Factory => room.level.clamp(1, 3) as usize,
-        FacilityKind::MeetingRoom | FacilityKind::TrainingRoom => 2,
-        FacilityKind::Recycle => crate::layout::recycle_operator_capacity(room.level),
-        _ => 1,
-    }
 }
 
 pub(crate) fn find_shift_room<'a>(
@@ -156,13 +149,16 @@ pub fn evaluate_manual_schedule(
         .collect();
 
     let mut warnings = Vec::new();
-    let (_effective_locks, effective_dorm_locks) = normalize_dorm_locks(
+    let normalized_dorm_locks = NormalizedDormLocks::build(
         &request.dorm_locks,
+        &request.dorm_slot_locks,
         cycles,
         &request.shifts,
         &base_blueprint,
+        request.schedule_mode,
         cancel,
     )?;
+    let effective_dorm_locks = normalized_dorm_locks.effective_formatted_locks().to_vec();
 
     let total_hours: f64 = request.shifts.iter().map(|s| s.duration_hours).sum();
     if !total_hours.is_finite() || total_hours <= 0.0 {
@@ -181,6 +177,8 @@ pub fn evaluate_manual_schedule(
     let mut shift_efficiencies = Vec::with_capacity(request.shifts.len());
     let mut shift_blueprints = Vec::with_capacity(request.shifts.len());
     let mut shift_assignments = Vec::with_capacity(request.shifts.len());
+    let mut resolved_shifts = Vec::with_capacity(request.shifts.len());
+    let resolve_opts = ResolveShiftOptions::default();
 
     for (shift_index, shift) in request.shifts.iter().enumerate() {
         cancel.check()?;
@@ -267,9 +265,19 @@ pub fn evaluate_manual_schedule(
             }
         }
 
-        let shift_assignment = build_shift_assignment(
+        let resolved_shift = resolve_shift_occupancy(
             &shift_blueprint,
             shift,
+            &normalized_dorm_locks,
+            0,
+            shift_index,
+            resolve_opts,
+            cancel,
+        )?;
+        warnings.extend(resolved_shift.warnings.clone());
+
+        let shift_assignment = build_shift_assignment_from_resolved(
+            &resolved_shift,
             shift_index,
             &owned_progress,
             &core.instances,
@@ -335,6 +343,25 @@ pub fn evaluate_manual_schedule(
         rooms_by_shift.push(eval_rooms);
         shift_blueprints.push(shift_blueprint);
         shift_assignments.push(shift_assignment);
+        resolved_shifts.push(resolved_shift);
+    }
+
+    // Resolve subsequent cycles when `cycles > 1` so cross-cycle `from_shift` dorm locks (D9)
+    // emit all displacement warnings and fail-closed on any cross-cycle inconsistency.
+    for cycle in 1..cycles {
+        for (shift_index, shift) in request.shifts.iter().enumerate() {
+            cancel.check()?;
+            let future_resolved = resolve_shift_occupancy(
+                &shift_blueprints[shift_index],
+                shift,
+                &normalized_dorm_locks,
+                cycle,
+                shift_index,
+                resolve_opts,
+                cancel,
+            )?;
+            warnings.extend(future_resolved.warnings);
+        }
     }
 
     cancel.check()?;
@@ -356,6 +383,7 @@ pub fn evaluate_manual_schedule(
     let mut schedule_shifts = Vec::with_capacity(request.shifts.len());
     for (shift_index, shift) in request.shifts.iter().enumerate() {
         let bp = &shift_blueprints[shift_index];
+        let resolved_shift = &resolved_shifts[shift_index];
         let evals = &rooms_by_shift[shift_index];
         let eval_by_id: HashMap<&str, &ContractRoomEfficiencyDetail> = evals
             .iter()
@@ -366,41 +394,46 @@ pub fn evaluate_manual_schedule(
         let mut contract_rooms = Vec::with_capacity(bp.rooms.len());
         for bp_room in &bp.rooms {
             let room_input = find_shift_room(shift, &bp_room.id.0);
-            let slots: Vec<ContractShiftSlotAssignment> = if let Some(ri) = room_input {
-                ri.slots
-                    .iter()
-                    .map(|slot| {
-                        let op_name = slot
-                            .operator
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let is_ext = slot.is_external
-                            || op_name
-                                .as_deref()
-                                .is_some_and(|name| external_set.contains(name));
-                        ContractShiftSlotAssignment {
-                            operator: op_name,
-                            skill_index: slot.skill_index,
-                            is_locked: slot.is_locked,
-                            is_autofill: slot.is_autofill,
-                            is_external: is_ext,
-                        }
-                    })
-                    .collect()
+            let (slots, autofill, autofill_slots) = if bp_room.kind == FacilityKind::Dormitory {
+                if let Some(resolved_dorm) = resolved_shift.dorm_room(&bp_room.id.0) {
+                    project_resolved_dorm_contract_room(resolved_dorm, room_input, &external_set)
+                } else {
+                    (
+                        Vec::new(),
+                        room_input.and_then(|r| r.autofill),
+                        room_input
+                            .map(|r| r.autofill_slots.clone())
+                            .unwrap_or_default(),
+                    )
+                }
             } else {
-                shift_assignments[shift_index]
-                    .operators_in(&bp_room.id)
-                    .iter()
-                    .map(|op| ContractShiftSlotAssignment {
-                        operator: Some(op.name.clone()),
-                        skill_index: None,
-                        is_locked: false,
-                        is_autofill: false,
-                        is_external: external_set.contains(op.name.as_str()),
-                    })
-                    .collect()
+                let slots = if let Some(resolved_work) = resolved_shift.work_room(&bp_room.id.0) {
+                    project_resolved_work_contract_slots(
+                        bp_room.kind,
+                        resolved_work,
+                        room_input,
+                        &external_set,
+                    )
+                } else {
+                    shift_assignments[shift_index]
+                        .operators_in(&bp_room.id)
+                        .iter()
+                        .map(|op| ContractShiftSlotAssignment {
+                            operator: Some(op.name.clone()),
+                            skill_index: None,
+                            is_locked: false,
+                            is_autofill: false,
+                            is_external: external_set.contains(op.name.as_str()),
+                        })
+                        .collect()
+                };
+                (
+                    slots,
+                    room_input.and_then(|r| r.autofill),
+                    room_input
+                        .map(|r| r.autofill_slots.clone())
+                        .unwrap_or_default(),
+                )
             };
 
             contract_rooms.push(ContractShiftRoom {
@@ -410,10 +443,8 @@ pub fn evaluate_manual_schedule(
                 product: bp_room.product.clone().map(Into::into),
                 slots,
                 efficiency: eval_by_id.get(bp_room.id.0.as_str()).copied().cloned(),
-                autofill: room_input.and_then(|r| r.autofill),
-                autofill_slots: room_input
-                    .map(|r| r.autofill_slots.clone())
-                    .unwrap_or_default(),
+                autofill,
+                autofill_slots,
                 skip: room_input.is_some_and(|r| r.skip),
                 candidates: room_input.map(|r| r.candidates.clone()).unwrap_or_default(),
                 use_groups: room_input.and_then(|r| r.use_groups),
@@ -437,12 +468,7 @@ pub fn evaluate_manual_schedule(
                 .and_then(|d| d.target_room_id.clone()),
             drone_target_facility: drone_summary.as_ref().and_then(|d| d.target_facility),
             drone_summary,
-            training_assist: shift
-                .training_assist
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            training_assist: resolved_shift.training_assist.clone(),
             empty_recycle: shift.empty_recycle,
         };
 
@@ -608,138 +634,6 @@ pub(crate) fn resolve_training_room_slots(
     })
 }
 
-pub(crate) fn normalize_dorm_locks_for_rooms(
-    raw_locks: &[String],
-    cycles: u8,
-    shifts: &[ContractScheduleExportShiftInput],
-    dorm_ids: &BTreeSet<&str>,
-    cancel: &CancelToken,
-) -> Result<(BTreeSet<(u8, usize, String)>, Vec<String>)> {
-    cancel.check()?;
-    let mut effective = BTreeSet::new();
-    let mut dorm_occupants_by_shift: Vec<Option<HashSet<&str>>> = vec![None; shifts.len()];
-
-    for (lock_idx, raw) in raw_locks.iter().enumerate() {
-        if (lock_idx & 63) == 0 {
-            cancel.check()?;
-        }
-        let mut parts = raw.split(':');
-        let p0 = parts.next();
-        let p1 = parts.next();
-        let p2 = parts.next();
-        let p3 = parts.next();
-        let (cycle_opt, shift_str, op) = match (p0, p1, p2, p3) {
-            (Some(shift_str), Some(op), None, None) => (None, shift_str, op),
-            (Some(cycle_str), Some(shift_str), Some(op), None) => (Some(cycle_str), shift_str, op),
-            _ => {
-                return Err(Error::msg(format!(
-                    "invalid dorm_lock '{raw}': expected 'shift:operator' or 'cycle:shift:operator'"
-                )));
-            }
-        };
-
-        let cycle = if let Some(cycle_str) = cycle_opt {
-            let c = cycle_str.trim().parse::<u8>().map_err(|_| {
-                Error::msg(format!("invalid dorm_lock '{raw}': invalid cycle index"))
-            })?;
-            if c >= cycles {
-                return Err(Error::msg(format!(
-                    "invalid dorm_lock '{raw}': cycle index {c} out of range (cycles={cycles})"
-                )));
-            }
-            Some(c)
-        } else {
-            None
-        };
-
-        let shift_idx = shift_str
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| Error::msg(format!("invalid dorm_lock '{raw}': invalid shift index")))?;
-        if shift_idx >= shifts.len() {
-            return Err(Error::msg(format!(
-                "invalid dorm_lock '{raw}': shift index {shift_idx} out of range (shifts={})",
-                shifts.len()
-            )));
-        }
-        let op_name = op.trim();
-        if op_name.is_empty() {
-            return Err(Error::msg(format!(
-                "invalid dorm_lock '{raw}': operator name must not be empty"
-            )));
-        }
-
-        if dorm_occupants_by_shift[shift_idx].is_none() {
-            let mut ops_set = HashSet::new();
-            let mut slot_scan = 0usize;
-            for (room_idx, room_input) in shifts[shift_idx].rooms.iter().enumerate() {
-                if (room_idx & 63) == 0 {
-                    cancel.check()?;
-                }
-                if !dorm_ids.contains(room_input.room_id.as_str()) {
-                    continue;
-                }
-                for slot in &room_input.slots {
-                    if (slot_scan & 255) == 0 {
-                        cancel.check()?;
-                    }
-                    slot_scan += 1;
-                    if let Some(trimmed) = slot
-                        .operator
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        ops_set.insert(trimmed);
-                    }
-                }
-            }
-            dorm_occupants_by_shift[shift_idx] = Some(ops_set);
-        }
-
-        if !dorm_occupants_by_shift[shift_idx]
-            .as_ref()
-            .is_some_and(|set| set.contains(op_name))
-        {
-            return Err(Error::msg(format!(
-                "invalid dorm_lock '{raw}': operator '{op_name}' is not assigned to any dormitory in shift {}",
-                shift_idx + 1
-            )));
-        }
-
-        if let Some(c) = cycle {
-            effective.insert((c, shift_idx, op_name.to_string()));
-        } else {
-            for c in 0..cycles {
-                effective.insert((c, shift_idx, op_name.to_string()));
-            }
-        }
-    }
-    let mut formatted = Vec::with_capacity(effective.len());
-    for (idx, (cycle, shift_idx, op)) in effective.iter().enumerate() {
-        if (idx & 255) == 0 {
-            cancel.check()?;
-        }
-        formatted.push(format!("{cycle}:{shift_idx}:{op}"));
-    }
-    Ok((effective, formatted))
-}
-
-pub(crate) fn normalize_dorm_locks(
-    raw_locks: &[String],
-    cycles: u8,
-    shifts: &[ContractScheduleExportShiftInput],
-    blueprint: &BaseBlueprint,
-    cancel: &CancelToken,
-) -> Result<(BTreeSet<(u8, usize, String)>, Vec<String>)> {
-    let dorm_ids: BTreeSet<&str> = blueprint
-        .rooms_of(FacilityKind::Dormitory)
-        .into_iter()
-        .map(|r| r.id.0.as_str())
-        .collect();
-    normalize_dorm_locks_for_rooms(raw_locks, cycles, shifts, &dorm_ids, cancel)
-}
-
 pub(crate) fn shift_blueprint_with_overrides(
     base: &BaseBlueprint,
     shift: &ContractScheduleExportShiftInput,
@@ -821,9 +715,8 @@ fn warn_if_missing_instance(
     }
 }
 
-fn build_shift_assignment(
-    blueprint: &BaseBlueprint,
-    shift: &ContractScheduleExportShiftInput,
+fn build_shift_assignment_from_resolved(
+    resolved_shift: &ResolvedShift,
     shift_index: usize,
     owned: &HashMap<String, OperatorProgress>,
     instances: &OperatorInstances,
@@ -831,32 +724,12 @@ fn build_shift_assignment(
     cancel: &CancelToken,
 ) -> Result<BaseAssignment> {
     let mut assignment = BaseAssignment::default();
-    let mut assigned_in_shift = BTreeSet::new();
 
-    for room in &blueprint.rooms {
+    for work_room in &resolved_shift.work_rooms {
         cancel.check()?;
-        let room_input = find_shift_room(shift, &room.id.0);
-        if room.kind == FacilityKind::TrainingRoom {
-            if room_input.is_none()
-                && shift
-                    .training_assist
-                    .as_deref()
-                    .map(str::trim)
-                    .is_none_or(str::is_empty)
-            {
-                continue;
-            }
-            let resolved =
-                resolve_training_room_slots(room_input, shift, shift_index, &room.id.0, cancel)?;
-            if let Some(trainee_name) = resolved.trainee {
-                if !assigned_in_shift.insert(trainee_name.clone()) {
-                    return Err(Error::msg(format!(
-                        "shift {} duplicate assignment: {}",
-                        shift_index + 1,
-                        trainee_name
-                    )));
-                }
-                let progress = owned.get(&trainee_name).ok_or_else(|| {
+        if work_room.facility == FacilityKind::TrainingRoom {
+            if let Some(trainee_name) = work_room.slots.first().and_then(|s| s.as_deref()) {
+                let progress = owned.get(trainee_name).ok_or_else(|| {
                     Error::msg(format!(
                         "[MISSING_SCHEDULED_OPERATOR] {trainee_name} is not owned in the current operator box"
                     ))
@@ -865,116 +738,193 @@ fn build_shift_assignment(
                     instances,
                     warnings,
                     shift_index,
-                    Some(&room.id.0),
-                    &trainee_name,
+                    Some(&work_room.room_id),
+                    trainee_name,
                 );
                 assignment.set_room(
-                    room.id.clone(),
-                    vec![AssignedOperator::from_progress(&trainee_name, *progress)],
+                    RoomId::new(work_room.room_id.clone()),
+                    vec![AssignedOperator::from_progress(trainee_name, *progress)],
                 );
             }
-            if let Some(trainer) = resolved.trainer {
-                if !assigned_in_shift.insert(trainer.clone()) {
-                    return Err(Error::msg(format!(
-                        "shift {} duplicate assignment: {}",
-                        shift_index + 1,
-                        trainer
-                    )));
-                }
-                let progress = owned.get(&trainer).ok_or_else(|| {
+            if let Some(trainer_name) = work_room.slots.get(1).and_then(|s| s.as_deref()) {
+                let progress = owned.get(trainer_name).ok_or_else(|| {
                     Error::msg(format!(
-                        "[MISSING_SCHEDULED_OPERATOR] {trainer} is not owned in the current operator box"
+                        "[MISSING_SCHEDULED_OPERATOR] {trainer_name} is not owned in the current operator box"
                     ))
                 })?;
                 warn_if_missing_instance(
                     instances,
                     warnings,
                     shift_index,
-                    Some(&room.id.0),
-                    &trainer,
+                    Some(&work_room.room_id),
+                    trainer_name,
                 );
                 assignment.training_assist =
-                    Some(AssignedOperator::from_progress(&trainer, *progress));
+                    Some(AssignedOperator::from_progress(trainer_name, *progress));
             }
             continue;
         }
 
-        let Some(room_input) = room_input else {
-            continue;
-        };
-        let cap = room_capacity(room);
-        let mut names: Vec<String> = Vec::with_capacity(cap);
-        for (idx, slot) in room_input.slots.iter().enumerate() {
-            if (idx & 255) == 0 {
-                cancel.check()?;
-            }
-            if let Some(trimmed) = slot
-                .operator
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if names.len() >= cap {
-                    return Err(Error::msg(format!(
-                        "shift {} room {} capacity {} exceeded: got >= {}",
-                        shift_index + 1,
-                        room.id.0,
-                        cap,
-                        cap + 1
-                    )));
-                }
-                names.push(trimmed.to_string());
-            }
-        }
-
-        let mut ops = Vec::with_capacity(names.len());
-        for name in names {
-            if !assigned_in_shift.insert(name.clone()) {
-                return Err(Error::msg(format!(
-                    "shift {} duplicate assignment: {}",
-                    shift_index + 1,
-                    name
-                )));
-            }
-            let progress = owned.get(&name).ok_or_else(|| {
+        let mut ops = Vec::with_capacity(work_room.capacity);
+        for name in work_room.occupants() {
+            let progress = owned.get(name).ok_or_else(|| {
                 Error::msg(format!(
                     "[MISSING_SCHEDULED_OPERATOR] {name} is not owned in the current operator box"
                 ))
             })?;
-            warn_if_missing_instance(instances, warnings, shift_index, Some(&room.id.0), &name);
-            ops.push(AssignedOperator::from_progress(&name, *progress));
+            warn_if_missing_instance(
+                instances,
+                warnings,
+                shift_index,
+                Some(&work_room.room_id),
+                name,
+            );
+            ops.push(AssignedOperator::from_progress(name, *progress));
         }
         if !ops.is_empty() {
-            assignment.set_room(room.id.clone(), ops);
+            assignment.set_room(RoomId::new(work_room.room_id.clone()), ops);
         }
     }
 
-    // Handle standalone training_assist when no training room assignment was explicitly present.
-    if assignment.training_assist.is_none() {
-        if let Some(trainer) = shift
-            .training_assist
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !assigned_in_shift.insert(trainer.to_string()) {
-                return Err(Error::msg(format!(
-                    "shift {} duplicate assignment: {}",
-                    shift_index + 1,
-                    trainer
-                )));
-            }
-            let progress = owned.get(trainer).ok_or_else(|| {
+    let mut any_dorm_autofill = false;
+    for dorm in &resolved_shift.dorm_rooms {
+        cancel.check()?;
+        if dorm.effective_autofill {
+            any_dorm_autofill = true;
+        }
+        let mut ops = Vec::with_capacity(dorm.capacity);
+        for name in dorm.occupants() {
+            let progress = owned.get(name).ok_or_else(|| {
                 Error::msg(format!(
-                    "[MISSING_SCHEDULED_OPERATOR] {trainer} is not owned in the current operator box"
+                    "[MISSING_SCHEDULED_OPERATOR] {name} is not owned in the current operator box"
                 ))
             })?;
-            warn_if_missing_instance(instances, warnings, shift_index, None, trainer);
-            assignment.training_assist = Some(AssignedOperator::from_progress(trainer, *progress));
+            warn_if_missing_instance(instances, warnings, shift_index, Some(&dorm.room_id), name);
+            ops.push(AssignedOperator::from_progress(name, *progress));
+        }
+        if !ops.is_empty() {
+            assignment.set_room(RoomId::new(dorm.room_id.clone()), ops);
         }
     }
+    assignment.dorm_autofill = any_dorm_autofill;
 
     Ok(assignment)
+}
+
+fn project_resolved_dorm_contract_room(
+    resolved_dorm: &ResolvedDormRoom,
+    room_input: Option<&ContractScheduleExportRoomInput>,
+    external_set: &HashSet<&str>,
+) -> (Vec<ContractShiftSlotAssignment>, Option<bool>, Vec<usize>) {
+    let raw_len = room_input
+        .map(|ri| ri.slots.len().min(resolved_dorm.capacity))
+        .unwrap_or(0);
+    let last_active_len = resolved_dorm
+        .slots
+        .iter()
+        .rposition(|s| s.is_occupied() || s.is_locked() || s.is_autofill_open())
+        .map_or(0, |idx| idx + 1);
+    let slot_len = raw_len.max(last_active_len).min(resolved_dorm.capacity);
+
+    let mut slots = Vec::with_capacity(slot_len);
+    for idx in 0..slot_len {
+        let resolved_slot = &resolved_dorm.slots[idx];
+        let op_name = resolved_slot.operator().map(str::to_string);
+        let raw_slot = room_input.and_then(|ri| ri.slots.get(idx));
+        let raw_op = raw_slot
+            .and_then(|s| s.operator.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let same_op = op_name.is_some() && op_name.as_deref() == raw_op;
+        let is_ext = op_name.as_deref().is_some_and(|name| {
+            external_set.contains(name) || (same_op && raw_slot.is_some_and(|s| s.is_external))
+        });
+        slots.push(ContractShiftSlotAssignment {
+            operator: op_name,
+            skill_index: if same_op {
+                raw_slot.and_then(|s| s.skill_index)
+            } else {
+                None
+            },
+            is_locked: resolved_slot.is_locked()
+                || (same_op && raw_slot.is_some_and(|s| s.is_locked)),
+            is_autofill: resolved_slot.is_autofill_open(),
+            is_external: is_ext,
+        });
+    }
+
+    let (autofill, autofill_slots) = if resolved_dorm.had_explicit_autofill_slots {
+        if resolved_dorm.effective_autofill {
+            (Some(true), resolved_dorm.effective_autofill_slots.clone())
+        } else {
+            (Some(false), Vec::new())
+        }
+    } else if resolved_dorm.effective_autofill {
+        if resolved_dorm.has_locked_empty() {
+            (Some(true), resolved_dorm.effective_autofill_slots.clone())
+        } else {
+            (Some(true), Vec::new())
+        }
+    } else if resolved_dorm.raw_autofill == Some(true) {
+        (Some(false), Vec::new())
+    } else {
+        (resolved_dorm.raw_autofill, Vec::new())
+    };
+
+    (slots, autofill, autofill_slots)
+}
+
+fn project_resolved_work_contract_slots(
+    facility: FacilityKind,
+    resolved_work: &ResolvedWorkRoom,
+    room_input: Option<&ContractScheduleExportRoomInput>,
+    external_set: &HashSet<&str>,
+) -> Vec<ContractShiftSlotAssignment> {
+    let Some(ri) = room_input else {
+        let mut slots = Vec::new();
+        for (idx, opt_op) in resolved_work.slots.iter().enumerate() {
+            if facility == FacilityKind::TrainingRoom && idx == 1 {
+                continue;
+            }
+            if let Some(op) = opt_op {
+                slots.push(ContractShiftSlotAssignment {
+                    operator: Some(op.clone()),
+                    skill_index: None,
+                    is_locked: false,
+                    is_autofill: false,
+                    is_external: external_set.contains(op.as_str()),
+                });
+            }
+        }
+        return slots;
+    };
+
+    let slot_len = ri.slots.len().min(resolved_work.capacity);
+    let mut slots = Vec::with_capacity(slot_len);
+    for (idx, raw_slot) in ri.slots.iter().take(slot_len).enumerate() {
+        let raw_op = raw_slot
+            .operator
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let op_name = if facility == FacilityKind::TrainingRoom && idx == 1 && raw_op.is_none() {
+            None
+        } else {
+            resolved_work.slots.get(idx).and_then(|o| o.clone())
+        };
+        let same_op = op_name.is_some() && op_name.as_deref() == raw_op;
+        let is_ext = op_name
+            .as_deref()
+            .is_some_and(|name| external_set.contains(name) || (same_op && raw_slot.is_external));
+        slots.push(ContractShiftSlotAssignment {
+            operator: op_name.clone(),
+            skill_index: if same_op { raw_slot.skill_index } else { None },
+            is_locked: same_op && raw_slot.is_locked,
+            is_autofill: raw_slot.is_autofill && op_name.is_none(),
+            is_external: is_ext,
+        });
+    }
+    slots
 }
 
 fn build_shift_room_evaluations(

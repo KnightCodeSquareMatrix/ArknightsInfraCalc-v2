@@ -5,9 +5,11 @@ use std::collections::{BTreeMap, HashSet};
 use crate::cancel::CancelToken;
 use crate::contracts::{
     ContractGlobalResourceKey, MoodRatesSnapshotRequest, MoodRatesSnapshotResponse,
-    MoodSimulateRequest, MoodSimulateResponse,
+    MoodSimulateRequest, MoodSimulateResponse, HTTP_CONTRACT_VERSION,
 };
 use crate::error::{Error, Result};
+use crate::layout::BaseBlueprint;
+use crate::resolved_shift::NormalizedDormLocks;
 use crate::runtime::SolverCoreData;
 
 pub(crate) mod catalog;
@@ -28,7 +30,30 @@ pub fn simulate_mood_trajectory(
 ) -> Result<MoodSimulateResponse> {
     cancel.check()?;
     core.warmup_once_locks()?;
-    engine::simulate_mood_trajectory_impl(core, request, cancel)
+    if request.contract_version != HTTP_CONTRACT_VERSION {
+        return Err(Error::msg(format!(
+            "unsupported contract_version {}; expected {HTTP_CONTRACT_VERSION}",
+            request.contract_version
+        )));
+    }
+    if !(1..=7).contains(&request.cycles) {
+        return Err(Error::msg("Invalid cycle count"));
+    }
+    if request.shifts.is_empty() {
+        return Err(Error::msg("Invalid shift duration"));
+    }
+    engine::validate_sim_blueprint(&request.layout)?;
+    let blueprint: BaseBlueprint = (&request.layout).into();
+    let normalized_dorm_locks = NormalizedDormLocks::build(
+        &request.dorm_locks,
+        &request.dorm_slot_locks,
+        request.cycles,
+        &request.shifts,
+        &blueprint,
+        request.schedule_mode,
+        cancel,
+    )?;
+    engine::simulate_mood_trajectory_impl(core, request, &normalized_dorm_locks, cancel)
 }
 
 /// Evaluate exact per-operator mood rates for a single static room/mood snapshot.

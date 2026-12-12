@@ -1351,6 +1351,7 @@ async fn capabilities_handler(
         schedule_model: SCHEDULE_MODEL_ID.to_string(),
         features: vec![
             "auto_rotation".to_string(),
+            "dorm_slot_locks_v1".to_string(),
             "jobs".to_string(),
             "manual_evaluate".to_string(),
             "mood_simulate".to_string(),
