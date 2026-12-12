@@ -53,7 +53,7 @@ pub fn simulate_mood_trajectory(
         request.schedule_mode,
         cancel,
     )?;
-    engine::simulate_mood_trajectory_impl(core, request, &normalized_dorm_locks, cancel)
+    engine::simulate_mood_trajectory_impl(core, request, &blueprint, &normalized_dorm_locks, cancel)
 }
 
 /// Evaluate exact per-operator mood rates for a single static room/mood snapshot.
@@ -146,6 +146,7 @@ pub fn evaluate_mood_rates_snapshot(
 
         let recipe = contract_room_product_to_recipe(r.kind, r.product.as_ref())?;
         let autofill_projected_count = op_ids.len();
+        let entry_order = op_ids.clone();
         rooms.push(SimRoom {
             id: r.id.clone(),
             room_type: engine::contract_facility_to_sim_type(r.kind).to_string(),
@@ -154,6 +155,9 @@ pub fn evaluate_mood_rates_snapshot(
             recipe,
             op_ids,
             slot_op_ids,
+            locked_empty_slots: Vec::new(),
+            locked_op_ids: Vec::new(),
+            entry_order,
             autofill_open_slots: Vec::new(),
             autofill_projected_count,
         });

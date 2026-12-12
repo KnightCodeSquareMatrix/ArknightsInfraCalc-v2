@@ -282,12 +282,6 @@ impl SimOp {
         self.mood = self.mood_acc.to_f64();
         Ok(())
     }
-
-    #[inline]
-    pub(crate) fn set_mood_exact(&mut self, acc: ExactRational) {
-        self.mood = acc.to_f64();
-        self.mood_acc = acc;
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -299,6 +293,16 @@ pub(crate) struct SimRoom {
     pub(crate) recipe: Option<String>,
     pub(crate) op_ids: Vec<usize>,
     pub(crate) slot_op_ids: Vec<Option<usize>>,
+    /// Explicitly locked empty dormitory bed indices (`ResolvedDormSlot::LockedEmpty`).
+    pub(crate) locked_empty_slots: Vec<usize>,
+    /// Explicitly locked named operators in this dormitory (`ResolvedDormSlot::LockedOccupied`),
+    /// retained on the single physical-world room model for downstream v2 projection & lock queries.
+    #[allow(dead_code)]
+    pub(crate) locked_op_ids: Vec<usize>,
+    /// Unified occupancy entry order (retained occupants ahead in prior order, newly entered
+    /// occupants behind in slot / idle insertion order). Shared by Fiammetta `Previous` and
+    /// `DormSingleTracker` (Counterexample #5).
+    pub(crate) entry_order: Vec<usize>,
     /// Effective dormitory bed indices open for anonymous autofill (strictly excluding `LockedEmpty`).
     pub(crate) autofill_open_slots: Vec<usize>,
     /// D10 headcount-only projection (`occupied + effective anonymous autofill beds`).
@@ -312,12 +316,43 @@ impl SimRoom {
         self.autofill_projected_count.max(self.op_ids.len())
     }
 
+    #[inline]
+    pub(crate) fn is_locked_empty_slot(&self, slot_idx: usize) -> bool {
+        self.locked_empty_slots.contains(&slot_idx)
+    }
+
+    #[inline]
+    pub(crate) fn is_slot_available_for_placement(&self, slot_idx: usize) -> bool {
+        slot_idx < self.capacity
+            && self.slot_op_ids.get(slot_idx).copied().flatten().is_none()
+            && !self.is_locked_empty_slot(slot_idx)
+    }
+
+    #[inline]
+    pub(crate) fn first_available_bed(&self) -> Option<usize> {
+        (0..self.capacity).find(|&idx| self.is_slot_available_for_placement(idx))
+    }
+
+    #[inline]
+    pub(crate) fn has_available_bed(&self) -> bool {
+        self.first_available_bed().is_some()
+    }
+
     pub(crate) fn sync_op_ids_and_projection(&mut self) {
         self.op_ids = self.slot_op_ids.iter().flatten().copied().collect();
+        self.entry_order.retain(|oid| self.op_ids.contains(oid));
+        for &oid in &self.op_ids {
+            if !self.entry_order.contains(&oid) {
+                self.entry_order.push(oid);
+            }
+        }
         let open_unoccupied_autofill = self
             .autofill_open_slots
             .iter()
-            .filter(|&&idx| self.slot_op_ids.get(idx).copied().flatten().is_none())
+            .filter(|&&idx| {
+                self.slot_op_ids.get(idx).copied().flatten().is_none()
+                    && !self.is_locked_empty_slot(idx)
+            })
             .count();
         self.autofill_projected_count = self.op_ids.len() + open_unoccupied_autofill;
     }
@@ -3129,28 +3164,6 @@ impl ExactRateLedger {
                 .collect(),
         }
     }
-}
-
-pub(crate) fn compute_ledger_exact(
-    catalog: &ResolvedCatalog,
-    world: &SimWorld,
-    ops: &[SimOp],
-    op_id: usize,
-    vars: &BTreeMap<String, ExactRational>,
-    cancel: &CancelToken,
-    budget: &mut SimBudget,
-) -> Result<ExactRateLedger> {
-    compute_ledger_with_mode_exact(
-        catalog,
-        world,
-        ops,
-        op_id,
-        vars,
-        EvalBoundaryMode::ExactPoint,
-        None,
-        cancel,
-        budget,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -14,12 +14,16 @@ use crate::contracts::{
     SCHEDULE_MODEL_ID,
 };
 use crate::error::{Error, Result};
-use crate::resolved_shift::NormalizedDormLocks;
+use crate::layout::BaseBlueprint;
+use crate::resolved_shift::{
+    resolve_shift_occupancy, NormalizedDormLocks, OperatorIdentitySets, ResolveShiftOptions,
+    ResolvedShift,
+};
 use crate::runtime::SolverCoreData;
 
 use super::catalog::{
-    active_skills_of_kind, compute_ledger_exact, compute_ledger_with_mode_exact, compute_variables,
-    compute_variables_with_mode, contract_room_product_to_recipe, is_working_room, mood_lt,
+    active_skills_of_kind, compute_ledger_with_mode_exact, compute_variables,
+    compute_variables_with_mode, contract_room_product_to_recipe, mood_lt,
     rejects_external_dorm_recovery, select_dorm_single_beneficiary, EvalBoundaryMode,
     ExactRateLedger, ResolvedCatalog, SimOp, SimRoom, SimWorld, FIAMMETTA_OPERATOR,
     FIAMMETTA_SKILL_TEMPLATE, MONSTER_CUISINE,
@@ -56,15 +60,6 @@ impl ShiftClock {
     #[inline]
     fn has_remaining(&self) -> bool {
         self.rem.signum() > 0
-    }
-
-    #[inline]
-    fn cap_step(&self, max_step: &ExactRational) -> ExactRational {
-        if self.rem.cmp(max_step) != Ordering::Greater {
-            self.rem.clone()
-        } else {
-            max_step.clone()
-        }
     }
 
     #[inline]
@@ -190,96 +185,65 @@ fn find_shift_room<'a>(
     shift.rooms.iter().find(|r| r.room_id == room_id)
 }
 
-fn extract_occupied_room_slots(
-    room_id: &str,
-    room_kind: ContractFacilityKind,
-    capacity: usize,
-    shift: &ContractScheduleExportShiftInput,
-    shift_index: usize,
-    cancel: &CancelToken,
-) -> Result<Vec<(usize, String)>> {
-    let room_input = find_shift_room(shift, room_id);
-    if room_kind == ContractFacilityKind::TrainingRoom {
-        let resolved = crate::manual_eval::resolve_training_room_slots(
-            room_input,
-            shift,
-            shift_index,
-            room_id,
-            cancel,
-        )?;
-        let mut occupied = Vec::with_capacity(2);
-        if let Some(trainee) = resolved.trainee {
-            occupied.push((occupied.len(), trainee));
-        }
-        if let Some(trainer) = resolved.trainer {
-            occupied.push((occupied.len(), trainer));
-        }
-        return Ok(occupied);
-    }
-
-    let mut occupied = Vec::with_capacity(capacity);
-    if let Some(a) = room_input {
-        for (idx, slot) in a.slots.iter().enumerate() {
-            if (idx & 255) == 0 {
-                cancel.check()?;
-            }
-            if let Some(trimmed) = slot
-                .operator
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if occupied.len() >= capacity {
-                    return Err(Error::msg(format!("Room capacity exceeded: {room_id}")));
-                }
-                occupied.push((idx, trimmed.to_string()));
-            }
-        }
-    }
-    Ok(occupied)
+struct PreparedOperators {
+    ops: Vec<SimOp>,
+    name_to_id: HashMap<String, usize>,
+    participating_ids: Vec<usize>,
+    fiammetta_candidate_ids: Vec<usize>,
+    warnings: Vec<String>,
 }
 
 fn prepare_operators(
     catalog: &ResolvedCatalog,
-    layout: &ContractBaseBlueprint,
-    shifts: &[ContractScheduleExportShiftInput],
+    resolved_shifts: &[ResolvedShift],
+    identity_sets: &OperatorIdentitySets,
     owned_map: &HashMap<String, (u8, u32, u8)>,
     operbox: &[crate::contracts::ContractOperBoxEntry],
     cancel: &CancelToken,
     budget: &mut SimBudget,
-) -> Result<(Vec<SimOp>, HashMap<String, usize>, Vec<String>)> {
+) -> Result<PreparedOperators> {
     let mut warnings = Vec::new();
     let mut seen = HashSet::new();
     let mut ordered_names = Vec::new();
 
-    // Preserve first-assignment order across shifts and rooms (matches reference `prepare()`).
+    // Preserve first-assignment order across resolved shifts and rooms.
     let mut scan_steps = 0usize;
-    for (shift_index, shift) in shifts.iter().enumerate() {
+    for rs in resolved_shifts {
         cancel.check()?;
-        for room in &layout.rooms {
+        for room in &rs.work_rooms {
             if (scan_steps & 63) == 0 {
                 cancel.check()?;
             }
             scan_steps += 1;
-            let capacity = room_capacity_from_blueprint(room.kind, room.level, room.dorm_beds);
-            for (_, name) in extract_occupied_room_slots(
-                &room.id,
-                room.kind,
-                capacity,
-                shift,
-                shift_index,
-                cancel,
-            )? {
-                if seen.insert(name.clone()) {
-                    ordered_names.push(name);
+            for name in room.occupants() {
+                if seen.insert(name.to_string()) {
+                    ordered_names.push(name.to_string());
                 }
             }
         }
-        // Any operators assigned in `shift.rooms` keys not matching blueprint are still validated in `world_for_shift`.
+        for dorm in &rs.dorm_rooms {
+            if (scan_steps & 63) == 0 {
+                cancel.check()?;
+            }
+            scan_steps += 1;
+            for name in dorm.occupants() {
+                if seen.insert(name.to_string()) {
+                    ordered_names.push(name.to_string());
+                }
+            }
+        }
     }
-    let scheduled_count = ordered_names.len();
+    // Include remaining participating operators (displaced, standby fiammetta_target,
+    // training_assist, explicit external) in deterministic BTreeSet order (D4).
+    for name in &identity_sets.participating {
+        if seen.insert(name.clone()) {
+            ordered_names.push(name.clone());
+        }
+    }
+    let participating_count = ordered_names.len();
 
-    // Then append unassigned owned operators that exist in `catalog` (preserving operbox order).
+    // Append remaining owned operators for v1 `names`/`cycle_ends` compatibility only;
+    // they are strictly excluded from `participating_ids` and `fiammetta_candidate_ids` (D4).
     let mut warned_unknown_owned = HashSet::new();
     for (idx, entry) in operbox.iter().enumerate() {
         if (idx & 255) == 0 {
@@ -304,6 +268,7 @@ fn prepare_operators(
         }
     }
 
+    let unowned_participants = identity_sets.unowned_participants();
     let mut ops = Vec::with_capacity(ordered_names.len());
     let mut name_to_id = HashMap::with_capacity(ordered_names.len());
     let mut catalog_warnings = BTreeSet::new();
@@ -314,7 +279,7 @@ fn prepare_operators(
         let (elite, level, rarity) = match owned_map.get(&name) {
             Some(&(e, l, r)) => (e, l, r),
             None => {
-                if idx < scheduled_count {
+                if idx < participating_count && unowned_participants.contains(&name) {
                     budget.consume_output_with_bytes(
                         1,
                         (std::mem::size_of::<String>() as u64).saturating_add(name.len() as u64),
@@ -341,125 +306,115 @@ fn prepare_operators(
         warnings.push(warn);
     }
 
-    Ok((ops, name_to_id, warnings))
+    let participating_ids: Vec<usize> = (0..participating_count).collect();
+    let fiammetta_set = identity_sets.fiammetta_candidates();
+    let fiammetta_candidate_ids: Vec<usize> = participating_ids
+        .iter()
+        .copied()
+        .filter(|&id| fiammetta_set.contains(&ops[id].name))
+        .collect();
+
+    Ok(PreparedOperators {
+        ops,
+        name_to_id,
+        participating_ids,
+        fiammetta_candidate_ids,
+        warnings,
+    })
 }
 
 fn world_for_shift(
     layout: &ContractBaseBlueprint,
     shift: &ContractScheduleExportShiftInput,
-    normalized_dorm_locks: &NormalizedDormLocks,
-    cycle: u8,
-    shift_index: usize,
+    resolved_shift: &ResolvedShift,
+    dorm_tracker: &DormSingleTracker,
     name_to_id: &HashMap<String, usize>,
     cancel: &CancelToken,
 ) -> Result<SimWorld> {
-    let valid_room_ids: HashSet<&str> = layout.rooms.iter().map(|r| r.id.as_str()).collect();
-    let mut seen_rooms = HashSet::new();
-    for (idx, room_input) in shift.rooms.iter().enumerate() {
-        if (idx & 63) == 0 {
-            cancel.check()?;
-        }
-        if !valid_room_ids.contains(room_input.room_id.as_str()) {
-            return Err(Error::msg(format!(
-                "shift {} references unknown room: {}",
-                shift_index + 1,
-                room_input.room_id
-            )));
-        }
-        if !seen_rooms.insert(room_input.room_id.as_str()) {
-            return Err(Error::msg(format!(
-                "shift {} has duplicate room entry: {}",
-                shift_index + 1,
-                room_input.room_id
-            )));
-        }
-    }
-
-    let mut assigned = HashSet::new();
     let mut rooms = Vec::with_capacity(layout.rooms.len());
     for (r_idx, r) in layout.rooms.iter().enumerate() {
         if (r_idx & 63) == 0 {
             cancel.check()?;
         }
-        let capacity = room_capacity_from_blueprint(r.kind, r.level, r.dorm_beds);
-        let occupied_entries =
-            extract_occupied_room_slots(&r.id, r.kind, capacity, shift, shift_index, cancel)?;
-        let occupied_count = occupied_entries.len();
-        let mut occupied_ids: Vec<(usize, usize)> = Vec::with_capacity(occupied_count);
-        for (idx, n) in occupied_entries {
-            if !assigned.insert(n.clone()) {
-                return Err(Error::msg(format!("Duplicate assignment: {n}")));
-            }
-            let &oid = name_to_id
-                .get(&n)
-                .ok_or_else(|| Error::msg(format!("Unknown operator: {n}")))?;
-            occupied_ids.push((idx, oid));
-        }
-        let (slot_op_ids, _) = crate::export::maa::normalize_occupied_slots(occupied_ids, capacity);
-        let op_ids: Vec<usize> = slot_op_ids.iter().flatten().copied().collect();
         let shift_room_input = find_shift_room(shift, &r.id);
         let shift_product = shift_room_input.and_then(|a| a.product.as_ref());
         let recipe = contract_room_product_to_recipe(r.kind, shift_product.or(r.product.as_ref()))?;
-        let autofill_open_slots: Vec<usize> = if r.kind == ContractFacilityKind::Dormitory {
-            let mut locked_empty = vec![false; capacity];
-            if let Some(active_locks) = normalized_dorm_locks.active_locks_at(cycle, shift_index) {
-                for ((lock_room_id, lock_slot_idx), bed_lock) in active_locks {
-                    if lock_room_id == &r.id
-                        && *lock_slot_idx < capacity
-                        && bed_lock.target.is_empty()
-                    {
-                        locked_empty[*lock_slot_idx] = true;
+
+        if r.kind == ContractFacilityKind::Dormitory {
+            let dorm = resolved_shift.dorm_room(&r.id).ok_or_else(|| {
+                Error::msg(format!("resolved shift missing dormitory room '{}'", r.id))
+            })?;
+            let mut slot_op_ids: Vec<Option<usize>> = Vec::with_capacity(dorm.capacity);
+            for slot in &dorm.slots {
+                match slot.operator() {
+                    Some(op_name) => {
+                        let &oid = name_to_id
+                            .get(op_name)
+                            .ok_or_else(|| Error::msg(format!("Unknown operator: {op_name}")))?;
+                        slot_op_ids.push(Some(oid));
                     }
+                    None => slot_op_ids.push(None),
                 }
             }
-            let raw_autofill = shift_room_input.and_then(|ri| ri.autofill);
-            let mut explicit_slot_set = BTreeSet::new();
-            let mut had_explicit_autofill_slots = false;
-            if let Some(ri) = shift_room_input {
-                if !ri.autofill_slots.is_empty() {
-                    had_explicit_autofill_slots = true;
-                    for &idx in &ri.autofill_slots {
-                        if idx < capacity {
-                            explicit_slot_set.insert(idx);
-                        }
-                    }
-                }
-                for (idx, s) in ri.slots.iter().take(capacity).enumerate() {
-                    if s.is_autofill {
-                        had_explicit_autofill_slots = true;
-                        explicit_slot_set.insert(idx);
-                    }
+            let op_ids: Vec<usize> = slot_op_ids.iter().flatten().copied().collect();
+            let locked_empty_slots = dorm.locked_empty_slots();
+            let mut locked_op_ids = Vec::new();
+            for (_, locked_op_name) in dorm.locked_operator_slots() {
+                if let Some(&oid) = name_to_id.get(locked_op_name) {
+                    locked_op_ids.push(oid);
                 }
             }
-            if raw_autofill == Some(false) {
-                Vec::new()
-            } else if had_explicit_autofill_slots {
-                explicit_slot_set
-                    .into_iter()
-                    .filter(|&idx| slot_op_ids[idx].is_none() && !locked_empty[idx])
-                    .collect()
-            } else if raw_autofill == Some(true) {
-                (0..capacity)
-                    .filter(|&idx| slot_op_ids[idx].is_none() && !locked_empty[idx])
-                    .collect()
-            } else {
-                Vec::new()
-            }
+            let entry_order = dorm_tracker.build_shift_entry_order(&r.id, &slot_op_ids);
+            let autofill_open_slots = dorm.effective_autofill_slots.clone();
+            let autofill_projected_count = dorm.projected_occupant_count();
+            rooms.push(SimRoom {
+                id: r.id.clone(),
+                room_type: contract_facility_to_sim_type(r.kind).to_string(),
+                level: dorm.level,
+                capacity: dorm.capacity,
+                recipe,
+                op_ids,
+                slot_op_ids,
+                locked_empty_slots,
+                locked_op_ids,
+                entry_order,
+                autofill_open_slots,
+                autofill_projected_count,
+            });
         } else {
-            Vec::new()
-        };
-        let autofill_projected_count = op_ids.len() + autofill_open_slots.len();
-        rooms.push(SimRoom {
-            id: r.id.clone(),
-            room_type: contract_facility_to_sim_type(r.kind).to_string(),
-            level: r.level,
-            capacity,
-            recipe,
-            op_ids,
-            slot_op_ids,
-            autofill_open_slots,
-            autofill_projected_count,
-        });
+            let work = resolved_shift.work_room(&r.id).ok_or_else(|| {
+                Error::msg(format!("resolved shift missing work room '{}'", r.id))
+            })?;
+            let mut slot_op_ids: Vec<Option<usize>> = Vec::with_capacity(work.capacity);
+            for slot in &work.slots {
+                match slot.as_deref() {
+                    Some(op_name) => {
+                        let &oid = name_to_id
+                            .get(op_name)
+                            .ok_or_else(|| Error::msg(format!("Unknown operator: {op_name}")))?;
+                        slot_op_ids.push(Some(oid));
+                    }
+                    None => slot_op_ids.push(None),
+                }
+            }
+            let op_ids: Vec<usize> = slot_op_ids.iter().flatten().copied().collect();
+            let entry_order = op_ids.clone();
+            let autofill_projected_count = op_ids.len();
+            rooms.push(SimRoom {
+                id: r.id.clone(),
+                room_type: contract_facility_to_sim_type(r.kind).to_string(),
+                level: work.level,
+                capacity: work.capacity,
+                recipe,
+                op_ids,
+                slot_op_ids,
+                locked_empty_slots: Vec::new(),
+                locked_op_ids: Vec::new(),
+                entry_order,
+                autofill_open_slots: Vec::new(),
+                autofill_projected_count,
+            });
+        }
     }
 
     let mut initial = BTreeMap::new();
@@ -633,6 +588,7 @@ fn event_header_cost(
 #[derive(Debug, Clone, Default)]
 struct DormRoomLockState {
     prev_slots: Vec<Option<usize>>,
+    prev_entry_order: Vec<usize>,
     locked_target: Option<usize>,
 }
 
@@ -642,6 +598,45 @@ pub(crate) struct DormSingleTracker {
 }
 
 impl DormSingleTracker {
+    /// Build unified dormitory entry order at a shift boundary (Counterexample #5):
+    /// operators retained in the exact same bed keep their prior relative entry order first,
+    /// followed by newly entered / re-seated operators in ascending bed slot order.
+    pub(crate) fn build_shift_entry_order(
+        &self,
+        room_id: &str,
+        slot_op_ids: &[Option<usize>],
+    ) -> Vec<usize> {
+        let Some(state) = self.rooms.get(room_id) else {
+            return slot_op_ids.iter().flatten().copied().collect();
+        };
+        let mut kept_ids = HashSet::new();
+        for (idx, &opt_oid) in slot_op_ids.iter().enumerate() {
+            if let Some(oid) = opt_oid {
+                if state.prev_slots.get(idx).copied().flatten() == Some(oid) {
+                    kept_ids.insert(oid);
+                }
+            }
+        }
+        let mut order = Vec::with_capacity(slot_op_ids.len());
+        let mut pushed = HashSet::with_capacity(slot_op_ids.len());
+        for &oid in &state.prev_entry_order {
+            if kept_ids.contains(&oid) && pushed.insert(oid) {
+                order.push(oid);
+            }
+        }
+        for &oid in slot_op_ids.iter().flatten() {
+            if kept_ids.contains(&oid) && pushed.insert(oid) {
+                order.push(oid);
+            }
+        }
+        for &oid in slot_op_ids.iter().flatten() {
+            if pushed.insert(oid) {
+                order.push(oid);
+            }
+        }
+        order
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync_world(
         &mut self,
@@ -688,24 +683,34 @@ impl DormSingleTracker {
 
             if let Some(target) = valid_target {
                 state.prev_slots = r.slot_op_ids.clone();
+                state.prev_entry_order = r.entry_order.clone();
                 state.locked_target = Some(target);
                 continue;
             }
 
-            let mut present: Vec<usize> = Vec::with_capacity(r.op_ids.len());
-            let mut newly_added: Vec<usize> = Vec::with_capacity(r.op_ids.len());
+            // Unified entry-order selection (Counterexample #5):
+            // 1) Retained occupants who stayed in the same bed are evaluated first if they
+            //    already include an active single-target provider;
+            // 2) Otherwise select once across the full unified `r.entry_order` (after all
+            //    shift-start placements & idle rest insertions have settled), so insertion
+            //    order between simultaneous newcomers never perturbs lowest-mood selection
+            //    and exact ties break deterministically by `r.entry_order`.
+            let mut kept_set = HashSet::new();
             for (idx, &opt_oid) in r.slot_op_ids.iter().enumerate() {
-                let Some(oid) = opt_oid else {
-                    continue;
-                };
-                if state.prev_slots.get(idx).copied().flatten() == Some(oid) {
-                    present.push(oid);
-                } else {
-                    newly_added.push(oid);
+                if let Some(oid) = opt_oid {
+                    if state.prev_slots.get(idx).copied().flatten() == Some(oid) {
+                        kept_set.insert(oid);
+                    }
                 }
             }
+            let kept_prefix: Vec<usize> = r
+                .entry_order
+                .iter()
+                .copied()
+                .filter(|oid| kept_set.contains(oid))
+                .collect();
 
-            let mut new_lock = if present.iter().any(|&oid| is_active_provider(oid)) {
+            let mut new_lock = if kept_prefix.iter().any(|&oid| is_active_provider(oid)) {
                 select_dorm_single_beneficiary(
                     catalog,
                     world,
@@ -713,7 +718,7 @@ impl DormSingleTracker {
                     r,
                     vars,
                     mode,
-                    Some(&present),
+                    Some(&kept_prefix),
                     cancel,
                     budget,
                 )?
@@ -721,29 +726,22 @@ impl DormSingleTracker {
                 None
             };
 
-            if new_lock.is_none() {
-                for oid in newly_added {
-                    present.push(oid);
-                    if present.iter().any(|&p| is_active_provider(p)) {
-                        new_lock = select_dorm_single_beneficiary(
-                            catalog,
-                            world,
-                            ops,
-                            r,
-                            vars,
-                            mode,
-                            Some(&present),
-                            cancel,
-                            budget,
-                        )?;
-                        if new_lock.is_some() {
-                            break;
-                        }
-                    }
-                }
+            if new_lock.is_none() && r.entry_order.iter().any(|&oid| is_active_provider(oid)) {
+                new_lock = select_dorm_single_beneficiary(
+                    catalog,
+                    world,
+                    ops,
+                    r,
+                    vars,
+                    mode,
+                    Some(&r.entry_order),
+                    cancel,
+                    budget,
+                )?;
             }
 
             state.prev_slots = r.slot_op_ids.clone();
+            state.prev_entry_order = r.entry_order.clone();
             state.locked_target = new_lock;
         }
         self.rooms
@@ -1113,29 +1111,156 @@ fn locate_room_index(world: &SimWorld, op_id: usize) -> Option<usize> {
     world.rooms.iter().position(|r| r.op_ids.contains(&op_id))
 }
 
-fn entry_holders(world: &SimWorld, ops: &[SimOp]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    for (r_idx, r) in world.rooms.iter().enumerate() {
-        if r.room_type != "dormitory" {
-            continue;
+/// Canonical dormitory priority order for idle rest & D3 temporary bed lookup:
+/// higher atmosphere proxy (`level` descending), then ascending floor/room index.
+fn ordered_dorm_indices(world: &SimWorld) -> Vec<usize> {
+    let mut dorms: Vec<usize> = world
+        .rooms
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.room_type == "dormitory")
+        .map(|(idx, _)| idx)
+        .collect();
+    dorms.sort_by(|&a, &b| {
+        world.rooms[b]
+            .level
+            .cmp(&world.rooms[a].level)
+            .then_with(|| a.cmp(&b))
+    });
+    dorms
+}
+
+/// Unified mood mutation helper (Counterexample #4): clamps into `[0, 24]`, updates `mood`/`mood_acc`,
+/// and detects `MoodZero` / `MoodFull` boundary crossings consistently for continuous integration
+/// and instant swaps without duplicate firing.
+fn set_operator_mood_with_boundary_check(
+    op: &mut SimOp,
+    mut next_acc: ExactRational,
+    cancel: &CancelToken,
+    budget: &mut SimBudget,
+) -> Result<Option<MoodEventKind>> {
+    let prev_cmp_0 = op.mood_acc.signum().cmp(&0);
+    let prev_cmp_24 = op.mood_acc.cmp_u64(24);
+    if next_acc.signum() < 0 {
+        next_acc = ExactRational::ZERO;
+    } else if next_acc.cmp_u64(24) == Ordering::Greater {
+        next_acc = ExactRational::from_u64(24);
+    }
+    let next_f64 = next_acc.to_f64_checked(cancel, budget)?;
+    op.mood = next_f64;
+    op.mood_acc = next_acc;
+    if op.mood_acc.is_zero() && prev_cmp_0 == Ordering::Greater {
+        Ok(Some(MoodEventKind::MoodZero))
+    } else if op.mood_acc.cmp_u64(24) == Ordering::Equal && prev_cmp_24 == Ordering::Less {
+        Ok(Some(MoodEventKind::MoodFull))
+    } else {
+        Ok(None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_boundary_hit_events(
+    world: &SimWorld,
+    ops: &[SimOp],
+    boundary_hits: &[(usize, MoodEventKind)],
+    time: f64,
+    cycle: u8,
+    shift: usize,
+    moods_at_t: &BTreeMap<String, f64>,
+    rooms_snapshot: &BTreeMap<String, Vec<String>>,
+    events: &mut Vec<MoodTimelineEvent>,
+    budget: &mut SimBudget,
+) -> Result<()> {
+    for &(oid, kind) in boundary_hits {
+        let room_id = locate_room_index(world, oid).map(|idx| world.rooms[idx].id.clone());
+        let (ev_items, ev_bytes) =
+            event_header_cost(&ops[oid].name, None, room_id.as_deref(), None);
+        budget.consume_output_with_bytes(ev_items, ev_bytes)?;
+        let moods_before = clone_moods_checked(moods_at_t, budget)?;
+        let moods_after = clone_moods_checked(moods_at_t, budget)?;
+        let rooms_before = clone_rooms_checked(rooms_snapshot, budget)?;
+        let rooms_after = clone_rooms_checked(rooms_snapshot, budget)?;
+        let seq = events.len();
+        events.push(MoodTimelineEvent {
+            seq,
+            time,
+            cycle,
+            shift,
+            kind,
+            operator: ops[oid].name.clone(),
+            target: None,
+            room: room_id,
+            reason: None,
+            moods_before,
+            moods_after,
+            rooms_before,
+            rooms_after,
+        });
+    }
+    Ok(())
+}
+
+/// Single-commit timeline point writer (Contract III / Counterexample #4 & #12):
+/// guarantees at most one point per distinct `f64` timestamp, overwriting same-timestamp
+/// entries with the final post-event state while preserving exact event transitions in `events`.
+fn commit_timeline_point(
+    points: &mut Vec<MoodTimelinePoint>,
+    time: f64,
+    moods: BTreeMap<String, f64>,
+    rates: BTreeMap<String, MoodOperatorRateLedger>,
+    budget: &mut SimBudget,
+) -> Result<()> {
+    if let Some(last) = points.last_mut() {
+        if last.time == time {
+            last.moods = moods;
+            last.rates = rates;
+            return Ok(());
         }
-        for &oid in &r.op_ids {
-            if ops[oid]
+    }
+    budget.consume_output_with_bytes(1, std::mem::size_of::<MoodTimelinePoint>() as u64)?;
+    points.push(MoodTimelinePoint { time, moods, rates });
+    Ok(())
+}
+
+/// Participating operators holding the Fiammetta mood-swap template (`M15a`), regardless of
+/// whether they are currently in a dormitory, working facility, or standby pool (`#18.2` / D3).
+fn fiammetta_holders(ops: &[SimOp], participating_ids: &[usize]) -> Vec<usize> {
+    participating_ids
+        .iter()
+        .copied()
+        .filter(|&oid| {
+            ops[oid]
                 .skills
                 .iter()
                 .any(|s| s.template_id == FIAMMETTA_SKILL_TEMPLATE)
-            {
-                out.push((oid, r_idx));
-            }
+        })
+        .collect()
+}
+
+fn find_temp_swap_dorm_id(
+    world: &SimWorld,
+    target_id: usize,
+    ordered_dorms: &[usize],
+) -> Option<String> {
+    if let Some(target_room_idx) = locate_room_index(world, target_id) {
+        let target_room = &world.rooms[target_room_idx];
+        if target_room.room_type == "dormitory" && target_room.has_available_bed() {
+            return Some(target_room.id.clone());
         }
     }
-    out
+    ordered_dorms
+        .iter()
+        .copied()
+        .find(|&r_idx| world.rooms[r_idx].has_available_bed())
+        .map(|r_idx| world.rooms[r_idx].id.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_swap(
     world: &SimWorld,
     ops: &mut [SimOp],
+    participating_ids: &[usize],
+    fiammetta_candidate_ids: &[usize],
     rule: &MoodFiammettaRuleInput,
     target_name: Option<&str>,
     swapped: &mut HashSet<usize>,
@@ -1144,44 +1269,56 @@ fn run_swap(
     shift: usize,
     rooms_snapshot: &BTreeMap<String, Vec<String>>,
     events: &mut Vec<MoodTimelineEvent>,
+    warnings: &mut Vec<String>,
+    cancel: &CancelToken,
     budget: &mut SimBudget,
 ) -> Result<bool> {
     let mut success = false;
     let trimmed_target = target_name.map(str::trim).filter(|s| !s.is_empty());
-    let all_occupants: Vec<usize> = world
-        .rooms
-        .iter()
-        .flat_map(|r| r.op_ids.iter().copied())
-        .collect();
+    let ordered_dorms = ordered_dorm_indices(world);
 
-    for (o_id, r_idx) in entry_holders(world, ops) {
+    for o_id in fiammetta_holders(ops, participating_ids) {
         if swapped.contains(&o_id) || ops[o_id].mood_acc.cmp_u64(24) == Ordering::Less {
             continue;
         }
+        let holder_room_idx = locate_room_index(world, o_id);
+        let holder_in_dorm =
+            holder_room_idx.filter(|&r_idx| world.rooms[r_idx].room_type == "dormitory");
+
         let target_id: Option<usize> = match rule.mode {
-            MoodFiammettaMode::Auto => all_occupants
+            MoodFiammettaMode::Auto => fiammetta_candidate_ids
                 .iter()
                 .copied()
                 .filter(|&other| other != o_id)
                 .min_by(|&a, &b| ops[a].mood_acc.cmp(&ops[b].mood_acc)),
             MoodFiammettaMode::Previous => {
-                let r = &world.rooms[r_idx];
-                let previous = r
-                    .slot_op_ids
-                    .iter()
-                    .position(|&slot| slot == Some(o_id))
-                    .and_then(|slot_idx| slot_idx.checked_sub(1))
-                    .and_then(|prev_idx| r.slot_op_ids[prev_idx]);
-                previous.or_else(|| {
-                    r.op_ids
+                if let Some(r_idx) = holder_in_dorm {
+                    let r = &world.rooms[r_idx];
+                    // Unified entry_order (Counterexample #5): pick immediate predecessor in
+                    // true dormitory occupancy order; fallback to lowest-mood roommate.
+                    let previous = r
+                        .entry_order
+                        .iter()
+                        .position(|&oid| oid == o_id)
+                        .and_then(|pos| pos.checked_sub(1))
+                        .map(|prev_pos| r.entry_order[prev_pos]);
+                    previous.or_else(|| {
+                        r.entry_order
+                            .iter()
+                            .copied()
+                            .filter(|&other| other != o_id)
+                            .min_by(|&a, &b| ops[a].mood_acc.cmp(&ops[b].mood_acc))
+                    })
+                } else {
+                    fiammetta_candidate_ids
                         .iter()
                         .copied()
                         .filter(|&other| other != o_id)
                         .min_by(|&a, &b| ops[a].mood_acc.cmp(&ops[b].mood_acc))
-                })
+                }
             }
             MoodFiammettaMode::Specified => trimmed_target.and_then(|tn| {
-                all_occupants
+                fiammetta_candidate_ids
                     .iter()
                     .copied()
                     .find(|&other| other != o_id && ops[other].name == tn)
@@ -1189,11 +1326,11 @@ fn run_swap(
         };
 
         let Some(tid) = target_id else {
-            let room_id = &world.rooms[r_idx].id;
+            let room_id = holder_room_idx.map(|r_idx| world.rooms[r_idx].id.clone());
             let (ev_items, ev_bytes) = event_header_cost(
                 &ops[o_id].name,
                 trimmed_target,
-                Some(room_id.as_str()),
+                room_id.as_deref(),
                 Some("entry_target_missing"),
             );
             budget.consume_output_with_bytes(ev_items, ev_bytes)?;
@@ -1210,7 +1347,7 @@ fn run_swap(
                 kind: MoodEventKind::Skipped,
                 operator: ops[o_id].name.clone(),
                 target: trimmed_target.map(str::to_string),
-                room: Some(room_id.clone()),
+                room: room_id,
                 reason: Some("entry_target_missing".to_string()),
                 moods_before,
                 moods_after: moods_snap,
@@ -1220,22 +1357,79 @@ fn run_swap(
             continue;
         };
 
-        let room_id = &world.rooms[r_idx].id;
+        // D3: When Fiammetta is outside a dormitory (standby pool or non-dorm facility),
+        // require at least one unlocked empty dormitory bed for temporary entry->swap->return.
+        let swap_room_id = if let Some(r_idx) = holder_in_dorm {
+            world.rooms[r_idx].id.clone()
+        } else if let Some(temp_dorm_id) = find_temp_swap_dorm_id(world, tid, &ordered_dorms) {
+            temp_dorm_id
+        } else {
+            let warn_msg = format!(
+                "fiammetta_no_temp_bed: 周期 {} 班次 {} 中 {} 与 {} 的交换跳过：无可用非锁宿舍空床供临时进宿",
+                cycle + 1,
+                shift + 1,
+                ops[o_id].name,
+                ops[tid].name
+            );
+            budget.consume_output_with_bytes(
+                1,
+                (std::mem::size_of::<String>() as u64).saturating_add(warn_msg.len() as u64),
+            )?;
+            warnings.push(warn_msg);
+
+            let room_id = holder_room_idx.map(|r_idx| world.rooms[r_idx].id.clone());
+            let (ev_items, ev_bytes) = event_header_cost(
+                &ops[o_id].name,
+                Some(ops[tid].name.as_str()),
+                room_id.as_deref(),
+                Some("fiammetta_no_temp_bed"),
+            );
+            budget.consume_output_with_bytes(ev_items, ev_bytes)?;
+            let moods_snap = snapshot_moods_checked(ops, budget)?;
+            let moods_before = clone_moods_checked(&moods_snap, budget)?;
+            let rooms_before = clone_rooms_checked(rooms_snapshot, budget)?;
+            let rooms_after = clone_rooms_checked(rooms_snapshot, budget)?;
+            let seq = events.len();
+            events.push(MoodTimelineEvent {
+                seq,
+                time,
+                cycle,
+                shift,
+                kind: MoodEventKind::Skipped,
+                operator: ops[o_id].name.clone(),
+                target: Some(ops[tid].name.clone()),
+                room: room_id,
+                reason: Some("fiammetta_no_temp_bed".to_string()),
+                moods_before,
+                moods_after: moods_snap,
+                rooms_before,
+                rooms_after,
+            });
+            continue;
+        };
+
         let (ev_items, ev_bytes) = event_header_cost(
             &ops[o_id].name,
             Some(ops[tid].name.as_str()),
-            Some(room_id.as_str()),
+            Some(swap_room_id.as_str()),
             None,
         );
         budget.consume_output_with_bytes(ev_items, ev_bytes)?;
         let moods_before = snapshot_moods_checked(ops, budget)?;
         let before_acc = ops[o_id].mood_acc.clone();
         let target_acc = ops[tid].mood_acc.clone();
-        let moods_after = {
-            ops[o_id].set_mood_exact(target_acc);
-            ops[tid].set_mood_exact(before_acc);
-            snapshot_moods_checked(ops, budget)?
-        };
+        let mut boundary_hits: Vec<(usize, MoodEventKind)> = Vec::new();
+        if let Some(kind) =
+            set_operator_mood_with_boundary_check(&mut ops[o_id], target_acc, cancel, budget)?
+        {
+            boundary_hits.push((o_id, kind));
+        }
+        if let Some(kind) =
+            set_operator_mood_with_boundary_check(&mut ops[tid], before_acc, cancel, budget)?
+        {
+            boundary_hits.push((tid, kind));
+        }
+        let moods_after = snapshot_moods_checked(ops, budget)?;
         let rooms_before = clone_rooms_checked(rooms_snapshot, budget)?;
         let rooms_after = clone_rooms_checked(rooms_snapshot, budget)?;
         swapped.insert(o_id);
@@ -1249,13 +1443,27 @@ fn run_swap(
             kind: MoodEventKind::Entry,
             operator: ops[o_id].name.clone(),
             target: Some(ops[tid].name.clone()),
-            room: Some(room_id.clone()),
+            room: Some(swap_room_id),
             reason: None,
             moods_before,
-            moods_after,
+            moods_after: clone_moods_checked(&moods_after, budget)?,
             rooms_before,
             rooms_after,
         });
+        if !boundary_hits.is_empty() {
+            emit_boundary_hit_events(
+                world,
+                ops,
+                &boundary_hits,
+                time,
+                cycle,
+                shift,
+                &moods_after,
+                rooms_snapshot,
+                events,
+                budget,
+            )?;
+        }
     }
 
     Ok(success)
@@ -1301,12 +1509,10 @@ fn push_idle_skipped_event(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_idle(
-    catalog: &ResolvedCatalog,
     world: &mut SimWorld,
     ops: &[SimOp],
+    participating_ids: &[usize],
     request: &MoodSimulateRequest,
-    effective_locks: &BTreeSet<(u8, usize, String)>,
-    dorm_tracker: &mut DormSingleTracker,
     cycle: u8,
     shift: usize,
     time: f64,
@@ -1323,52 +1529,52 @@ fn apply_idle(
         .filter(|(_, r)| r.room_type == "dormitory")
         .map(|(idx, _)| idx)
         .collect();
-    let reverse_dorm_indices: Vec<usize> = dorm_indices.iter().copied().rev().collect();
+    let ordered_dorms = ordered_dorm_indices(world);
 
-    let is_locked = |op_id: usize| -> bool {
-        effective_locks.contains(&(cycle, shift, ops[op_id].name.clone()))
-    };
-
-    let mut candidates: Vec<usize> = ops
+    // `#18.3` / D7: Only unplaced participating operators with mood < 24 are eligible;
+    // workshop and training room operators are strictly protected and never evicted.
+    let mut candidates: Vec<usize> = participating_ids
         .iter()
-        .filter(|o| {
-            if o.mood_acc.cmp_u64(24) != Ordering::Less {
-                return false;
-            }
-            match locate_room_index(world, o.id) {
-                None => true,
-                Some(r_idx) => matches!(
-                    world.rooms[r_idx].room_type.as_str(),
-                    "workshop" | "training"
-                ),
-            }
+        .copied()
+        .filter(|&oid| {
+            ops[oid].mood_acc.cmp_u64(24) == Ordering::Less
+                && locate_room_index(world, oid).is_none()
         })
-        .map(|o| o.id)
         .collect();
 
+    // Counterexample #6 / Contract III: explicit-dorm placements run strictly before
+    // automatic placements so auto-fillers never steal the last unlocked bed of an
+    // explicitly requested dormitory.
+    let has_explicit_dorm = |oid: usize| -> bool {
+        let rule_key = format!("{cycle}:{shift}:{}", ops[oid].name);
+        request.idle_rules.get(&rule_key).is_some_and(|r| {
+            r.enabled
+                && r.dorm
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+        })
+    };
+
     candidates.sort_by(|&a, &b| {
+        let ea = u8::from(!has_explicit_dorm(a));
+        let eb = u8::from(!has_explicit_dorm(b));
         let fa = u8::from(ops[a].name != FIAMMETTA_OPERATOR);
         let fb = u8::from(ops[b].name != FIAMMETTA_OPERATOR);
-        let la = u8::from(locate_room_index(world, a).is_some());
-        let lb = u8::from(locate_room_index(world, b).is_some());
-        fa.cmp(&fb)
-            .then_with(|| la.cmp(&lb))
+        ea.cmp(&eb)
+            .then_with(|| fa.cmp(&fb))
             .then_with(|| ops[a].mood_acc.cmp(&ops[b].mood_acc))
             .then_with(|| ops[a].name.cmp(&ops[b].name))
     });
 
-    let mut removed: HashSet<usize> = HashSet::new();
-
     for o_id in candidates {
         cancel.check()?;
-        let current_room = locate_room_index(world, o_id).map(|idx| world.rooms[idx].id.clone());
         let idle_opt_items: u64 = 1 + dorm_indices
             .iter()
             .map(|&idx| 1 + world.rooms[idx].op_ids.len() as u64)
             .sum::<u64>();
         let idle_opt_bytes: u64 = (std::mem::size_of::<MoodIdleCandidate>() as u64)
             .saturating_add(ops[o_id].name.len() as u64)
-            .saturating_add(current_room.as_ref().map_or(0, |s| s.len() as u64))
             .saturating_add(
                 dorm_indices
                     .iter()
@@ -1395,7 +1601,7 @@ fn apply_idle(
                 let r = &world.rooms[r_idx];
                 MoodIdleDormOption {
                     room: r.id.clone(),
-                    free: r.op_ids.len() < r.capacity,
+                    free: r.has_available_bed(),
                     operators: r
                         .op_ids
                         .iter()
@@ -1413,7 +1619,7 @@ fn apply_idle(
             shift,
             operator: ops[o_id].name.clone(),
             mood: ops[o_id].mood,
-            room: current_room,
+            room: None,
             options,
         });
 
@@ -1431,282 +1637,50 @@ fn apply_idle(
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let mut dorm_idx: Option<usize> = if let Some(target_dorm_id) = explicit_dorm {
-            dorm_indices.iter().copied().find(|&r_idx| {
+        let placement: Option<(usize, usize)> = if let Some(target_dorm_id) = explicit_dorm {
+            dorm_indices.iter().copied().find_map(|r_idx| {
                 let r = &world.rooms[r_idx];
-                r.id == target_dorm_id && r.op_ids.len() < r.capacity
+                (r.id == target_dorm_id)
+                    .then(|| r.first_available_bed().map(|slot_idx| (r_idx, slot_idx)))
+                    .flatten()
             })
         } else {
-            reverse_dorm_indices
-                .iter()
-                .copied()
-                .find(|&r_idx| world.rooms[r_idx].op_ids.len() < world.rooms[r_idx].capacity)
+            ordered_dorms.iter().copied().find_map(|r_idx| {
+                world.rooms[r_idx]
+                    .first_available_bed()
+                    .map(|slot_idx| (r_idx, slot_idx))
+            })
         };
 
-        if let Some(target_dorm_id) = explicit_dorm {
-            if dorm_idx.is_none() {
-                push_idle_skipped_event(
-                    events,
-                    time,
-                    cycle,
-                    shift,
-                    &ops[o_id].name,
-                    Some(target_dorm_id.to_string()),
-                    "dorm_unavailable",
-                    &moods_now,
-                    &rooms_now,
-                    budget,
-                )?;
-                continue;
-            }
-        }
-
-        let mut mate_id: Option<usize> = None;
-        if dorm_idx.is_none() {
-            let vars = compute_variables(catalog, world, ops, cancel, budget)?;
-            let mut before_net: HashMap<usize, ExactRational> = HashMap::new();
-            for r in &world.rooms {
-                cancel.check()?;
-                for &pid in &r.op_ids {
-                    before_net.insert(
-                        pid,
-                        compute_ledger_exact(catalog, world, ops, pid, &vars, cancel, budget)?
-                            .net_acc,
-                    );
-                }
-            }
-            let mut pendant_memo: HashMap<usize, bool> = HashMap::new();
-            let mut is_pendant = |p_id: usize| -> Result<bool> {
-                cancel.check()?;
-                if let Some(&cached) = pendant_memo.get(&p_id) {
-                    return Ok(cached);
-                }
-                let probe = SimWorld {
-                    rooms: world
-                        .rooms
-                        .iter()
-                        .map(|r| {
-                            let mut cloned = SimRoom {
-                                id: r.id.clone(),
-                                room_type: r.room_type.clone(),
-                                level: r.level,
-                                capacity: r.capacity,
-                                recipe: r.recipe.clone(),
-                                op_ids: Vec::new(),
-                                slot_op_ids: r
-                                    .slot_op_ids
-                                    .iter()
-                                    .map(|opt| opt.filter(|&q| q != p_id))
-                                    .collect(),
-                                autofill_open_slots: r.autofill_open_slots.clone(),
-                                autofill_projected_count: 0,
-                            };
-                            cloned.sync_op_ids_and_projection();
-                            cloned
-                        })
-                        .collect(),
-                    initial: world.initial.clone(),
-                };
-                let probe_vars = compute_variables(catalog, &probe, ops, cancel, budget)?;
-                let mut bad = false;
-                for r in &probe.rooms {
-                    for &qid in &r.op_ids {
-                        cancel.check()?;
-                        let after = compute_ledger_exact(
-                            catalog,
-                            &probe,
-                            ops,
-                            qid,
-                            &probe_vars,
-                            cancel,
-                            budget,
-                        )?
-                        .net_acc;
-                        let prev = before_net.get(&qid).unwrap_or(&ZERO_RATIONAL);
-                        if after.cmp_checked(prev, cancel, budget)? == Ordering::Greater {
-                            bad = true;
-                            break;
-                        }
-                    }
-                    if bad {
-                        break;
-                    }
-                }
-                pendant_memo.insert(p_id, bad);
-                Ok(bad)
+        let Some((target_dorm_idx, target_slot_idx)) = placement else {
+            let (target_label, reason) = match explicit_dorm {
+                Some(dorm_id) => (Some(dorm_id.to_string()), "dorm_unavailable"),
+                None => (None, "no_free_bed"),
             };
-
-            let mut work_factions: HashSet<String> = HashSet::new();
-            for r in &world.rooms {
-                if is_working_room(&r.room_type) {
-                    for &pid in &r.op_ids {
-                        for f in catalog.factions_of(&ops[pid].name) {
-                            work_factions.insert(f.clone());
-                        }
-                    }
-                }
-            }
-            let protected_faction = |p_id: usize| -> bool {
-                catalog
-                    .factions_of(&ops[p_id].name)
-                    .iter()
-                    .any(|f| work_factions.contains(f))
-            };
-            let mut pickable = |p_id: usize| -> Result<bool> {
-                cancel.check()?;
-                Ok(!removed.contains(&p_id)
-                    && !is_locked(p_id)
-                    && ops[p_id].mood_acc.cmp_u64(24) != Ordering::Less
-                    && !is_pendant(p_id)?)
-            };
-
-            for &r_idx in dorm_indices.iter().skip(1).take(3).rev() {
-                cancel.check()?;
-                for &pid in world.rooms[r_idx].op_ids.iter().skip(1).take(4) {
-                    if pickable(pid)? {
-                        mate_id = Some(pid);
-                        dorm_idx = Some(r_idx);
-                        break;
-                    }
-                }
-                if mate_id.is_some() {
-                    break;
-                }
-            }
-
-            if mate_id.is_none() {
-                for &r_idx in &reverse_dorm_indices {
-                    cancel.check()?;
-                    let r = &world.rooms[r_idx];
-                    let scan_order: Vec<usize> = r
-                        .op_ids
-                        .iter()
-                        .skip(1)
-                        .take(4)
-                        .chain(r.op_ids.iter().take(1))
-                        .copied()
-                        .collect();
-                    for pid in scan_order {
-                        if (ops[pid].name == FIAMMETTA_OPERATOR || !protected_faction(pid))
-                            && pickable(pid)?
-                        {
-                            mate_id = Some(pid);
-                            dorm_idx = Some(r_idx);
-                            break;
-                        }
-                    }
-                    if mate_id.is_some() {
-                        break;
-                    }
-                }
-            }
-
-            let rule_target = rule
-                .and_then(|r| r.target.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            if mate_id.is_none() {
-                if let Some(target_name) = rule_target {
-                    for &r_idx in &reverse_dorm_indices {
-                        cancel.check()?;
-                        if let Some(&cand) = world.rooms[r_idx].op_ids.iter().find(|&&pid| {
-                            ops[pid].name == target_name
-                                && !removed.contains(&pid)
-                                && !is_locked(pid)
-                        }) {
-                            mate_id = Some(cand);
-                            dorm_idx = Some(r_idx);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            let (Some(mid), Some(_)) = (mate_id, dorm_idx) else {
-                push_idle_skipped_event(
-                    events,
-                    time,
-                    cycle,
-                    shift,
-                    &ops[o_id].name,
-                    rule_target.map(str::to_string),
-                    "no_candidate",
-                    &moods_now,
-                    &rooms_now,
-                    budget,
-                )?;
-                continue;
-            };
-            if ops[mid].mood_acc.cmp(&ops[o_id].mood_acc) != Ordering::Greater {
-                push_idle_skipped_event(
-                    events,
-                    time,
-                    cycle,
-                    shift,
-                    &ops[o_id].name,
-                    Some(ops[mid].name.clone()),
-                    "target_not_higher",
-                    &moods_now,
-                    &rooms_now,
-                    budget,
-                )?;
-                continue;
-            }
-        }
-
-        let target_dorm_idx = dorm_idx.expect("dorm_idx verified above");
-        if let Some(prev_idx) = locate_room_index(world, o_id) {
-            for slot in &mut world.rooms[prev_idx].slot_op_ids {
-                if *slot == Some(o_id) {
-                    *slot = None;
-                }
-            }
-            sync_room_op_ids(&mut world.rooms[prev_idx]);
-        }
-        let evicted_name = if let Some(mid) = mate_id {
-            if let Some(slot_opt) = world.rooms[target_dorm_idx]
-                .slot_op_ids
-                .iter_mut()
-                .find(|s| **s == Some(mid))
-            {
-                *slot_opt = Some(o_id);
-            }
-            sync_room_op_ids(&mut world.rooms[target_dorm_idx]);
-            removed.insert(mid);
-            Some(ops[mid].name.clone())
-        } else {
-            if let Some(empty_slot) = world.rooms[target_dorm_idx]
-                .slot_op_ids
-                .iter_mut()
-                .find(|s| s.is_none())
-            {
-                *empty_slot = Some(o_id);
-            } else {
-                world.rooms[target_dorm_idx].slot_op_ids.push(Some(o_id));
-            }
-            sync_room_op_ids(&mut world.rooms[target_dorm_idx]);
-            None
+            push_idle_skipped_event(
+                events,
+                time,
+                cycle,
+                shift,
+                &ops[o_id].name,
+                target_label,
+                reason,
+                &moods_now,
+                &rooms_now,
+                budget,
+            )?;
+            continue;
         };
 
-        let sync_vars = compute_variables(catalog, world, ops, cancel, budget)?;
-        dorm_tracker.sync_world(
-            catalog,
-            world,
-            ops,
-            &sync_vars,
-            EvalBoundaryMode::ExactPoint,
-            cancel,
-            budget,
-        )?;
+        // Fixed-capacity placement into a verified unlocked empty bed (never pushes past capacity,
+        // never evicts occupants, never violates `LockedEmpty` — D7).
+        world.rooms[target_dorm_idx].slot_op_ids[target_slot_idx] = Some(o_id);
+        world.rooms[target_dorm_idx].entry_order.push(o_id);
+        sync_room_op_ids(&mut world.rooms[target_dorm_idx]);
 
         let target_room_id = &world.rooms[target_dorm_idx].id;
-        let (ev_items, ev_bytes) = event_header_cost(
-            &ops[o_id].name,
-            evicted_name.as_deref(),
-            Some(target_room_id.as_str()),
-            None,
-        );
+        let (ev_items, ev_bytes) =
+            event_header_cost(&ops[o_id].name, None, Some(target_room_id.as_str()), None);
         budget.consume_output_with_bytes(ev_items, ev_bytes)?;
         let moods_before = clone_moods_checked(&moods_now, budget)?;
         let rooms_after = snapshot_rooms_checked(world, ops, budget)?;
@@ -1718,7 +1692,7 @@ fn apply_idle(
             shift,
             kind: MoodEventKind::Idle,
             operator: ops[o_id].name.clone(),
-            target: evicted_name,
+            target: None,
             room: Some(target_room_id.clone()),
             reason: None,
             moods_before,
@@ -1763,15 +1737,8 @@ fn advance_ops_with_snaps(
 ) -> Result<Vec<(usize, MoodEventKind)>> {
     let mut boundary_hits: Vec<(usize, MoodEventKind)> = Vec::new();
     for op in ops {
-        let prev_cmp_0 = op.mood_acc.signum().cmp(&0);
-        let prev_cmp_24 = op.mood_acc.cmp_u64(24);
-        if let Some(&h) = snaps.get(&op.id) {
-            op.set_mood_exact(ExactRational::from_u64(h));
-            if h == 0 && prev_cmp_0 == Ordering::Greater {
-                boundary_hits.push((op.id, MoodEventKind::MoodZero));
-            } else if h == 24 && prev_cmp_24 == Ordering::Less {
-                boundary_hits.push((op.id, MoodEventKind::MoodFull));
-            }
+        let next_acc_opt = if let Some(&h) = snaps.get(&op.id) {
+            Some(ExactRational::from_u64(h))
         } else {
             let mut next_opt = precomputed_ends
                 .and_then(|ends| ends.get(op.id))
@@ -1781,29 +1748,280 @@ fn advance_ops_with_snaps(
                     .get(&op.name)
                     .map(|l| &l.effective_slope_acc)
                     .unwrap_or(&ZERO_RATIONAL);
-                if !rate_exact.is_zero() {
+                let rate_sig = rate_exact.signum();
+                let saturated = (rate_sig > 0 && op.mood_acc.is_zero())
+                    || (rate_sig < 0 && op.mood_acc.cmp_u64(24) != Ordering::Less);
+                if rate_sig != 0 && !saturated {
                     let delta = rate_exact.mul_checked(dt, cancel, budget)?;
                     next_opt = Some(op.mood_acc.sub_checked(&delta, cancel, budget)?);
                 }
             }
-            if let Some(mut next_acc) = next_opt {
-                if next_acc.signum() < 0 {
-                    next_acc = ExactRational::ZERO;
-                } else if next_acc.cmp_u64(24) == Ordering::Greater {
-                    next_acc = ExactRational::from_u64(24);
-                }
-                let next_f64 = next_acc.to_f64_checked(cancel, budget)?;
-                op.mood = next_f64;
-                op.mood_acc = next_acc;
+            next_opt
+        };
+        if let Some(next_acc) = next_acc_opt {
+            if let Some(kind) = set_operator_mood_with_boundary_check(op, next_acc, cancel, budget)?
+            {
+                boundary_hits.push((op.id, kind));
             }
         }
     }
     Ok(boundary_hits)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn confirm_dorm_and_evaluate_point(
+    catalog: &ResolvedCatalog,
+    world: &SimWorld,
+    ops: &[SimOp],
+    dorm_tracker: &mut DormSingleTracker,
+    t: f64,
+    points: &mut Vec<MoodTimelinePoint>,
+    cancel: &CancelToken,
+    budget: &mut SimBudget,
+) -> Result<BTreeMap<String, ExactRateLedger>> {
+    let sync_vars = compute_variables(catalog, world, ops, cancel, budget)?;
+    dorm_tracker.sync_world(
+        catalog,
+        world,
+        ops,
+        &sync_vars,
+        EvalBoundaryMode::ExactPoint,
+        cancel,
+        budget,
+    )?;
+    let point_ledgers =
+        evaluate_all_ledgers(catalog, world, ops, Some(dorm_tracker), cancel, budget)?;
+    let point_moods = snapshot_moods_checked(ops, budget)?;
+    let point_contract = ledgers_to_contract_checked(&point_ledgers, budget)?;
+    commit_timeline_point(points, t, point_moods, point_contract, budget)?;
+    Ok(point_ledgers)
+}
+
+struct EventStepPrediction {
+    dt_advance: ExactRational,
+    snaps: HashMap<usize, u64>,
+    same_room_crossing: bool,
+    reuse_max_ends: Option<Vec<Option<ExactRational>>>,
+}
+
+/// Pure event-driven exact step prediction (S6):
+/// `dt = min(clock.rem, min_threshold_dt, min_room_cross_dt, holder_ready_dt)`.
+/// - Boundary Guard ①: when `min_threshold_dt == clock.rem`, all coinciding hits enter `snaps`
+///   and fire `MoodZero` / `MoodFull` deterministically.
+/// - Boundary Guard ②: saturated operators (`0` draining or `24` recovering) have effective
+///   slope `0`, and same-room crossing runs over `cross_horizon = min(max_dt, min_threshold_dt,
+///   holder_ready_dt)` where all trajectories remain strictly within `[0, 24]`.
+#[allow(clippy::too_many_arguments)]
+fn predict_next_event_step(
+    world: &SimWorld,
+    ops: &[SimOp],
+    interval_ledgers: &BTreeMap<String, ExactRateLedger>,
+    max_dt: &ExactRational,
+    threshold_rationals: &[ExactRational; 5],
+    waiting_holders: &[usize],
+    cancel: &CancelToken,
+    budget: &mut SimBudget,
+) -> Result<EventStepPrediction> {
+    let mut active_slopes: Vec<&ExactRational> = vec![&ZERO_RATIONAL; ops.len()];
+    let mut op_max_ends: Vec<Option<ExactRational>> = vec![None; ops.len()];
+    let mut threshold_candidates: Vec<(usize, u64, ExactRational)> = Vec::new();
+    let mut min_threshold_dt: Option<ExactRational> = None;
+    let mut holder_ready_dt: Option<ExactRational> = None;
+
+    for op in ops {
+        let rate_exact = interval_ledgers
+            .get(&op.name)
+            .map(|l| &l.effective_slope_acc)
+            .unwrap_or(&ZERO_RATIONAL);
+        let rate_sig = rate_exact.signum();
+        if rate_sig == 0 {
+            continue;
+        }
+        // Boundary Guard ②: saturated at 0 (draining) or 24 (recovering) -> effective slope 0.
+        if (rate_sig > 0 && op.mood_acc.is_zero())
+            || (rate_sig < 0 && op.mood_acc.cmp_u64(24) != Ordering::Less)
+        {
+            continue;
+        }
+        active_slopes[op.id] = rate_exact;
+        let max_delta = rate_exact.mul_checked(max_dt, cancel, budget)?;
+        let raw_end = op.mood_acc.sub_checked(&max_delta, cancel, budget)?;
+
+        if rate_sig > 0 {
+            for (&h_u64, h_rat) in THRESHOLDS_U64.iter().zip(threshold_rationals.iter()).rev() {
+                if op.mood_acc.cmp_checked(h_rat, cancel, budget)? != Ordering::Greater {
+                    continue;
+                }
+                if raw_end.cmp_checked(h_rat, cancel, budget)? == Ordering::Greater {
+                    break;
+                }
+                let gap = op.mood_acc.sub_checked(h_rat, cancel, budget)?;
+                let dt = gap.div_checked(rate_exact, cancel, budget)?;
+                let is_better = match min_threshold_dt.as_ref() {
+                    None => true,
+                    Some(best) => dt.cmp_checked(best, cancel, budget)? == Ordering::Less,
+                };
+                if is_better {
+                    min_threshold_dt = Some(dt.clone());
+                }
+                threshold_candidates.push((op.id, h_u64, dt));
+                break;
+            }
+        } else {
+            for (&h_u64, h_rat) in THRESHOLDS_U64.iter().zip(threshold_rationals.iter()) {
+                if op.mood_acc.cmp_checked(h_rat, cancel, budget)? != Ordering::Less {
+                    continue;
+                }
+                if raw_end.cmp_checked(h_rat, cancel, budget)? == Ordering::Less {
+                    break;
+                }
+                let gap = op.mood_acc.sub_checked(h_rat, cancel, budget)?;
+                let dt = gap.div_checked(rate_exact, cancel, budget)?;
+                let is_better = match min_threshold_dt.as_ref() {
+                    None => true,
+                    Some(best) => dt.cmp_checked(best, cancel, budget)? == Ordering::Less,
+                };
+                if is_better {
+                    min_threshold_dt = Some(dt.clone());
+                }
+                threshold_candidates.push((op.id, h_u64, dt));
+                break;
+            }
+            if waiting_holders.contains(&op.id)
+                && raw_end.cmp_checked(&threshold_rationals[4], cancel, budget)? != Ordering::Less
+            {
+                let gap_24 = op
+                    .mood_acc
+                    .sub_checked(&threshold_rationals[4], cancel, budget)?;
+                let dt_24 = gap_24.div_checked(rate_exact, cancel, budget)?;
+                let is_better = match holder_ready_dt.as_ref() {
+                    None => true,
+                    Some(best) => dt_24.cmp_checked(best, cancel, budget)? == Ordering::Less,
+                };
+                if is_better {
+                    holder_ready_dt = Some(dt_24);
+                }
+            }
+        }
+        op_max_ends[op.id] = Some(raw_end);
+    }
+
+    // Narrow crossing horizon to `min(max_dt, min_threshold_dt, holder_ready_dt)` so no
+    // operator can overshoot `[0, 24]` inside `[0, cross_horizon]`.
+    let mut cross_horizon = max_dt.clone();
+    let mut cross_horizon_is_max = true;
+    if let Some(tdt) = min_threshold_dt.as_ref() {
+        if tdt.cmp_checked(&cross_horizon, cancel, budget)? == Ordering::Less {
+            cross_horizon = tdt.clone();
+            cross_horizon_is_max = false;
+        }
+    }
+    if let Some(hdt) = holder_ready_dt.as_ref() {
+        if hdt.cmp_checked(&cross_horizon, cancel, budget)? == Ordering::Less {
+            cross_horizon = hdt.clone();
+            cross_horizon_is_max = false;
+        }
+    }
+
+    let mut lazy_cross_ends: Vec<Option<ExactRational>> = if cross_horizon_is_max {
+        Vec::new()
+    } else {
+        vec![None; ops.len()]
+    };
+
+    let mut min_room_cross_dt: Option<ExactRational> = None;
+    for r in &world.rooms {
+        for i in 0..r.op_ids.len() {
+            for j in (i + 1)..r.op_ids.len() {
+                let a = &ops[r.op_ids[i]];
+                let b = &ops[r.op_ids[j]];
+                let ra = active_slopes[a.id];
+                let rb = active_slopes[b.id];
+                if ra.is_zero() && rb.is_zero() {
+                    continue;
+                }
+                let cmp0 = a.mood_acc.cmp_checked(&b.mood_acc, cancel, budget)?;
+                if cmp0 == Ordering::Equal {
+                    continue;
+                }
+                let (a_end, b_end) = if cross_horizon_is_max {
+                    (
+                        op_max_ends[a.id].as_ref().unwrap_or(&a.mood_acc),
+                        op_max_ends[b.id].as_ref().unwrap_or(&b.mood_acc),
+                    )
+                } else {
+                    if !ra.is_zero() && lazy_cross_ends[a.id].is_none() {
+                        let d = ra.mul_checked(&cross_horizon, cancel, budget)?;
+                        lazy_cross_ends[a.id] = Some(a.mood_acc.sub_checked(&d, cancel, budget)?);
+                    }
+                    if !rb.is_zero() && lazy_cross_ends[b.id].is_none() {
+                        let d = rb.mul_checked(&cross_horizon, cancel, budget)?;
+                        lazy_cross_ends[b.id] = Some(b.mood_acc.sub_checked(&d, cancel, budget)?);
+                    }
+                    (
+                        lazy_cross_ends[a.id].as_ref().unwrap_or(&a.mood_acc),
+                        lazy_cross_ends[b.id].as_ref().unwrap_or(&b.mood_acc),
+                    )
+                };
+                let cmp1 = a_end.cmp_checked(b_end, cancel, budget)?;
+                if cmp1 == cmp0 {
+                    continue;
+                }
+                let dv = ra.sub_checked(rb, cancel, budget)?;
+                if dv.is_zero() {
+                    continue;
+                }
+                let diff_mood = a.mood_acc.sub_checked(&b.mood_acc, cancel, budget)?;
+                let dt = diff_mood.div_checked(&dv, cancel, budget)?;
+                let is_better = match min_room_cross_dt.as_ref() {
+                    None => true,
+                    Some(best) => dt.cmp_checked(best, cancel, budget)? == Ordering::Less,
+                };
+                if is_better {
+                    min_room_cross_dt = Some(dt);
+                }
+            }
+        }
+    }
+
+    let dt_advance = match min_room_cross_dt.as_ref() {
+        Some(rdt) if rdt.cmp_checked(&cross_horizon, cancel, budget)? == Ordering::Less => {
+            rdt.clone()
+        }
+        _ => cross_horizon,
+    };
+
+    // Boundary Guard ①: collect all thresholds landing exactly on `dt_advance`,
+    // including when `dt_advance == max_dt` (shift end).
+    let mut snaps: HashMap<usize, u64> = HashMap::new();
+    if let Some(tdt) = min_threshold_dt.as_ref() {
+        if tdt.cmp_checked(&dt_advance, cancel, budget)? == Ordering::Equal {
+            for (oid, h_u64, cand_dt) in &threshold_candidates {
+                if cand_dt.cmp_checked(&dt_advance, cancel, budget)? == Ordering::Equal {
+                    snaps.insert(*oid, *h_u64);
+                }
+            }
+        }
+    }
+    let same_room_crossing = match min_room_cross_dt.as_ref() {
+        Some(rdt) => rdt.cmp_checked(&dt_advance, cancel, budget)? == Ordering::Equal,
+        None => false,
+    };
+    let reuse_max_ends =
+        (dt_advance.cmp_checked(max_dt, cancel, budget)? == Ordering::Equal).then_some(op_max_ends);
+
+    Ok(EventStepPrediction {
+        dt_advance,
+        snaps,
+        same_room_crossing,
+        reuse_max_ends,
+    })
+}
+
 pub(crate) fn simulate_mood_trajectory_impl(
     core: &SolverCoreData,
     request: &MoodSimulateRequest,
+    blueprint: &BaseBlueprint,
     normalized_dorm_locks: &NormalizedDormLocks,
     cancel: &CancelToken,
 ) -> Result<MoodSimulateResponse> {
@@ -1884,12 +2102,46 @@ pub(crate) fn simulate_mood_trajectory_impl(
             .any(|r| r.kind == ContractFacilityKind::TrainingRoom),
     )?;
 
+    // Resolve all `(cycle, shift)` occupancies through the shared S1 `ResolvedShift` pipeline
+    // (single physical world: fixed capacities, dorm locks, D8 Sequential mode, D9 displacements).
+    let mut resolved_shifts: Vec<ResolvedShift> = Vec::with_capacity(total_shifts);
+    for cycle in 0..request.cycles {
+        for (shift_idx, shift_input) in request.shifts.iter().enumerate() {
+            let rs = resolve_shift_occupancy(
+                blueprint,
+                shift_input,
+                normalized_dorm_locks,
+                cycle,
+                shift_idx,
+                ResolveShiftOptions {
+                    default_dorm_autofill: false,
+                },
+                cancel,
+            )?;
+            resolved_shifts.push(rs);
+        }
+    }
+
+    let identity_sets = OperatorIdentitySets::build(
+        &request.operbox,
+        &[],
+        &request.shifts,
+        &resolved_shifts,
+        None,
+    );
+
     let (catalog, fallback_warning) = ResolvedCatalog::from_core(core)?;
     let owned_map = build_owned_roster_map(&request.operbox, cancel)?;
-    let (mut ops, name_to_id, mut warnings) = prepare_operators(
+    let PreparedOperators {
+        mut ops,
+        name_to_id,
+        participating_ids,
+        fiammetta_candidate_ids,
+        mut warnings,
+    } = prepare_operators(
         &catalog,
-        &request.layout,
-        &request.shifts,
+        &resolved_shifts,
+        &identity_sets,
         &owned_map,
         &request.operbox,
         cancel,
@@ -1902,14 +2154,51 @@ pub(crate) fn simulate_mood_trajectory_impl(
         )?;
         warnings.push(warn);
     }
+    // Merge D9 displacement and shift-resolution warnings from `ResolvedShift`.
+    for rs in &resolved_shifts {
+        for w in &rs.warnings {
+            let msg = format!("{}: {}", w.code, w.message);
+            budget.consume_output_with_bytes(
+                1,
+                (std::mem::size_of::<String>() as u64).saturating_add(msg.len() as u64),
+            )?;
+            warnings.push(msg);
+        }
+    }
+    // D7: Emit clear migration hints for any enabled idle rule still carrying legacy `target`.
+    for (rule_key, rule) in &request.idle_rules {
+        if !rule.enabled {
+            continue;
+        }
+        if let Some(legacy_target) = rule
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let msg = format!(
+                "idle_rule_target_deprecated: idle rule '{rule_key}' specifies legacy target '{legacy_target}', which is ignored because automatic dorm eviction has been removed (D7)"
+            );
+            budget.consume_output_with_bytes(
+                1,
+                (std::mem::size_of::<String>() as u64).saturating_add(msg.len() as u64),
+            )?;
+            warnings.push(msg);
+        }
+    }
+
     let names_bytes: u64 = ops
         .iter()
         .map(|o| (std::mem::size_of::<String>() as u64).saturating_add(o.name.len() as u64))
         .sum();
     budget.consume_output_with_bytes(ops.len() as u64, names_bytes)?;
     let names: Vec<String> = ops.iter().map(|o| o.name.clone()).collect();
+
+    // Counterexample #12 guard: fail-closed if any shift duration collapses in `f64` projection
+    // (`(t + dt).to_f64() <= t.to_f64()`, e.g. `1e-16` after `12.0`).
     let mut timeline_boundaries_acc = Vec::with_capacity(total_shifts + 1);
     let mut cursor_acc = ExactRational::ZERO;
+    let mut cursor_f64 = 0.0_f64;
     timeline_boundaries_acc.push(cursor_acc.clone());
     let mut boundary_idx = 0usize;
     for _cycle in 0..request.cycles {
@@ -1922,17 +2211,20 @@ pub(crate) fn simulate_mood_trajectory_impl(
             let next_t = next_acc.to_f64_checked(cancel, &mut budget)?;
             if !next_t.is_finite()
                 || next_acc.cmp_checked(&cursor_acc, cancel, &mut budget)? != Ordering::Greater
+                || next_t <= cursor_f64
             {
-                return Err(Error::msg("Invalid shift duration"));
+                return Err(Error::msg(
+                    "Invalid shift duration: shift boundary collapses in f64 timeline projection",
+                ));
             }
             cursor_acc = next_acc;
+            cursor_f64 = next_t;
             timeline_boundaries_acc.push(cursor_acc.clone());
         }
     }
-    let total_hours = cursor_acc.to_f64_checked(cancel, &mut budget)?;
+    let total_hours = cursor_f64;
 
     cancel.check()?;
-    let effective_lock_set = normalized_dorm_locks.effective_lock_set();
     let effective_dorm_locks = normalized_dorm_locks.effective_formatted_locks().to_vec();
     let locks_bytes: u64 = effective_dorm_locks
         .iter()
@@ -1950,16 +2242,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
     let mut last_world: Option<SimWorld> = None;
     let mut dorm_tracker = DormSingleTracker::default();
 
-    let max_step_rational = ExactRational::new_u64(1, 4);
     let threshold_rationals = THRESHOLDS_U64.map(ExactRational::from_u64);
-
-    budget.consume_output_with_bytes(1, std::mem::size_of::<MoodTimelinePoint>() as u64)?;
-    let t0_moods = snapshot_moods_checked(&ops, &mut budget)?;
-    points.push(MoodTimelinePoint {
-        time: 0.0,
-        moods: t0_moods,
-        rates: BTreeMap::new(),
-    });
 
     let mut total_iterations = 0usize;
     let mut global_shift_idx = 0usize;
@@ -1970,12 +2253,12 @@ pub(crate) fn simulate_mood_trajectory_impl(
             if total_iterations > MAX_TOTAL_SIMULATION_STEPS {
                 return Err(Error::msg("Simulation event limit exceeded"));
             }
+            let resolved_shift = &resolved_shifts[global_shift_idx];
             let mut world = world_for_shift(
                 &request.layout,
                 shift_input,
-                normalized_dorm_locks,
-                cycle,
-                shift_idx,
+                resolved_shift,
+                &dorm_tracker,
                 &name_to_id,
                 cancel,
             )?;
@@ -1988,31 +2271,12 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 shift_durations_exact[shift_idx].clone(),
             );
             global_shift_idx += 1;
-            let shift_vars = compute_variables(&catalog, &world, &ops, cancel, &mut budget)?;
-            dorm_tracker.sync_world(
-                &catalog,
-                &world,
-                &ops,
-                &shift_vars,
-                EvalBoundaryMode::ExactPoint,
-                cancel,
-                &mut budget,
-            )?;
 
+            // Contract III: ShiftChange & lock placement -> shift-start Fiammetta swap ->
+            // explicit idle placement -> automatic idle placement -> single-target dorm lock
+            // confirmation -> ExactPoint (single point commit) -> RightLimit.
             let initial_rooms = snapshot_rooms_checked(&world, &ops, &mut budget)?;
             let moods_snap = snapshot_moods_checked(&ops, &mut budget)?;
-            if cycle > 0 || shift_idx > 0 {
-                budget.consume_output_with_bytes(
-                    1,
-                    std::mem::size_of::<MoodTimelinePoint>() as u64,
-                )?;
-                let point_moods = clone_moods_checked(&moods_snap, &mut budget)?;
-                points.push(MoodTimelinePoint {
-                    time: t,
-                    moods: point_moods,
-                    rates: BTreeMap::new(),
-                });
-            }
             budget.consume_output_with_bytes(1, std::mem::size_of::<MoodTimelineEvent>() as u64)?;
             let moods_before = clone_moods_checked(&moods_snap, &mut budget)?;
             let rooms_before = std::mem::take(&mut prev_rooms);
@@ -2052,25 +2316,11 @@ pub(crate) fn simulate_mood_trajectory_impl(
             let mut pending = false;
 
             if request.fiammetta_enabled && rule.enabled {
-                let pre_swap_rates = evaluate_all_ledgers(
-                    &catalog,
-                    &world,
-                    &ops,
-                    Some(&dorm_tracker),
-                    cancel,
-                    &mut budget,
-                )?;
-                let has_empty_last = points
-                    .last()
-                    .is_some_and(|p| p.time == t && p.rates.is_empty());
-                let pre_swap_moods = if has_empty_last {
-                    BTreeMap::new()
-                } else {
-                    snapshot_moods_checked(&ops, &mut budget)?
-                };
                 let success = run_swap(
                     &world,
                     &mut ops,
+                    &participating_ids,
+                    &fiammetta_candidate_ids,
                     &rule,
                     shift_input.fiammetta_target.as_deref(),
                     &mut swapped,
@@ -2079,62 +2329,28 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     shift_idx,
                     &initial_rooms,
                     &mut events,
+                    &mut warnings,
+                    cancel,
                     &mut budget,
                 )?;
-                if success {
-                    let pre_swap_contract =
-                        ledgers_to_contract_checked(&pre_swap_rates, &mut budget)?;
-                    if has_empty_last {
-                        if let Some(last) = points.last_mut() {
-                            last.rates = pre_swap_contract;
-                        }
-                    } else {
-                        budget.consume_output_with_bytes(
-                            1,
-                            std::mem::size_of::<MoodTimelinePoint>() as u64,
-                        )?;
-                        points.push(MoodTimelinePoint {
-                            time: t,
-                            moods: pre_swap_moods,
-                            rates: pre_swap_contract,
+                // `#18.2`: `rule.wait` is retained for deserialization compatibility and ignored;
+                // an enabled rule always waits in-shift if an unswapped holder has mood < 24.
+                let holders_waiting =
+                    fiammetta_holders(&ops, &participating_ids)
+                        .into_iter()
+                        .any(|oid| {
+                            !swapped.contains(&oid)
+                                && ops[oid].mood_acc.cmp_u64(24) == Ordering::Less
                         });
-                    }
-                    let post_swap_vars =
-                        compute_variables(&catalog, &world, &ops, cancel, &mut budget)?;
-                    dorm_tracker.sync_world(
-                        &catalog,
-                        &world,
-                        &ops,
-                        &post_swap_vars,
-                        EvalBoundaryMode::ExactPoint,
-                        cancel,
-                        &mut budget,
-                    )?;
-                    budget.consume_output_with_bytes(
-                        1,
-                        std::mem::size_of::<MoodTimelinePoint>() as u64,
-                    )?;
-                    let post_swap_moods = snapshot_moods_checked(&ops, &mut budget)?;
-                    points.push(MoodTimelinePoint {
-                        time: t,
-                        moods: post_swap_moods,
-                        rates: BTreeMap::new(),
-                    });
-                }
-                let holders_waiting = entry_holders(&world, &ops)
-                    .into_iter()
-                    .any(|(oid, _)| ops[oid].mood_acc.cmp_u64(24) == Ordering::Less);
-                pending = !success && rule.wait && holders_waiting;
+                pending = !success && holders_waiting;
             }
 
             if request.idle_enabled {
                 apply_idle(
-                    &catalog,
                     &mut world,
                     &ops,
+                    &participating_ids,
                     request,
-                    effective_lock_set,
-                    &mut dorm_tracker,
                     cycle,
                     shift_idx,
                     t,
@@ -2148,7 +2364,29 @@ pub(crate) fn simulate_mood_trajectory_impl(
             let rooms_map = snapshot_rooms_checked(&world, &ops, &mut budget)?;
             prev_rooms = clone_rooms_checked(&rooms_map, &mut budget)?;
 
-            let mut cached_interval_ledgers: Option<BTreeMap<String, ExactRateLedger>> = None;
+            // Confirm dorm single-target locks once after all shift-start & idle placements settle,
+            // commit the single ExactPoint state at `t`, then evaluate RightLimit for `(t, ...)`.
+            let point_ledgers = confirm_dorm_and_evaluate_point(
+                &catalog,
+                &world,
+                &ops,
+                &mut dorm_tracker,
+                t,
+                &mut points,
+                cancel,
+                &mut budget,
+            )?;
+            let (mut interval_ledgers, interval_tracker) = evaluate_open_interval_ledgers(
+                &catalog,
+                &world,
+                &ops,
+                &point_ledgers,
+                &dorm_tracker,
+                cancel,
+                &mut budget,
+            )?;
+            dorm_tracker = interval_tracker;
+
             let mut last_seg_exact_rates: Option<BTreeMap<String, ExactRateLedger>> = None;
             let mut can_merge_next_segment = false;
 
@@ -2161,311 +2399,47 @@ pub(crate) fn simulate_mood_trajectory_impl(
                     cancel.check()?;
                 }
 
-                let (point_ledgers, (interval_ledgers, interval_tracker)) =
-                    match cached_interval_ledgers.take() {
-                        Some(l) => (l.clone(), (l, dorm_tracker.clone())),
-                        None => {
-                            let sync_vars =
-                                compute_variables(&catalog, &world, &ops, cancel, &mut budget)?;
-                            dorm_tracker.sync_world(
-                                &catalog,
-                                &world,
-                                &ops,
-                                &sync_vars,
-                                EvalBoundaryMode::ExactPoint,
-                                cancel,
-                                &mut budget,
-                            )?;
-                            let pt = evaluate_all_ledgers(
-                                &catalog,
-                                &world,
-                                &ops,
-                                Some(&dorm_tracker),
-                                cancel,
-                                &mut budget,
-                            )?;
-                            let iv = evaluate_open_interval_ledgers(
-                                &catalog,
-                                &world,
-                                &ops,
-                                &pt,
-                                &dorm_tracker,
-                                cancel,
-                                &mut budget,
-                            )?;
-                            (pt, iv)
-                        }
-                    };
-
-                // Attach exact point-evaluated rates at `t` to current boundary point.
-                if let Some(last) = points.last_mut() {
-                    if last.time == t && last.rates.is_empty() {
-                        last.rates = ledgers_to_contract_checked(&point_ledgers, &mut budget)?;
-                    }
-                }
-
-                // Execute pending Fiammetta swap immediately if a holder is already at 24.0 at `t`
-                // before integrating the next open interval.
-                let holder_ready_now = pending
-                    && entry_holders(&world, &ops)
+                let waiting_holders: Vec<usize> = if pending {
+                    fiammetta_holders(&ops, &participating_ids)
                         .into_iter()
-                        .any(|(oid, _)| ops[oid].mood_acc.cmp_u64(24) != Ordering::Less);
-                if holder_ready_now {
-                    pending = false;
-                    can_merge_next_segment = false;
-                    if run_swap(
-                        &world,
-                        &mut ops,
-                        &rule,
-                        shift_input.fiammetta_target.as_deref(),
-                        &mut swapped,
-                        t,
-                        cycle,
-                        shift_idx,
-                        &rooms_map,
-                        &mut events,
-                        &mut budget,
-                    )? {
-                        let post_swap_vars =
-                            compute_variables(&catalog, &world, &ops, cancel, &mut budget)?;
-                        dorm_tracker.sync_world(
-                            &catalog,
-                            &world,
-                            &ops,
-                            &post_swap_vars,
-                            EvalBoundaryMode::ExactPoint,
-                            cancel,
-                            &mut budget,
-                        )?;
-                        budget.consume_output_with_bytes(
-                            1,
-                            std::mem::size_of::<MoodTimelinePoint>() as u64,
-                        )?;
-                        let post_swap_moods = snapshot_moods_checked(&ops, &mut budget)?;
-                        points.push(MoodTimelinePoint {
-                            time: t,
-                            moods: post_swap_moods,
-                            rates: BTreeMap::new(),
-                        });
-                        cached_interval_ledgers = None;
-                        continue;
-                    }
-                }
-
-                dorm_tracker = interval_tracker;
-
-                let max_dt = clock.cap_step(&max_step_rational);
-
-                // Exact rational event selection with pre-filtered reachability:
-                // compute `mood_end = mood_acc - rate * max_dt` once per active operator,
-                // skip unreachable thresholds/crossings before constructing quotients.
-                let mut op_ends: Vec<Option<ExactRational>> = vec![None; ops.len()];
-                let mut threshold_candidates: Vec<(usize, u64, ExactRational)> = Vec::new();
-                let mut min_threshold_dt: Option<ExactRational> = None;
-                for op in &ops {
-                    let rate_exact = interval_ledgers
-                        .get(&op.name)
-                        .map(|l| &l.effective_slope_acc)
-                        .unwrap_or(&ZERO_RATIONAL);
-                    let rate_sig = rate_exact.signum();
-                    if rate_sig == 0 {
-                        continue;
-                    }
-                    let max_delta = rate_exact.mul_checked(&max_dt, cancel, &mut budget)?;
-                    let mood_end = op.mood_acc.sub_checked(&max_delta, cancel, &mut budget)?;
-                    if rate_sig > 0 {
-                        for (&h_u64, h_rat) in
-                            THRESHOLDS_U64.iter().zip(threshold_rationals.iter()).rev()
-                        {
-                            if op.mood_acc.cmp_checked(h_rat, cancel, &mut budget)?
-                                != Ordering::Greater
-                            {
-                                continue;
-                            }
-                            if mood_end.cmp_checked(h_rat, cancel, &mut budget)?
-                                == Ordering::Greater
-                            {
-                                break;
-                            }
-                            let gap = op.mood_acc.sub_checked(h_rat, cancel, &mut budget)?;
-                            let dt = gap.div_checked(rate_exact, cancel, &mut budget)?;
-                            let is_better = match min_threshold_dt.as_ref() {
-                                None => true,
-                                Some(best) => {
-                                    dt.cmp_checked(best, cancel, &mut budget)? == Ordering::Less
-                                }
-                            };
-                            if is_better {
-                                min_threshold_dt = Some(dt.clone());
-                            }
-                            threshold_candidates.push((op.id, h_u64, dt));
-                            break;
-                        }
-                    } else {
-                        for (&h_u64, h_rat) in THRESHOLDS_U64.iter().zip(threshold_rationals.iter())
-                        {
-                            if op.mood_acc.cmp_checked(h_rat, cancel, &mut budget)?
-                                != Ordering::Less
-                            {
-                                continue;
-                            }
-                            if mood_end.cmp_checked(h_rat, cancel, &mut budget)? == Ordering::Less {
-                                break;
-                            }
-                            let gap = op.mood_acc.sub_checked(h_rat, cancel, &mut budget)?;
-                            let dt = gap.div_checked(rate_exact, cancel, &mut budget)?;
-                            let is_better = match min_threshold_dt.as_ref() {
-                                None => true,
-                                Some(best) => {
-                                    dt.cmp_checked(best, cancel, &mut budget)? == Ordering::Less
-                                }
-                            };
-                            if is_better {
-                                min_threshold_dt = Some(dt.clone());
-                            }
-                            threshold_candidates.push((op.id, h_u64, dt));
-                            break;
-                        }
-                    }
-                    op_ends[op.id] = Some(mood_end);
-                }
-
-                // Same-room crossing check: only divide pairs whose `mood_acc` order flips or equalizes by `max_dt`.
-                let mut min_room_cross_dt: Option<ExactRational> = None;
-                for r in &world.rooms {
-                    for i in 0..r.op_ids.len() {
-                        for j in (i + 1)..r.op_ids.len() {
-                            let a = &ops[r.op_ids[i]];
-                            let b = &ops[r.op_ids[j]];
-                            if op_ends[a.id].is_none() && op_ends[b.id].is_none() {
-                                continue;
-                            }
-                            let cmp0 = a.mood_acc.cmp_checked(&b.mood_acc, cancel, &mut budget)?;
-                            if cmp0 == Ordering::Equal {
-                                continue;
-                            }
-                            let a_end = op_ends[a.id].as_ref().unwrap_or(&a.mood_acc);
-                            let b_end = op_ends[b.id].as_ref().unwrap_or(&b.mood_acc);
-                            let cmp1 = a_end.cmp_checked(b_end, cancel, &mut budget)?;
-                            if cmp1 == cmp0 {
-                                continue;
-                            }
-                            let ra = interval_ledgers
-                                .get(&a.name)
-                                .map(|l| &l.effective_slope_acc)
-                                .unwrap_or(&ZERO_RATIONAL);
-                            let rb = interval_ledgers
-                                .get(&b.name)
-                                .map(|l| &l.effective_slope_acc)
-                                .unwrap_or(&ZERO_RATIONAL);
-                            let dv = ra.sub_checked(rb, cancel, &mut budget)?;
-                            if dv.is_zero() {
-                                continue;
-                            }
-                            let diff_mood =
-                                a.mood_acc.sub_checked(&b.mood_acc, cancel, &mut budget)?;
-                            let dt = diff_mood.div_checked(&dv, cancel, &mut budget)?;
-                            let is_better = match min_room_cross_dt.as_ref() {
-                                None => true,
-                                Some(best) => {
-                                    dt.cmp_checked(best, cancel, &mut budget)? == Ordering::Less
-                                }
-                            };
-                            if is_better {
-                                min_room_cross_dt = Some(dt);
-                            }
-                        }
-                    }
-                }
-
-                let best_dt: Option<ExactRational> = match (&min_threshold_dt, &min_room_cross_dt) {
-                    (Some(tdt), Some(rdt)) => {
-                        if tdt.cmp_checked(rdt, cancel, &mut budget)? != Ordering::Greater {
-                            Some(tdt.clone())
-                        } else {
-                            Some(rdt.clone())
-                        }
-                    }
-                    (Some(tdt), None) => Some(tdt.clone()),
-                    (None, Some(rdt)) => Some(rdt.clone()),
-                    (None, None) => None,
+                        .filter(|&oid| {
+                            !swapped.contains(&oid)
+                                && ops[oid].mood_acc.cmp_u64(24) == Ordering::Less
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
                 };
 
-                let mut snaps: HashMap<usize, u64> = HashMap::new();
-                let (dt_advance, same_room_crossing, event_fired) = match best_dt {
-                    Some(dt) => {
-                        if let Some(tdt) = min_threshold_dt.as_ref() {
-                            if tdt.cmp_checked(&dt, cancel, &mut budget)? == Ordering::Equal {
-                                for (oid, h_u64, cand_dt) in &threshold_candidates {
-                                    if cand_dt.cmp_checked(&dt, cancel, &mut budget)?
-                                        == Ordering::Equal
-                                    {
-                                        snaps.insert(*oid, *h_u64);
-                                    }
-                                }
-                            }
-                        }
-                        let same_room_crossing = match min_room_cross_dt.as_ref() {
-                            Some(rdt) => {
-                                rdt.cmp_checked(&dt, cancel, &mut budget)? == Ordering::Equal
-                            }
-                            None => false,
-                        };
-                        (dt, same_room_crossing, true)
-                    }
-                    None => (max_dt, false, false),
-                };
-
-                let t_prev = t;
-                let next_t = clock
-                    .advance_checked(&dt_advance, cancel, &mut budget)?
-                    .to_f64_checked(cancel, &mut budget)?;
-                let boundary_hits = advance_ops_with_snaps(
-                    &mut ops,
+                let step = predict_next_event_step(
+                    &world,
+                    &ops,
                     &interval_ledgers,
-                    &dt_advance,
-                    &snaps,
-                    (!event_fired).then_some(op_ends.as_slice()),
+                    &clock.rem,
+                    &threshold_rationals,
+                    &waiting_holders,
                     cancel,
                     &mut budget,
                 )?;
 
+                let t_prev = t;
+                let raw_next_t = clock
+                    .advance_checked(&step.dt_advance, cancel, &mut budget)?
+                    .to_f64_checked(cancel, &mut budget)?;
+                // Counterexample #12: never fabricate epsilon time or emit backwards segments
+                // when ultra-close exact breakpoints collapse to the same `f64` timestamp.
+                let next_t = raw_next_t.max(t_prev);
+                let boundary_hits = advance_ops_with_snaps(
+                    &mut ops,
+                    &interval_ledgers,
+                    &step.dt_advance,
+                    &step.snaps,
+                    step.reuse_max_ends.as_deref(),
+                    cancel,
+                    &mut budget,
+                )?;
                 t = next_t;
 
-                let had_boundary_hits = !boundary_hits.is_empty();
-                let moods_at_t = snapshot_moods_checked(&ops, &mut budget)?;
-                for (oid, kind) in boundary_hits {
-                    let room_id =
-                        locate_room_index(&world, oid).map(|idx| world.rooms[idx].id.clone());
-                    let (ev_items, ev_bytes) =
-                        event_header_cost(&ops[oid].name, None, room_id.as_deref(), None);
-                    budget.consume_output_with_bytes(ev_items, ev_bytes)?;
-                    let moods_before = clone_moods_checked(&moods_at_t, &mut budget)?;
-                    let moods_after = clone_moods_checked(&moods_at_t, &mut budget)?;
-                    let rooms_before = clone_rooms_checked(&rooms_map, &mut budget)?;
-                    let rooms_after = clone_rooms_checked(&rooms_map, &mut budget)?;
-                    let seq = events.len();
-                    events.push(MoodTimelineEvent {
-                        seq,
-                        time: t,
-                        cycle,
-                        shift: shift_idx,
-                        kind,
-                        operator: ops[oid].name.clone(),
-                        target: None,
-                        room: room_id,
-                        reason: None,
-                        moods_before,
-                        moods_after,
-                        rooms_before,
-                        rooms_after,
-                    });
-                }
-
-                let holder_ready = pending
-                    && entry_holders(&world, &ops)
-                        .into_iter()
-                        .any(|(oid, _)| ops[oid].mood_acc.cmp_u64(24) != Ordering::Less);
                 if t > t_prev {
                     let merged = if can_merge_next_segment
                         && last_seg_exact_rates
@@ -2507,55 +2481,40 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         });
                         last_seg_exact_rates = Some(interval_ledgers.clone());
                     }
-                    can_merge_next_segment = snaps.is_empty()
-                        && !same_room_crossing
-                        && !had_boundary_hits
-                        && !holder_ready;
-                } else {
-                    can_merge_next_segment = false;
                 }
 
-                let point_rates =
-                    if !snaps.is_empty() || same_room_crossing || had_boundary_hits || holder_ready
-                    {
-                        let boundary_vars =
-                            compute_variables(&catalog, &world, &ops, cancel, &mut budget)?;
-                        dorm_tracker.sync_world(
-                            &catalog,
-                            &world,
-                            &ops,
-                            &boundary_vars,
-                            EvalBoundaryMode::ExactPoint,
-                            cancel,
-                            &mut budget,
-                        )?;
-                        evaluate_all_ledgers(
-                            &catalog,
-                            &world,
-                            &ops,
-                            Some(&dorm_tracker),
-                            cancel,
-                            &mut budget,
-                        )?
-                    } else {
-                        interval_ledgers.clone()
-                    };
-                budget.consume_output_with_bytes(
-                    1,
-                    std::mem::size_of::<MoodTimelinePoint>() as u64,
-                )?;
-                let point_contract = ledgers_to_contract_checked(&point_rates, &mut budget)?;
-                points.push(MoodTimelinePoint {
-                    time: t,
-                    moods: moods_at_t,
-                    rates: point_contract,
-                });
+                // Contract III: threshold snaps (MoodZero/MoodFull) -> pending swap (D5).
+                let had_boundary_hits = !boundary_hits.is_empty();
+                if had_boundary_hits {
+                    let moods_at_t = snapshot_moods_checked(&ops, &mut budget)?;
+                    emit_boundary_hit_events(
+                        &world,
+                        &ops,
+                        &boundary_hits,
+                        t,
+                        cycle,
+                        shift_idx,
+                        &moods_at_t,
+                        &rooms_map,
+                        &mut events,
+                        &mut budget,
+                    )?;
+                }
 
+                let holder_ready = pending
+                    && fiammetta_holders(&ops, &participating_ids)
+                        .into_iter()
+                        .any(|oid| {
+                            !swapped.contains(&oid)
+                                && ops[oid].mood_acc.cmp_u64(24) != Ordering::Less
+                        });
                 if holder_ready {
                     pending = false;
-                    if run_swap(
+                    run_swap(
                         &world,
                         &mut ops,
+                        &participating_ids,
+                        &fiammetta_candidate_ids,
                         &rule,
                         shift_input.fiammetta_target.as_deref(),
                         &mut swapped,
@@ -2564,61 +2523,49 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         shift_idx,
                         &rooms_map,
                         &mut events,
+                        &mut warnings,
+                        cancel,
                         &mut budget,
-                    )? {
-                        let post_swap_vars =
-                            compute_variables(&catalog, &world, &ops, cancel, &mut budget)?;
-                        dorm_tracker.sync_world(
-                            &catalog,
-                            &world,
-                            &ops,
-                            &post_swap_vars,
-                            EvalBoundaryMode::ExactPoint,
-                            cancel,
-                            &mut budget,
-                        )?;
-                        budget.consume_output_with_bytes(
-                            1,
-                            std::mem::size_of::<MoodTimelinePoint>() as u64,
-                        )?;
-                        let post_swap_moods = snapshot_moods_checked(&ops, &mut budget)?;
-                        points.push(MoodTimelinePoint {
-                            time: t,
-                            moods: post_swap_moods,
-                            rates: BTreeMap::new(),
-                        });
-                    }
-                    cached_interval_ledgers = None;
-                } else if event_fired || had_boundary_hits {
-                    cached_interval_ledgers = None;
-                } else {
-                    cached_interval_ledgers = Some(interval_ledgers);
+                    )?;
                 }
+
+                if !clock.has_remaining() {
+                    // Shift ended: D5 pending swap above already committed to the old shift;
+                    // cycle-end snapshot and/or next shift-start will follow at `t` so we do
+                    // not emit a duplicate intermediate point at the shift boundary.
+                    break;
+                }
+
+                // In-shift breakpoint: confirm dorm locks -> ExactPoint single commit -> RightLimit.
+                let next_point_ledgers = confirm_dorm_and_evaluate_point(
+                    &catalog,
+                    &world,
+                    &ops,
+                    &mut dorm_tracker,
+                    t,
+                    &mut points,
+                    cancel,
+                    &mut budget,
+                )?;
+                let (next_interval_ledgers, next_interval_tracker) =
+                    evaluate_open_interval_ledgers(
+                        &catalog,
+                        &world,
+                        &ops,
+                        &next_point_ledgers,
+                        &dorm_tracker,
+                        cancel,
+                        &mut budget,
+                    )?;
+                interval_ledgers = next_interval_ledgers;
+                dorm_tracker = next_interval_tracker;
+                can_merge_next_segment = t > t_prev
+                    && !had_boundary_hits
+                    && !holder_ready
+                    && step.snaps.is_empty()
+                    && step.same_room_crossing;
             }
 
-            if points.last().is_some_and(|p| p.rates.is_empty()) {
-                let end_vars = compute_variables(&catalog, &world, &ops, cancel, &mut budget)?;
-                dorm_tracker.sync_world(
-                    &catalog,
-                    &world,
-                    &ops,
-                    &end_vars,
-                    EvalBoundaryMode::ExactPoint,
-                    cancel,
-                    &mut budget,
-                )?;
-                let end_ledgers = evaluate_all_ledgers(
-                    &catalog,
-                    &world,
-                    &ops,
-                    Some(&dorm_tracker),
-                    cancel,
-                    &mut budget,
-                )?;
-                if let Some(last) = points.last_mut() {
-                    last.rates = ledgers_to_contract_checked(&end_ledgers, &mut budget)?;
-                }
-            }
             last_world = Some(world);
         }
         budget.consume_output_with_bytes(1, std::mem::size_of::<BTreeMap<String, f64>>() as u64)?;
@@ -2628,27 +2575,16 @@ pub(crate) fn simulate_mood_trajectory_impl(
     cancel.check()?;
 
     if let Some(world) = last_world.as_ref() {
-        let final_vars = compute_variables(&catalog, world, &ops, cancel, &mut budget)?;
-        dorm_tracker.sync_world(
+        let _ = confirm_dorm_and_evaluate_point(
             &catalog,
             world,
             &ops,
-            &final_vars,
-            EvalBoundaryMode::ExactPoint,
+            &mut dorm_tracker,
+            total_hours,
+            &mut points,
             cancel,
             &mut budget,
         )?;
-        let final_ledgers = evaluate_all_ledgers(
-            &catalog,
-            world,
-            &ops,
-            Some(&dorm_tracker),
-            cancel,
-            &mut budget,
-        )?;
-        if let Some(last) = points.last_mut() {
-            last.rates = ledgers_to_contract_checked(&final_ledgers, &mut budget)?;
-        }
     }
 
     let bp_cap = segments
