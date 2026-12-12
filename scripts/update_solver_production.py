@@ -74,6 +74,7 @@ ENVIRONMENTS = {
         "gh_environment": "production",
         "app_root": "/opt/arknights-infra",
         "service": "arknights-infra",
+        "solver_service": "arknights-infra-solver.service",
         "port": 4175,
         "debug_tools": "0",
         "rate_limit": "1",
@@ -82,6 +83,7 @@ ENVIRONMENTS = {
         "gh_environment": "development",
         "app_root": "/opt/arknights-infra-dev",
         "service": "arknights-infra-dev",
+        "solver_service": "arknights-infra-dev-solver.service",
         "port": 4275,
         "debug_tools": "0",
         "rate_limit": "1",
@@ -514,6 +516,7 @@ def remote_deploy_script(
         set -euo pipefail
 
         app_root={shlex.quote(app_root)}
+        solver_service={shlex.quote(cfg["solver_service"])}
         trusted_bin={shlex.quote(trusted_bin)}
         trusted_solver={shlex.quote(trusted_solver)}
         sidecar={shlex.quote(sidecar)}
@@ -586,6 +589,9 @@ def remote_deploy_script(
           if [[ "$shared_data_link_created" == "1" ]]; then
             rm -- "$shared_data_link"
           fi
+          if systemctl cat "$solver_service" >/dev/null 2>&1; then
+            systemctl restart "$solver_service" || true
+          fi
           echo "restored_shared_sha=$old_sha" >&2
         }}
         # Exit 76 is emitted only after this foreground deployment has restored
@@ -622,6 +628,10 @@ def remote_deploy_script(
         test "$(cat "$sidecar")" = "$expected_sha256"
         stat -c "solver %a %U:%G" "$trusted_solver"
         stat -c "sidecar %a %U:%G" "$sidecar"
+        if systemctl cat "$solver_service" >/dev/null 2>&1; then
+          systemctl restart "$solver_service"
+          systemctl is-active --quiet "$solver_service"
+        fi
 
         echo "=== 4. derive release archive from active release ==="
         rm -f "$archive"
