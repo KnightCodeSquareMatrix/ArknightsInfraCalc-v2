@@ -41,7 +41,7 @@ pub(crate) enum EvalBoundaryMode<'a> {
 fn cmp_mood_thresh(mood_acc: &ExactRational, thresh: f64) -> Ordering {
     if thresh >= 0.0 && thresh <= 24.0 && thresh.fract() == 0.0 {
         mood_acc.cmp_u64(thresh as u64)
-    } else if let Ok(r) = ExactRational::from_f64(thresh) {
+    } else if let Ok(r) = ExactRational::from_decimal_f64(thresh) {
         mood_acc.cmp(&r)
     } else {
         Ordering::Equal
@@ -278,7 +278,7 @@ pub(crate) struct SimOp {
 impl SimOp {
     #[inline]
     pub(crate) fn set_mood_f64(&mut self, value: f64) -> Result<()> {
-        self.mood_acc = ExactRational::from_f64(value)?;
+        self.mood_acc = ExactRational::from_decimal_f64(value)?;
         self.mood = self.mood_acc.to_f64();
         Ok(())
     }
@@ -2790,7 +2790,7 @@ pub(crate) fn compute_variables_with_mode(
 ) -> Result<BTreeMap<String, ExactRational>> {
     let mut out: BTreeMap<String, ExactRational> = BTreeMap::new();
     for (k, &v) in &world.initial {
-        let r = ExactRational::from_f64(v)?;
+        let r = ExactRational::from_decimal_f64(v)?;
         budget.check_rational(&r)?;
         out.insert(k.clone(), r);
     }
@@ -2840,8 +2840,8 @@ pub(crate) fn compute_variables_with_mode(
                 None,
                 mode,
             );
-            let prod_val = ExactRational::from_f64(producer.value)?;
-            let mult_val = ExactRational::from_f64(mult)?;
+            let prod_val = ExactRational::from_decimal_f64(producer.value)?;
+            let mult_val = ExactRational::from_decimal_f64(mult)?;
             let term = prod_val.mul_checked(&mult_val, cancel, budget)?;
             let entry = out
                 .entry(producer.var_name.clone())
@@ -2996,19 +2996,19 @@ fn scaled_value_exact(
     cancel: &CancelToken,
     budget: &mut SimBudget,
 ) -> Result<Option<(f64, ExactRational)>> {
-    let mut value = ExactRational::from_f64(skill.value)?;
+    let mut value = ExactRational::from_decimal_f64(skill.value)?;
     budget.check_rational(&value)?;
     if let Some(var_name) = &skill.var_name {
         let zero = ExactRational::ZERO;
         let v = vars.get(var_name).unwrap_or(&zero);
         if let Some(var_min) = skill.var_min {
-            let var_min_rat = ExactRational::from_f64(var_min)?;
+            let var_min_rat = ExactRational::from_decimal_f64(var_min)?;
             if v.cmp_checked(&var_min_rat, cancel, budget)? == Ordering::Less {
                 return Ok(None);
             }
         }
         if let Some(var_per) = skill.var_per {
-            let var_per_rat = ExactRational::from_f64(var_per)?;
+            let var_per_rat = ExactRational::from_decimal_f64(var_per)?;
             if var_per_rat.signum() > 0 {
                 let mult = v.floor_div_checked(&var_per_rat, cancel, budget)?;
                 value = value.mul_checked(&mult, cancel, budget)?;
@@ -3025,7 +3025,7 @@ fn scaled_value_exact(
             Some(op_id),
             mode,
         );
-        let basis_rat = ExactRational::from_f64(basis_val)?;
+        let basis_rat = ExactRational::from_decimal_f64(basis_val)?;
         value = value.mul_checked(&basis_rat, cancel, budget)?;
     }
     let value_f64 = value.to_f64_checked(cancel, budget)?;
@@ -3109,6 +3109,11 @@ pub(crate) struct ExactRateLedger {
     pub(crate) consume_acc: ExactRational,
     pub(crate) recover_acc: ExactRational,
     pub(crate) net_acc: ExactRational,
+    /// D1 / Contract II: Effective mood slope used for interval integration, threshold hits,
+    /// and same-room crossing prediction. Equals `net_acc` normally and `ExactRational::ZERO`
+    /// when held on the zero boundary (`boundary_hold == true`).
+    pub(crate) effective_slope_acc: ExactRational,
+    pub(crate) boundary_hold: bool,
 }
 
 impl ExactRateLedger {
@@ -3305,7 +3310,33 @@ fn compute_ledger_inner_exact(
             aggregation: Option<SharedStr>,
             budget: &SimBudget,
         ) -> Result<()> {
-            let value_acc = ExactRational::from_f64(value)?;
+            let value_acc = ExactRational::from_decimal_f64(value)?;
+            self.push_exact(
+                side,
+                group,
+                value,
+                value_acc,
+                owner,
+                skill,
+                aggregation,
+                budget,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn push_ratio(
+            &mut self,
+            side: MoodRateSide,
+            group: &'static str,
+            num: i64,
+            den: u64,
+            owner: Option<&SimOp>,
+            skill: Option<&SimSkill>,
+            aggregation: Option<SharedStr>,
+            budget: &SimBudget,
+        ) -> Result<()> {
+            let value_acc = ExactRational::from_ratio(num, den);
+            let value = value_acc.to_f64();
             self.push_exact(
                 side,
                 group,
@@ -3363,14 +3394,15 @@ fn compute_ledger_inner_exact(
     let center = control_center_room(world);
 
     if room.room_type != "dormitory" {
-        buf.push_f64(
+        buf.push_ratio(
             MoodRateSide::Consume,
             "base",
             if is_working_room(&room.room_type) {
-                1.0
+                1
             } else {
-                0.0
+                0
             },
+            1,
             None,
             None,
             None,
@@ -3379,11 +3411,12 @@ fn compute_ledger_inner_exact(
         if matches!(room.room_type.as_str(), "manufacturing" | "trading") {
             // `#18.1`: Occupancy drain reduction counts only active (non-0-mood) workers.
             let active_room_count = active_worker_count(ops, &room.op_ids, mode);
-            let red = -((active_room_count.saturating_sub(1) * 5).min(10) as f64) / 100.0;
-            buf.push_f64(
+            let red_pct = ((active_room_count.saturating_sub(1) * 5).min(10)) as i64;
+            buf.push_ratio(
                 MoodRateSide::Consume,
                 "facility_reduction",
-                red,
+                -red_pct,
+                100,
                 None,
                 None,
                 None,
@@ -3393,11 +3426,12 @@ fn compute_ledger_inner_exact(
         if let Some(cc) = center {
             // `#18.1`: Control center drain reduction counts only active (non-0-mood) operators.
             let active_cc_count = active_worker_count(ops, &cc.op_ids, mode);
-            let cc_red = -((active_cc_count.min(5)) as f64) * 0.05;
-            buf.push_f64(
+            let cc_red_pct = (active_cc_count.min(5) as i64) * 5;
+            buf.push_ratio(
                 MoodRateSide::Consume,
                 "cc_reduction",
-                cc_red,
+                -cc_red_pct,
+                100,
                 None,
                 None,
                 None,
@@ -3465,7 +3499,7 @@ fn compute_ledger_inner_exact(
                         || s.facility_types.iter().any(|ft| ft == &room.room_type))
                         && condition_met(catalog, s, world, ops, owner_id, op_id, room, mode)
                     {
-                        let s_val = ExactRational::from_f64(s.value)?;
+                        let s_val = ExactRational::from_decimal_f64(s.value)?;
                         amount = amount.add_checked(&s_val, cancel, budget)?;
                         last_matching_skill = Some(s);
                     }
@@ -3616,10 +3650,11 @@ fn compute_ledger_inner_exact(
                 budget,
             )?;
         } else {
-            buf.push_f64(
+            buf.push_ratio(
                 MoodRateSide::Recover,
                 "dorm_base",
-                1.5 + f64::from(room.level) * 0.5,
+                3 + i64::from(room.level),
+                2,
                 None,
                 None,
                 None,
@@ -3892,7 +3927,7 @@ fn compute_ledger_inner_exact(
                     })
                     .collect();
                 if !recipients.is_empty() && recipients.contains(&op_id) {
-                    let pool_exact = ExactRational::from_f64(pool_skill.value)?;
+                    let pool_exact = ExactRational::from_decimal_f64(pool_skill.value)?;
                     let count_exact = ExactRational::from_u64(recipients.len() as u64);
                     let share_acc = pool_exact.div_checked(&count_exact, cancel, budget)?;
                     let share_f64 = share_acc.to_f64_checked(cancel, budget)?;
@@ -3993,7 +4028,9 @@ fn compute_ledger_inner_exact(
         items,
         consume_acc,
         recover_acc,
+        effective_slope_acc: net_acc.clone(),
         net_acc,
+        boundary_hold: false,
     })
 }
 

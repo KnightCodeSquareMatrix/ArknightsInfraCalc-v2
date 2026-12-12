@@ -886,6 +886,68 @@ fn dir_from_rate(mood_acc: &ExactRational, rate_acc: &ExactRational) -> i8 {
     }
 }
 
+fn compute_right_limit_dirs(
+    ops: &[SimOp],
+    ledgers: &BTreeMap<String, ExactRateLedger>,
+    boundary_hold: &[bool],
+) -> Vec<i8> {
+    ops.iter()
+        .map(|op| {
+            if boundary_hold[op.id] {
+                0
+            } else {
+                let rate = ledgers
+                    .get(&op.name)
+                    .map(|l| &l.net_acc)
+                    .unwrap_or(&ZERO_RATIONAL);
+                dir_from_rate(&op.mood_acc, rate)
+            }
+        })
+        .collect()
+}
+
+fn apply_boundary_holds(
+    ops: &[SimOp],
+    ledgers: &mut BTreeMap<String, ExactRateLedger>,
+    boundary_hold: &[bool],
+) {
+    for op in ops {
+        if !boundary_hold[op.id] {
+            continue;
+        }
+        if let Some(ledger) = ledgers.get_mut(&op.name) {
+            ledger.effective_slope_acc = ExactRational::ZERO;
+            ledger.net = 0.0;
+            ledger.boundary_hold = true;
+        }
+    }
+}
+
+fn evaluate_right_limit_step(
+    catalog: &ResolvedCatalog,
+    world: &SimWorld,
+    ops: &[SimOp],
+    dirs: &[i8],
+    dorm_tracker: &DormSingleTracker,
+    cancel: &CancelToken,
+    budget: &mut SimBudget,
+) -> Result<(BTreeMap<String, ExactRateLedger>, DormSingleTracker)> {
+    let mode = EvalBoundaryMode::RightLimit { dirs };
+    let mut trial_tracker = dorm_tracker.clone();
+    let trial_vars = compute_variables_with_mode(catalog, world, ops, mode, cancel, budget)?;
+    trial_tracker.sync_world(catalog, world, ops, &trial_vars, mode, cancel, budget)?;
+    let ledgers = evaluate_all_ledgers_with_mode(
+        catalog,
+        world,
+        ops,
+        mode,
+        Some(&trial_tracker),
+        cancel,
+        budget,
+    )?;
+    Ok((ledgers, trial_tracker))
+}
+
 fn evaluate_open_interval_ledgers(
     catalog: &ResolvedCatalog,
     world: &SimWorld,
@@ -895,125 +957,152 @@ fn evaluate_open_interval_ledgers(
     cancel: &CancelToken,
     budget: &mut SimBudget,
 ) -> Result<(BTreeMap<String, ExactRateLedger>, DormSingleTracker)> {
-    let mut dirs: Vec<i8> = ops
-        .iter()
-        .map(|op| {
-            let rate = point_ledgers
-                .get(&op.name)
-                .map(|l| &l.net_acc)
-                .unwrap_or(&ZERO_RATIONAL);
-            dir_from_rate(&op.mood_acc, rate)
-        })
-        .collect();
-    let mut seen_dirs: Vec<Vec<i8>> = Vec::new();
+    // D1 + D12 deterministic zero-boundary hold state machine:
+    // Operators at mood == 0 whose activation reverses their net rate (F0 > 0, F1 <= 0)
+    // or participate in an unresolvable zero-boundary cycle are monotonically promoted into
+    // `boundary_hold` (held inactive with `dir = 0` and `effective_slope_acc = 0`).
+    // Because each lock promotes at least one new zero-boundary operator, convergence is
+    // guaranteed in at most `ops.len()` promotions without exponential 2^k enumeration.
+    let mut boundary_hold: Vec<bool> = vec![false; ops.len()];
+    let max_lock_rounds = ops.len().saturating_add(1);
+    let max_iters_per_round = ops.len().saturating_mul(2).max(16);
 
-    for _iter in 0..8 {
-        cancel.check()?;
-        let mode = EvalBoundaryMode::RightLimit { dirs: &dirs };
-        let mut trial_tracker = dorm_tracker.clone();
-        let trial_vars = compute_variables_with_mode(catalog, world, ops, mode, cancel, budget)?;
-        trial_tracker.sync_world(catalog, world, ops, &trial_vars, mode, cancel, budget)?;
-        let ledgers = evaluate_all_ledgers_with_mode(
-            catalog,
-            world,
-            ops,
-            mode,
-            Some(&trial_tracker),
-            cancel,
-            budget,
-        )?;
-        let next_dirs: Vec<i8> = ops
-            .iter()
-            .map(|op| {
-                let rate = ledgers
-                    .get(&op.name)
-                    .map(|l| &l.net_acc)
-                    .unwrap_or(&ZERO_RATIONAL);
-                dir_from_rate(&op.mood_acc, rate)
-            })
-            .collect();
-        if next_dirs == dirs {
-            return Ok((ledgers, trial_tracker));
-        }
-        if seen_dirs.contains(&next_dirs) {
-            for (i, d) in dirs.iter_mut().enumerate() {
-                if *d != next_dirs[i] {
-                    *d = 0;
+    for _lock_round in 0..max_lock_rounds {
+        let mut dirs = compute_right_limit_dirs(ops, point_ledgers, &boundary_hold);
+        let mut seen_dirs: Vec<Vec<i8>> = Vec::new();
+        let mut locked_new_zero_op = false;
+
+        for _iter in 0..max_iters_per_round {
+            cancel.check()?;
+            let (mut ledgers, trial_tracker) = evaluate_right_limit_step(
+                catalog,
+                world,
+                ops,
+                &dirs,
+                dorm_tracker,
+                cancel,
+                budget,
+            )?;
+            let next_dirs = compute_right_limit_dirs(ops, &ledgers, &boundary_hold);
+            if next_dirs == dirs {
+                apply_boundary_holds(ops, &mut ledgers, &boundary_hold);
+                return Ok((ledgers, trial_tracker));
+            }
+            if let Some(cycle_start) = seen_dirs.iter().position(|prev| prev == &next_dirs) {
+                let mut oscillating_indices: Vec<usize> = Vec::new();
+                for i in 0..ops.len() {
+                    let ref_d = next_dirs[i];
+                    let varied =
+                        dirs[i] != ref_d || seen_dirs[cycle_start..].iter().any(|s| s[i] != ref_d);
+                    if varied {
+                        oscillating_indices.push(i);
+                    }
                 }
+                let osc_zero_ops: Vec<usize> = oscillating_indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| !boundary_hold[i] && ops[i].mood_acc.is_zero())
+                    .collect();
+
+                if !osc_zero_ops.is_empty() {
+                    if osc_zero_ops.len() == 1 {
+                        boundary_hold[osc_zero_ops[0]] = true;
+                    } else {
+                        // Linear D1 source identification (O(m), never 2^k):
+                        // from the inactive base state of oscillating ops, probe each zero-boundary
+                        // candidate alone; if any self-reverses (F0 > 0, F1 <= 0), lock only those
+                        // true sources so innocently coupled ops can still recover cleanly.
+                        let mut base_dirs = next_dirs.clone();
+                        for &i in &oscillating_indices {
+                            base_dirs[i] = 0;
+                        }
+                        for (i, held) in boundary_hold.iter().enumerate() {
+                            if *held {
+                                base_dirs[i] = 0;
+                            }
+                        }
+                        let mut self_reversing: Vec<usize> = Vec::new();
+                        for &cand in &osc_zero_ops {
+                            cancel.check()?;
+                            let mut probe_dirs = base_dirs.clone();
+                            probe_dirs[cand] = 1;
+                            let (probe_ledgers, _) = evaluate_right_limit_step(
+                                catalog,
+                                world,
+                                ops,
+                                &probe_dirs,
+                                dorm_tracker,
+                                cancel,
+                                budget,
+                            )?;
+                            let cand_rate = probe_ledgers
+                                .get(&ops[cand].name)
+                                .map(|l| &l.net_acc)
+                                .unwrap_or(&ZERO_RATIONAL);
+                            if dir_from_rate(&ops[cand].mood_acc, cand_rate) <= 0 {
+                                self_reversing.push(cand);
+                            }
+                        }
+                        if !self_reversing.is_empty() {
+                            for idx in self_reversing {
+                                boundary_hold[idx] = true;
+                            }
+                        } else {
+                            for idx in osc_zero_ops {
+                                boundary_hold[idx] = true;
+                            }
+                        }
+                    }
+                    locked_new_zero_op = true;
+                    break;
+                }
+
+                // Non-zero-boundary oscillation: fail-closed unless zeroing oscillating entries yields
+                // an exact self-consistent fixed point.
+                for &i in &oscillating_indices {
+                    dirs[i] = 0;
+                }
+                let (mut final_ledgers, final_tracker) = evaluate_right_limit_step(
+                    catalog,
+                    world,
+                    ops,
+                    &dirs,
+                    dorm_tracker,
+                    cancel,
+                    budget,
+                )?;
+                let final_dirs = compute_right_limit_dirs(ops, &final_ledgers, &boundary_hold);
+                if final_dirs == dirs {
+                    apply_boundary_holds(ops, &mut final_ledgers, &boundary_hold);
+                    return Ok((final_ledgers, final_tracker));
+                }
+                return Err(Error::msg(
+                    "Mood right-limit evaluation oscillated without a consistent fixed point",
+                ));
             }
-            let clamped_mode = EvalBoundaryMode::RightLimit { dirs: &dirs };
-            let mut final_tracker = dorm_tracker.clone();
-            let final_vars =
-                compute_variables_with_mode(catalog, world, ops, clamped_mode, cancel, budget)?;
-            final_tracker.sync_world(
-                catalog,
-                world,
-                ops,
-                &final_vars,
-                clamped_mode,
-                cancel,
-                budget,
-            )?;
-            let final_ledgers = evaluate_all_ledgers_with_mode(
-                catalog,
-                world,
-                ops,
-                clamped_mode,
-                Some(&final_tracker),
-                cancel,
-                budget,
-            )?;
-            let final_dirs: Vec<i8> = ops
-                .iter()
-                .map(|op| {
-                    let rate = final_ledgers
-                        .get(&op.name)
-                        .map(|l| &l.net_acc)
-                        .unwrap_or(&ZERO_RATIONAL);
-                    dir_from_rate(&op.mood_acc, rate)
-                })
-                .collect();
-            if final_dirs == dirs {
-                return Ok((final_ledgers, final_tracker));
-            }
-            return Err(Error::msg(
-                "Mood right-limit evaluation oscillated without a consistent fixed point",
-            ));
+            seen_dirs.push(dirs);
+            dirs = next_dirs;
         }
-        seen_dirs.push(dirs);
-        dirs = next_dirs;
+
+        if locked_new_zero_op {
+            continue;
+        }
+
+        let (mut final_ledgers, final_tracker) =
+            evaluate_right_limit_step(catalog, world, ops, &dirs, dorm_tracker, cancel, budget)?;
+        let final_dirs = compute_right_limit_dirs(ops, &final_ledgers, &boundary_hold);
+        if final_dirs == dirs {
+            apply_boundary_holds(ops, &mut final_ledgers, &boundary_hold);
+            return Ok((final_ledgers, final_tracker));
+        }
+        return Err(Error::msg(
+            "Mood right-limit evaluation failed to converge to a consistent fixed point",
+        ));
     }
 
-    let mode = EvalBoundaryMode::RightLimit { dirs: &dirs };
-    let mut final_tracker = dorm_tracker.clone();
-    let final_vars = compute_variables_with_mode(catalog, world, ops, mode, cancel, budget)?;
-    final_tracker.sync_world(catalog, world, ops, &final_vars, mode, cancel, budget)?;
-    let final_ledgers = evaluate_all_ledgers_with_mode(
-        catalog,
-        world,
-        ops,
-        mode,
-        Some(&final_tracker),
-        cancel,
-        budget,
-    )?;
-    let final_dirs: Vec<i8> = ops
-        .iter()
-        .map(|op| {
-            let rate = final_ledgers
-                .get(&op.name)
-                .map(|l| &l.net_acc)
-                .unwrap_or(&ZERO_RATIONAL);
-            dir_from_rate(&op.mood_acc, rate)
-        })
-        .collect();
-    if final_dirs == dirs {
-        Ok((final_ledgers, final_tracker))
-    } else {
-        Err(Error::msg(
-            "Mood right-limit evaluation failed to converge to a consistent fixed point",
-        ))
-    }
+    Err(Error::msg(
+        "Mood right-limit evaluation exceeded zero-boundary hold convergence limit",
+    ))
 }
 
 fn sync_room_op_ids(room: &mut SimRoom) {
@@ -1651,6 +1740,8 @@ fn exact_ledgers_equal(
     a.iter().all(|(k, la)| {
         b.get(k).is_some_and(|lb| {
             la.net_acc == lb.net_acc
+                && la.effective_slope_acc == lb.effective_slope_acc
+                && la.boundary_hold == lb.boundary_hold
                 && la.consume_acc == lb.consume_acc
                 && la.recover_acc == lb.recover_acc
                 && la.consume == lb.consume
@@ -1688,7 +1779,7 @@ fn advance_ops_with_snaps(
             if next_opt.is_none() {
                 let rate_exact = interval_ledgers
                     .get(&op.name)
-                    .map(|l| &l.net_acc)
+                    .map(|l| &l.effective_slope_acc)
                     .unwrap_or(&ZERO_RATIONAL);
                 if !rate_exact.is_zero() {
                     let delta = rate_exact.mul_checked(dt, cancel, budget)?;
@@ -1757,7 +1848,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
         {
             return Err(Error::msg("Invalid shift duration"));
         }
-        let dur_exact = ExactRational::from_f64(shift.duration_hours)?;
+        let dur_exact = ExactRational::from_decimal_f64(shift.duration_hours)?;
         cycle_hours_acc = cycle_hours_acc.add_checked(&dur_exact, cancel, &mut budget)?;
         shift_durations_exact.push(dur_exact);
     }
@@ -2174,7 +2265,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                 for op in &ops {
                     let rate_exact = interval_ledgers
                         .get(&op.name)
-                        .map(|l| &l.net_acc)
+                        .map(|l| &l.effective_slope_acc)
                         .unwrap_or(&ZERO_RATIONAL);
                     let rate_sig = rate_exact.signum();
                     if rate_sig == 0 {
@@ -2261,11 +2352,11 @@ pub(crate) fn simulate_mood_trajectory_impl(
                             }
                             let ra = interval_ledgers
                                 .get(&a.name)
-                                .map(|l| &l.net_acc)
+                                .map(|l| &l.effective_slope_acc)
                                 .unwrap_or(&ZERO_RATIONAL);
                             let rb = interval_ledgers
                                 .get(&b.name)
-                                .map(|l| &l.net_acc)
+                                .map(|l| &l.effective_slope_acc)
                                 .unwrap_or(&ZERO_RATIONAL);
                             let dv = ra.sub_checked(rb, cancel, &mut budget)?;
                             if dv.is_zero() {
@@ -2498,7 +2589,7 @@ pub(crate) fn simulate_mood_trajectory_impl(
                         });
                     }
                     cached_interval_ledgers = None;
-                } else if event_fired {
+                } else if event_fired || had_boundary_hits {
                     cached_interval_ledgers = None;
                 } else {
                     cached_interval_ledgers = Some(interval_ledgers);

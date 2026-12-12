@@ -259,6 +259,70 @@ impl BigUint {
         self.trim();
     }
 
+    fn add_u64(&mut self, k: u64) {
+        if k == 0 {
+            return;
+        }
+        if self.limbs.is_empty() {
+            self.limbs.push(k);
+            return;
+        }
+        let mut carry = u128::from(k);
+        for limb in &mut self.limbs {
+            let sum = u128::from(*limb) + carry;
+            *limb = sum as u64;
+            carry = sum >> 64;
+            if carry == 0 {
+                return;
+            }
+        }
+        if carry != 0 {
+            self.limbs.push(carry as u64);
+        }
+    }
+
+    fn div_rem_u64(&self, d: u64) -> (Self, u64) {
+        assert!(d != 0, "division by zero in BigUint::div_rem_u64");
+        if self.is_zero() {
+            return (Self::ZERO, 0);
+        }
+        if d == 1 {
+            return (self.clone(), 0);
+        }
+        let d128 = u128::from(d);
+        let mut q = vec![0u64; self.limbs.len()];
+        let mut rem = 0u128;
+        for i in (0..self.limbs.len()).rev() {
+            let cur = (rem << 64) | u128::from(self.limbs[i]);
+            q[i] = (cur / d128) as u64;
+            rem = cur % d128;
+        }
+        let mut quot = Self { limbs: q };
+        quot.trim();
+        (quot, rem as u64)
+    }
+
+    fn pow_u64(base: u64, mut exp: usize) -> Self {
+        if exp == 0 {
+            return Self::one();
+        }
+        if base == 0 {
+            return Self::ZERO;
+        }
+        let mut result = Self::one();
+        let mut cur = Self::from_u64(base);
+        while exp > 0 {
+            if (exp & 1) == 1 {
+                result = result.mul(&cur);
+            }
+            exp >>= 1;
+            if exp > 0 {
+                cur = cur.mul(&cur);
+            }
+        }
+        result
+    }
+
     pub(crate) fn mul_u64(&self, k: u64) -> Self {
         if self.is_zero() || k == 0 {
             return Self::ZERO;
@@ -523,6 +587,20 @@ impl ExactRational {
     }
 
     #[inline]
+    pub(crate) fn from_ratio(num: i64, den: u64) -> Self {
+        assert!(den != 0, "zero denominator in ExactRational::from_ratio");
+        if num == 0 {
+            return Self::ZERO;
+        }
+        let sign = if num > 0 { 1 } else { -1 };
+        Self::from_parts(
+            sign,
+            BigUint::from_u64(num.unsigned_abs()),
+            BigUint::from_u64(den),
+        )
+    }
+
+    #[inline]
     pub(crate) fn num_bit_len(&self) -> usize {
         self.num.bit_len()
     }
@@ -582,8 +660,197 @@ impl ExactRational {
         Ok(res)
     }
 
-    /// Exact conversion from any finite IEEE-754 `f64` (including subnormals `2^-1074` and `2^1023`).
-    pub(crate) fn from_f64(x: f64) -> Result<Self> {
+    /// Exact decimal parser (`sign * p / 10^k`, reduced to lowest terms) supporting standard
+    /// decimal and scientific notation (`e`/`E`). Enforces `MAX_RATIONAL_BITS` fail-closed.
+    pub(crate) fn from_decimal_str(raw: &str) -> Result<Self> {
+        // 10^1234 > 2^4096 and 5^1765 > 2^4096.
+        const MAX_POW10_EXP: usize = 1_233;
+        const MAX_POW5_EXP: usize = 1_764;
+        const MAX_MANTISSA_DIGITS: usize = 2_048;
+
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err(Error::msg(
+                "Empty decimal string rejected in mood simulation",
+            ));
+        }
+
+        let (sign, rest) = if let Some(stripped) = s.strip_prefix('-') {
+            (-1i8, stripped)
+        } else if let Some(stripped) = s.strip_prefix('+') {
+            (1i8, stripped)
+        } else {
+            (1i8, s)
+        };
+
+        let (mantissa_str, exp_part): (&str, i64) = match rest.find(['e', 'E']) {
+            Some(pos) => {
+                let exp_str = &rest[pos + 1..];
+                if exp_str.is_empty() || exp_str.contains(['e', 'E']) {
+                    return Err(Error::msg(format!(
+                        "Invalid decimal exponent in mood simulation: {raw}"
+                    )));
+                }
+                let parsed_exp = exp_str.parse::<i64>().map_err(|_| {
+                    Error::msg(format!(
+                        "Invalid decimal exponent in mood simulation: {raw}"
+                    ))
+                })?;
+                (&rest[..pos], parsed_exp)
+            }
+            None => (rest, 0i64),
+        };
+
+        let (int_part, frac_part) = match mantissa_str.split_once('.') {
+            Some((a, b)) => {
+                if b.contains('.') {
+                    return Err(Error::msg(format!(
+                        "Invalid decimal string in mood simulation: {raw}"
+                    )));
+                }
+                (a, b)
+            }
+            None => (mantissa_str, ""),
+        };
+
+        if int_part.is_empty() && frac_part.is_empty() {
+            return Err(Error::msg(format!(
+                "Invalid decimal string in mood simulation: {raw}"
+            )));
+        }
+        if !int_part.bytes().all(|b| b.is_ascii_digit())
+            || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(Error::msg(format!(
+                "Invalid decimal string in mood simulation: {raw}"
+            )));
+        }
+
+        // Collect significant digits by stripping leading zeros and trailing zeros.
+        let mut digits = Vec::with_capacity(int_part.len() + frac_part.len());
+        let mut started = false;
+        for b in int_part.bytes().chain(frac_part.bytes()) {
+            if !started {
+                if b == b'0' {
+                    continue;
+                }
+                started = true;
+            }
+            digits.push(b);
+        }
+        if digits.is_empty() {
+            return Ok(Self::ZERO);
+        }
+
+        let mut trailing_zeros = 0usize;
+        while digits.last() == Some(&b'0') {
+            digits.pop();
+            trailing_zeros += 1;
+        }
+        if digits.len() > MAX_MANTISSA_DIGITS {
+            return Err(Error::msg(format!(
+                "Mood simulation exact rational bit-width exceeded limit ({MAX_RATIONAL_BITS} bits)"
+            )));
+        }
+
+        let exp10: i128 =
+            i128::from(exp_part) - (frac_part.len() as i128) + (trailing_zeros as i128);
+
+        // Pre-check guaranteed denominator/numerator bit-width lower bounds before allocation.
+        let Some(&last_digit) = digits.last() else {
+            return Ok(Self::ZERO);
+        };
+        if exp10 >= 0 {
+            if exp10 > MAX_POW10_EXP as i128
+                || (digits.len() as i128) + exp10 > (MAX_POW10_EXP as i128) + 2
+            {
+                return Err(Error::msg(format!(
+                    "Mood simulation exact rational bit-width exceeded limit ({MAX_RATIONAL_BITS} bits)"
+                )));
+            }
+        } else {
+            let neg_exp = (-exp10) as u128;
+            let limit = match last_digit {
+                b'2' | b'4' | b'6' | b'8' => MAX_POW5_EXP as u128,
+                b'5' => (MAX_RATIONAL_BITS - 1) as u128,
+                _ => MAX_POW10_EXP as u128,
+            };
+            if neg_exp > limit {
+                return Err(Error::msg(format!(
+                    "Mood simulation exact rational bit-width exceeded limit ({MAX_RATIONAL_BITS} bits)"
+                )));
+            }
+        }
+
+        // Parse significant digits into BigUint in base 10^18 chunks.
+        let mut mantissa = BigUint::ZERO;
+        let mut idx = 0usize;
+        while idx < digits.len() {
+            let end = (idx + 18).min(digits.len());
+            let mut chunk: u64 = 0;
+            let mut scale: u64 = 1;
+            for &b in &digits[idx..end] {
+                chunk = chunk * 10 + u64::from(b - b'0');
+                scale *= 10;
+            }
+            if !mantissa.is_zero() {
+                mantissa = mantissa.mul_u64(scale);
+            }
+            mantissa.add_u64(chunk);
+            idx = end;
+        }
+
+        let (num, den) = if exp10 >= 0 {
+            let k = exp10 as usize;
+            let num = if k == 0 {
+                mantissa
+            } else {
+                mantissa.mul(&BigUint::pow_u64(5, k)).shl(k)
+            };
+            (num, BigUint::one())
+        } else {
+            let k = (-exp10) as usize;
+            // Reduce factors of 2 and 5 directly against 10^k = 2^k * 5^k.
+            // Because trailing zeros were stripped, 2 and 5 cannot both divide `mantissa`.
+            let t2 = mantissa.trailing_zeros().min(k);
+            if t2 > 0 {
+                mantissa.shr_assign(t2);
+            }
+            let p2 = k - t2;
+            let mut t5 = 0usize;
+            if t2 == 0 {
+                while t5 < k {
+                    let (q, rem) = mantissa.div_rem_u64(5);
+                    if rem != 0 {
+                        break;
+                    }
+                    mantissa = q;
+                    t5 += 1;
+                }
+            }
+            let p5 = k - t5;
+            if p5 > MAX_POW5_EXP {
+                return Err(Error::msg(format!(
+                    "Mood simulation exact rational bit-width exceeded limit ({MAX_RATIONAL_BITS} bits)"
+                )));
+            }
+            let den = BigUint::pow_u64(5, p5).shl(p2);
+            (mantissa, den)
+        };
+
+        let res = Self { sign, num, den };
+        if res.num_bit_len() > MAX_RATIONAL_BITS || res.den_bit_len() > MAX_RATIONAL_BITS {
+            return Err(Error::msg(format!(
+                "Mood simulation exact rational bit-width exceeded limit ({MAX_RATIONAL_BITS} bits)"
+            )));
+        }
+        Ok(res)
+    }
+
+    /// Exact decimal conversion from any finite `f64` via its shortest round-trip decimal
+    /// representation (`p / 10^k`), avoiding IEEE-754 binary approximation noise such as
+    /// `0.20 = 3602879701896397 / 2^54`.
+    pub(crate) fn from_decimal_f64(x: f64) -> Result<Self> {
         if !x.is_finite() {
             return Err(Error::msg(format!(
                 "Non-finite floating-point value rejected in mood simulation: {x}"
@@ -592,31 +859,8 @@ impl ExactRational {
         if x == 0.0 {
             return Ok(Self::ZERO);
         }
-        let bits = x.to_bits();
-        let sign = if (bits >> 63) != 0 { -1i8 } else { 1i8 };
-        let exp_bits = ((bits >> 52) & 0x7ff) as i32;
-        let frac_bits = bits & ((1u64 << 52) - 1);
-        let (mantissa, exp2) = if exp_bits == 0 {
-            (frac_bits, -1074i32)
-        } else {
-            ((1u64 << 52) | frac_bits, exp_bits - 1023 - 52)
-        };
-        let tz = mantissa.trailing_zeros() as i32;
-        let odd_m = mantissa >> tz;
-        let e = exp2 + tz;
-        if e >= 0 {
-            Ok(Self {
-                sign,
-                num: BigUint::from_u64(odd_m).shl(e as usize),
-                den: BigUint::one(),
-            })
-        } else {
-            Ok(Self {
-                sign,
-                num: BigUint::from_u64(odd_m),
-                den: BigUint::one().shl((-e) as usize),
-            })
-        }
+        let text = format!("{x:e}");
+        Self::from_decimal_str(&text)
     }
 
     /// Exact IEEE-754 round-to-nearest, ties-to-even projection to `f64`.
