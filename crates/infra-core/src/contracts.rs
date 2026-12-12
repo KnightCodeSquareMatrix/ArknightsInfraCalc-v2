@@ -1247,6 +1247,20 @@ pub struct ContractScheduleExportShiftInput {
     pub maa_groups: Option<Vec<ContractMaaGroup>>,
 }
 
+/// Typed dormitory bed lock input (`{ room_id, slot_index, from_shift, operator }`).
+///
+/// `operator: None` (serialized explicitly as `null`) represents an empty-bed lock
+/// that blocks autofill and idle rest placement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DormSlotLockInput {
+    pub room_id: String,
+    pub slot_index: usize,
+    pub from_shift: usize,
+    #[serde(default)]
+    pub operator: Option<String>,
+}
+
 /// Manual schedule evaluation request for `POST /v1/manual/evaluate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1265,6 +1279,8 @@ pub struct ManualEvaluateRequest {
     pub cycles: Option<u8>,
     #[serde(default)]
     pub dorm_locks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dorm_slot_locks: Vec<DormSlotLockInput>,
     pub shifts: Vec<ContractScheduleExportShiftInput>,
     #[serde(default)]
     pub external_operator_names: Vec<String>,
@@ -1310,6 +1326,7 @@ pub enum MoodFiammettaMode {
 pub struct MoodFiammettaRuleInput {
     pub enabled: bool,
     pub mode: MoodFiammettaMode,
+    #[serde(default)]
     pub wait: bool,
 }
 
@@ -1334,6 +1351,8 @@ pub struct MoodSimulateRequest {
     pub layout: ContractBaseBlueprint,
     pub operbox: Vec<ContractOperBoxEntry>,
     pub shifts: Vec<ContractScheduleExportShiftInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_mode: Option<ManualScheduleMode>,
     #[serde(default = "default_cycles")]
     pub cycles: u8,
     #[serde(default = "default_true")]
@@ -1342,6 +1361,8 @@ pub struct MoodSimulateRequest {
     pub idle_enabled: bool,
     #[serde(default)]
     pub dorm_locks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dorm_slot_locks: Vec<DormSlotLockInput>,
     #[serde(default)]
     pub fiammetta_rules: BTreeMap<u32, MoodFiammettaRuleInput>,
     #[serde(default)]
@@ -1689,6 +1710,8 @@ pub struct ScheduleExportRequest {
     pub cycles: Option<u8>,
     #[serde(default)]
     pub dorm_locks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dorm_slot_locks: Vec<DormSlotLockInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_shift: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

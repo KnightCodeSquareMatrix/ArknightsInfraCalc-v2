@@ -42,6 +42,7 @@ pub mod plan_app;
 pub mod pool;
 pub mod profile;
 pub mod recycle;
+pub mod resolved_shift;
 pub mod response_dependency;
 pub mod roster;
 pub mod runtime;
@@ -115,6 +116,12 @@ pub use pool::{
 pub use power::{
     aggregate_power_efficiency, apply_power_to_layout, charge_ramp_from_buffs, solve_power,
     try_aggregate_power_efficiency, PowerOperator, PowerResult, PowerRoomInput,
+};
+pub use resolved_shift::{
+    resolve_shift_occupancy, room_slot_capacity, CanonicalDormLockTarget, CanonicalDormSlotLock,
+    DisplacedAssignment, DisplacementReason, DormLockSource, EffectiveDormBedLock,
+    NormalizedDormLocks, OperatorIdentitySets, ResolveShiftOptions, ResolvedDormRoom,
+    ResolvedDormSlot, ResolvedShift, ResolvedWorkRoom,
 };
 pub use response_dependency::{
     default_producer_rules_path, deferred_producer_rules_for_buffs, load_producer_rule_catalog,
