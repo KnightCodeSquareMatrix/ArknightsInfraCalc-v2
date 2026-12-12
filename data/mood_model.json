@@ -3171,7 +3171,7 @@
         "untranslated": false,
         "count_faction": null,
         "template_id": "M01",
-        "max_group": null,
+        "max_group": "cc_dorm_recover",
         "spread_whitelist": false,
         "var_name": null,
         "var_per": null,
@@ -3187,12 +3187,16 @@
         "kind": "cc_recover",
         "value": 0.1,
         "facility_types": [
-          "dormitory"
+          "control_center"
         ],
         "target_faction": null,
         "condition": {
-          "name": "_cond_with_cc_xiangzi",
-          "args": []
+          "name": "_cond_target_is",
+          "args": [
+            [
+              "丰川祥子"
+            ]
+          ]
         },
         "exclusive": false,
         "pool": false,
@@ -3224,7 +3228,7 @@
         "untranslated": false,
         "count_faction": null,
         "template_id": "M01",
-        "max_group": null,
+        "max_group": "cc_dorm_recover",
         "spread_whitelist": false,
         "var_name": null,
         "var_per": null,
@@ -3249,7 +3253,7 @@
         "untranslated": false,
         "count_faction": null,
         "template_id": "M01",
-        "max_group": null,
+        "max_group": "cc_dorm_recover",
         "spread_whitelist": false,
         "var_name": null,
         "var_per": null,
@@ -3274,7 +3278,7 @@
         "untranslated": false,
         "count_faction": null,
         "template_id": "M01",
-        "max_group": null,
+        "max_group": "cc_dorm_recover",
         "spread_whitelist": false,
         "var_name": null,
         "var_per": null,
@@ -3292,14 +3296,14 @@
         "facility_types": [
           "dormitory"
         ],
-        "target_faction": null,
+        "target_faction": "精英干员",
         "condition": null,
         "exclusive": false,
         "pool": false,
         "untranslated": false,
-        "count_faction": "精英干员",
+        "count_faction": null,
         "template_id": "M01",
-        "max_group": null,
+        "max_group": "cc_dorm_elite_recover",
         "spread_whitelist": false,
         "var_name": null,
         "var_per": null,
@@ -3479,7 +3483,9 @@
         "name": "潮汐守望",
         "kind": "dorm_self",
         "value": 0.5,
-        "facility_types": [],
+        "facility_types": [
+          "control_center"
+        ],
         "target_faction": null,
         "condition": {
           "name": "_cond_no_abyssal_outside_dorm",
@@ -3505,7 +3511,9 @@
         "name": "潮汐守望",
         "kind": "dorm_self",
         "value": 0.5,
-        "facility_types": [],
+        "facility_types": [
+          "control_center"
+        ],
         "target_faction": null,
         "condition": {
           "name": "_cond_dorm_abyssals_full_mood",

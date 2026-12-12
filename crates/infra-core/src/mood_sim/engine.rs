@@ -20,8 +20,9 @@ use crate::runtime::SolverCoreData;
 use super::catalog::{
     active_skills_of_kind, compute_ledger_exact, compute_ledger_with_mode_exact, compute_variables,
     compute_variables_with_mode, contract_room_product_to_recipe, is_working_room, mood_lt,
-    select_dorm_single_beneficiary, EvalBoundaryMode, ExactRateLedger, ResolvedCatalog, SimOp,
-    SimRoom, SimWorld, FIAMMETTA_OPERATOR, FIAMMETTA_SKILL_TEMPLATE, MONSTER_CUISINE,
+    rejects_external_dorm_recovery, select_dorm_single_beneficiary, EvalBoundaryMode,
+    ExactRateLedger, ResolvedCatalog, SimOp, SimRoom, SimWorld, FIAMMETTA_OPERATOR,
+    FIAMMETTA_SKILL_TEMPLATE, MONSTER_CUISINE,
 };
 use super::expansion::{ExactRational, SimBudget, MAX_TOTAL_SIMULATION_STEPS};
 
@@ -305,6 +306,7 @@ fn prepare_operators(
 
     let mut ops = Vec::with_capacity(ordered_names.len());
     let mut name_to_id = HashMap::with_capacity(ordered_names.len());
+    let mut catalog_warnings = BTreeSet::new();
     for (idx, name) in ordered_names.into_iter().enumerate() {
         if (idx & 63) == 0 {
             cancel.check()?;
@@ -322,11 +324,21 @@ fn prepare_operators(
                 (2, 1, 0)
             }
         };
-        let Some(sim_op) = catalog.build_operator(idx, &name, elite, level, rarity) else {
+        let Some(sim_op) =
+            catalog.build_operator(idx, &name, elite, level, rarity, &mut catalog_warnings)
+        else {
             return Err(Error::msg(format!("Unknown operator: {name}")));
         };
         name_to_id.insert(name, idx);
         ops.push(sim_op);
+    }
+    catalog.collect_producer_warnings_for_ops(&ops, &mut catalog_warnings);
+    for warn in catalog_warnings {
+        budget.consume_output_with_bytes(
+            1,
+            (std::mem::size_of::<String>() as u64).saturating_add(warn.len() as u64),
+        )?;
+        warnings.push(warn);
     }
 
     Ok((ops, name_to_id, warnings))
@@ -335,6 +347,8 @@ fn prepare_operators(
 fn world_for_shift(
     layout: &ContractBaseBlueprint,
     shift: &ContractScheduleExportShiftInput,
+    normalized_dorm_locks: &NormalizedDormLocks,
+    cycle: u8,
     shift_index: usize,
     name_to_id: &HashMap<String, usize>,
     cancel: &CancelToken,
@@ -383,8 +397,58 @@ fn world_for_shift(
         }
         let (slot_op_ids, _) = crate::export::maa::normalize_occupied_slots(occupied_ids, capacity);
         let op_ids: Vec<usize> = slot_op_ids.iter().flatten().copied().collect();
-        let shift_product = find_shift_room(shift, &r.id).and_then(|a| a.product.as_ref());
+        let shift_room_input = find_shift_room(shift, &r.id);
+        let shift_product = shift_room_input.and_then(|a| a.product.as_ref());
         let recipe = contract_room_product_to_recipe(r.kind, shift_product.or(r.product.as_ref()))?;
+        let autofill_open_slots: Vec<usize> = if r.kind == ContractFacilityKind::Dormitory {
+            let mut locked_empty = vec![false; capacity];
+            if let Some(active_locks) = normalized_dorm_locks.active_locks_at(cycle, shift_index) {
+                for ((lock_room_id, lock_slot_idx), bed_lock) in active_locks {
+                    if lock_room_id == &r.id
+                        && *lock_slot_idx < capacity
+                        && bed_lock.target.is_empty()
+                    {
+                        locked_empty[*lock_slot_idx] = true;
+                    }
+                }
+            }
+            let raw_autofill = shift_room_input.and_then(|ri| ri.autofill);
+            let mut explicit_slot_set = BTreeSet::new();
+            let mut had_explicit_autofill_slots = false;
+            if let Some(ri) = shift_room_input {
+                if !ri.autofill_slots.is_empty() {
+                    had_explicit_autofill_slots = true;
+                    for &idx in &ri.autofill_slots {
+                        if idx < capacity {
+                            explicit_slot_set.insert(idx);
+                        }
+                    }
+                }
+                for (idx, s) in ri.slots.iter().take(capacity).enumerate() {
+                    if s.is_autofill {
+                        had_explicit_autofill_slots = true;
+                        explicit_slot_set.insert(idx);
+                    }
+                }
+            }
+            if raw_autofill == Some(false) {
+                Vec::new()
+            } else if had_explicit_autofill_slots {
+                explicit_slot_set
+                    .into_iter()
+                    .filter(|&idx| slot_op_ids[idx].is_none() && !locked_empty[idx])
+                    .collect()
+            } else if raw_autofill == Some(true) {
+                (0..capacity)
+                    .filter(|&idx| slot_op_ids[idx].is_none() && !locked_empty[idx])
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let autofill_projected_count = op_ids.len() + autofill_open_slots.len();
         rooms.push(SimRoom {
             id: r.id.clone(),
             room_type: contract_facility_to_sim_type(r.kind).to_string(),
@@ -393,6 +457,8 @@ fn world_for_shift(
             recipe,
             op_ids,
             slot_op_ids,
+            autofill_open_slots,
+            autofill_projected_count,
         });
     }
 
@@ -613,6 +679,7 @@ impl DormSingleTracker {
                 if target_kept_seat
                     && provider_kept_seat
                     && !is_active_provider(target)
+                    && !rejects_external_dorm_recovery(&ops[target])
                     && mood_lt(&ops[target], 24.0, mode)
                 {
                     valid_target = Some(target);
@@ -950,7 +1017,7 @@ fn evaluate_open_interval_ledgers(
 }
 
 fn sync_room_op_ids(room: &mut SimRoom) {
-    room.op_ids = room.slot_op_ids.iter().flatten().copied().collect();
+    room.sync_op_ids_and_projection();
 }
 
 fn locate_room_index(world: &SimWorld, op_id: usize) -> Option<usize> {
@@ -1329,18 +1396,24 @@ fn apply_idle(
                     rooms: world
                         .rooms
                         .iter()
-                        .map(|r| SimRoom {
-                            id: r.id.clone(),
-                            room_type: r.room_type.clone(),
-                            level: r.level,
-                            capacity: r.capacity,
-                            recipe: r.recipe.clone(),
-                            op_ids: r.op_ids.iter().copied().filter(|&q| q != p_id).collect(),
-                            slot_op_ids: r
-                                .slot_op_ids
-                                .iter()
-                                .map(|opt| opt.filter(|&q| q != p_id))
-                                .collect(),
+                        .map(|r| {
+                            let mut cloned = SimRoom {
+                                id: r.id.clone(),
+                                room_type: r.room_type.clone(),
+                                level: r.level,
+                                capacity: r.capacity,
+                                recipe: r.recipe.clone(),
+                                op_ids: Vec::new(),
+                                slot_op_ids: r
+                                    .slot_op_ids
+                                    .iter()
+                                    .map(|opt| opt.filter(|&q| q != p_id))
+                                    .collect(),
+                                autofill_open_slots: r.autofill_open_slots.clone(),
+                                autofill_projected_count: 0,
+                            };
+                            cloned.sync_op_ids_and_projection();
+                            cloned
                         })
                         .collect(),
                     initial: world.initial.clone(),
@@ -1806,8 +1879,15 @@ pub(crate) fn simulate_mood_trajectory_impl(
             if total_iterations > MAX_TOTAL_SIMULATION_STEPS {
                 return Err(Error::msg("Simulation event limit exceeded"));
             }
-            let mut world =
-                world_for_shift(&request.layout, shift_input, shift_idx, &name_to_id, cancel)?;
+            let mut world = world_for_shift(
+                &request.layout,
+                shift_input,
+                normalized_dorm_locks,
+                cycle,
+                shift_idx,
+                &name_to_id,
+                cancel,
+            )?;
             let shift_start_acc = &timeline_boundaries_acc[global_shift_idx];
             let shift_end_acc = &timeline_boundaries_acc[global_shift_idx + 1];
             let mut t = shift_start_acc.to_f64_checked(cancel, &mut budget)?;

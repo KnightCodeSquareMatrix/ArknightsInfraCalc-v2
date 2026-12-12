@@ -1,6 +1,6 @@
 //! Mood trajectory simulator and static mood rate probe entry points.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::cancel::CancelToken;
 use crate::contracts::{
@@ -85,6 +85,7 @@ pub fn evaluate_mood_rates_snapshot(
     let mut assigned: HashSet<String> = HashSet::new();
     let mut rooms: Vec<SimRoom> = Vec::with_capacity(request.layout.rooms.len());
     let mut warnings: Vec<String> = Vec::new();
+    let mut catalog_warnings: BTreeSet<String> = BTreeSet::new();
     if let Some(warn) = fallback_warning {
         warnings.push(warn);
     }
@@ -128,7 +129,7 @@ pub fn evaluate_mood_rates_snapshot(
             };
             let id = ops.len();
             let mut sim_op = catalog
-                .build_operator(id, &name, elite, level, rarity)
+                .build_operator(id, &name, elite, level, rarity, &mut catalog_warnings)
                 .ok_or_else(|| Error::msg(format!("Unknown operator: {name}")))?;
             let mood = request.moods.get(&name).copied().unwrap_or(24.0);
             if !mood.is_finite() {
@@ -144,6 +145,7 @@ pub fn evaluate_mood_rates_snapshot(
         let op_ids: Vec<usize> = slot_op_ids.iter().flatten().copied().collect();
 
         let recipe = contract_room_product_to_recipe(r.kind, r.product.as_ref())?;
+        let autofill_projected_count = op_ids.len();
         rooms.push(SimRoom {
             id: r.id.clone(),
             room_type: engine::contract_facility_to_sim_type(r.kind).to_string(),
@@ -152,8 +154,12 @@ pub fn evaluate_mood_rates_snapshot(
             recipe,
             op_ids,
             slot_op_ids,
+            autofill_open_slots: Vec::new(),
+            autofill_projected_count,
         });
     }
+    catalog.collect_producer_warnings_for_ops(&ops, &mut catalog_warnings);
+    warnings.extend(catalog_warnings);
 
     let mut initial = BTreeMap::new();
     let monster_cuisine = request

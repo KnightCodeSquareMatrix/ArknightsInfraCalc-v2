@@ -1,7 +1,7 @@
 //! Mood simulation rule catalog, variable producers, condition evaluator, and rate ledger.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::expansion::{ExactRational, SimBudget};
@@ -57,6 +57,25 @@ pub(crate) fn is_op_active(op: &SimOp, mode: EvalBoundaryMode<'_>) -> bool {
                 || (op.mood_acc.signum() >= 0 && dirs.get(op.id).copied().unwrap_or(0) > 0)
         }
     }
+}
+
+/// D6: Whether an operator rejects external dormitory recovery (e.g. 菲亚梅塔「自律」).
+/// Independent of `is_op_active`: exclusive self-recovery applies even at 0 mood, while
+/// ordinary 0-mood operators return `false` so they still receive dorm recovery (Counterexample #3).
+#[inline]
+pub(crate) fn rejects_external_dorm_recovery(op: &SimOp) -> bool {
+    op.skills
+        .iter()
+        .any(|s| s.kind == "dorm_self" && s.exclusive)
+}
+
+/// `#18.1`: Active worker headcount for facility/control-center occupancy drain reduction.
+#[inline]
+fn active_worker_count(ops: &[SimOp], op_ids: &[usize], mode: EvalBoundaryMode<'_>) -> usize {
+    op_ids
+        .iter()
+        .filter(|&&oid| is_op_active(&ops[oid], mode))
+        .count()
 }
 
 #[inline]
@@ -280,6 +299,28 @@ pub(crate) struct SimRoom {
     pub(crate) recipe: Option<String>,
     pub(crate) op_ids: Vec<usize>,
     pub(crate) slot_op_ids: Vec<Option<usize>>,
+    /// Effective dormitory bed indices open for anonymous autofill (strictly excluding `LockedEmpty`).
+    pub(crate) autofill_open_slots: Vec<usize>,
+    /// D10 headcount-only projection (`occupied + effective anonymous autofill beds`).
+    /// Used exclusively by headcount-only basis formulas (`dorm_operator`, `dorm_room_operator`).
+    pub(crate) autofill_projected_count: usize,
+}
+
+impl SimRoom {
+    #[inline]
+    pub(crate) fn projected_occupant_count(&self) -> usize {
+        self.autofill_projected_count.max(self.op_ids.len())
+    }
+
+    pub(crate) fn sync_op_ids_and_projection(&mut self) {
+        self.op_ids = self.slot_op_ids.iter().flatten().copied().collect();
+        let open_unoccupied_autofill = self
+            .autofill_open_slots
+            .iter()
+            .filter(|&&idx| self.slot_op_ids.get(idx).copied().flatten().is_none())
+            .count();
+        self.autofill_projected_count = self.op_ids.len() + open_unoccupied_autofill;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -460,6 +501,45 @@ impl ResolvedCatalog {
             });
         }
 
+        // Align control-center dormitory recovery max-group (`领袖`/`战纹`/`巡心`/`羁绊相生#1`).
+        for sid in [
+            "control_dorm_rec_000#1",
+            "control_dorm_rec_001#1",
+            "control_dorm_rec_002#1",
+            "control_dorm_rec2_000#1",
+        ] {
+            if let Some(s) = catalog.skills.get_mut(sid) {
+                if s.max_group.is_none() {
+                    s.max_group = Some("cc_dorm_recover".to_string());
+                }
+            }
+        }
+
+        // Align `三角初华`「羁绊相生」#2: applies +0.1 ONLY to `丰川祥子` in `control_center`.
+        if let Some(s) = catalog.skills.get_mut("control_dorm_rec2_000#2") {
+            s.facility_types = vec!["control_center".to_string()];
+            s.condition = Some(MoodSimCondition {
+                name: "_cond_target_is".to_string(),
+                args: vec![MoodSimCondArg::List(vec!["丰川祥子".to_string()])],
+            });
+        }
+
+        // Align `电弧`「无言的慈爱」: +0.1 only for `精英干员` targets in dormitories (not headcount multiplier).
+        if let Some(s) = catalog.skills.get_mut("control_dorm_rec_tag_001#1") {
+            s.count_faction = None;
+            s.target_faction = Some("精英干员".to_string());
+            if s.max_group.is_none() {
+                s.max_group = Some("cc_dorm_elite_recover".to_string());
+            }
+        }
+
+        // Align `歌蕾蒂娅`「潮汐守望」M07b: scoped strictly to `control_center` to prevent dorm leakage.
+        for sid in ["control_mp_aegir1_000#2", "control_mp_aegir1_000#3"] {
+            if let Some(s) = catalog.skills.get_mut(sid) {
+                s.facility_types = vec!["control_center".to_string()];
+            }
+        }
+
         // `夕`「不以物喜」仅作用于控制中枢内部，不随玛恩纳「公事公办」向外扩散。
         catalog.spread.remove("control_mp_cost&bd1");
         catalog.spread.remove("control_mp_cost&bd1_000");
@@ -558,7 +638,11 @@ impl ResolvedCatalog {
         let mut equips: BTreeMap<String, BTreeMap<String, MoodSimEquip>> = BTreeMap::new();
         let mut tier_up_gated_skills: HashSet<String> = HashSet::new();
 
-        for (key, inst) in instances.iter() {
+        let mut sorted_instances: Vec<(&str, &crate::instances::OperatorInstance)> =
+            instances.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        sorted_instances.sort_by_key(|(k, _)| *k);
+
+        for (key, inst) in &sorted_instances {
             let name = key.rsplit_once('@').map(|(n, _)| n).unwrap_or(&inst.name);
             known_operators.insert(name.to_string());
             let entry = factions.entry(name.to_string()).or_default();
@@ -614,10 +698,10 @@ impl ResolvedCatalog {
         // Group by `(name, facility, slot, scope, sign_family)` so coexisting skills with
         // different `scope` (e.g. 巫恋 E0 `self` vs E2 `room`) or opposite sign/family
         // (e.g. 石棉 `+0.25` vs `-0.25`) do not overwrite each other.
-        let mut mood_by_op_family: HashMap<
+        let mut mood_by_op_family: BTreeMap<
             (&str, &str, u8, &str, i8),
             Vec<&crate::mood::OperatorMoodSkill>,
-        > = HashMap::new();
+        > = BTreeMap::new();
         for s in &model.operator_mood_skills {
             known_operators.insert(s.name.clone());
             covered_work_skills.insert((
@@ -757,10 +841,10 @@ impl ResolvedCatalog {
 
         // Supplement support-facility mood effects (`office` / `meeting`) from `SupportRegistry`
         // when not already covered by `operator_mood_skills`.
-        let mut support_by_slot: HashMap<
+        let mut support_by_slot: BTreeMap<
             (&str, &str, u8),
             Vec<&crate::support_facility::SupportSkillEntry>,
-        > = HashMap::new();
+        > = BTreeMap::new();
         for entry in &registry.entries {
             let fac_sim = match entry.facility {
                 SupportFacility::Office => "office",
@@ -961,8 +1045,8 @@ impl ResolvedCatalog {
         }
 
         // Map `control_pair_recovery`
-        let mut pair_by_key: HashMap<(&str, &str), Vec<&crate::mood::ControlPairRecovery>> =
-            HashMap::new();
+        let mut pair_by_key: BTreeMap<(&str, &str), Vec<&crate::mood::ControlPairRecovery>> =
+            BTreeMap::new();
         for p in &model.control_pair_recovery {
             known_operators.insert(p.source.clone());
             known_operators.insert(p.partner.clone());
@@ -1072,8 +1156,8 @@ impl ResolvedCatalog {
         }
 
         // Map `dorm_recovery_skills`
-        let mut dorm_by_op_chain: HashMap<(&str, &str), Vec<&crate::mood::DormRecoverySkill>> =
-            HashMap::new();
+        let mut dorm_by_op_chain: BTreeMap<(&str, &str), Vec<&crate::mood::DormRecoverySkill>> =
+            BTreeMap::new();
         for d in &model.dorm_recovery_skills {
             known_operators.insert(d.name.clone());
             let chain_key = if d.kind == "single" {
@@ -1269,7 +1353,7 @@ impl ResolvedCatalog {
         // α -> β upgrade chains, and buff_id-mapped conditional/basis rules from `mood_model`).
         let mut seen_op_name: HashSet<String> = HashSet::new();
         let mut seen_producers: HashSet<(String, usize, String)> = HashSet::new();
-        for (key, _) in instances.iter() {
+        for (key, _) in &sorted_instances {
             let Some((op_name, _)) = key.rsplit_once('@') else {
                 continue;
             };
@@ -1294,7 +1378,10 @@ impl ResolvedCatalog {
                 } else {
                     (tier_idx, 1u32)
                 };
-                for (fac_key, binding) in &inst.facilities {
+                let mut sorted_facilities: Vec<(&String, &crate::instances::FacilityBinding)> =
+                    inst.facilities.iter().collect();
+                sorted_facilities.sort_by_key(|(k, _)| k.as_str());
+                for (fac_key, binding) in sorted_facilities {
                     let fac_sim = mm_facility_to_sim(fac_key).to_string();
                     for buff_id in &binding.buff_ids {
                         if seen_special_buffs.insert(buff_id.clone()) {
@@ -1686,6 +1773,10 @@ impl ResolvedCatalog {
             }
         }
 
+        for flist in factions.values_mut() {
+            flist.sort();
+            flist.dedup();
+        }
         let mut catalog = Self {
             known_operators,
             factions,
@@ -1808,6 +1899,7 @@ impl ResolvedCatalog {
         elite: u8,
         level: u32,
         rarity: u8,
+        warnings: &mut BTreeSet<String>,
     ) -> Option<SimOp> {
         if !self.known_operators.contains(name) {
             return None;
@@ -1820,11 +1912,11 @@ impl ResolvedCatalog {
 
         for sid in op_skills {
             let Some(skill) = self.skills.get(sid) else {
+                warnings.insert(format!(
+                    "mood_sim_missing_skill: operator={name} buff_id={sid} reason=skill_not_found_in_catalog"
+                ));
                 continue;
             };
-            if skill.untranslated {
-                continue;
-            }
             if let Some(eq) = op_equips.and_then(|m| m.get(sid)) {
                 let is_tier_up_gated = self.tier_up_gated_skills.contains(sid)
                     || self.tier_up_gated_skills.contains(base_id(sid));
@@ -1841,13 +1933,24 @@ impl ResolvedCatalog {
                     replaced_bases.insert(base_id(rep));
                 }
             }
+            if skill.untranslated {
+                warnings.insert(format!(
+                    "mood_sim_untranslated_skill: operator={name} skill={} buff_id={} reason=untranslated",
+                    skill.name, skill.id
+                ));
+                continue;
+            }
             unlocked_ids.push(sid.as_str());
         }
 
         let active_skills: Vec<SimSkill> = unlocked_ids
             .into_iter()
             .filter(|sid| !replaced_bases.contains(base_id(sid)))
-            .filter_map(|sid| self.skills.get(sid).cloned().map(SimSkill::from_mood_skill))
+            .filter_map(|sid| {
+                let skill = self.skills.get(sid)?;
+                validate_skill_semantics(name, skill, warnings);
+                Some(SimSkill::from_mood_skill(skill.clone()))
+            })
             .collect();
 
         Some(SimOp {
@@ -1861,6 +1964,180 @@ impl ResolvedCatalog {
             skills: active_skills,
         })
     }
+
+    /// `#18.5`: Validate unlocked producers held by `ops` so unknown condition / basis / scope
+    /// entries emit explicit deterministic warnings instead of silently degrading.
+    pub(crate) fn collect_producer_warnings_for_ops(
+        &self,
+        ops: &[SimOp],
+        warnings: &mut BTreeSet<String>,
+    ) {
+        let ops_by_name: HashMap<&str, &SimOp> =
+            ops.iter().map(|op| (op.name.as_str(), op)).collect();
+        for producer in &self.producers {
+            for holder in &producer.holders {
+                let Some(op) = ops_by_name.get(holder.name.as_str()) else {
+                    continue;
+                };
+                if op.elite < holder.elite || op.level < holder.level {
+                    continue;
+                }
+                if !is_known_producer_condition(&producer.condition) {
+                    warnings.insert(format!(
+                        "mood_sim_unsupported_producer_condition: operator={} skill={} buff_id={} condition={}",
+                        holder.name, producer.skill, producer.id, producer.condition
+                    ));
+                }
+                if !producer.count.is_empty() && !is_known_basis_key(&producer.count) {
+                    warnings.insert(format!(
+                        "mood_sim_unsupported_producer_basis: operator={} skill={} buff_id={} basis={}",
+                        holder.name, producer.skill, producer.id, producer.count
+                    ));
+                }
+                for ft in &producer.facility_types {
+                    if !is_known_facility_scope(ft) {
+                        warnings.insert(format!(
+                            "mood_sim_unsupported_producer_scope: operator={} skill={} buff_id={} scope={ft}",
+                            holder.name, producer.skill, producer.id
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_known_skill_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "self_consume"
+            | "facility_consume"
+            | "room_others_consume"
+            | "cc_reduce"
+            | "eliminate_self"
+            | "cc_recover"
+            | "dorm_self"
+            | "dorm_group"
+            | "dorm_single"
+            | "dorm_targeted"
+            | "dorm_meta"
+    )
+}
+
+fn is_known_facility_scope(scope: &str) -> bool {
+    matches!(
+        scope,
+        "control_center"
+            | "power"
+            | "manufacturing"
+            | "trading"
+            | "office"
+            | "reception"
+            | "dormitory"
+            | "workshop"
+            | "training"
+            | "recycle"
+    )
+}
+
+fn is_known_condition_name(name: &str) -> bool {
+    matches!(
+        name,
+        "_cond_mood_below_18"
+            | "_cond_mood_below_20"
+            | "_cond_active_recipe"
+            | "_cond_with_cc_mogui"
+            | "_cond_with_cc_xiangzi"
+            | "_cond_with_cc_operator"
+            | "_cond_with_cc_faction"
+            | "_cond_with_facility_operator"
+            | "_cond_with_other_operator"
+            | "_cond_alone_in_facility"
+            | "_cond_target_in_faction"
+            | "_cond_target_is"
+            | "_cond_exclude_self"
+            | "_cond_self_full_mood"
+            | "_cond_no_abyssal_outside_dorm"
+            | "_cond_dorm_abyssals_full_mood"
+    )
+}
+
+fn is_known_basis_key(key: &str) -> bool {
+    matches!(
+        key,
+        "flat"
+            | "dorm_operator"
+            | "dorm_room_operator"
+            | "recruit_slot"
+            | "sui_in_base_cap4"
+            | "wandermedic_in_base_cap4"
+            | "abyssal_non_dorm"
+            | "power_count"
+            | "dorm_level"
+            | "dorm_unfull"
+            | "dorm_others"
+            | "sui_non_dorm"
+            | "sui_non_dorm_raw"
+            | "sui_facility_count"
+    ) || key
+        .strip_prefix("sui_non_dorm_cap_")
+        .or_else(|| key.strip_prefix("sui_facility_cap_"))
+        .is_some_and(|cap| cap.parse::<u8>().is_ok())
+}
+
+fn is_known_max_group(group: &str) -> bool {
+    matches!(
+        group,
+        "room2_recover" | "cc_dorm_recover" | "cc_dorm_elite_recover"
+    )
+}
+
+fn is_known_producer_condition(cond: &str) -> bool {
+    matches!(
+        cond,
+        "" | "mood_below_12" | "mood_above_12" | "mood_below_or_eq_12" | "mood_above_or_eq_12"
+    )
+}
+
+fn validate_skill_semantics(op_name: &str, skill: &MoodSimSkill, warnings: &mut BTreeSet<String>) {
+    if !is_known_skill_kind(&skill.kind) {
+        warnings.insert(format!(
+            "mood_sim_unsupported_kind: operator={op_name} skill={} buff_id={} kind={}",
+            skill.name, skill.id, skill.kind
+        ));
+    }
+    for ft in &skill.facility_types {
+        if !is_known_facility_scope(ft) {
+            warnings.insert(format!(
+                "mood_sim_unsupported_scope: operator={op_name} skill={} buff_id={} scope={ft}",
+                skill.name, skill.id
+            ));
+        }
+    }
+    if let Some(cond) = &skill.condition {
+        if !is_known_condition_name(&cond.name) {
+            warnings.insert(format!(
+                "mood_sim_unsupported_condition: operator={op_name} skill={} buff_id={} condition={}",
+                skill.name, skill.id, cond.name
+            ));
+        }
+    }
+    if let Some(basis) = &skill.basis {
+        if !is_known_basis_key(basis) {
+            warnings.insert(format!(
+                "mood_sim_unsupported_basis: operator={op_name} skill={} buff_id={} basis={basis}",
+                skill.name, skill.id
+            ));
+        }
+    }
+    if let Some(mg) = &skill.max_group {
+        if !is_known_max_group(mg) {
+            warnings.insert(format!(
+                "mood_sim_unsupported_aggregation: operator={op_name} skill={} buff_id={} max_group={mg}",
+                skill.name, skill.id
+            ));
+        }
+    }
 }
 
 fn tag_to_faction(tag: &str) -> Option<&'static str> {
@@ -1871,6 +2148,10 @@ fn tag_to_faction(tag: &str) -> Option<&'static str> {
         "cc.g.laterano" => Some("拉特兰"),
         "cc.g.karlan" => Some("谢拉格"),
         "cc.g.lgd" => Some("龙门近卫局"),
+        "cc.g.lee" => Some("鲤氏侦探事务所"),
+        "cc.g.minos" => Some("米诺斯"),
+        "cc.g.sami" => Some("萨米"),
+        "cc.g.sargon" => Some("萨尔贡"),
         "cc.g.snhunt" | "cc.g.monhun" => Some("怪物猎人小队"),
         "cc.g.usaut" => Some("乌萨斯学生自治团"),
         "cc.g.rhine" => Some("莱茵生命"),
@@ -2088,12 +2369,17 @@ fn synthesize_buff_id_special_skills(buff_id: &str) -> Vec<MoodSimSkill> {
             let mut s1 = make_sim_skill("潮汐守望", "self_consume", 0.5);
             s1.facility_types = vec!["control_center".to_string()];
             s1.basis = Some("abyssal_non_dorm".to_string());
+            s1.template_id = "M07a".to_string();
             let mut s2 = make_sim_skill("潮汐守望", "dorm_self", 0.5);
+            s2.facility_types = vec!["control_center".to_string()];
+            s2.template_id = "M07b".to_string();
             s2.condition = Some(MoodSimCondition {
                 name: "_cond_no_abyssal_outside_dorm".to_string(),
                 args: Vec::new(),
             });
             let mut s3 = make_sim_skill("潮汐守望", "dorm_self", 0.5);
+            s3.facility_types = vec!["control_center".to_string()];
+            s3.template_id = "M07b".to_string();
             s3.condition = Some(MoodSimCondition {
                 name: "_cond_dorm_abyssals_full_mood".to_string(),
                 args: Vec::new(),
@@ -2141,21 +2427,40 @@ fn synthesize_buff_id_special_skills(buff_id: &str) -> Vec<MoodSimSkill> {
             };
             let mut s = make_sim_skill(name, "cc_recover", 0.05);
             s.facility_types = vec!["dormitory".to_string()];
+            s.max_group = Some("cc_dorm_recover".to_string());
             vec![s]
         }
         "control_dorm_rec2[000]" => {
-            let mut s = make_sim_skill("羁绊相生", "cc_recover", 0.1);
-            s.facility_types = vec!["dormitory".to_string()];
-            s.condition = Some(MoodSimCondition {
-                name: "_cond_with_cc_xiangzi".to_string(),
-                args: Vec::new(),
+            let mut s1 = make_sim_skill("羁绊相生", "cc_recover", 0.05);
+            s1.facility_types = vec!["dormitory".to_string()];
+            s1.max_group = Some("cc_dorm_recover".to_string());
+            let mut s2 = make_sim_skill("羁绊相生", "cc_recover", 0.1);
+            s2.facility_types = vec!["control_center".to_string()];
+            s2.condition = Some(MoodSimCondition {
+                name: "_cond_target_is".to_string(),
+                args: vec![MoodSimCondArg::List(vec!["丰川祥子".to_string()])],
             });
-            vec![s]
+            vec![s1, s2]
         }
         "control_dorm_rec_tag[001]" => {
             let mut s = make_sim_skill("无言的慈爱", "cc_recover", 0.1);
             s.facility_types = vec!["dormitory".to_string()];
-            s.count_faction = Some("精英干员".to_string());
+            s.target_faction = Some("精英干员".to_string());
+            s.max_group = Some("cc_dorm_elite_recover".to_string());
+            vec![s]
+        }
+        "control_meeting&mp_cost[000]" | "control_meeting&mp_cost[100]" => {
+            let name = if buff_id == "control_meeting&mp_cost[000]" {
+                "英雄的骄傲·α"
+            } else {
+                "英雄的骄傲·β"
+            };
+            let mut s = make_sim_skill(name, "self_consume", 0.02);
+            s.facility_types = vec!["control_center".to_string()];
+            s.condition = Some(MoodSimCondition {
+                name: "_cond_with_cc_faction".to_string(),
+                args: vec![MoodSimCondArg::Text("萨尔贡".to_string())],
+            });
             vec![s]
         }
         "control_mp_cost&bd3[000]" => {
@@ -2377,13 +2682,19 @@ pub(crate) fn compute_basis(
     mode: EvalBoundaryMode<'_>,
 ) -> f64 {
     match key {
+        Some("flat") => 1.0,
+        // D10: Headcount-only formulas include effective anonymous autofill beds
+        // (strictly excluding `LockedEmpty`), while named/mood/faction formulas below
+        // strictly use known named occupants (`room.op_ids`).
         Some("dorm_operator") => world
             .rooms
             .iter()
             .filter(|r| r.room_type == "dormitory")
-            .map(|r| r.op_ids.len())
+            .map(SimRoom::projected_occupant_count)
             .sum::<usize>() as f64,
-        Some("dorm_room_operator") => room.map(|r| r.op_ids.len() as f64).unwrap_or(0.0),
+        Some("dorm_room_operator") => room
+            .map(|r| r.projected_occupant_count() as f64)
+            .unwrap_or(0.0),
         Some("recruit_slot") => world
             .rooms
             .iter()
@@ -2433,7 +2744,8 @@ pub(crate) fn compute_basis(
                     .map(usize::from),
             };
             let Some(cap) = cap else {
-                return 1.0;
+                // Fail-closed: unknown basis never silently degrades to 1.0 (warned in catalog validation).
+                return 0.0;
             };
             let sui_per_room = world
                 .rooms
@@ -2506,11 +2818,17 @@ pub(crate) fn compute_variables_with_mode(
                 continue;
             }
             match producer.condition.as_str() {
+                "" => {}
                 "mood_below_12" if !mood_lt(op, 12.0, mode) => continue,
                 "mood_above_12" if !mood_gt(op, 12.0, mode) => continue,
                 "mood_below_or_eq_12" if !mood_le(op, 12.0, mode) => continue,
                 "mood_above_or_eq_12" if !mood_ge(op, 12.0, mode) => continue,
-                _ => {}
+                "mood_below_12"
+                | "mood_above_12"
+                | "mood_below_or_eq_12"
+                | "mood_above_or_eq_12" => {}
+                // Fail-closed: unknown producer condition never silently evaluates as unconditional.
+                _ => continue,
             }
             let mult = compute_basis(
                 catalog,
@@ -2598,7 +2916,15 @@ fn condition_met(
             room.op_ids.iter().any(|&oid| ops[oid].name == arg)
         }
         "_cond_with_other_operator" => room.op_ids.iter().any(|&oid| oid != owner_id),
-        "_cond_alone_in_facility" => room.op_ids.len() == 1 && room.op_ids[0] == owner_id,
+        // D2: Skill text specifies "只有自身处于工作状态时" (only self actively working).
+        "_cond_alone_in_facility" => {
+            let mut active = room
+                .op_ids
+                .iter()
+                .copied()
+                .filter(|&oid| is_op_active(&ops[oid], mode));
+            active.next() == Some(owner_id) && active.next().is_none()
+        }
         "_cond_target_in_faction" => {
             let list = first_arg_list(cond);
             let target_factions = catalog.factions_of(&target.name);
@@ -2874,6 +3200,7 @@ pub(crate) fn select_dorm_single_beneficiary(
     for &oid in pool {
         if !(room.op_ids.contains(&oid)
             && !providers.contains(&oid)
+            && !rejects_external_dorm_recovery(&ops[oid])
             && mood_lt(&ops[oid], 24.0, mode))
         {
             continue;
@@ -3050,7 +3377,9 @@ fn compute_ledger_inner_exact(
             budget,
         )?;
         if matches!(room.room_type.as_str(), "manufacturing" | "trading") {
-            let red = -((room.op_ids.len().saturating_sub(1) * 5).min(10) as f64) / 100.0;
+            // `#18.1`: Occupancy drain reduction counts only active (non-0-mood) workers.
+            let active_room_count = active_worker_count(ops, &room.op_ids, mode);
+            let red = -((active_room_count.saturating_sub(1) * 5).min(10) as f64) / 100.0;
             buf.push_f64(
                 MoodRateSide::Consume,
                 "facility_reduction",
@@ -3062,7 +3391,9 @@ fn compute_ledger_inner_exact(
             )?;
         }
         if let Some(cc) = center {
-            let cc_red = -((cc.op_ids.len().min(5)) as f64) * 0.05;
+            // `#18.1`: Control center drain reduction counts only active (non-0-mood) operators.
+            let active_cc_count = active_worker_count(ops, &cc.op_ids, mode);
+            let cc_red = -((active_cc_count.min(5)) as f64) * 0.05;
             buf.push_f64(
                 MoodRateSide::Consume,
                 "cc_reduction",
@@ -3195,7 +3526,7 @@ fn compute_ledger_inner_exact(
 
         if let Some(cc) = center {
             for s in active_skills_of_kind(op, "dorm_self", mode) {
-                if s.template_id == "M07b" {
+                if s.template_id == "M07b" && scope_matches(s) {
                     emit_skill(
                         &mut buf,
                         MoodRateSide::Recover,
@@ -3220,7 +3551,12 @@ fn compute_ledger_inner_exact(
                             && crate::mood::is_control_smiley_spread_eligible(&owner.name)
                             && catalog.spread.contains(base_id(&s.id))
                             && WORKPLACE_TYPES.contains(&room.room_type.as_str()));
+                    let faction_matches = s
+                        .target_faction
+                        .as_ref()
+                        .is_none_or(|tf| op_factions.iter().any(|f| f == tf));
                     if !reaches
+                        || !faction_matches
                         || !condition_met(catalog, s, world, ops, owner_id, op_id, room, mode)
                     {
                         continue;
@@ -3293,7 +3629,12 @@ fn compute_ledger_inner_exact(
                 for &owner_id in &cc.op_ids {
                     let owner = &ops[owner_id];
                     for s in active_skills_of_kind(owner, "cc_recover", mode) {
+                        let faction_matches = s
+                            .target_faction
+                            .as_ref()
+                            .is_none_or(|tf| op_factions.iter().any(|f| f == tf));
                         if !s.facility_types.iter().any(|ft| ft == "dormitory")
+                            || !faction_matches
                             || !condition_met(catalog, s, world, ops, owner_id, op_id, room, mode)
                         {
                             continue;
@@ -3320,6 +3661,7 @@ fn compute_ledger_inner_exact(
                                 )));
                             }
                         }
+                        let agg = s.owner_max_group_arc.clone().map(SharedStr::Shared);
                         buf.push_exact(
                             MoodRateSide::Recover,
                             "cc_dorm",
@@ -3327,7 +3669,7 @@ fn compute_ledger_inner_exact(
                             value_acc,
                             Some(owner),
                             Some(s),
-                            None,
+                            agg,
                             budget,
                         )?;
                     }
@@ -3335,7 +3677,7 @@ fn compute_ledger_inner_exact(
             }
 
             for s in active_skills_of_kind(op, "dorm_self", mode) {
-                if !s.exclusive {
+                if !s.exclusive && scope_matches(s) {
                     emit_skill(
                         &mut buf,
                         MoodRateSide::Recover,
@@ -3348,12 +3690,12 @@ fn compute_ledger_inner_exact(
                 }
             }
 
-            let mut pool: Option<&SimSkill> = None;
+            let mut pool: Option<(usize, &SimSkill)> = None;
             for &owner_id in &room.op_ids {
                 for s in active_skills_of_kind(&ops[owner_id], "dorm_group", mode) {
                     if s.pool {
-                        if pool.is_none_or(|p| s.value > p.value) {
-                            pool = Some(s);
+                        if pool.is_none_or(|(_, p)| s.value > p.value) {
+                            pool = Some((owner_id, s));
                         }
                     } else {
                         emit_skill(
@@ -3383,6 +3725,7 @@ fn compute_ledger_inner_exact(
                     .filter(|&oid| {
                         room.op_ids.contains(&oid)
                             && !providers.contains(&oid)
+                            && !rejects_external_dorm_recovery(&ops[oid])
                             && mood_lt(&ops[oid], 24.0, mode)
                     });
                 let beneficiary = if dorm_single_locks.is_some() {
@@ -3538,12 +3881,15 @@ fn compute_ledger_inner_exact(
             }
             buf.entries.extend(boost_entries);
 
-            if let Some(pool_skill) = pool {
+            if let Some((pool_owner_id, pool_skill)) = pool {
+                // D6: Exclude operators that reject external dorm recovery (e.g. 菲亚梅塔「自律」).
                 let recipients: Vec<usize> = room
                     .op_ids
                     .iter()
                     .copied()
-                    .filter(|&oid| mood_lt(&ops[oid], 24.0, mode))
+                    .filter(|&oid| {
+                        !rejects_external_dorm_recovery(&ops[oid]) && mood_lt(&ops[oid], 24.0, mode)
+                    })
                     .collect();
                 if !recipients.is_empty() && recipients.contains(&op_id) {
                     let pool_exact = ExactRational::from_f64(pool_skill.value)?;
@@ -3556,14 +3902,21 @@ fn compute_ledger_inner_exact(
                             op.name
                         )));
                     }
+                    // Official rule: 小酌怡情 takes max with single-target recovery when applied to 1 recipient,
+                    // and takes max with group recovery when shared among >= 2 recipients.
+                    let pool_agg = if recipients.len() == 1 {
+                        SharedStr::Static("skill:dorm_single")
+                    } else {
+                        SharedStr::Static("skill:dorm_group")
+                    };
                     buf.push_exact(
                         MoodRateSide::Recover,
                         "dorm_pool",
                         share_f64,
                         share_acc,
-                        None,
+                        Some(&ops[pool_owner_id]),
                         Some(pool_skill),
-                        None,
+                        Some(pool_agg),
                         budget,
                     )?;
                 }
