@@ -11,7 +11,7 @@
     ],
     "supplemental_rows": [
       391,
-      396
+      400
     ]
   },
   "entries": [
@@ -2627,6 +2627,90 @@
       "buff_id": "hire_spd_cost[122]",
       "slot": 0,
       "min_elite": 2,
+      "min_level": 1,
+      "effects": [
+        {
+          "kind": "speed_flat",
+          "value": 30.0
+        },
+        {
+          "kind": "mood_delta",
+          "value": -0.25
+        }
+      ],
+      "ignored": null,
+      "unsupported": null
+    },
+    {
+      "row_id": 397,
+      "facility": "office",
+      "operator": "珊比",
+      "skill": "前任金牌接线员",
+      "buff_id": "hire_spd[013]",
+      "slot": 1,
+      "min_elite": 2,
+      "min_level": 1,
+      "effects": [
+        {
+          "kind": "speed_flat",
+          "value": 45.0
+        }
+      ],
+      "ignored": null,
+      "unsupported": null
+    },
+    {
+      "row_id": 398,
+      "facility": "office",
+      "operator": "初旬",
+      "skill": "社会化训练·α",
+      "buff_id": "hire_spd_cost[240]",
+      "slot": 0,
+      "min_elite": 0,
+      "min_level": 1,
+      "effects": [
+        {
+          "kind": "speed_flat",
+          "value": 30.0
+        },
+        {
+          "kind": "mood_delta",
+          "value": 1.0
+        }
+      ],
+      "ignored": null,
+      "unsupported": null
+    },
+    {
+      "row_id": 399,
+      "facility": "office",
+      "operator": "初旬",
+      "skill": "社会化训练·β",
+      "buff_id": "hire_spd_cost[250]",
+      "slot": 0,
+      "min_elite": 2,
+      "min_level": 1,
+      "effects": [
+        {
+          "kind": "speed_flat",
+          "value": 45.0
+        },
+        {
+          "kind": "mood_delta",
+          "value": 1.0
+        }
+      ],
+      "ignored": null,
+      "unsupported": null
+    },
+    {
+      "row_id": 400,
+      "facility": "office",
+      "operator": "岳羽由加莉",
+      "skill": "独立调查",
+      "buff_id": "hire_spd_cost[999]",
+      "slot": 0,
+      "min_elite": 0,
       "min_level": 1,
       "effects": [
         {

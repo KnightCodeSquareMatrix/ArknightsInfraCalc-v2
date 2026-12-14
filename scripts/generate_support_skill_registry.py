@@ -57,7 +57,6 @@ UNSUPPORTED = {
     191: "memory-fragment production remains in the global-resource owner",
     192: "human-fireworks production remains in the global-resource owner",
     193: "silent-echo production is not represented by the current global owner",
-    196: "operator-in-control-center condition",
     344: "peer faction condition",
     345: "peer faction condition",
     346: "peer faction condition",
@@ -137,6 +136,14 @@ def effects_for(row_id: int, efficiency: str) -> list[dict]:
         effects.append({"kind": "speed_if_partner", "operator": partner, "value": float(value)})
     if row_id in MOOD_DELTA:
         effects.append({"kind": "mood_delta", "value": MOOD_DELTA[row_id]})
+    if row_id == 196:
+        effects.append(
+            {
+                "kind": "speed_if_operator_in_control",
+                "operator": "凛御银灰",
+                "value": 10.0,
+            }
+        )
     return effects
 
 
@@ -206,6 +213,10 @@ def main() -> None:
         (394, "克莱门莎", "合作原则", [{"kind": "speed_if_room_occupancy_at_least", "count": 2, "value": 15.0}, {"kind": "mood_if_room_occupancy_at_least", "count": 2, "value": 1.0}], None),
         (395, "德·托莱多", "拉拢听众", [{"kind": "speed_flat", "value": 20.0}, {"kind": "mood_delta", "value": -0.25}], None),
         (396, "德·托莱多", "聚众宣讲", [{"kind": "speed_flat", "value": 30.0}, {"kind": "mood_delta", "value": -0.25}], None),
+        (397, "珊比", "前任金牌接线员", [{"kind": "speed_flat", "value": 45.0}], None),
+        (398, "初旬", "社会化训练·α", [{"kind": "speed_flat", "value": 30.0}, {"kind": "mood_delta", "value": 1.0}], None),
+        (399, "初旬", "社会化训练·β", [{"kind": "speed_flat", "value": 45.0}, {"kind": "mood_delta", "value": 1.0}], None),
+        (400, "岳羽由加莉", "独立调查", [{"kind": "speed_flat", "value": 30.0}, {"kind": "mood_delta", "value": -0.25}], None),
     ]
     for row_id, name, skill_name, effects, ignored in supplemental:
         matched = []
@@ -226,7 +237,7 @@ def main() -> None:
 
     output = {
         "version": 1,
-        "scope": {"office_rows": [172, 214], "meeting_rows": [324, 390], "supplemental_rows": [391, 396]},
+        "scope": {"office_rows": [172, 214], "meeting_rows": [324, 390], "supplemental_rows": [391, 400]},
         "entries": entries,
     }
     args.output.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

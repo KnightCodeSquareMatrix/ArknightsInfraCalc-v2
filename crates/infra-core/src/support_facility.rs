@@ -104,7 +104,7 @@ impl SupportRegistry {
                 SupportFacility::Meeting
             } else if (391..=394).contains(&entry.row_id) {
                 SupportFacility::Meeting
-            } else if (395..=396).contains(&entry.row_id) {
+            } else if (395..=400).contains(&entry.row_id) {
                 SupportFacility::Office
             } else {
                 return Err(Error::msg(format!(
@@ -132,12 +132,12 @@ impl SupportRegistry {
                 )));
             }
         }
-        if rows.len() != 116
+        if rows.len() != 120
             || !(172..=214).all(|row| rows.contains(&row))
-            || !(324..=396).all(|row| rows.contains(&row))
+            || !(324..=400).all(|row| rows.contains(&row))
         {
             return Err(Error::msg(
-                "support registry does not cover the 110 baseline and 6 supplemental rows",
+                "support registry does not cover the 110 baseline and 10 supplemental rows",
             ));
         }
         Ok(())
