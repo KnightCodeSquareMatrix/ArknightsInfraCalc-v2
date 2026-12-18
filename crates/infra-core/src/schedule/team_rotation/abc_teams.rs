@@ -93,6 +93,11 @@ pub(super) fn partition_abc_control_and_auxiliary_teams(
         .filter(|entry| !scaffold.rotating_anchor_names.contains(&entry.name))
         .filter(|entry| !scaffold.rotating_meeting_names.contains(&entry.name))
         .filter(|entry| !peak_plan.control_exclusions.contains(&entry.name))
+        .filter(|entry| {
+            peak_plan.perception_deferred_eligible
+                || !crate::layout::deferred_support::is_perception_consumer_operator(&entry.name)
+                || peak_plan.has_anchor(&entry.name)
+        })
         .collect();
     plugin_entries.sort_by(|a, b| {
         control_efficiency_fill_sort_weight(b)
@@ -173,8 +178,15 @@ pub(super) fn partition_abc_control_and_auxiliary_teams(
         &rotation_team_by_name,
         &shift_hours,
     );
-    let office_plan_excluded: HashSet<String> =
+    let mut office_plan_excluded: HashSet<String> =
         peak_plan.excluded_operators.iter().cloned().collect();
+    if !peak_plan.perception_deferred_eligible {
+        for name in crate::layout::deferred_support::PERCEPTION_CONSUMER_OPERATORS {
+            if !peak_plan.has_anchor(name) {
+                office_plan_excluded.insert((*name).to_string());
+            }
+        }
+    }
     let initial_mood = options.resolved_mood(&scaffold.mood_model)?;
     let auxiliary_operbox = operbox.with_auxiliary_shift_admission();
     let mut office_ranked_pool = office_candidates(

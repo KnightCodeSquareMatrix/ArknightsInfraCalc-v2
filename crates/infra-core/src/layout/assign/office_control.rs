@@ -203,6 +203,13 @@ fn control_exclusions_with_office(plan: &AssignmentPlan, office_ok: bool) -> Has
     if !required_saileach(plan) && !office_ok {
         exclusions.insert("琴柳".into());
     }
+    if !plan.perception_deferred_eligible {
+        for name in crate::layout::deferred_support::PERCEPTION_CONSUMER_OPERATORS {
+            if !plan.has_anchor(name) {
+                exclusions.insert((*name).into());
+            }
+        }
+    }
     exclusions
 }
 pub(crate) fn office_roster(operbox: &OperBox, plan: &AssignmentPlan) -> Vec<AssignedOperator> {

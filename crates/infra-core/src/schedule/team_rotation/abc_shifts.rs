@@ -34,10 +34,36 @@ fn assign_shift_control_and_aux(
 ) -> Result<()> {
     let operbox = &scaffold.admitted;
     let peak_plan = &scaffold.peak_plan;
+    let initial_mood = options.resolved_mood(&scaffold.mood_model)?;
+    let mut perception_excluded: HashSet<String> =
+        peak_plan.excluded_operators.iter().cloned().collect();
+    for team in &dirs.teams {
+        if !active.contains(&team.label) {
+            perception_excluded.extend(team.operators.iter().cloned());
+        }
+    }
+    let shift_perception_allowed =
+        crate::layout::deferred_support::plan_allows_perception_consumers(
+            peak_plan,
+            blueprint,
+            operbox,
+            instances,
+            table,
+            initial_mood,
+            Some(&perception_excluded),
+        );
+    let mut rejected_perception = HashSet::new();
+    if !shift_perception_allowed {
+        for name in crate::layout::deferred_support::PERCEPTION_CONSUMER_OPERATORS {
+            if !peak_plan.has_anchor(name) {
+                rejected_perception.insert((*name).to_string());
+            }
+        }
+    }
     let control_admission = dirs
         .control_closure
         .admission(index, active, extra_control_pins)?;
-    let final_pool = match control_admission.prepare(a, &HashSet::new()) {
+    let final_pool = match control_admission.prepare(a, &rejected_perception) {
         Ok(pool) => Some(pool),
         Err(Error::ScheduleQuality(message)) => {
             a.construction_warnings.push(message);
@@ -67,7 +93,6 @@ fn assign_shift_control_and_aux(
         &dirs.office_ranked_pool,
     );
     *used = a.operator_names();
-    let initial_mood = options.resolved_mood(&scaffold.mood_model)?;
     let current_layout = crate::layout::resolve_control_input_layout(
         blueprint,
         a,
@@ -75,9 +100,10 @@ fn assign_shift_control_and_aux(
         table,
         control_options.resolved_mood(&scaffold.mood_model)?,
     )?;
-    let selection_exclusions = crate::layout::assign::office_control::control_exclusions(
+    let mut selection_exclusions = crate::layout::assign::office_control::control_exclusions(
         blueprint, a, peak_plan, instances, table,
     );
+    selection_exclusions.extend(rejected_perception.iter().cloned());
     if current_layout.office_room_count == 0 {
         if let Some(final_pool) = final_pool {
             crate::layout::assign_control_with_saileach(
@@ -107,6 +133,7 @@ fn assign_shift_control_and_aux(
             .filter(|o| {
                 !halves.bound_office_names.contains(&o.name)
                     && !resting_members.contains(o.name.as_str())
+                    && !rejected_perception.contains(&o.name)
             })
             .cloned()
             .collect();

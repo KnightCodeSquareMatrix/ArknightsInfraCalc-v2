@@ -447,6 +447,13 @@ pub(super) fn fill_owner_office_seats(
             excluded.insert(operator.clone());
         }
     }
+    if !plan.perception_deferred_eligible {
+        for name in crate::layout::deferred_support::PERCEPTION_CONSUMER_OPERATORS {
+            if !plan.has_anchor(name) {
+                excluded.insert((*name).to_string());
+            }
+        }
+    }
     let candidates = office_candidates(
         blueprint,
         operbox,

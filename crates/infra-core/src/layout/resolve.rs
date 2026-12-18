@@ -807,7 +807,7 @@ fn build_support_rooms(
                 capacity: room.operator_capacity(),
                 extra_recruit_slots,
                 elapsed_hours: layout.work_hours.unwrap_or(24.0),
-                external_speed_bonus_pct: 0.0,
+                external_speed_bonus_pct: layout.control_office_hire_spd_pct,
                 layout,
             },
             &registry,

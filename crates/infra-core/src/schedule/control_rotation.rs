@@ -109,6 +109,11 @@ impl ControlRotationClosure {
                 let is_required = closure.required.contains(name);
                 if !is_required
                     && (plan.control_exclusions.contains(name)
+                        || (!plan.perception_deferred_eligible
+                            && crate::layout::deferred_support::is_perception_consumer_operator(
+                                name,
+                            )
+                            && !plan.has_anchor(name))
                         || crate::response_dependency::control_buff_is_automatically_excluded(
                             table,
                             entry.buff_ids.iter().map(String::as_str),
@@ -219,6 +224,11 @@ impl ControlRotationClosure {
                     if !production_teams.contains_key(name)
                         && !shared.operator_names().contains(name)
                         && !plan.control_exclusions.contains(name)
+                        && !(!plan.perception_deferred_eligible
+                            && crate::layout::deferred_support::is_perception_consumer_operator(
+                                name,
+                            )
+                            && !plan.has_anchor(name))
                         && pool.entry(name).is_some_and(|entry| {
                             crate::response_dependency::control_buff_is_automatically_excluded(
                                 table,
