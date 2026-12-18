@@ -128,9 +128,13 @@ impl GlobalResourcePool {
 
     /// 按 `CONVERSIONS` 注册表执行全局资源转化（固定点迭代）。
     pub fn run_conversions(&mut self, active_buffs: &HashSet<(String, String)>) {
+        let mut non_consuming_fired = HashSet::new();
         loop {
             let mut changed = false;
-            for conv in CONVERSIONS {
+            for (idx, conv) in CONVERSIONS.iter().enumerate() {
+                if !conv.consume_from && non_consuming_fired.contains(&idx) {
+                    continue;
+                }
                 let provider_active = active_buffs
                     .iter()
                     .any(|(_, buff)| buff == conv.provider_buff_id);
@@ -150,7 +154,11 @@ impl GlobalResourcePool {
                 }
                 let consume = times * conv.from_per;
                 let produce = times * conv.to_per;
-                self.add(conv.from, -consume);
+                if conv.consume_from {
+                    self.add(conv.from, -consume);
+                } else {
+                    non_consuming_fired.insert(idx);
+                }
                 self.add(conv.to, produce);
                 changed = true;
             }

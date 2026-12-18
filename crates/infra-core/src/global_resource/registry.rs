@@ -11,6 +11,8 @@ pub struct GlobalResourceConversion {
     pub from_per: f64,
     /// 分子：产出 `to_per` 点 `to`。
     pub to_per: f64,
+    /// 是否扣减 `from` 资源（`Dream -> Perception` 为非破坏性读取）。
+    pub consume_from: bool,
     pub skill_hint: &'static str,
     /// Both buffs must belong to operators actually working in the current shift.
     pub provider_buff_id: &'static str,
@@ -25,15 +27,17 @@ pub const CONVERSIONS: &[GlobalResourceConversion] = &[
         to: GlobalResourceKey::Perception,
         from_per: 1.0,
         to_per: 1.0,
+        consume_from: false,
         skill_hint: "爱丽丝·梦境呓语",
         provider_buff_id: "dorm_rec_bd_n1_n2[000]",
-        converter_buff_id: "dorm_rec_bd_n1_n2[000]",
+        converter_buff_id: "dorm_rec_bd_n1[000]",
     },
     GlobalResourceConversion {
         from: GlobalResourceKey::MusicalSection,
         to: GlobalResourceKey::Perception,
         from_per: 1.0,
         to_per: 1.0,
+        consume_from: true,
         skill_hint: "车尔尼·琴键漫步",
         provider_buff_id: "dorm_rec_bd_n1_n3[000]",
         converter_buff_id: "dorm_rec_bd_n1_n3[000]",
@@ -43,6 +47,7 @@ pub const CONVERSIONS: &[GlobalResourceConversion] = &[
         to: GlobalResourceKey::Perception,
         from_per: 1.0,
         to_per: 1.0,
+        consume_from: true,
         skill_hint: "絮雨·追忆",
         provider_buff_id: "office_memory_fragment[000]",
         converter_buff_id: "office_memory_fragment[000]",

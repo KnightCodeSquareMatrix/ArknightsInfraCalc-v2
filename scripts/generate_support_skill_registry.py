@@ -57,7 +57,6 @@ UNSUPPORTED = {
     191: "memory-fragment production remains in the global-resource owner",
     192: "human-fireworks production remains in the global-resource owner",
     193: "silent-echo production is not represented by the current global owner",
-    196: "operator-in-control-center condition",
     344: "peer faction condition",
     345: "peer faction condition",
     346: "peer faction condition",
@@ -91,6 +90,12 @@ MOOD_DELTA = {
     341: 1.0,
     344: 0.5,
     345: 0.5,
+}
+
+
+EXTRA_BASELINE_OPERATORS = {
+    337: [("予愿安洁莉娜", "我自己的愿望")],
+    384: [("予愿安洁莉娜", "资深信使")],
 }
 
 
@@ -137,6 +142,14 @@ def effects_for(row_id: int, efficiency: str) -> list[dict]:
         effects.append({"kind": "speed_if_partner", "operator": partner, "value": float(value)})
     if row_id in MOOD_DELTA:
         effects.append({"kind": "mood_delta", "value": MOOD_DELTA[row_id]})
+    if row_id == 196:
+        effects.append(
+            {
+                "kind": "speed_if_operator_in_control",
+                "operator": "凛御银灰",
+                "value": 10.0,
+            }
+        )
     return effects
 
 
@@ -164,7 +177,9 @@ def main() -> None:
         row = rows[row_id]
         room_type = "HIRE" if row["工作设施"] == "办公室" else "MEETING"
         facility = "office" if room_type == "HIRE" else "meeting"
-        for name in row["干员"].split("；"):
+        specs = [(name, row["技能名"]) for name in row["干员"].split("；")]
+        specs.extend(EXTRA_BASELINE_OPERATORS.get(row_id, []))
+        for name, skill_name in specs:
             char_id = name_to_id.get(name)
             if char_id is None or char_id not in building["chars"]:
                 raise SystemExit(f"missing game-data operator for row {row_id}: {name}")
@@ -172,10 +187,10 @@ def main() -> None:
             for slot, slot_data in enumerate(building["chars"][char_id]["buffChar"]):
                 for buff_data in slot_data["buffData"]:
                     buff = building["buffs"].get(buff_data["buffId"], {})
-                    if buff.get("roomType") == room_type and buff.get("buffName") == row["技能名"]:
+                    if buff.get("roomType") == room_type and buff.get("buffName") == skill_name:
                         matched.append((slot, buff_data))
             if not matched:
-                raise SystemExit(f"missing game-data buff for row {row_id}: {name} / {row['技能名']}")
+                raise SystemExit(f"missing game-data buff for row {row_id}: {name} / {skill_name}")
             for slot, buff_data in matched:
                 cond = buff_data["cond"]
                 entries.append(
@@ -183,7 +198,7 @@ def main() -> None:
                         "row_id": row_id,
                         "facility": facility,
                         "operator": name,
-                        "skill": row["技能名"],
+                        "skill": skill_name,
                         "buff_id": buff_data["buffId"],
                         "slot": slot,
                         "min_elite": int(str(cond["phase"]).removeprefix("PHASE_")),
@@ -200,14 +215,23 @@ def main() -> None:
 
     # Stable supplemental row ids; unlocks and slots come from upstream data.
     supplemental = [
-        (391, "埃癸斯", "跨领域交流", [{"kind": "speed_flat", "value": 10.0}], "unknown missing-clue probability"),
-        (392, "虎狼丸", "虎狼丸的报恩", [{"kind": "speed_flat", "value": 30.0}], None),
-        (393, "克莱门莎", "谈判技巧", [{"kind": "speed_flat", "value": 20.0}, {"kind": "mood_delta", "value": 1.0}], None),
-        (394, "克莱门莎", "合作原则", [{"kind": "speed_if_room_occupancy_at_least", "count": 2, "value": 15.0}, {"kind": "mood_if_room_occupancy_at_least", "count": 2, "value": 1.0}], None),
-        (395, "德·托莱多", "拉拢听众", [{"kind": "speed_flat", "value": 20.0}, {"kind": "mood_delta", "value": -0.25}], None),
-        (396, "德·托莱多", "聚众宣讲", [{"kind": "speed_flat", "value": 30.0}, {"kind": "mood_delta", "value": -0.25}], None),
+        (391, "埃癸斯", "跨领域交流", [{"kind": "speed_flat", "value": 10.0}], "unknown missing-clue probability", None),
+        (392, "虎狼丸", "虎狼丸的报恩", [{"kind": "speed_flat", "value": 30.0}], None, None),
+        (393, "克莱门莎", "谈判技巧", [{"kind": "speed_flat", "value": 20.0}, {"kind": "mood_delta", "value": 1.0}], None, None),
+        (394, "克莱门莎", "合作原则", [{"kind": "speed_if_room_occupancy_at_least", "count": 2, "value": 15.0}, {"kind": "mood_if_room_occupancy_at_least", "count": 2, "value": 1.0}], None, None),
+        (395, "德·托莱多", "拉拢听众", [{"kind": "speed_flat", "value": 20.0}, {"kind": "mood_delta", "value": -0.25}], None, None),
+        (396, "德·托莱多", "聚众宣讲", [{"kind": "speed_flat", "value": 30.0}, {"kind": "mood_delta", "value": -0.25}], None, None),
+        (397, "珊比", "前任金牌接线员", [{"kind": "speed_flat", "value": 45.0}], None, None),
+        (398, "初旬", "社会化训练·α", [{"kind": "speed_flat", "value": 30.0}, {"kind": "mood_delta", "value": 1.0}], None, None),
+        (399, "初旬", "社会化训练·β", [{"kind": "speed_flat", "value": 45.0}, {"kind": "mood_delta", "value": 1.0}], None, None),
+        (400, "岳羽由加莉", "独立调查", [{"kind": "speed_flat", "value": 30.0}, {"kind": "mood_delta", "value": -0.25}], None, None),
+        (401, "罗德岛隐秘队", "隐秘专家", [{"kind": "speed_if_operator_in_control", "operator": "焰狐龙梓兰", "value": 10.0}], "unknown missing-clue probability", None),
+        (402, "嘉辛塔", "坎贝尔之名", [{"kind": "speed_flat", "value": 20.0}], None, None),
+        (403, "奥尔佳", "外交禀赋", [{"kind": "speed_flat", "value": 10.0}], None, None),
+        (404, "奥尔佳", "群策群力", [{"kind": "speed_flat", "value": 10.0}], None, "peer faction condition"),
+        (405, "罗兰", "茶会邀约", [], "unknown missing-clue probability", None),
     ]
-    for row_id, name, skill_name, effects, ignored in supplemental:
+    for row_id, name, skill_name, effects, ignored, unsupported in supplemental:
         matched = []
         for slot, slot_data in enumerate(building["chars"][name_to_id[name]]["buffChar"]):
             for buff_data in slot_data["buffData"]:
@@ -218,7 +242,7 @@ def main() -> None:
                         "row_id": row_id, "facility": "office" if buff["roomType"] == "HIRE" else "meeting",
                         "operator": name, "skill": skill_name, "buff_id": buff_data["buffId"], "slot": slot,
                         "min_elite": int(str(cond["phase"]).removeprefix("PHASE_")), "min_level": int(cond["level"]),
-                        "effects": effects, "ignored": ignored, "unsupported": None,
+                        "effects": effects, "ignored": ignored, "unsupported": unsupported,
                     })
         if len(matched) != 1:
             raise SystemExit(f"ambiguous supplemental game-data skill: {name} / {skill_name}")
@@ -226,10 +250,10 @@ def main() -> None:
 
     output = {
         "version": 1,
-        "scope": {"office_rows": [172, 214], "meeting_rows": [324, 390], "supplemental_rows": [391, 396]},
+        "scope": {"office_rows": [172, 214], "meeting_rows": [324, 390], "supplemental_rows": [391, 405]},
         "entries": entries,
     }
-    args.output.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    args.output.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

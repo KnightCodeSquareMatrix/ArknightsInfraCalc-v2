@@ -391,6 +391,10 @@ fn resolve_base_core(
         );
     }
 
+    if let Some(instances) = instances {
+        collect_active_converter_buffs(blueprint, assignment, instances, &mut active_global_buffs);
+    }
+
     layout.global.run_conversions(&active_global_buffs);
 
     if let Some(instances) = instances {
@@ -1201,6 +1205,71 @@ fn instance_tags(
     instances
         .map(|inst| inst.tags_for(name, tier))
         .unwrap_or_default()
+}
+
+fn collect_active_converter_buffs(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &OperatorInstances,
+    active_global_buffs: &mut HashSet<(String, String)>,
+) {
+    for room in &blueprint.rooms {
+        for op in assignment.operators_in(&room.id) {
+            if matches!(room.kind, FacilityKind::Dormitory | FacilityKind::Office) && op.elite < 2 {
+                continue;
+            }
+            for bid in resolve_assigned_facility_buff_ids(instances, op, room.kind) {
+                if crate::global_resource::CONVERSIONS
+                    .iter()
+                    .any(|conv| conv.converter_buff_id == bid)
+                {
+                    active_global_buffs.insert((op.name.clone(), bid));
+                }
+            }
+        }
+    }
+}
+
+fn resolve_assigned_facility_buff_ids(
+    instances: &OperatorInstances,
+    op: &AssignedOperator,
+    kind: FacilityKind,
+) -> Vec<String> {
+    let tier = op.tier();
+    match kind {
+        FacilityKind::TradePost => instances.resolve_trade_buff_ids(&op.name, tier),
+        FacilityKind::Factory => instances.resolve_manufacture_buff_ids(&op.name, tier),
+        FacilityKind::PowerPlant => instances.resolve_power_buff_ids(&op.name, tier),
+        FacilityKind::ControlCenter => instances.resolve_control_buff_ids(&op.name, tier),
+        FacilityKind::Dormitory => instances.resolve_dorm_buff_ids(&op.name, tier),
+        FacilityKind::Office => instances.resolve_office_buff_ids(&op.name, tier),
+        FacilityKind::MeetingRoom
+        | FacilityKind::TrainingRoom
+        | FacilityKind::Workshop
+        | FacilityKind::Recycle => {
+            let facility = match kind {
+                FacilityKind::MeetingRoom => "meeting",
+                FacilityKind::TrainingRoom => "training",
+                FacilityKind::Workshop => "workshop",
+                FacilityKind::Recycle => "recycle",
+                _ => return Vec::new(),
+            };
+            let Some(binding) = instances
+                .get(&op.name, tier)
+                .and_then(|inst| inst.facilities.get(facility))
+            else {
+                return Vec::new();
+            };
+            let tier0 = (tier == PromotionTier::TierUp)
+                .then(|| {
+                    instances
+                        .get(&op.name, PromotionTier::Tier0)
+                        .and_then(|inst| inst.facilities.get(facility))
+                })
+                .flatten();
+            crate::instances::resolve_buff_ids(tier, binding, tier0)
+        }
+    }
 }
 
 fn resolve_buff_ids(

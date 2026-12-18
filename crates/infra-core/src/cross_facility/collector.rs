@@ -55,11 +55,12 @@ pub fn collect_global_atoms(
                         continue;
                     }
                     // 精0/精1 的宿舍与办公室干员默认跳过全局 atom，防止低练度
-                    // 资源（梦境/小节/记忆碎片等）误入感知门槛链；塑心「无声共鸣」
+                    // 资源（小节/记忆碎片等）误入感知门槛链；塑心「无声共鸣」与爱丽丝「睡前故事」
                     // 按 PRTS 在精0 开放，其 SilentEcho 产出不受该保护影响。
                     if matches!(room.kind, FacilityKind::Dormitory | FacilityKind::Office)
                         && op.elite < 2
                         && !produces_silent_echo(atom)
+                        && !produces_dream(atom)
                     {
                         continue;
                     }
@@ -99,6 +100,11 @@ pub fn collect_global_atoms(
     });
 
     entries
+}
+
+/// 是否为爱丽丝「睡前故事」式的 `Dream` 产出 atom（精0 即生效）。
+fn produces_dream(atom: &EffectAtom) -> bool {
+    matches!(atom.action, Action::StateProduce { ref key, .. } if key == "Dream")
 }
 
 /// 是否为塑心「无声共鸣」式的 `SilentEcho` 产出 atom（精0 即生效）。

@@ -9,7 +9,7 @@
 
 | 路径 | 职责 | 说明 |
 |---|---|---|
-| `crates/infra-core/` | 机制解释、搜索、编排、排班、导出、练卡建议 | 37 个 `pub mod`；M2 已移除 `candidate.rs`、`bake*`、`layout/system.rs`，新增契约（`contracts`）、取消（`cancel`）、运行态（`runtime`）、手排评估（`manual_eval`）、心情模拟（`mood_sim`）模块 |
+| `crates/infra-core/` | 机制解释、搜索、编排、排班、导出、练卡建议 | 38 个 `pub mod`；M2 已移除 `candidate.rs`、`bake*`、`layout/system.rs`，新增契约（`contracts`）、取消（`cancel`）、运行态（`runtime`）、手排评估（`manual_eval`）、心情模拟（`mood_sim`）模块 |
 | `crates/infra-cli/` | CLI 分发、HTTP 服务 `http-serve`、契约导出、格式化输出、验证回归 | 12 个顶层命令，`crates/infra-cli/src/` 下 23 个 `.rs` 源码文件（含 `crates/infra-cli/build.rs` 共 24 个 `.rs`） |
 | `data/` | 技能、干员实例、声明式编排规则、shortcut、心情模拟模型、夹具 | 不裁决业务语义；`orchestration_rules.json`（10 条）承载声明式编排规则（`4gold` 局部准入与高感知延迟资格由 Rust 逻辑裁决） |
 | `contracts/` | `http-v1` JSON Schema / OpenAPI 3.0.3 / TS 契约（`contract_version = 2`）、`training_advice.narrative` v1 | 协议字段以强类型机器 schema 为准（禁止 `SolverJsonValue` / `Any`）；旧 `plan-compute-v1..v8` 已退役删除 |
@@ -18,7 +18,7 @@
 
 ## `infra-core` 模块索引
 
-以下表格覆盖 `crates/infra-core/src/lib.rs` 全部 37 个 `pub mod`（由 `check_repository_facts.py` 强制核对）：
+以下表格覆盖 `crates/infra-core/src/lib.rs` 全部 38 个 `pub mod`（由 `check_repository_facts.py` 强制核对）：
 
 | 模块 | 源码入口 | 核心职责与 M2 子模块结构 |
 |---|---|---|
@@ -47,6 +47,7 @@
 | `power` | `crates/infra-core/src/power/mod.rs` | 发电站 L1/L2 效率、暖机与无人机充能结算 |
 | `profile` | `crates/infra-core/src/profile.rs` | 门面（19 行）+ `profile/` 3 子模块（`counters`, `json`, `trace`）：热点计数器与性能埋点 |
 | `recycle` | `crates/infra-core/src/recycle.rs` | 回收站静态技能效率计算与双人选型支持 |
+| `resolved_shift` | `crates/infra-core/src/resolved_shift.rs` | 固定槽位物理世界投影与 `dorm_slot_locks` 规范化 |
 | `response_dependency` | `crates/infra-core/src/response_dependency.rs` | 门面（13 行）+ `response_dependency/` 2 子模块（`runtime`, `types`）：加载与解析 `producer_rules.json` |
 | `roster` | `crates/infra-core/src/roster.rs` | 干员花名册与基础练度结构 |
 | `runtime` | `crates/infra-core/src/runtime.rs` | `SolverCoreData` 只读数据集载体与全库 `OnceLock` 启动预热 |

@@ -104,8 +104,10 @@ impl SupportRegistry {
                 SupportFacility::Meeting
             } else if (391..=394).contains(&entry.row_id) {
                 SupportFacility::Meeting
-            } else if (395..=396).contains(&entry.row_id) {
+            } else if (395..=400).contains(&entry.row_id) {
                 SupportFacility::Office
+            } else if (401..=405).contains(&entry.row_id) {
+                SupportFacility::Meeting
             } else {
                 return Err(Error::msg(format!(
                     "support registry row {} is outside the bounded scope",
@@ -132,12 +134,12 @@ impl SupportRegistry {
                 )));
             }
         }
-        if rows.len() != 116
+        if rows.len() != 125
             || !(172..=214).all(|row| rows.contains(&row))
-            || !(324..=396).all(|row| rows.contains(&row))
+            || !(324..=405).all(|row| rows.contains(&row))
         {
             return Err(Error::msg(
-                "support registry does not cover the 110 baseline and 6 supplemental rows",
+                "support registry does not cover the 110 baseline and 15 supplemental rows",
             ));
         }
         Ok(())

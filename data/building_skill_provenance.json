@@ -57,6 +57,38 @@
       "source_buff_id": "trade_ord_spd[000]",
       "status": "accepted",
       "note": "本地 trade atom 与上游 phase 0 的 20% 效果对应"
+    },
+    {
+      "operator": "结城理",
+      "facility": "control",
+      "local_buff_id": "control_prod_spd_999",
+      "source_buff_id": "control_prod_spd[999]",
+      "status": "accepted",
+      "note": "本地下划线 ID 与上游 phase 0 制造生产力 +2% 效果对应"
+    },
+    {
+      "operator": "结城理",
+      "facility": "manufacture",
+      "local_buff_id": "manu_prod_spd&bd_000",
+      "source_buff_id": "manu_prod_spd&bd[000]",
+      "status": "accepted",
+      "note": "本地下划线 ID 与上游 phase 2 的 +20% 与 S.E.E.S. +5%/人（上限+20%）效果对应"
+    },
+    {
+      "operator": "埃癸斯",
+      "facility": "power",
+      "local_buff_id": "power_rec_spd_P2_999",
+      "source_buff_id": "power_rec_spd_P2[999]",
+      "status": "accepted",
+      "note": "本地下划线 ID 与上游 phase 0 充能 +15% 及结城理在制造站额外 +5% 效果对应"
+    },
+    {
+      "operator": "岳羽由加莉",
+      "facility": "office",
+      "local_buff_id": "hire_spd_cost_999",
+      "source_buff_id": "hire_spd_cost[999]",
+      "status": "accepted",
+      "note": "本地下划线 ID 与上游 phase 0 联络速度 +30%（心情 -0.25/h 另见 support registry / mood_model）对应"
     }
   ]
 }

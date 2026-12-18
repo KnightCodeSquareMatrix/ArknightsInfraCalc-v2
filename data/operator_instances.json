@@ -488,6 +488,12 @@
             "dorm_rec_oneself[030]"
           ],
           "stepwise": false
+        },
+        "office": {
+          "buff_ids": [
+            "hire_spd[030]"
+          ],
+          "stepwise": false
         }
       }
     },
@@ -1408,6 +1414,25 @@
         "manufacture": {
           "buff_ids": [
             "manu_formula_spd[211]"
+          ],
+          "stepwise": false
+        },
+        "office": {
+          "buff_ids": [
+            "hire_spd_cost[200]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "地灵@tier_0": {
+      "name": "地灵",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "office": {
+          "buff_ids": [
+            "hire_spd_cost[010]"
           ],
           "stepwise": false
         }
@@ -2367,6 +2392,25 @@
             "control_tra_limit&spd[010]"
           ],
           "stepwise": false
+        },
+        "office": {
+          "buff_ids": [
+            "hire_spd&clue2[260]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "戴菲恩@tier_0": {
+      "name": "戴菲恩",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "office": {
+          "buff_ids": [
+            "hire_spd&clue2[260]"
+          ],
+          "stepwise": false
         }
       }
     },
@@ -2617,6 +2661,12 @@
             "dorm_hireToRecAll[000]"
           ],
           "stepwise": false
+        },
+        "office": {
+          "buff_ids": [
+            "hire_spd_cost[210]"
+          ],
+          "stepwise": false
         }
       }
     },
@@ -2761,6 +2811,12 @@
         "control": {
           "buff_ids": [
             "control_mp_cost&faction[020]"
+          ],
+          "stepwise": false
+        },
+        "office": {
+          "buff_ids": [
+            "hire_spd&clue2[250]"
           ],
           "stepwise": false
         }
@@ -3248,6 +3304,25 @@
         "trade": {
           "buff_ids": [
             "trade_ord_spd&limit[010]"
+          ],
+          "stepwise": false
+        },
+        "office": {
+          "buff_ids": [
+            "hire_spd[020]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "梓兰@tier_0": {
+      "name": "梓兰",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "office": {
+          "buff_ids": [
+            "hire_spd[020]"
           ],
           "stepwise": false
         }
@@ -3783,6 +3858,12 @@
         "manufacture": {
           "buff_ids": [
             "manu_prod_spd[021]"
+          ],
+          "stepwise": false
+        },
+        "office": {
+          "buff_ids": [
+            "hire_spd[032]"
           ],
           "stepwise": false
         }
@@ -4473,7 +4554,14 @@
       "tags": [
         "cc.g.snhunt"
       ],
-      "facilities": {}
+      "facilities": {
+        "control": {
+          "buff_ids": [
+            "control_hire_spd_all[000]"
+          ],
+          "stepwise": false
+        }
+      }
     },
     "焰狐龙梓兰@tier_up": {
       "name": "焰狐龙梓兰",
@@ -5503,6 +5591,12 @@
         "recycle": {
           "buff_ids": [
             "recycle_spd&cost[010]"
+          ],
+          "stepwise": false
+        },
+        "workshop": {
+          "buff_ids": [
+            "workshop_formula_device[080]"
           ],
           "stepwise": false
         }
@@ -6555,6 +6649,25 @@
         "dorm": {
           "buff_ids": [
             "dorm_rec_single&oneself[012]"
+          ],
+          "stepwise": false
+        },
+        "office": {
+          "buff_ids": [
+            "hire_spd[031]"
+          ],
+          "stepwise": false
+        }
+      }
+    },
+    "酸糖@tier_0": {
+      "name": "酸糖",
+      "tier": "tier_0",
+      "tags": [],
+      "facilities": {
+        "office": {
+          "buff_ids": [
+            "hire_spd[031]"
           ],
           "stepwise": false
         }
@@ -7659,7 +7772,14 @@
       "tags": [
         "cc.g.snhunt"
       ],
-      "facilities": {}
+      "facilities": {
+        "dorm": {
+          "buff_ids": [
+            "dorm_rec_single&tag[000]"
+          ],
+          "stepwise": false
+        }
+      }
     },
     "龙舌兰@tier_0": {
       "name": "龙舌兰",
@@ -7942,6 +8062,12 @@
             "meet_spd_hast[000]"
           ],
           "stepwise": true
+        },
+        "office": {
+          "buff_ids": [
+            "hire_spd[001]"
+          ],
+          "stepwise": false
         }
       }
     },
@@ -8135,7 +8261,8 @@
       "facilities": {
         "office": {
           "buff_ids": [
-            "hire_spd_cost[120]"
+            "hire_spd_cost[120]",
+            "hire_spd_bd_n1_n1[300]"
           ],
           "stepwise": true
         }
@@ -8384,6 +8511,12 @@
             "hire_spd_cost_999"
           ],
           "stepwise": true
+        },
+        "training": {
+          "buff_ids": [
+            "train_spd_doubleProf3[999]"
+          ],
+          "stepwise": false
         }
       }
     },
@@ -8435,6 +8568,12 @@
             "power_rec_spd_P2_999"
           ],
           "stepwise": true
+        },
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&bd[999]"
+          ],
+          "stepwise": false
         }
       }
     },
@@ -8461,7 +8600,9 @@
       ],
       "facilities": {
         "dorm": {
-          "buff_ids": [],
+          "buff_ids": [
+            "dorm_rec_all[999]"
+          ],
           "stepwise": false
         }
       }
@@ -8489,8 +8630,16 @@
       ],
       "facilities": {
         "dorm": {
-          "buff_ids": [],
-          "stepwise": true
+          "buff_ids": [
+            "dorm_rec_all[999]"
+          ],
+          "stepwise": false
+        },
+        "meeting": {
+          "buff_ids": [
+            "meet_spd&exchange[999]"
+          ],
+          "stepwise": false
         }
       }
     },
@@ -9091,7 +9240,20 @@
       "tags": [
         "cc.g.snhunt"
       ],
-      "facilities": {}
+      "facilities": {
+        "dorm": {
+          "buff_ids": [
+            "dorm_rec_single&tag[000]"
+          ],
+          "stepwise": false
+        },
+        "meeting": {
+          "buff_ids": [
+            "meet_spd_notOwned_P[000]"
+          ],
+          "stepwise": false
+        }
+      }
     },
     "12F@tier_0": {
       "name": "12F",

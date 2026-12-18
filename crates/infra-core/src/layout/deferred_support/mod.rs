@@ -62,6 +62,7 @@ pub(crate) fn plan_allows_perception_consumers(
 pub enum DeferredSupportId {
     SenshiDormSupport,
     UlpianusDormAnchor,
+    DreamHighestDormSupport,
     PerceptionHighestDormSupport,
     PerceptionMaxOccupancyDormSupport,
     DurinTradeSupport,
@@ -114,7 +115,7 @@ impl SupportSpec {
     }
 }
 
-pub fn registry() -> &'static [SupportSpec; 8] {
+pub fn registry() -> &'static [SupportSpec; 9] {
     &ALL_SUPPORT_SPECS
 }
 
@@ -216,6 +217,7 @@ pub(super) fn project_optimistic_support_layout(
         workforce.manu_workforce.push(makoto.to_owned());
     }
 
+    let mut projected_outputs = HashSet::new();
     for (name, progress) in owned_operators(input.operbox) {
         if occupied.contains(name) || input.excluded_supply.contains(name) {
             continue;
@@ -231,8 +233,20 @@ pub(super) fn project_optimistic_support_layout(
             if let Some((key, amount, buff)) =
                 specs::optimistic_dorm_output(spec.id, name, max_dorm_level, max_dorm_beds)
             {
-                layout.global.add(key, f64::from(amount));
+                if projected_outputs.insert((name, key)) {
+                    layout.global.add(key, f64::from(amount));
+                }
                 active_buffs.insert((name.to_owned(), buff.to_owned()));
+                if op.elite >= 2 && name == "爱丽丝" {
+                    for bid in instances.resolve_dorm_buff_ids(name, op.tier()) {
+                        if crate::global_resource::CONVERSIONS
+                            .iter()
+                            .any(|conv| conv.converter_buff_id == bid)
+                        {
+                            active_buffs.insert((name.to_owned(), bid));
+                        }
+                    }
+                }
             }
             idle_sui += usize::from(spec.id == SuiProactiveFill);
         }
@@ -495,6 +509,14 @@ pub(crate) fn projected_deferred_perception(
         }) {
             base_layout.global.add(key, f64::from(amount));
             active_buffs.insert((name.into(), buff.into()));
+            for bid in instances.resolve_dorm_buff_ids(name, PromotionTier::TierUp) {
+                if crate::global_resource::CONVERSIONS
+                    .iter()
+                    .any(|conv| conv.converter_buff_id == bid)
+                {
+                    active_buffs.insert((name.into(), bid));
+                }
+            }
         }
     }
     base_layout.global.run_conversions(&active_buffs);
@@ -668,7 +690,8 @@ pub(crate) fn four_gold_preserves_four_durins(
     physical >= 4 || physical + idle_durin_count(assignment, operbox, instances, excluded) >= 4
 }
 
-const FOUR_DURIN_SUPPORT_ORDER: [DeferredSupportId; 2] = [
+const FOUR_DURIN_SUPPORT_ORDER: [DeferredSupportId; 3] = [
+    DeferredSupportId::DreamHighestDormSupport,
     DeferredSupportId::PerceptionHighestDormSupport,
     DeferredSupportId::DurinTradeSupport,
 ];
@@ -691,6 +714,7 @@ pub(crate) fn can_materialize_four_durins(
         return true;
     }
     let mut occupied = assignment.occupied_operator_names();
+    let mut has_alice = occupied.contains("爱丽丝");
     let candidates: Vec<_> = owned_operators(operbox)
         .filter(|(name, _)| !occupied.contains(*name) && !excluded.contains(*name))
         .map(|(name, progress)| {
@@ -724,6 +748,7 @@ pub(crate) fn can_materialize_four_durins(
             id,
             |tag| if tag == TAG_DURIN { durin_count } else { 0 },
             false,
+            has_alice,
             0,
             false,
         );
@@ -738,6 +763,7 @@ pub(crate) fn can_materialize_four_durins(
                     .is_some()
             {
                 occupied.insert(op.name.clone());
+                has_alice |= op.name == "爱丽丝";
                 durin_count += usize::from(tags.iter().any(|tag| tag == TAG_DURIN));
                 demand -= 1;
             }
@@ -790,6 +816,7 @@ pub fn materialize_linear_supports(
     let mut power_consumer = false;
     let mut members = HashMap::<_, HashSet<_>>::new();
     let mut has_ulpianus = false;
+    let mut has_alice = false;
     let mut non_dorm_sui = HashSet::new();
     let rooms: HashMap<_, _> = blueprint
         .rooms
@@ -825,6 +852,7 @@ pub fn materialize_linear_supports(
             }
             if room.kind != FacilityKind::MeetingRoom {
                 has_ulpianus |= op.name == ULPIANUS_NAME;
+                has_alice |= op.name == "爱丽丝";
                 for tag in tags {
                     members.entry(tag).or_default().insert(op.name.clone());
                 }
@@ -896,6 +924,7 @@ pub fn materialize_linear_supports(
             id,
             |tag| members.get(tag).map_or(0, HashSet::len),
             has_ulpianus,
+            has_alice,
             non_dorm_sui.len(),
             power_consumer,
         );
@@ -920,6 +949,7 @@ pub fn materialize_linear_supports(
             let operator_name = op.name.clone();
             occupied.insert(operator_name.clone());
             has_ulpianus |= operator_name == ULPIANUS_NAME;
+            has_alice |= operator_name == "爱丽丝";
             for tag in instances.tags_for(&operator_name, op.tier()) {
                 if room.kind != FacilityKind::Dormitory && tag == specs::SUI_TAG {
                     non_dorm_sui.insert(operator_name.clone());

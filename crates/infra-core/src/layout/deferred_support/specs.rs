@@ -21,9 +21,14 @@ use SwitchPolicy::*;
 pub(super) const SEES_TAG: &str = "cc_tag_sees";
 pub(super) const SUI_TAG: &str = "cc.g.sui";
 
-pub const ALL_SUPPORT_SPECS: [SupportSpec; 8] = [
+pub const ALL_SUPPORT_SPECS: [SupportSpec; 9] = [
     SupportSpec::new(SenshiDormSupport, RequiresProactiveFlag, HighestLevelDorm),
     SupportSpec::new(UlpianusDormAnchor, RequiresProactiveFlag, DormThenWorkshop),
+    SupportSpec::new(
+        DreamHighestDormSupport,
+        AlwaysIfActiveConsumer,
+        HighestLevelDorm,
+    ),
     SupportSpec::new(
         PerceptionHighestDormSupport,
         AlwaysIfActiveConsumer,
@@ -101,6 +106,7 @@ pub fn consumes(
         UlpianusDormAnchor => room.kind == TradePost && atoms().any(|a| {
             matches!(&a.condition, Some(Condition::OperatorInBase { name }) if name == ULPIANUS_NAME)
         }),
+        DreamHighestDormSupport => matches!(room.kind, Factory | TradePost) && reads(&["Dream"]),
         PerceptionHighestDormSupport => matches!(room.kind, Factory | TradePost)
             && reads(&["Perception", "ThoughtChainRing", "SilentEcho"]),
         PerceptionMaxOccupancyDormSupport => room.kind == TradePost && reads(&["SilentEcho"]),
@@ -148,6 +154,7 @@ pub(super) fn supply_with_tags(
     match id {
         SenshiDormSupport => op.elite >= 2 && dorm(&["dorm_rec_bd_dungeon[000]"]),
         UlpianusDormAnchor => op.name == ULPIANUS_NAME,
+        DreamHighestDormSupport => op.name == "爱丽丝" && dorm(&["dorm_rec_bd_n1_n2[000]"]),
         PerceptionHighestDormSupport => {
             op.elite >= 2
                 && match op.name.as_str() {
@@ -175,6 +182,7 @@ pub(super) fn optimistic_dorm_output(
     use GlobalResourceKey::*;
 
     let (key, amount, buff) = match (id, name) {
+        (DreamHighestDormSupport, "爱丽丝") => (Dream, max_level, "dorm_rec_bd_n1_n2[000]"),
         (PerceptionHighestDormSupport, "爱丽丝") => (Dream, max_level, "dorm_rec_bd_n1_n2[000]"),
         (PerceptionHighestDormSupport, "车尔尼") => {
             (MusicalSection, max_level, "dorm_rec_bd_n1_n3[000]")
@@ -207,6 +215,11 @@ pub fn remaining_demand(
             .effective_base_presence
             .iter()
             .any(|name| name == ULPIANUS_NAME),
+        workforce
+            .by_room
+            .values()
+            .flatten()
+            .any(|op| op.name == "爱丽丝"),
         usize::from(workforce.sui_non_dorm_operator_count),
         power_consumer,
     )
@@ -216,11 +229,13 @@ pub(super) fn demand_after_natural(
     id: DeferredSupportId,
     tagged_count: impl Fn(&str) -> usize,
     has_ulpianus: bool,
+    has_alice: bool,
     non_dorm_sui: usize,
     power_consumer: bool,
 ) -> usize {
     match id {
         UlpianusDormAnchor => usize::from(!has_ulpianus),
+        DreamHighestDormSupport => usize::from(!has_alice),
         DurinTradeSupport => 4usize.saturating_sub(tagged_count(TAG_DURIN)),
         SeesCrossStationSupport => 4usize.saturating_sub(tagged_count(SEES_TAG)),
         RhineCrossStationSupport => {
