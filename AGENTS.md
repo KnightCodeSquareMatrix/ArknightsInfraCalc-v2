@@ -20,6 +20,7 @@
 ## 3. 验收、跨仓与发布
 
 - 本仓 Rust/Python 源码遵循既有无 `#[test]`/`unittest`/`pytest` 政策（选人/排班/导出改动靠 `--assert-invariants` + 批量 Box，局部修复靠 `infra-cli verify --all` 与外部探针脚本），但**严禁将该政策带入下游 Web/Check 仓**；`plan` 探针输出传 `--output-dir /tmp/...`。
+- **每次求解器改动必跑线上千盒新旧对照**：涉及 `crates/infra-core/`、`crates/infra-cli/` 或运行时 `data/` 改动在本地编译与探针通过后，须按 `arknights-prod-replay-compare` 在 `114.66.55.78` 隔离目录对线上生产基线执行 1000 个去重真实请求新旧对照（开启 `assert_invariants: true`），确认零新增不变量/非超时报错、对新增 408 盒单并发复测排抖并对 Pass 3 真实下降逐盒归因后再提交或发布。
 - 跨边界改动须用待发布制品经真实 `http-serve` 入口验证合法结果与最小非法反例（4xx 拒绝且无副作用）；启用能力缺必要依赖时须显式失败，禁止静默降级或掩盖失败。
 - 变更接口、CLI 命令、传输协议或运行时数据时，遵循 [`.agents/rules/riic-web-contract.md`](.agents/rules/riic-web-contract.md) 与 `riic-cross-repo-sync`，核对 Web、Check（`solver-probe` / `runner-core`）、历史 bundle 共存与回滚组合；发布以干净树 + 可验证 provenance 及真实冒烟为准。
 - 契约先审。选人、排班、导出、跨设施机制与跨模块的中高风险改动，以及表结构、计费/鉴权、提示词/模型、公共契约、验证与发布门禁的高风险改动，先审受影响契约。
@@ -31,5 +32,5 @@
 
 - 构建与文档门禁：`cargo fmt --all && cargo build --release -p infra-cli`；`python3 scripts/codex/{docs_inventory,generate_agent_index,query_project_knowledge}.py --check` 与 `python3 scripts/codex/check_repository_facts.py`；制品门禁自检：`python3 scripts/verify_solver_provenance_gates.py`。
 - 核心文档：[文档总索引](docs/INDEX.md) · [项目地图](docs/PROJECT_MAP.md) · [接口与导出契约](docs/接口与导出契约.md) · [排班与轮换实现](docs/排班与轮换实现.md) · [机制防错](docs/机制防错与知识库引用.md) · [定向查询工具](scripts/codex/README.md)。
-- 按需 Skills：机制/解锁 `arknights-mechanics-contract`、`arknights-building-skill-audit`｜体系/终态 `arknights-system-audit`、`arknights-invariant-gate`｜跨仓/运维 `riic-cross-repo-sync`、`arknights-solver-deploy`、`arknights-batch-quality-api`、`arknights-feedback-sync`。
+- 按需 Skills：机制/解锁 `arknights-mechanics-contract`、`arknights-building-skill-audit`｜体系/终态 `arknights-system-audit`、`arknights-invariant-gate`｜跨仓/运维 `riic-cross-repo-sync`、`arknights-solver-deploy`、`arknights-batch-quality-api`、`arknights-feedback-sync`、`arknights-prod-replay-compare`。
 - 全局技能按职责配合使用。通用复审规程见 `design-and-review`，CLI 调用与读写沙箱参数见 `codex`，生产入口验收见 `production-contract-gate`，发布与交接见 `release-and-handoff`。
