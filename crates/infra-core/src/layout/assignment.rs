@@ -552,6 +552,15 @@ pub struct BaseAssignment {
 }
 
 impl BaseAssignment {
+    /// 返回用于终态真实效率评估的副本：仅解除选人期的跨站禁用标志，
+    /// 保留 `work_hours` 与全部房间落位，不改变原 `BaseAssignment.auto_rotation`
+    /// （供 `mood/eta.rs`、不变量与序列化口径继续识别自动轮换身份）。
+    pub(crate) fn for_final_efficiency_eval(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.auto_rotation = false;
+        cloned
+    }
+
     pub fn clear_deferred_supports(&mut self) {
         let mut placed: HashMap<_, HashSet<_>> = HashMap::new();
         for placement in std::mem::take(&mut self.deferred_support_placements) {

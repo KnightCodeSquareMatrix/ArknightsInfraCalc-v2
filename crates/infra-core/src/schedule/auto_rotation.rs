@@ -502,12 +502,19 @@ pub fn schedule_auto_rotation(
             backup.assignment.operators_in(&room.id).to_vec(),
         );
     }
-    crate::layout::assign::refresh_standalone_efficiency(
+    crate::layout::assign::refresh_final_standalone_efficiency(
         blueprint,
         instances,
         table,
         &options,
         &mut main.assignment,
+    )?;
+    crate::layout::assign::refresh_final_standalone_efficiency(
+        blueprint,
+        instances,
+        table,
+        &backup_options,
+        &mut backup.assignment,
     )?;
     main.plan.resolve_actual_producer_dependencies(
         blueprint,
@@ -538,14 +545,14 @@ pub fn schedule_auto_rotation(
     let effective_mood = options.effective_mood()?;
     let main_resolved = crate::layout::resolve_base(
         blueprint,
-        &main.assignment,
+        &main.assignment.for_final_efficiency_eval(),
         Some(instances),
         Some(table),
         effective_mood,
     )?;
     let backup_resolved = crate::layout::resolve_base(
         blueprint,
-        &backup.assignment,
+        &backup.assignment.for_final_efficiency_eval(),
         Some(instances),
         Some(table),
         effective_mood,

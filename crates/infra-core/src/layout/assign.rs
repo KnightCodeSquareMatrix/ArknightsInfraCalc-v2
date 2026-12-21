@@ -510,11 +510,39 @@ pub(crate) fn refresh_standalone_efficiency(
     options: &AssignBaseOptions,
     assignment: &mut BaseAssignment,
 ) -> Result<()> {
+    refresh_standalone_efficiency_inner(blueprint, instances, table, options, assignment, false)
+}
+
+pub(crate) fn refresh_final_standalone_efficiency(
+    blueprint: &BaseBlueprint,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+    assignment: &mut BaseAssignment,
+) -> Result<()> {
+    refresh_standalone_efficiency_inner(blueprint, instances, table, options, assignment, true)
+}
+
+fn refresh_standalone_efficiency_inner(
+    blueprint: &BaseBlueprint,
+    instances: &OperatorInstances,
+    table: &SkillTable,
+    options: &AssignBaseOptions,
+    assignment: &mut BaseAssignment,
+    final_cross_station: bool,
+) -> Result<()> {
     options.cancel.check()?;
     let effective_mood = options.effective_mood()?;
+    let eval_assignment;
+    let resolve_assignment = if final_cross_station {
+        eval_assignment = assignment.for_final_efficiency_eval();
+        &eval_assignment
+    } else {
+        &*assignment
+    };
     let resolved = crate::layout::resolve_base(
         blueprint,
-        assignment,
+        resolve_assignment,
         Some(instances),
         Some(table),
         effective_mood,

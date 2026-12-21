@@ -116,7 +116,7 @@ fn evaluate_base_assignment_efficiencies_inner(
     let model = resolve_mood_model(mood_model)?;
     let full_mood = model.mood_cap;
     let mood_model_key = crate::search::memo::encode_deterministic_mood_model(model)?;
-    let mut evaluation_assignment = assignment.clone();
+    let mut evaluation_assignment = assignment.for_final_efficiency_eval();
     evaluation_assignment.work_hours = Some(shift_hours);
     let resolved = resolve_base(
         blueprint,
@@ -144,7 +144,7 @@ fn evaluate_base_assignment_efficiencies_inner(
                 table,
                 room,
                 resolved.gold_manu_line_count(),
-                evaluation_assignment.auto_rotation,
+                assignment.auto_rotation,
                 full_mood,
                 shift_hours,
                 assignment.operators_in(&room.id),
@@ -255,7 +255,7 @@ fn evaluate_base_assignment_efficiencies_inner(
             s.matches_manufacture_context(
                 table,
                 room,
-                evaluation_assignment.auto_rotation,
+                assignment.auto_rotation,
                 full_mood,
                 shift_hours,
                 &mood_model_key,

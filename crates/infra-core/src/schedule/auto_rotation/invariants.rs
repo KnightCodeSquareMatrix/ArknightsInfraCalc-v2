@@ -348,9 +348,17 @@ pub(crate) fn assert_auto_rotation_invariants_with_model_and_cancel(
             cancel: cancel.clone(),
             ..Default::default()
         };
+        let selection_resolved = crate::layout::resolve_base(
+            blueprint,
+            assignment,
+            Some(instances),
+            Some(table),
+            model.mood_cap,
+        )?;
+        assert_auto_cross_station_disabled(&selection_resolved)?;
         let mut recalculated = assignment.clone();
         recalculated.clear_all_room_efficiencies();
-        crate::layout::assign::refresh_standalone_efficiency(
+        crate::layout::assign::refresh_final_standalone_efficiency(
             blueprint,
             instances,
             table,
@@ -358,14 +366,14 @@ pub(crate) fn assert_auto_rotation_invariants_with_model_and_cancel(
             &mut recalculated,
         )?;
         cancel.check()?;
+        let final_assignment = assignment.for_final_efficiency_eval();
         let resolved = crate::layout::resolve_base(
             blueprint,
-            assignment,
+            &final_assignment,
             Some(instances),
             Some(table),
             model.mood_cap,
         )?;
-        assert_auto_cross_station_disabled(&resolved)?;
         for room_rotation in &report.rooms {
             cancel.check()?;
             let state = if index == 0 {
@@ -651,8 +659,8 @@ pub(super) fn auto_work_duration_issues_with_model(
     Ok(issues)
 }
 
-/// 核对自动轮换的终态结算环境：全部跨站资源、动态标签注入与跨站人员统计均清零，
-/// 仅允许中枢无条件 flat 效率注入生效。
+/// 核对自动轮换的选人期结算环境：全部跨站资源、动态标签注入与跨站人员统计均清零，
+/// 仅允许中枢无条件 flat 效率注入生效；终态效率评估与输出展示会另按真实跨站口径重算。
 fn assert_auto_cross_station_disabled(resolved: &crate::layout::ResolvedBase) -> Result<()> {
     let layout = &resolved.layout;
     if !layout.auto_rotation
