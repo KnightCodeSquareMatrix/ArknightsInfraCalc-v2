@@ -107,7 +107,38 @@ pub struct TaggedTradeInject {
 pub enum TradeTaggedCountScope {
     AllTradeRooms,
     CurrentTradeRoom,
+    CurrentTradeRoomThreshold { min: u8 },
     QualifiedTradeRooms { min: u8 },
+}
+
+impl TradeTaggedCountScope {
+    pub(crate) fn is_current_trade_room(self) -> bool {
+        matches!(
+            self,
+            Self::CurrentTradeRoom | Self::CurrentTradeRoomThreshold { .. }
+        )
+    }
+}
+
+impl TaggedTradeInject {
+    fn scoped_count(
+        &self,
+        all_trade_count: impl Fn(&str) -> u8,
+        current_room_count: impl Fn(&str) -> u8,
+        qualified_room_count: impl Fn(&str, u8, u8) -> u8,
+    ) -> u8 {
+        let tag = &self.target_tag;
+        match self.count_scope {
+            TradeTaggedCountScope::AllTradeRooms => all_trade_count(tag),
+            TradeTaggedCountScope::CurrentTradeRoom => current_room_count(tag),
+            TradeTaggedCountScope::CurrentTradeRoomThreshold { min } => {
+                u8::from(current_room_count(tag) >= min)
+            }
+            TradeTaggedCountScope::QualifiedTradeRooms { min } => {
+                qualified_room_count(tag, min, self.resolved_count)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -185,11 +216,21 @@ impl GlobalInjectManifest {
         current_room_count: impl Fn(&str) -> u8,
         qualified_room_count: impl Fn(&str, u8, u8) -> u8,
     ) -> f64 {
-        self.trade_eff_pct_by(|rule| match rule.count_scope {
-            TradeTaggedCountScope::AllTradeRooms => all_trade_count(&rule.target_tag),
-            TradeTaggedCountScope::CurrentTradeRoom => current_room_count(&rule.target_tag),
-            TradeTaggedCountScope::QualifiedTradeRooms { min } => {
-                qualified_room_count(&rule.target_tag, min, rule.resolved_count)
+        self.trade_eff_pct_by(|rule| {
+            rule.scoped_count(&all_trade_count, &current_room_count, &qualified_room_count)
+        })
+    }
+
+    pub(crate) fn trade_eff_pct_excluding_current_room(
+        &self,
+        all_trade_count: impl Fn(&str) -> u8,
+        qualified_room_count: impl Fn(&str, u8, u8) -> u8,
+    ) -> f64 {
+        self.trade_eff_pct_by(|rule| {
+            if rule.count_scope.is_current_trade_room() {
+                0
+            } else {
+                rule.scoped_count(&all_trade_count, |_| 0, &qualified_room_count)
             }
         })
     }
@@ -233,13 +274,8 @@ impl GlobalInjectManifest {
             .iter()
             .filter(|rule| rule.family == family)
             .map(|rule| {
-                let count = match rule.count_scope {
-                    TradeTaggedCountScope::AllTradeRooms => all_trade_count(&rule.target_tag),
-                    TradeTaggedCountScope::CurrentTradeRoom => current_room_count(&rule.target_tag),
-                    TradeTaggedCountScope::QualifiedTradeRooms { min } => {
-                        qualified_room_count(&rule.target_tag, min, rule.resolved_count)
-                    }
-                };
+                let count =
+                    rule.scoped_count(&all_trade_count, &current_room_count, &qualified_room_count);
                 f64::from(count) * rule.value_per_operator
             })
             .fold(static_value, f64::max)

@@ -2618,7 +2618,25 @@
       "skill_name": "挑大梁",
       "facility": "manufacture",
       "tier": "tier_up",
-      "atoms": []
+      "atoms": [
+        {
+          "selector": {
+            "tagged_count_in_base": {
+              "tag": "cc.g.blacksteel"
+            }
+          },
+          "action": {
+            "kind": "add_flat_eff_from_selector",
+            "params": {
+              "multiplier": 2.0,
+              "cap": 6.0,
+              "recipe": "gold"
+            }
+          },
+          "phase": "eff_var",
+          "phase_order": 20
+        }
+      ]
     },
     {
       "id": "manu_formula_spd&cost_bd[100]",
@@ -5478,7 +5496,7 @@
         {
           "id": "control_tra_limit&spd3[000]:trade_efficiency",
           "selector": {
-            "trade_stations_with_tagged_gte": {
+            "current_trade_room_tagged_gte": {
               "tag": "cc.g.karlan",
               "min": 3
             }
@@ -5603,14 +5621,10 @@
       "atoms": [
         {
           "id": "control_bd_spd[000]:manufacture_productivity",
-          "selector": {
-            "tagged_count_in_manu_sum": {
-              "tag": "cc.g.blacksteel"
-            }
-          },
           "action": {
-            "kind": "global_inject_manu_eff",
+            "kind": "global_inject_manu_tagged_eff",
             "params": {
+              "target_tag": "cc.g.blacksteel",
               "value": 5.0
             }
           },
@@ -5843,7 +5857,7 @@
           },
           "phase": "global_inject",
           "phase_order": 20,
-          "tag": "trade_passion_muzu"
+          "tag": "trade_global_flat"
         },
         {
           "id": "control_mp_bd&trade[000]:mood_delta",

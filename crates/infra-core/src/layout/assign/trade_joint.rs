@@ -87,9 +87,10 @@ fn allocate_trade_rooms(
         matches!(
             rule.count_scope,
             TradeTaggedCountScope::QualifiedTradeRooms { .. }
+                | TradeTaggedCountScope::CurrentTradeRoomThreshold { .. }
         )
     }) {
-        // Explicitly deferred domain (凛御银灰), retaining its current production path.
+        // Keep threshold-based effects on their existing production path.
         stage.finish();
         return Ok(None);
     }

@@ -137,7 +137,10 @@ fn reconciled_policy_upper_bound(
             Some(Selector::TaggedCountInTradeSum { tag }) => {
                 trade_slots.min(possible_tag_count(tag)) as f64
             }
-            Some(Selector::TradeStationsWithTaggedGte { tag, min }) => {
+            Some(
+                Selector::TradeStationsWithTaggedGte { tag, min }
+                | Selector::CurrentTradeRoomTaggedGte { tag, min },
+            ) => {
                 let min = usize::from(*min);
                 tagged_trade_rooms(min).min(
                     possible_tag_count(tag)
@@ -208,21 +211,18 @@ fn reconciled_policy_upper_bound(
                     .tag
                     .as_deref()
                     .unwrap_or(crate::control::INJECT_FAMILY_TRADE_GLOBAL_FLAT);
-                if let Some(Selector::TaggedCountInCurrentTradeRoom { tag }) = selector {
-                    (
-                        *value,
+                let (scale, slot) = match selector {
+                    Some(Selector::TaggedCountInCurrentTradeRoom { tag }) => (
                         trade_slots.min(possible_tag_count(tag)) as f64,
-                        Some(local_trade.entry(family).or_default()),
-                        1.,
-                    )
-                } else {
-                    (
-                        *value,
+                        local_trade.entry(family).or_default(),
+                    ),
+                    Some(Selector::CurrentTradeRoomTaggedGte { .. }) => (
                         fixed_scale(selector)?,
-                        Some(trade.entry(family).or_default()),
-                        1.,
-                    )
-                }
+                        local_trade.entry(family).or_default(),
+                    ),
+                    _ => (fixed_scale(selector)?, trade.entry(family).or_default()),
+                };
+                (*value, scale, Some(slot), 1.)
             }
             Action::GlobalInjectManuEff { value, recipe } => {
                 let family = atom

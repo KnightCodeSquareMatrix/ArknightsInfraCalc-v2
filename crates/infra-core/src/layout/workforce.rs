@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::instances::OperatorInstances;
 use crate::layout::assignment::{AssignedOperator, BaseAssignment};
@@ -41,6 +41,55 @@ pub const TAG_BLACKSTEEL: &str = "cc.g.blacksteel";
 pub const TAG_KNIGHT: &str = "cc.g.knight";
 pub const TAG_PINUS: &str = "cc.g.pinus";
 pub const TAG_ABYSSAL: &str = "cc.g.abyssal";
+
+/// 会客室是实际进驻岗位，仅纳入黑钢国际的基建人数统计。
+fn meeting_blacksteel_members(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &OperatorInstances,
+) -> HashSet<String> {
+    blueprint
+        .rooms
+        .iter()
+        .filter(|room| room.kind == FacilityKind::MeetingRoom)
+        .flat_map(|room| assignment.operators_in(&room.id))
+        .filter(|operator| {
+            instances
+                .tags_for(&operator.name, operator.tier())
+                .iter()
+                .any(|tag| tag == TAG_BLACKSTEEL)
+        })
+        .map(|operator| operator.name.clone())
+        .collect()
+}
+
+fn extend_blacksteel_members(
+    tagged_members: &mut HashMap<String, HashSet<String>>,
+    meeting_members: &HashSet<String>,
+) {
+    if !meeting_members.is_empty() {
+        tagged_members
+            .entry(TAG_BLACKSTEEL.to_owned())
+            .or_default()
+            .extend(meeting_members.iter().cloned());
+    }
+}
+
+/// 给会客室落位前解析的生产布局补齐终态会客室成员。
+pub(super) fn include_meeting_blacksteel_in_layouts<'a>(
+    blueprint: &BaseBlueprint,
+    assignment: &BaseAssignment,
+    instances: &OperatorInstances,
+    layouts: impl IntoIterator<Item = &'a mut LayoutContext>,
+) {
+    if assignment.auto_rotation {
+        return;
+    }
+    let meeting_members = meeting_blacksteel_members(blueprint, assignment, instances);
+    for layout in layouts {
+        extend_blacksteel_members(&mut layout.base_tagged_members, &meeting_members);
+    }
+}
 
 const CROSS_FACILITY_TAGS: &[&str] = &[
     TAG_KARLAN,
@@ -218,8 +267,7 @@ impl WorkforceIndex {
         let durin_in_base =
             count_tagged_in_base_excluding(instances, &assigned_presence, &[], TAG_DURIN, 4);
 
-        // 通用标签读取只消费最终物理进驻。活动室不是工作位置；训练副手
-        // 不属于房间成员，训练主位按普通进驻计数。
+        // 阵营标签只统计实际房间成员，活动室使用者和训练副手不属于房间成员。
         let mut base_tagged_members: HashMap<String, std::collections::HashSet<String>> =
             HashMap::new();
         if let Some(instances) = instances {
@@ -235,6 +283,8 @@ impl WorkforceIndex {
                     }
                 }
             }
+            let meeting_members = meeting_blacksteel_members(blueprint, assignment, instances);
+            extend_blacksteel_members(&mut base_tagged_members, &meeting_members);
         }
 
         Self {
