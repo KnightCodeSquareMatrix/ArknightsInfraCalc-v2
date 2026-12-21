@@ -319,24 +319,6 @@ pub(super) fn prune_auto_zero_marginal_manu_hit(
     score_manu_entries(&entries, table, &shared_layout, options, recipe, room_level)
 }
 
-pub(super) fn refresh_manufacture_efficiency_snapshots(
-    blueprint: &BaseBlueprint,
-    assignment: &mut BaseAssignment,
-    instances: &crate::instances::OperatorInstances,
-    table: &SkillTable,
-    options: &AssignBaseOptions,
-) -> Result<()> {
-    let effective_mood = options.effective_mood()?;
-    let final_resolved = crate::layout::resolve_base(
-        blueprint,
-        assignment,
-        Some(instances),
-        Some(table),
-        effective_mood,
-    )?;
-    refresh_resolved_manufacture_efficiencies(assignment, final_resolved.manu_rooms, table, options)
-}
-
 /// Refresh only efficiency snapshots; room membership and mechanism inputs stay unchanged.
 pub(super) fn refresh_resolved_manufacture_efficiencies(
     assignment: &mut BaseAssignment,

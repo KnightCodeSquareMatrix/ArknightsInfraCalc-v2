@@ -491,31 +491,6 @@ fn trade_room_core_rank(assignment: &BaseAssignment, room: &RoomBlueprint) -> u8
     }
 }
 
-pub(super) fn refresh_trade_efficiency_snapshots(
-    blueprint: &BaseBlueprint,
-    assignment: &mut BaseAssignment,
-    instances: &OperatorInstances,
-    table: &SkillTable,
-    options: &AssignBaseOptions,
-) -> Result<()> {
-    let effective_mood = options.effective_mood()?;
-    let resolved = crate::layout::resolve_base(
-        blueprint,
-        assignment,
-        Some(instances),
-        Some(table),
-        effective_mood,
-    )?;
-    let gold_lines = resolved.gold_manu_line_count();
-    refresh_resolved_trade_efficiencies(
-        assignment,
-        resolved.trade_rooms,
-        gold_lines,
-        table,
-        options,
-    )
-}
-
 pub(super) fn refresh_resolved_trade_efficiencies(
     assignment: &mut BaseAssignment,
     rooms: Vec<crate::layout::resolve::ResolvedTradeRoom>,

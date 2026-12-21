@@ -23,7 +23,6 @@ L2_DELEGATE = {
     "manu_formula_spd&bd[001]",
     "manu_formula_spd&cost[000]",
     "manu_formula_spd&cost[001]",
-    "manu_formula_spd&cost_bd[000]",
     "manu_formula_spd&dorm&lv[000]",
 }
 
@@ -193,6 +192,19 @@ def resolve_skill_name(buff_id: str, op: str, op_buffs: dict[str, dict]) -> tupl
 def parse_atoms(description: str, buff_id: str) -> list[dict]:
     atoms: list[dict] = []
     order = 20
+
+    if buff_id == "manu_formula_spd&cost_bd[000]":
+        return [
+            {
+                "selector": {"tagged_count_in_base": {"tag": "cc.g.blacksteel"}},
+                "action": {
+                    "kind": "add_flat_eff_from_selector",
+                    "params": {"multiplier": 2.0, "cap": 6.0, "recipe": "gold"},
+                },
+                "phase": "eff_var",
+                "phase_order": 20,
+            }
+        ]
 
     if buff_id == "manu_prod_spd_reduce[000]":
         return [

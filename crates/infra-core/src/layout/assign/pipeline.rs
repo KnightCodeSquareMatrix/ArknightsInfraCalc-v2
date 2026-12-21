@@ -23,13 +23,14 @@ use crate::layout::orchestrate::{
     execute_plan_with_occupancy, AssignmentPlan, DeferredControlClaim,
 };
 use crate::layout::shift::AssignShiftMode;
+use crate::layout::workforce::include_meeting_blacksteel_in_layouts;
 use crate::operbox::OperBox;
 use crate::pool::{add_owned_jie_market_to_trade_pool, karlan_precision_active};
 use crate::skill_table::SkillTable;
 
-use super::manufacture_fill::refresh_manufacture_efficiency_snapshots;
+use super::manufacture_fill::refresh_resolved_manufacture_efficiencies;
 use super::run::{AssignmentRun, StageTimer};
-use super::trade_fill::refresh_trade_efficiency_snapshots;
+use super::trade_fill::refresh_resolved_trade_efficiencies;
 use super::AssignBaseOptions;
 
 use cache::build_shared_shift_pools;
@@ -399,23 +400,23 @@ fn finalize_pipeline_rooms(
     run: &mut AssignmentRun<'_>,
     timer: &mut StageTimer,
 ) -> Result<()> {
-    refresh_manufacture_efficiency_snapshots(
+    let effective_mood = options.effective_mood()?;
+    let mut manufacture_rooms = crate::layout::resolve_base(
         blueprint,
-        &mut run.state.assignment,
-        instances,
-        table,
-        options,
-    )?;
+        &run.state.assignment,
+        Some(instances),
+        Some(table),
+        effective_mood,
+    )?
+    .manu_rooms;
     run.state.assignment.sort_room_operators_stably();
-    refresh_trade_efficiency_snapshots(
+    let mut trade_base = crate::layout::resolve_base(
         blueprint,
-        &mut run.state.assignment,
-        instances,
-        table,
-        options,
+        &run.state.assignment,
+        Some(instances),
+        Some(table),
+        effective_mood,
     )?;
-    run.state.production_dirty = false;
-    timer.mark("final_snapshot_refresh");
 
     assign_meeting_rooms(
         blueprint,
@@ -427,6 +428,37 @@ fn finalize_pipeline_rooms(
         &mut run.state.occupancy,
     )?;
     timer.mark("meeting_fill");
+
+    include_meeting_blacksteel_in_layouts(
+        blueprint,
+        &run.state.assignment,
+        instances,
+        manufacture_rooms
+            .iter_mut()
+            .map(|room| &mut room.layout)
+            .chain(
+                trade_base
+                    .trade_rooms
+                    .iter_mut()
+                    .map(|room| &mut room.layout),
+            ),
+    );
+    let gold_lines = trade_base.gold_manu_line_count();
+    refresh_resolved_manufacture_efficiencies(
+        &mut run.state.assignment,
+        manufacture_rooms,
+        table,
+        options,
+    )?;
+    refresh_resolved_trade_efficiencies(
+        &mut run.state.assignment,
+        trade_base.trade_rooms,
+        gold_lines,
+        table,
+        options,
+    )?;
+    run.state.production_dirty = false;
+    timer.mark("final_snapshot_refresh");
 
     run.state.assignment.sort_room_operators_stably();
     timer.mark("stable_sort");
