@@ -5478,7 +5478,7 @@
         {
           "id": "control_tra_limit&spd3[000]:trade_efficiency",
           "selector": {
-            "trade_stations_with_tagged_gte": {
+            "current_trade_room_tagged_gte": {
               "tag": "cc.g.karlan",
               "min": 3
             }
@@ -5603,14 +5603,10 @@
       "atoms": [
         {
           "id": "control_bd_spd[000]:manufacture_productivity",
-          "selector": {
-            "tagged_count_in_manu_sum": {
-              "tag": "cc.g.blacksteel"
-            }
-          },
           "action": {
-            "kind": "global_inject_manu_eff",
+            "kind": "global_inject_manu_tagged_eff",
             "params": {
+              "target_tag": "cc.g.blacksteel",
               "value": 5.0
             }
           },

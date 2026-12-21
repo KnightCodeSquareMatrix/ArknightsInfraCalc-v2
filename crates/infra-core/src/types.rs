@@ -135,11 +135,16 @@ pub enum Selector {
     TaggedCountInTradeSum {
         tag: String,
     },
-    /// 当前被结算贸易站内携带 `tag` 的干员数（戴菲恩·运筹好手）。
+    /// 当前贸易站内携带 `tag` 的干员数。
     TaggedCountInCurrentTradeRoom {
         tag: String,
     },
-    /// 至少 `min` 名 `tag` 干员进驻的贸易站数量（凛御银灰·商业版图）。
+    /// 当前贸易站内至少有 `min` 名携带 `tag` 的干员时返回 1，否则返回 0。
+    CurrentTradeRoomTaggedGte {
+        tag: String,
+        min: u8,
+    },
+    /// 至少 `min` 名 `tag` 干员进驻的贸易站数量。
     TradeStationsWithTaggedGte {
         tag: String,
         min: u8,

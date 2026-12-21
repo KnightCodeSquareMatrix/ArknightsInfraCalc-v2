@@ -182,17 +182,12 @@ impl<'a, L: TradeLayout> TradeEvaluationContext<'a, L> {
             )
     }
 
-    /// Count every tag occurrence, matching the former per-room u8 map.
+    /// Count each operator with this tag once.
     pub fn current_room_tag_count(&self, tag: &str) -> u8 {
-        let mut count = 0u8;
-        for operator in &self.operators {
-            for candidate in operator.tags {
-                if candidate == tag {
-                    count += 1;
-                }
-            }
-        }
-        count
+        self.operators
+            .iter()
+            .filter(|operator| operator.tags.iter().any(|candidate| candidate == tag))
+            .count() as u8
     }
 
     pub fn mechanic_caps(&self) -> MechanicCaps {
@@ -721,6 +716,9 @@ fn resolve_selector_value(
             .iter()
             .filter(|operator| operator.tags.iter().any(|candidate| candidate == tag))
             .count() as f64,
+        Some(Selector::CurrentTradeRoomTaggedGte { tag, min }) => {
+            f64::from(u8::from(ctx.current_room_tag_count(tag) >= *min))
+        }
         Some(Selector::TradeStationsWithTaggedGte { tag, min }) => {
             f64::from(layout.qualified_count(tag, *min))
         }

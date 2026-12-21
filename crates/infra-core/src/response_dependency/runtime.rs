@@ -146,7 +146,7 @@ fn validate_producer_rule_catalog(
             .atoms
             .iter()
             .filter(|atom| {
-                (dynamic_workforce_selector(atom.selector.as_ref()).is_some()
+                (dynamic_workforce_target(atom).is_some()
                     || matches!(atom.action, Action::GlobalInjectKarlanPrecision { .. }))
                     && target_facility(&skill.facility, &atom.action, atom.scope)
                         == rule.target_facility
@@ -163,6 +163,7 @@ fn validate_producer_rule_catalog(
                 atom.action,
                 Action::GlobalInjectTradeEff { value }
                     | Action::GlobalInjectManuEff { value, .. }
+                    | Action::GlobalInjectManuTaggedEff { value, .. }
                     if value < 0.0
             )
         }) {
@@ -180,8 +181,10 @@ fn validate_producer_rule_catalog(
             skill.atoms.iter().any(|atom| {
                 matches!(
                     atom.action,
-                    Action::GlobalInjectTradeEff { .. } | Action::GlobalInjectManuEff { .. }
-                ) && dynamic_workforce_selector(atom.selector.as_ref()).is_some()
+                    Action::GlobalInjectTradeEff { .. }
+                        | Action::GlobalInjectManuEff { .. }
+                        | Action::GlobalInjectManuTaggedEff { .. }
+                ) && dynamic_workforce_target(atom).is_some()
                     || matches!(atom.action, Action::GlobalInjectKarlanPrecision { .. })
             })
         })
@@ -197,12 +200,21 @@ fn validate_producer_rule_catalog(
     Ok(())
 }
 
-fn dynamic_workforce_selector(selector: Option<&Selector>) -> Option<(&str, Option<u8>)> {
-    match selector? {
+fn dynamic_workforce_target(atom: &crate::types::EffectAtom) -> Option<(&str, Option<u8>)> {
+    if let Action::GlobalInjectManuTaggedEff { target_tag, .. } = &atom.action {
+        // An explicit family identifies a per-operator effect with a scheduling rule.
+        return atom
+            .tag
+            .as_deref()
+            .filter(|family| !family.trim().is_empty())
+            .map(|_| (target_tag.as_str(), None));
+    }
+    match atom.selector.as_ref()? {
         Selector::TaggedCountInTradeSum { tag }
         | Selector::TaggedCountInCurrentTradeRoom { tag }
         | Selector::TaggedCountInManuSum { tag } => Some((tag, None)),
-        Selector::TradeStationsWithTaggedGte { tag, min } => Some((tag, Some(*min))),
+        Selector::CurrentTradeRoomTaggedGte { tag, min }
+        | Selector::TradeStationsWithTaggedGte { tag, min } => Some((tag, Some(*min))),
         _ => None,
     }
 }
@@ -376,7 +388,7 @@ pub fn resolve_assignment_producer_dependencies(
             if target_facility(&skill.facility, &atom.action, atom.scope) != rule.target_facility {
                 continue;
             }
-            let Some((tag, threshold)) = dynamic_workforce_selector(atom.selector.as_ref()) else {
+            let Some((tag, threshold)) = dynamic_workforce_target(atom) else {
                 continue;
             };
             let facility = match rule.target_facility.as_str() {
@@ -391,7 +403,8 @@ pub fn resolve_assignment_producer_dependencies(
             };
             let value = match atom.action {
                 Action::GlobalInjectTradeEff { value }
-                | Action::GlobalInjectManuEff { value, .. } => value,
+                | Action::GlobalInjectManuEff { value, .. }
+                | Action::GlobalInjectManuTaggedEff { value, .. } => value,
                 _ => continue,
             };
             for room in blueprint.rooms.iter().filter(|room| room.kind == facility) {

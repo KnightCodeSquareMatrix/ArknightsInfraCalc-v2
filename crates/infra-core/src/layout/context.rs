@@ -77,9 +77,9 @@ pub struct LayoutContext {
     pub trade_workforce: Vec<String>,
     /// 制造站进驻干员（涤火杰西卡/薇薇安娜等跨设施条件）。
     pub manu_workforce: Vec<String>,
-    /// 各贸易站同房带 `tag` 干员数之和（中枢戴菲恩/八幡海铃等）。
+    /// 各贸易站同房带 `tag` 干员数之和。
     pub trade_tagged_count_sum: HashMap<String, u8>,
-    /// 至少 `min` 名 `tag` 干员进驻的贸易站数量；键 `"tag@min"`（凛御银灰等）。
+    /// 至少 `min` 名 `tag` 干员进驻的贸易站数量，键为 `"tag@min"`。
     pub trade_stations_tagged_gte: HashMap<String, u8>,
     /// 各制造站同房带 `tag` 干员数之和。
     pub manu_tagged_count_sum: HashMap<String, u8>,
