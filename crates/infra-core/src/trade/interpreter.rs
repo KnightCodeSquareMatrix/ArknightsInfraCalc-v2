@@ -721,6 +721,9 @@ fn resolve_selector_value(
             .iter()
             .filter(|operator| operator.tags.iter().any(|candidate| candidate == tag))
             .count() as f64,
+        Some(Selector::CurrentTradeRoomTaggedGte { tag, min }) => {
+            f64::from(u8::from(ctx.current_room_tag_count(tag) >= *min))
+        }
         Some(Selector::TradeStationsWithTaggedGte { tag, min }) => {
             f64::from(layout.qualified_count(tag, *min))
         }

@@ -70,6 +70,7 @@ pub(crate) use vacancy_fill::plan_admits_workplace_candidate;
 pub(crate) use vacancy_fill::{
     fill_workplace_vacancies_with_model, ordinary_room_compatible_with_model, ordinary_workplace,
 };
+pub(crate) use workforce::base_durin_names;
 pub use workforce::{
     is_elite_operator, is_platform_operator, WorkforceIndex, TAG_DURIN, TAG_ELITE_OPERATOR,
     TAG_KNIGHT, TAG_PINUS, TAG_RHINE,

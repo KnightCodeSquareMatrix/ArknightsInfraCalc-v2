@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
 use crate::layout::{BaseAssignment, BaseBlueprint, FacilityKind, RoomId};
 use crate::skill_table::SkillTable;
-use crate::types::{Action, AtomScope, Selector};
+use crate::types::{Action, AtomScope, RecipeKind, Selector};
 
 use super::types::{
     ProducerAdmission, ProducerRule, ProducerRuleCatalog, ResolvedProducerDependency,
@@ -147,7 +147,11 @@ fn validate_producer_rule_catalog(
             .iter()
             .filter(|atom| {
                 (dynamic_workforce_selector(atom.selector.as_ref()).is_some()
-                    || matches!(atom.action, Action::GlobalInjectKarlanPrecision { .. }))
+                    || matches!(
+                        atom.action,
+                        Action::GlobalInjectKarlanPrecision { .. }
+                            | Action::GlobalInjectManuTaggedEff { .. }
+                    ))
                     && target_facility(&skill.facility, &atom.action, atom.scope)
                         == rule.target_facility
             })
@@ -163,6 +167,7 @@ fn validate_producer_rule_catalog(
                 atom.action,
                 Action::GlobalInjectTradeEff { value }
                     | Action::GlobalInjectManuEff { value, .. }
+                    | Action::GlobalInjectManuTaggedEff { value, .. }
                     if value < 0.0
             )
         }) {
@@ -187,9 +192,26 @@ fn validate_producer_rule_catalog(
         })
         .map(|skill| skill.id.as_str())
         .collect();
-    if buff_ids != expected {
-        let missing: Vec<_> = expected.difference(&buff_ids).copied().collect();
-        let extra: Vec<_> = buff_ids.difference(&expected).copied().collect();
+    let optional_allowed: BTreeSet<&str> = table
+        .skills()
+        .iter()
+        .filter(|skill| {
+            skill.atoms.iter().any(|atom| {
+                matches!(
+                    atom.action,
+                    Action::GlobalInjectManuTaggedEff { value, .. } if value >= 0.0
+                ) && target_facility(&skill.facility, &atom.action, atom.scope) == "manufacture"
+            })
+        })
+        .map(|skill| skill.id.as_str())
+        .collect();
+    let missing: Vec<_> = expected.difference(&buff_ids).copied().collect();
+    let extra: Vec<_> = buff_ids
+        .difference(&expected)
+        .copied()
+        .filter(|id| !optional_allowed.contains(id))
+        .collect();
+    if !missing.is_empty() || !extra.is_empty() {
         return Err(format!(
             "producer rule coverage mismatch: missing={missing:?} extra={extra:?}"
         ));
@@ -202,7 +224,8 @@ fn dynamic_workforce_selector(selector: Option<&Selector>) -> Option<(&str, Opti
         Selector::TaggedCountInTradeSum { tag }
         | Selector::TaggedCountInCurrentTradeRoom { tag }
         | Selector::TaggedCountInManuSum { tag } => Some((tag, None)),
-        Selector::TradeStationsWithTaggedGte { tag, min } => Some((tag, Some(*min))),
+        Selector::TradeStationsWithTaggedGte { tag, min }
+        | Selector::CurrentTradeRoomTaggedGte { tag, min } => Some((tag, Some(*min))),
         _ => None,
     }
 }
@@ -376,8 +399,27 @@ pub fn resolve_assignment_producer_dependencies(
             if target_facility(&skill.facility, &atom.action, atom.scope) != rule.target_facility {
                 continue;
             }
-            let Some((tag, threshold)) = dynamic_workforce_selector(atom.selector.as_ref()) else {
-                continue;
+            let (tag, threshold, value, recipe_filter) = match &atom.action {
+                Action::GlobalInjectTradeEff { value } => {
+                    let Some((tag, threshold)) = dynamic_workforce_selector(atom.selector.as_ref())
+                    else {
+                        continue;
+                    };
+                    (tag, threshold, *value, None)
+                }
+                Action::GlobalInjectManuEff { value, recipe } => {
+                    let Some((tag, threshold)) = dynamic_workforce_selector(atom.selector.as_ref())
+                    else {
+                        continue;
+                    };
+                    (tag, threshold, *value, *recipe)
+                }
+                Action::GlobalInjectManuTaggedEff {
+                    value,
+                    target_tag,
+                    recipe,
+                } => (target_tag.as_str(), None, *value, *recipe),
+                _ => continue,
             };
             let facility = match rule.target_facility.as_str() {
                 "trade" => FacilityKind::TradePost,
@@ -389,12 +431,16 @@ pub fn resolve_assignment_producer_dependencies(
                     )))
                 }
             };
-            let value = match atom.action {
-                Action::GlobalInjectTradeEff { value }
-                | Action::GlobalInjectManuEff { value, .. } => value,
-                _ => continue,
-            };
             for room in blueprint.rooms.iter().filter(|room| room.kind == facility) {
+                if let Some(expected_recipe) = recipe_filter.filter(|r| *r != RecipeKind::All) {
+                    if !matches!(
+                        room.product,
+                        Some(crate::layout::RoomProduct::Factory { recipe })
+                            if recipe == expected_recipe
+                    ) {
+                        continue;
+                    }
+                }
                 let tagged: Vec<_> = assignment
                     .operators_in(&room.id)
                     .iter()

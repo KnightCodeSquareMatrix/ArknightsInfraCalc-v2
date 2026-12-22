@@ -67,7 +67,7 @@ pub enum Selector {
     TaggedCountInRoom {
         tag: String,
     },
-    /// 实际进驻基建的标签人数，按姓名去重；活动室与训练副手不计。
+    /// 实际进驻基建的标签人数，按姓名去重（含会客室与训练室协助位；未建模的活动室与基建副手不计）。
     TaggedCountInBase {
         tag: String,
     },
@@ -113,7 +113,7 @@ pub enum Selector {
     ControlOperatorCount,
     /// 无人机上限（承曦·巡线框架）。
     DroneCap,
-    /// 基建内莱茵生命干员总数（含接收者自身；按姓名去重；不含会客室使用者与训练室副手；保存至 6）。
+    /// 基建内莱茵生命干员总数（含接收者自身、会客室与训练室协助位；按姓名去重；未建模的活动室与基建副手不计；保存至 6）。
     /// 娜斯提读取时含自身并截到 5。
     RhineLifeInBase,
     /// 基建内除自身外莱茵生命干员数（缪尔赛思·生态科主任，每名 +3%，最多 5 名）。口径同上，仅在本人已进驻时才扣除自身。
@@ -135,11 +135,16 @@ pub enum Selector {
     TaggedCountInTradeSum {
         tag: String,
     },
-    /// 当前被结算贸易站内携带 `tag` 的干员数（戴菲恩·运筹好手）。
+    /// 当前被结算贸易站内携带 `tag` 的干员数（戴菲恩·运筹好手 / 八幡海铃·家族认可）。
     TaggedCountInCurrentTradeRoom {
         tag: String,
     },
-    /// 至少 `min` 名 `tag` 干员进驻的贸易站数量（凛御银灰·商业版图）。
+    /// 当前被结算贸易站内至少 `min` 名 `tag` 干员时为 1，否则为 0（凛御银灰·商业版图）。
+    CurrentTradeRoomTaggedGte {
+        tag: String,
+        min: u8,
+    },
+    /// 至少 `min` 名 `tag` 干员进驻的贸易站数量（保留历史基础设施）。
     TradeStationsWithTaggedGte {
         tag: String,
         min: u8,

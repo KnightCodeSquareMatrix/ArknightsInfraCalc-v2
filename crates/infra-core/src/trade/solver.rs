@@ -234,16 +234,15 @@ fn solve_trade_with_shift_inner<'a, 'layout, T>(
     apply_trade_phases(&mut ctx, table);
 
     let order_eff_base = ctx.order_eff_base();
-    let siracusa_skill_eff = input
+    let current_room_skill_eff = input
         .layout
         .inject()
-        .trade_eff_pct_for_family_with_scoped_lookup(
-            "trade_siracusa_scaling",
+        .current_trade_room_skill_eff_pct_with_scoped_lookup(
             |tag| input.layout.tag_count(tag),
             |tag| ctx.current_room_tag_count(tag),
             |tag, min, resolved_count| input.layout.qualified_rule_count(tag, min, resolved_count),
         );
-    let order_eff_skill = ctx.order_eff_skill() + siracusa_skill_eff;
+    let order_eff_skill = ctx.order_eff_skill() + current_room_skill_eff;
     let order_eff_pre = ctx.order_eff_total();
     let order_eff_global = order_eff_pre - order_eff_base - order_eff_skill;
     let paper_efficiency = PaperTradeEfficiency::try_from_percent_points(

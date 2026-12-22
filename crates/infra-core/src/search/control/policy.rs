@@ -218,6 +218,7 @@ pub(crate) fn control_inject_policy_sort_key_upper_bound(
                             | Selector::PowerStationCount
                             | Selector::TaggedCountInTradeSum { .. }
                             | Selector::TaggedCountInCurrentTradeRoom { .. }
+                            | Selector::CurrentTradeRoomTaggedGte { .. }
                             | Selector::TradeStationsWithTaggedGte { .. }
                             | Selector::TaggedCountInManuSum { .. }
                     )
@@ -261,7 +262,8 @@ pub(crate) fn control_inject_policy_sort_key_upper_bound(
                     rooms,
                 );
             }
-            crate::global_resource::TradeTaggedCountScope::CurrentTradeRoom => {}
+            crate::global_resource::TradeTaggedCountScope::CurrentTradeRoom
+            | crate::global_resource::TradeTaggedCountScope::CurrentTradeRoomMin { .. } => {}
         }
     }
     upper
@@ -297,10 +299,7 @@ pub(crate) fn control_inject_policy_sort_key_upper_bound(
             let count = room.operator_capacity().min(usize::from(u8::MAX)) as u8;
             let current: std::collections::HashMap<_, _> = trade_rules
                 .iter()
-                .filter(|rule| {
-                    rule.count_scope
-                        == crate::global_resource::TradeTaggedCountScope::CurrentTradeRoom
-                })
+                .filter(|rule| rule.count_scope.is_current_trade_room_scoped())
                 .map(|rule| (rule.target_tag.clone(), count))
                 .collect();
             upper

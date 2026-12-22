@@ -215,6 +215,19 @@ fn reconciled_policy_upper_bound(
                         Some(local_trade.entry(family).or_default()),
                         1.,
                     )
+                } else if let Some(Selector::CurrentTradeRoomTaggedGte { tag, min }) = selector {
+                    let min = usize::from(*min);
+                    let max_rooms = tagged_trade_rooms(min).min(
+                        possible_tag_count(tag)
+                            .checked_div(min)
+                            .unwrap_or(usize::MAX),
+                    );
+                    (
+                        *value,
+                        max_rooms as f64,
+                        Some(local_trade.entry(family).or_default()),
+                        1.,
+                    )
                 } else {
                     (
                         *value,

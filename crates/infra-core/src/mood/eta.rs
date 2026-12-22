@@ -625,7 +625,7 @@ fn try_shift_eta_inner(
         human_fireworks.or_else(|| Some(scenario_fireworks(blueprint, assignment)));
 
     let abyssal_outside_dorm = instances.map_or(0, |instances| {
-        assignment
+        let names: std::collections::HashSet<&str> = assignment
             .iter_rooms()
             .filter(|room| {
                 blueprint
@@ -633,13 +633,16 @@ fn try_shift_eta_inner(
                     .is_some_and(|room| room.kind != FacilityKind::Dormitory)
             })
             .flat_map(|room| &room.operators)
+            .chain(assignment.training_assist.iter())
             .filter(|operator| {
                 instances
                     .tags_for(&operator.name, operator.tier())
                     .iter()
                     .any(|tag| tag == TAG_ABYSSAL)
             })
-            .count()
+            .map(|operator| operator.name.as_str())
+            .collect();
+        names.len()
     });
     let abyssal_control_recovery = instances.is_some_and(|instances| {
         assignment.control_operators().iter().any(|operator| {

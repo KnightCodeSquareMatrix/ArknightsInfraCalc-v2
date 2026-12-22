@@ -739,6 +739,7 @@ fn collect_trade_referenced_tags<'a>(
             if let Some(
                 Selector::TaggedCountInRoom { tag }
                 | Selector::TaggedCountInCurrentTradeRoom { tag }
+                | Selector::CurrentTradeRoomTaggedGte { tag, .. }
                 | Selector::TaggedCountInTradeSum { tag }
                 | Selector::TradeStationsWithTaggedGte { tag, .. }
                 | Selector::TaggedCountInBase { tag },

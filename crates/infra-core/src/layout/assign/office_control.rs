@@ -335,7 +335,12 @@ fn effects(
             .inject
             .trade_tagged()
             .iter()
-            .filter(|r| r.family == "trade_siracusa_scaling")
+            .filter(|r| {
+                matches!(
+                    r.count_scope,
+                    crate::global_resource::TradeTaggedCountScope::CurrentTradeRoom
+                )
+            })
             .map(|r| units(r.value_per_operator))
             .max()
             .unwrap_or(0),

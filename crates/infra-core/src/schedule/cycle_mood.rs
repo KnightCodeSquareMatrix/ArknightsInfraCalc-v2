@@ -150,6 +150,13 @@ pub(crate) fn collect_cycle_mood_issue_with_model(
                     .fiammetta
                     .as_ref()
                     .is_some_and(|action| action.target == name)
+                || super::dorm_finalizer::is_zero_mood_rest_facility_placement(
+                    blueprint,
+                    &report.assignment_plans,
+                    &report.shifts,
+                    &report.shifts[index].assignment,
+                    &name,
+                )
         };
         let cycle_cost: f64 = entries.iter().flatten().map(|entry| entry.cost).sum();
         if !cycle_cost.is_finite() {

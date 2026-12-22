@@ -537,6 +537,10 @@ pub struct BaseAssignment {
     /// Execution fact submitted by dorm completion; wording never controls MAA.
     #[serde(skip)]
     pub(crate) dorm_autofill: bool,
+    /// 普通轮休由 `dorm_finalizer` 填入宿舍的干员名单（不含菲亚梅塔 / `dorm_rest` / 延迟挂件等受保护占位），
+    /// 用于 `warnings` 与 `--assert-invariants` 从原始受保护占位幂等重算。
+    #[serde(skip)]
+    pub(crate) dorm_ordinary_rest_names: HashSet<String>,
     #[serde(skip)]
     pub deferred_support_placements: Vec<crate::layout::deferred_support::DeferredSupportPlacement>,
     #[serde(skip)]
@@ -579,6 +583,26 @@ impl BaseAssignment {
                 }
             }
         }
+    }
+
+    pub(crate) fn clear_dorm_ordinary_rest(&mut self, blueprint: &BaseBlueprint) {
+        let names = std::mem::take(&mut self.dorm_ordinary_rest_names);
+        if !names.is_empty() {
+            for room in &mut self.rooms {
+                if blueprint
+                    .room(&room.room_id)
+                    .is_some_and(|spec| spec.kind == FacilityKind::Dormitory)
+                {
+                    let before = room.operators.len();
+                    room.operators.retain(|op| !names.contains(&op.name));
+                    if room.operators.len() != before {
+                        room.efficiency = None;
+                        room.notes.clear();
+                    }
+                }
+            }
+        }
+        self.dorm_autofill = false;
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -833,6 +857,11 @@ impl BaseAssignment {
         self.rooms.iter().any(|r| !r.operators.is_empty())
     }
 
+    /// 任一房间有人或训练室协助位有人，均视为存在实际进驻配置。
+    pub fn has_any_staffing(&self) -> bool {
+        self.has_room_staffing() || self.training_assist.is_some()
+    }
+
     /// 结构合法性的唯一检查：只看位置结构，不看技能、心情、体系或 Plan。
     /// 依次检查：房间存在于蓝图、同一房间不重复出现、成员数不超过房间容量
     /// （宿舍按床位）、同一干员只占一个位置（含独立的训练副手）。
@@ -932,24 +961,22 @@ impl BaseAssignment {
     }
 
     /// 判断干员是否在正常基建内工作或休息：
-    /// - 计入所有存在于 `blueprint` 中且非 `FacilityKind::MeetingRoom` 的房间成员（包含 `Dormitory`）；
-    /// - 忽略 `blueprint` 中不存在的未知房间；
-    /// - 若独立训练副手 `training_assist` 为该干员，则全局否决返回 `false`。
+    /// - 计入所有存在于 `blueprint` 中的房间成员（含会客室、宿舍、训练室主位等）；
+    /// - 计入独立训练室协助位 `training_assist`；
+    /// - 忽略 `blueprint` 中不存在的未知房间（游戏中的活动室与基建副手未建模）。
     pub fn is_in_normal_base(&self, blueprint: &BaseBlueprint, name: &str) -> bool {
         self.rooms.iter().any(|room| {
-            blueprint.room(&room.room_id).is_some_and(|spec| {
-                spec.kind != FacilityKind::MeetingRoom
-                    && room.operators.iter().any(|operator| operator.name == name)
-            })
-        }) && self
+            blueprint.room(&room.room_id).is_some()
+                && room.operators.iter().any(|operator| operator.name == name)
+        }) || self
             .training_assist
             .as_ref()
-            .is_none_or(|assist| assist.name != name)
+            .is_some_and(|assist| assist.name == name)
     }
 
     /// 判断干员是否在指定设施类型 `kind` 的房间内工作：
     /// - 仅计入 `blueprint` 中存在且设施类型为 `kind` 的房间成员；
-    /// - 不包含独立的 `training_assist` 训练副手。
+    /// - 不包含独立的 `training_assist` 训练室协助位。
     pub fn works_in_facility(
         &self,
         blueprint: &BaseBlueprint,

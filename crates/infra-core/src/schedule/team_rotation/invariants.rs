@@ -142,6 +142,8 @@ impl<'a> FinalInvariantFacts<'a> {
             .iter()
             .flat_map(|shift| shift.operator_names.iter().copied())
             .collect();
+        let zero_mood_protected =
+            super::super::dorm_finalizer::zero_mood_protected_names(&report.shifts);
         let ordinary_rest_by_shift = if shifts.is_empty() {
             Vec::new()
         } else {
@@ -153,6 +155,7 @@ impl<'a> FinalInvariantFacts<'a> {
                         .iter()
                         .filter(|operator| {
                             !shifts[index].work_names.contains(operator.name.as_str())
+                                && !zero_mood_protected.contains(operator.name.as_str())
                         })
                         .cloned()
                         .collect()
@@ -373,10 +376,10 @@ pub(super) fn collect_final_rotation_issues_with_model(
         }
     });
     check!("profile_team_membership", {
-        validate_profile_team_membership(report, &facts)?;
+        validate_profile_team_membership(blueprint, report, &facts)?;
     });
     check!("profile_work_disjoint", {
-        validate_profile_work_disjoint(report, &facts)?;
+        validate_profile_work_disjoint(blueprint, report, &facts)?;
     });
     check!("abyssal_structure", {
         validate_abyssal_profile_structure(blueprint, instances, report)?;
@@ -723,9 +726,42 @@ pub(super) fn collect_final_rotation_issues_with_model(
         )));
         }
     });
+    check!("zero_mood_not_in_dorm", {
+        let zero_mood_protected =
+            super::super::dorm_finalizer::zero_mood_protected_names(&report.shifts);
+        for (index, shift_facts) in facts.shifts.iter().enumerate() {
+            for name in &zero_mood_protected {
+                if shift_facts.dorm_names.contains(name.as_str()) {
+                    return Err(Error::msg(format!(
+                        "assert-invariants zero_mood_not_in_dorm failed in shift {}: {name} has work_mood=0 and must never enter a dormitory",
+                        index + 1
+                    )));
+                }
+            }
+        }
+    });
     check!("dorm_autofill", {
+        let total_dorm_capacity: usize = facts
+            .dorm_rooms
+            .iter()
+            .map(|room| room.dorm_bed_count().max(1) as usize)
+            .sum();
         for (index, shift) in report.shifts.iter().enumerate() {
             let shift_facts = &facts.shifts[index];
+            let ordinary_names: HashSet<&str> = facts.ordinary_rest_by_shift[index]
+                .iter()
+                .map(|operator| operator.name.as_str())
+                .collect();
+            for name in &shift.assignment.dorm_ordinary_rest_names {
+                if !ordinary_names.contains(name.as_str())
+                    || !shift_facts.dorm_names.contains(name.as_str())
+                {
+                    return Err(Error::msg(format!(
+                        "assert-invariants dorm_ordinary_rest_provenance failed in shift {}: {name}",
+                        index + 1
+                    )));
+                }
+            }
             let expected = facts.ordinary_rest_by_shift[index]
                 .iter()
                 .any(|operator| !shift_facts.dorm_names.contains(operator.name.as_str()));
@@ -735,15 +771,45 @@ pub(super) fn collect_final_rotation_issues_with_model(
                     index + 1, shift.assignment.dorm_autofill
                 )));
             }
+            if total_dorm_capacity > 0 && expected {
+                let dorm_occupied: usize = facts
+                    .dorm_rooms
+                    .iter()
+                    .map(|room| shift.assignment.operators_in(&room.id).len())
+                    .sum();
+                if dorm_occupied != total_dorm_capacity {
+                    return Err(Error::msg(format!(
+                        "assert-invariants dorm_overflow_fill failed in shift {}: occupied={} capacity={total_dorm_capacity}",
+                        index + 1, dorm_occupied
+                    )));
+                }
+            }
         }
     });
     check!("warning_completeness", {
-        let expected_dorm_warnings = rotation_dorm_warnings_with_ordinary_rest(
-            blueprint,
-            operbox,
-            &report.shifts,
-            &facts.ordinary_rest_by_shift,
-        )?;
+        let recomputed_dorms =
+            super::super::dorm_finalizer::recompute_dorm_plans_with_ordinary_rest(
+                blueprint,
+                operbox,
+                &report.shifts,
+                &facts.ordinary_rest_by_shift,
+            )?;
+        for (index, (shift, recomputed)) in report.shifts.iter().zip(&recomputed_dorms).enumerate()
+        {
+            if recomputed.placed_ordinary_names != shift.assignment.dorm_ordinary_rest_names
+                || recomputed.warning.is_some() != shift.assignment.dorm_autofill
+            {
+                return Err(Error::msg(format!(
+                    "assert-invariants dorm_plan_idempotency failed in shift {}",
+                    index + 1
+                )));
+            }
+        }
+        let expected_dorm_warnings: Vec<String> = recomputed_dorms
+            .into_iter()
+            .filter_map(|plan| plan.warning)
+            .map(super::super::dorm_finalizer::render_warning)
+            .collect();
         let mut expected_warnings = rotation_shortfall_warnings(blueprint, &report.shifts);
         expected_warnings.extend(expected_dorm_warnings);
         expected_warnings.extend(facts.cycle_rest_warnings.iter().cloned());

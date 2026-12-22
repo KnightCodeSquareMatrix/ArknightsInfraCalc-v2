@@ -61,6 +61,8 @@ pub(super) fn collect_auxiliary_shift_budget_issue(
         return Ok(None);
     }
     let bound = auxiliary_bound_names(report);
+    let zero_mood_protected =
+        super::super::dorm_finalizer::zero_mood_protected_names(&report.shifts);
     let mut mood = initial_rotation_mood(model, operbox, report.auxiliary_initial_mood)?;
     let mut always_working = facts
         .shifts
@@ -125,6 +127,7 @@ pub(super) fn collect_auxiliary_shift_budget_issue(
             table,
             &shift.assignment,
             shift.duration_hours,
+            &zero_mood_protected,
             &mut mood,
         )?;
     }
@@ -288,6 +291,15 @@ pub(super) fn assert_main_backup_24_24_final_state(
             .flat_map(|team| team.operators.iter().map(String::as_str))
             .collect();
         for &name in &shift_facts.work_names {
+            if super::super::dorm_finalizer::is_zero_mood_rest_facility_placement(
+                blueprint,
+                &report.assignment_plans,
+                &report.shifts,
+                &shift.assignment,
+                name,
+            ) {
+                continue;
+            }
             if (!active_members.contains(name) && !fiammetta_targets.contains(name))
                 || (!cycle_workers.insert(name) && !fiammetta_targets.contains(name))
             {
@@ -431,6 +443,7 @@ pub(super) fn validate_profile_structure(
 }
 
 pub(super) fn validate_profile_team_membership(
+    blueprint: &BaseBlueprint,
     report: &TeamRotationReport,
     facts: &FinalInvariantFacts<'_>,
 ) -> Result<()> {
@@ -473,6 +486,15 @@ pub(super) fn validate_profile_team_membership(
                 });
             for operator in &shift_facts.work_operators {
                 let operator = operator.name.as_str();
+                if super::super::dorm_finalizer::is_zero_mood_rest_facility_placement(
+                    blueprint,
+                    &report.assignment_plans,
+                    &report.shifts,
+                    &shift.assignment,
+                    operator,
+                ) {
+                    continue;
+                }
                 let teams = team_by_name.get(operator).map(Vec::as_slice).unwrap_or(&[]);
                 if operator == FIAMMETTA_NAME && fiammetta_dorm_action {
                     continue;
@@ -524,6 +546,7 @@ pub(super) fn validate_profile_team_membership(
 }
 
 pub(super) fn validate_profile_work_disjoint(
+    blueprint: &BaseBlueprint,
     report: &TeamRotationReport,
     facts: &FinalInvariantFacts<'_>,
 ) -> Result<()> {
@@ -536,19 +559,51 @@ pub(super) fn validate_profile_work_disjoint(
                 )));
             }
         }
-        let alpha_work = facts
+        let alpha_shift = report
             .shifts
             .first()
-            .map(|shift| &shift.work_names)
             .ok_or_else(|| Error::msg("cannot evaluate work disjointness without first shift"))?;
-        let beta_work = facts
+        let beta_shift = report
             .shifts
             .get(1)
-            .map(|shift| &shift.work_names)
             .ok_or_else(|| Error::msg("cannot evaluate work disjointness without second shift"))?;
-        let overlap: HashSet<&str> = alpha_work.intersection(beta_work).copied().collect();
+        let alpha_work: HashSet<&str> = facts
+            .shifts
+            .first()
+            .ok_or_else(|| Error::msg("cannot evaluate work disjointness without first shift"))?
+            .work_names
+            .iter()
+            .copied()
+            .filter(|name| {
+                !super::super::dorm_finalizer::is_zero_mood_rest_facility_placement(
+                    blueprint,
+                    &report.assignment_plans,
+                    &report.shifts,
+                    &alpha_shift.assignment,
+                    name,
+                )
+            })
+            .collect();
+        let beta_work: HashSet<&str> = facts
+            .shifts
+            .get(1)
+            .ok_or_else(|| Error::msg("cannot evaluate work disjointness without second shift"))?
+            .work_names
+            .iter()
+            .copied()
+            .filter(|name| {
+                !super::super::dorm_finalizer::is_zero_mood_rest_facility_placement(
+                    blueprint,
+                    &report.assignment_plans,
+                    &report.shifts,
+                    &beta_shift.assignment,
+                    name,
+                )
+            })
+            .collect();
+        let overlap: HashSet<&str> = alpha_work.intersection(&beta_work).copied().collect();
         let allowed_overlap: HashSet<&str> = fiammetta_targets
-            .intersection(alpha_work)
+            .intersection(&alpha_work)
             .filter(|operator| beta_work.contains(*operator))
             .copied()
             .collect();

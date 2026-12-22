@@ -102,6 +102,7 @@ pub fn control_entry_dynamic_trade_tags(
             if let Some(
                 Selector::TaggedCountInTradeSum { tag }
                 | Selector::TaggedCountInCurrentTradeRoom { tag }
+                | Selector::CurrentTradeRoomTaggedGte { tag, .. }
                 | Selector::TradeStationsWithTaggedGte { tag, .. },
             ) = atom.selector.as_ref()
             {
@@ -142,6 +143,7 @@ pub fn control_entry_deferred_trade_tags(
             if let Some(
                 Selector::TaggedCountInTradeSum { tag }
                 | Selector::TaggedCountInCurrentTradeRoom { tag }
+                | Selector::CurrentTradeRoomTaggedGte { tag, .. }
                 | Selector::TradeStationsWithTaggedGte { tag, .. },
             ) = atom.selector.as_ref()
             {

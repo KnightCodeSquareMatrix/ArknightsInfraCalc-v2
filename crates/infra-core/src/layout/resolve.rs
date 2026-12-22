@@ -222,11 +222,11 @@ fn resolve_base_core(
     }
     layout.elite_facility_count =
         effective_elite_facility_count(blueprint, assignment, &workforce, instances);
-    if assignment.has_room_staffing() || assignment.training_assist.is_some() {
+    if assignment.has_any_staffing() {
         layout.sui_facility_count = workforce.sui_facility_count;
         layout.sui_non_dorm_operator_count = workforce.sui_non_dorm_operator_count;
     }
-    if assignment.has_room_staffing() {
+    if assignment.has_any_staffing() {
         let ulpianus = crate::layout::deferred_support::ULPIANUS_NAME;
         let rhine_members = workforce.base_tagged_members.get(crate::layout::TAG_RHINE);
         workforce.effective_base_presence.retain(|name| {
@@ -943,7 +943,7 @@ fn effective_elite_facility_count(
     workforce: &WorkforceIndex,
     instances: Option<&OperatorInstances>,
 ) -> u8 {
-    if assignment.has_room_staffing() {
+    if assignment.has_any_staffing() {
         return workforce.elite_facility_count(blueprint, instances);
     }
     blueprint.scenario.elite_facility_count.unwrap_or(0)

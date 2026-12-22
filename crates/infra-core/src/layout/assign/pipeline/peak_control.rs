@@ -510,11 +510,16 @@ pub(super) fn dynamic_producer_candidates(
         )?;
         let manu_match = manu_rules.iter().any(|rule| {
             table.get(&rule.source_buff_id).is_some_and(|skill| {
-                skill.atoms.iter().any(|atom| match atom.selector.as_ref() {
-                    Some(crate::types::Selector::TaggedCountInManuSum { tag }) => {
-                        manu_tags.contains(tag.as_str())
-                    }
-                    _ => false,
+                skill.atoms.iter().any(|atom| {
+                    matches!(
+                        atom.selector.as_ref(),
+                        Some(crate::types::Selector::TaggedCountInManuSum { tag })
+                            if manu_tags.contains(tag.as_str())
+                    ) || matches!(
+                        &atom.action,
+                        crate::types::Action::GlobalInjectManuTaggedEff { target_tag, .. }
+                            if manu_tags.contains(target_tag.as_str())
+                    )
                 })
             })
         });

@@ -649,16 +649,12 @@ fn physical_durin_names<'a>(
     assignment: &'a BaseAssignment,
     instances: &OperatorInstances,
 ) -> HashSet<&'a str> {
-    blueprint
-        .rooms
-        .iter()
-        .filter(|room| room.kind != FacilityKind::MeetingRoom)
-        .flat_map(|room| assignment.operators_in(&room.id))
-        .filter(|op| is_durin(instances, &op.name, op.tier()))
-        .map(|op| op.name.as_str())
-        .collect()
+    crate::layout::base_durin_names(blueprint, assignment, instances)
 }
 
+/// 会客室属于正常基建设施（进驻会客室的杜林计入 `base_durin_names` / `durin_in_base`），
+/// 空闲杜林进入会客室不会减少 `physical + idle` 有效杜林总数，故不再人为拦截会客室选入杜林。
+/// `four_gold_preserves_four_durins` 仍沿用同一 `base_durin_names` 真源校验总杜林数。
 pub(crate) fn four_gold_meeting_durin_budget(
     blueprint: &BaseBlueprint,
     assignment: &BaseAssignment,
@@ -666,14 +662,8 @@ pub(crate) fn four_gold_meeting_durin_budget(
     instances: &OperatorInstances,
     excluded: &HashSet<String>,
 ) -> usize {
-    if !assignment.four_gold_active {
-        return usize::MAX;
-    }
-    let physical = physical_durin_names(blueprint, assignment, instances).len();
-    if physical >= 4 {
-        return usize::MAX;
-    }
-    (physical + idle_durin_count(assignment, operbox, instances, excluded)).saturating_sub(4)
+    let _ = (blueprint, assignment, operbox, instances, excluded);
+    usize::MAX
 }
 
 pub(crate) fn four_gold_preserves_four_durins(
@@ -850,12 +840,10 @@ pub fn materialize_linear_supports(
             {
                 non_dorm_sui.insert(op.name.clone());
             }
-            if room.kind != FacilityKind::MeetingRoom {
-                has_ulpianus |= op.name == ULPIANUS_NAME;
-                has_alice |= op.name == "爱丽丝";
-                for tag in tags {
-                    members.entry(tag).or_default().insert(op.name.clone());
-                }
+            has_ulpianus |= op.name == ULPIANUS_NAME;
+            has_alice |= op.name == "爱丽丝";
+            for tag in tags {
+                members.entry(tag).or_default().insert(op.name.clone());
             }
         }
     }
@@ -865,6 +853,11 @@ pub fn materialize_linear_supports(
     if let Some(assist) = &assignment.training_assist {
         if specs::supply(SuiProactiveFill, assist, instances, table) {
             non_dorm_sui.insert(assist.name.clone());
+        }
+        has_ulpianus |= assist.name == ULPIANUS_NAME;
+        has_alice |= assist.name == "爱丽丝";
+        for tag in instances.tags_for(&assist.name, assist.tier()) {
+            members.entry(tag).or_default().insert(assist.name.clone());
         }
     }
 

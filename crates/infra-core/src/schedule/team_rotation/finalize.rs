@@ -5,9 +5,7 @@ use std::time::Instant;
 use crate::efficiency::Efficiency;
 use crate::error::{Error, Result};
 use crate::instances::OperatorInstances;
-use crate::layout::{
-    AssignedOperator, AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomId,
-};
+use crate::layout::{AssignmentPlan, BaseAssignment, BaseBlueprint, FacilityKind, RoomId};
 use crate::mood::{resolve_mood_model, try_shift_eta_with_runtime, MoodModel};
 use crate::notes::annotate_assignment;
 use crate::operbox::OperBox;
@@ -74,15 +72,15 @@ pub(super) fn automation_lancet_cycle_exempt(
                 .is_work_position_operator(blueprint, "Lancet-2")
         })
         .collect();
-    !work_shifts.is_empty()
-        && work_shifts.iter().all(|shift| {
-            report
-                .assignment_plans
-                .get(shift.plan_index)
-                .is_some_and(|plan| automation_lancet_shift_proof(blueprint, shift, plan))
-        })
-        && work_shifts.iter().any(|shift| {
-            shift.assignment.iter_rooms().any(|room| {
+    if work_shifts.is_empty() {
+        return false;
+    }
+    let has_proven_power_shift = work_shifts.iter().any(|shift| {
+        report
+            .assignment_plans
+            .get(shift.plan_index)
+            .is_some_and(|plan| automation_lancet_shift_proof(blueprint, shift, plan))
+            && shift.assignment.iter_rooms().any(|room| {
                 blueprint
                     .room(&room.room_id)
                     .is_some_and(|spec| spec.kind == FacilityKind::PowerPlant)
@@ -91,7 +89,65 @@ pub(super) fn automation_lancet_cycle_exempt(
                         .iter()
                         .any(|operator| operator.name == "Lancet-2")
             })
+    });
+    has_proven_power_shift
+        && work_shifts.iter().all(|shift| {
+            report
+                .assignment_plans
+                .get(shift.plan_index)
+                .is_some_and(|plan| automation_lancet_shift_proof(blueprint, shift, plan))
+                || shift.assignment.iter_rooms().any(|room| {
+                    blueprint
+                        .room(&room.room_id)
+                        .is_some_and(|spec| spec.kind == FacilityKind::Workshop)
+                        && room
+                            .operators
+                            .iter()
+                            .any(|operator| operator.name == "Lancet-2")
+                })
         })
+}
+
+fn place_zero_mood_rest_facilities(
+    blueprint: &BaseBlueprint,
+    plans: &[AssignmentPlan],
+    shifts: &mut [TeamShiftResult],
+) {
+    let protected = dorm_finalizer::zero_mood_rest_facilities(plans, shifts);
+    if protected.is_empty() {
+        return;
+    }
+    for shift in shifts.iter_mut() {
+        for (operator, rest_facility) in &protected {
+            if shift
+                .assignment
+                .is_work_position_operator(blueprint, &operator.name)
+            {
+                continue;
+            }
+            for dorm in blueprint.rooms_of(FacilityKind::Dormitory) {
+                let ops = shift.assignment.operators_in(&dorm.id);
+                if ops.iter().any(|op| op.name == operator.name) {
+                    let filtered: Vec<_> = ops
+                        .iter()
+                        .filter(|op| op.name != operator.name)
+                        .cloned()
+                        .collect();
+                    shift.assignment.set_room(dorm.id.clone(), filtered);
+                }
+            }
+            let Some(room) = blueprint
+                .rooms_of(*rest_facility)
+                .into_iter()
+                .find(|room| shift.assignment.operators_in(&room.id).is_empty())
+            else {
+                continue;
+            };
+            shift
+                .assignment
+                .set_room(room.id.clone(), vec![operator.clone()]);
+        }
+    }
 }
 
 /// Attendance is independent of team labels, mechanism workforce and mood.
@@ -252,7 +308,11 @@ pub(super) fn prepare_rotation_state(
     // The 8/8/4/4 probe reuses prepared assignments but keeps the ABC team roster.
     for shift in &mut report.shifts {
         shift.assignment.clear_deferred_supports();
+        shift.assignment.clear_dorm_ordinary_rest(blueprint);
     }
+    // 周期级 0 心情休息设施占位（如自动化组 Lancet-2 -> Workshop）必须在首次宿舍结算、
+    // deferred support 物化与最终宿舍填充之前完成，避免误入宿舍或被加工站挂件抢占。
+    place_zero_mood_rest_facilities(blueprint, &report.assignment_plans, &mut report.shifts);
     // Ordinary proposals have no cross-team dependency; confirm them before
     // any new workplace uses their recovery. Specialized candidates validate
     // their promised actions before reaching this boundary.
@@ -527,23 +587,6 @@ pub(super) fn rotation_dorm_warnings(
         .into_iter()
         .map(dorm_finalizer::render_warning)
         .collect())
-}
-
-pub(super) fn rotation_dorm_warnings_with_ordinary_rest(
-    blueprint: &BaseBlueprint,
-    operbox: &OperBox,
-    shifts: &[TeamShiftResult],
-    ordinary_rest_by_shift: &[Vec<AssignedOperator>],
-) -> Result<Vec<String>> {
-    Ok(dorm_finalizer::warnings_with_ordinary_rest(
-        blueprint,
-        operbox,
-        shifts,
-        ordinary_rest_by_shift,
-    )?
-    .into_iter()
-    .map(dorm_finalizer::render_warning)
-    .collect())
 }
 
 pub(super) fn finalize_timed_rotation(

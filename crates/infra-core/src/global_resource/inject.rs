@@ -107,7 +107,17 @@ pub struct TaggedTradeInject {
 pub enum TradeTaggedCountScope {
     AllTradeRooms,
     CurrentTradeRoom,
+    CurrentTradeRoomMin { min: u8 },
     QualifiedTradeRooms { min: u8 },
+}
+
+impl TradeTaggedCountScope {
+    pub(crate) fn is_current_trade_room_scoped(self) -> bool {
+        matches!(
+            self,
+            Self::CurrentTradeRoom | Self::CurrentTradeRoomMin { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -188,6 +198,9 @@ impl GlobalInjectManifest {
         self.trade_eff_pct_by(|rule| match rule.count_scope {
             TradeTaggedCountScope::AllTradeRooms => all_trade_count(&rule.target_tag),
             TradeTaggedCountScope::CurrentTradeRoom => current_room_count(&rule.target_tag),
+            TradeTaggedCountScope::CurrentTradeRoomMin { min } => {
+                u8::from(current_room_count(&rule.target_tag) >= min)
+            }
             TradeTaggedCountScope::QualifiedTradeRooms { min } => {
                 qualified_room_count(&rule.target_tag, min, rule.resolved_count)
             }
@@ -236,6 +249,9 @@ impl GlobalInjectManifest {
                 let count = match rule.count_scope {
                     TradeTaggedCountScope::AllTradeRooms => all_trade_count(&rule.target_tag),
                     TradeTaggedCountScope::CurrentTradeRoom => current_room_count(&rule.target_tag),
+                    TradeTaggedCountScope::CurrentTradeRoomMin { min } => {
+                        u8::from(current_room_count(&rule.target_tag) >= min)
+                    }
                     TradeTaggedCountScope::QualifiedTradeRooms { min } => {
                         qualified_room_count(&rule.target_tag, min, rule.resolved_count)
                     }
@@ -243,6 +259,48 @@ impl GlobalInjectManifest {
                 f64::from(count) * rule.value_per_operator
             })
             .fold(static_value, f64::max)
+    }
+
+    /// 汇总所有按当前贸易站作用域结算的中枢加成（`CurrentTradeRoom` / `CurrentTradeRoomMin`），
+    /// 供贸易站结算归入本房 `order_eff_skill`，确保 `order_eff_global` 彻底扣净。
+    pub(crate) fn current_trade_room_skill_eff_pct_with_scoped_lookup(
+        &self,
+        all_trade_count: impl Fn(&str) -> u8,
+        current_room_count: impl Fn(&str) -> u8,
+        qualified_room_count: impl Fn(&str, u8, u8) -> u8,
+    ) -> f64 {
+        if !self
+            .trade_tagged
+            .iter()
+            .any(|rule| rule.count_scope.is_current_trade_room_scoped())
+        {
+            return 0.0;
+        }
+        let plan = self.trade_family_plan();
+        let mut global_values: SmallVec<[f64; 16]> = SmallVec::from_slice(&plan.static_values);
+        let mut total_values: SmallVec<[f64; 16]> = SmallVec::from_slice(&plan.static_values);
+        for (rule, &slot) in self.trade_tagged.iter().zip(&plan.rule_slots) {
+            let count = match rule.count_scope {
+                TradeTaggedCountScope::AllTradeRooms => all_trade_count(&rule.target_tag),
+                TradeTaggedCountScope::CurrentTradeRoom => current_room_count(&rule.target_tag),
+                TradeTaggedCountScope::CurrentTradeRoomMin { min } => {
+                    u8::from(current_room_count(&rule.target_tag) >= min)
+                }
+                TradeTaggedCountScope::QualifiedTradeRooms { min } => {
+                    qualified_room_count(&rule.target_tag, min, rule.resolved_count)
+                }
+            };
+            let value = f64::from(count) * rule.value_per_operator;
+            total_values[slot] = total_values[slot].max(value);
+            if !rule.count_scope.is_current_trade_room_scoped() {
+                global_values[slot] = global_values[slot].max(value);
+            }
+        }
+        total_values
+            .into_iter()
+            .zip(global_values)
+            .map(|(total, global)| total - global)
+            .sum()
     }
 
     fn trade_family_plan(&self) -> &TradeFamilyEvalPlan {

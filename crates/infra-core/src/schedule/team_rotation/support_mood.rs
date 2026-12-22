@@ -31,6 +31,7 @@ pub(super) fn advance_rotation_mood(
     table: &SkillTable,
     assignment: &BaseAssignment,
     hours: f64,
+    zero_mood_protected: &HashSet<String>,
     mood: &mut HashMap<String, f64>,
 ) -> Result<()> {
     if !hours.is_finite() || hours < 0.0 {
@@ -59,6 +60,10 @@ pub(super) fn advance_rotation_mood(
     }
     let working_names = assignment.work_position_operator_names(blueprint);
     let dorms = blueprint.rooms_of(FacilityKind::Dormitory);
+    let total_dorm_capacity: usize = dorms
+        .iter()
+        .map(|room| room.dorm_bed_count().max(1) as usize)
+        .sum();
     let mut explicit_dorm_names = HashSet::new();
     for room in &dorms {
         let occupants: Vec<_> = assignment
@@ -91,10 +96,15 @@ pub(super) fn advance_rotation_mood(
             *value = next.clamp(0.0, model.mood_cap);
         }
     }
-    if assignment.dorm_autofill && !dorms.is_empty() && hours > 0.0 {
+    if assignment.dorm_autofill
+        && !dorms.is_empty()
+        && explicit_dorm_names.len() < total_dorm_capacity
+        && hours > 0.0
+    {
         for (name, value) in mood.iter_mut() {
             if !working_names.contains(name.as_str())
                 && !explicit_dorm_names.contains(name.as_str())
+                && !zero_mood_protected.contains(name.as_str())
             {
                 *value = model.mood_cap;
             }
@@ -136,6 +146,7 @@ pub(super) fn preview_auxiliary_mood_at_with_model(
     let mut preview = shifts.to_vec();
     // Use the ordinary dorm owner to preview explicit beds without committing state.
     dorm_finalizer::finalize_dorms(blueprint, operbox, &mut preview)?;
+    let zero_mood_protected = dorm_finalizer::zero_mood_protected_names(&preview);
     for shift in preview.iter().take(index) {
         advance_rotation_mood(
             &model,
@@ -144,6 +155,7 @@ pub(super) fn preview_auxiliary_mood_at_with_model(
             table,
             &shift.assignment,
             shift.duration_hours,
+            &zero_mood_protected,
             &mut mood,
         )?;
     }
@@ -739,6 +751,8 @@ pub(super) fn rotation_vacancy_commit_with_model(
                 && matches!(room.kind, FacilityKind::Office | FacilityKind::MeetingRoom)
             {
                 if let Some(mut cont_mood) = mood.clone() {
+                    let zero_mood_protected =
+                        dorm_finalizer::zero_mood_protected_names(&trial_report.shifts);
                     advance_rotation_mood(
                         model,
                         blueprint,
@@ -746,6 +760,7 @@ pub(super) fn rotation_vacancy_commit_with_model(
                         table,
                         &trial_report.shifts[index].assignment,
                         trial_report.shifts[index].duration_hours,
+                        &zero_mood_protected,
                         &mut cont_mood,
                     )?;
                     for &next in &continuation_indices {
@@ -772,6 +787,7 @@ pub(super) fn rotation_vacancy_commit_with_model(
                             table,
                             &trial_report.shifts[next].assignment,
                             trial_report.shifts[next].duration_hours,
+                            &zero_mood_protected,
                             &mut cont_mood,
                         )?;
                     }

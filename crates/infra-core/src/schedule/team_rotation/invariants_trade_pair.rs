@@ -680,24 +680,9 @@ pub(super) fn gold_flow_durin_count(
     assignment: &BaseAssignment,
     instances: &OperatorInstances,
 ) -> u8 {
-    let present_durin: HashSet<_> = blueprint
-        .rooms
-        .iter()
-        .filter(|room| room.kind != FacilityKind::MeetingRoom)
-        .flat_map(|room| assignment.operators_in(&room.id))
-        .filter(|op| {
-            assignment
-                .training_assist
-                .as_ref()
-                .is_none_or(|assist| assist.name != op.name)
-                && instances
-                    .tags_for(&op.name, op.tier())
-                    .iter()
-                    .any(|tag| tag == crate::layout::TAG_DURIN)
-        })
-        .map(|op| op.name.as_str())
-        .collect();
-    present_durin.len().min(4) as u8
+    crate::layout::base_durin_names(blueprint, assignment, instances)
+        .len()
+        .min(4) as u8
 }
 
 pub(super) struct PreparedGoldFlowFinalState {

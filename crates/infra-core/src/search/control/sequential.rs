@@ -90,6 +90,7 @@ impl<'a> ControlInertClassifier<'a> {
                         | Selector::PlatformCountInPower
                         | Selector::TaggedCountInTradeSum { .. }
                         | Selector::TaggedCountInCurrentTradeRoom { .. }
+                        | Selector::CurrentTradeRoomTaggedGte { .. }
                         | Selector::TradeStationsWithTaggedGte { .. }
                         | Selector::TaggedCountInManuSum { .. }
                         | Selector::StatePoolFloored { .. },

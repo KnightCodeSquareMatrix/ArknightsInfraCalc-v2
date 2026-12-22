@@ -6,22 +6,32 @@ use crate::layout::blueprint::{BaseBlueprint, FacilityKind, RoomId};
 use crate::layout::context::trade_station_tagged_gte_key;
 use crate::layout::LayoutContext;
 
-/// 设施成员统计的唯一范围：会客室不计，中枢仅首领位，副手不在房间成员中。
-pub(crate) fn operators_for_facility_stat<T>(kind: FacilityKind, ops: &[T]) -> &[T] {
-    match kind {
-        FacilityKind::MeetingRoom => &[],
-        FacilityKind::ControlCenter => ops.get(..1).unwrap_or(&[]),
-        _ => ops,
-    }
+/// 设施成员统计范围：所有已建模设施槽位（含会客室、中枢全部 5 席）均计入；
+/// 游戏中的「活动室」与「基建副手」未在 `FacilityKind` 中建模。
+pub(crate) fn operators_for_facility_stat<T>(_kind: FacilityKind, ops: &[T]) -> &[T] {
+    ops
 }
 
-/// 基内成员条件及莱茵/杜林统计的房间范围；训练副手由调用方另行排除。
-pub(crate) fn operators_for_base_presence<T>(kind: FacilityKind, ops: &[T]) -> &[T] {
-    if kind == FacilityKind::MeetingRoom {
-        &[]
-    } else {
-        ops
-    }
+/// 基内成员条件及莱茵/杜林/标签统计的房间范围：所有已建模设施房间（含会客室与宿舍）均计入；
+/// 独立字段 `training_assist`（训练室协助位）亦属于正常在岗进驻干员，由调用方合并计入。
+pub(crate) fn operators_for_base_presence<T>(_kind: FacilityKind, ops: &[T]) -> &[T] {
+    ops
+}
+
+/// 基建内杜林族干员的唯一在岗口径：涵盖全部蓝图房间（含会客室、宿舍等）与独立训练室协助位，按姓名去重。
+pub(crate) fn base_durin_names<'a>(
+    blueprint: &BaseBlueprint,
+    assignment: &'a BaseAssignment,
+    instances: &OperatorInstances,
+) -> std::collections::HashSet<&'a str> {
+    blueprint
+        .rooms
+        .iter()
+        .flat_map(|room| assignment.operators_in(&room.id))
+        .chain(assignment.training_assist.iter())
+        .filter(|op| operator_has_tag(Some(instances), op, TAG_DURIN))
+        .map(|op| op.name.as_str())
+        .collect()
 }
 
 /// 游戏术语「精英干员」：迷迭香、煌、逻各斯、烛煌、电弧、真言（非精英化练度）。
@@ -67,11 +77,11 @@ pub struct WorkforceIndex {
     pub control_operators: Vec<(String, u8)>,
     pub platform_rooms: Vec<RoomId>,
     pub all_base_names: Vec<String>,
-    /// 有效“在基建内”presence：排除会客室使用者和训练副手。
+    /// 有效“在基建内”presence：涵盖全部已建模设施房间（含会客室、宿舍）与训练室协助位，按姓名去重。
     pub effective_base_presence: Vec<String>,
     pub base_tagged_members: HashMap<String, std::collections::HashSet<String>>,
     pub rhine_life_in_base: u8,
-    /// 基建内杜林族干员数（际崖居民；不含副手，至多 4）。
+    /// 基建内杜林族干员数（际崖居民；含会客室与训练室协助位，不含未建模的基建副手/活动室，至多 4）。
     pub durin_in_base: u8,
     pub sui_facility_count: u8,
     pub sui_non_dorm_operator_count: u8,
@@ -155,6 +165,16 @@ impl WorkforceIndex {
             }
         }
 
+        if sui_training_room.is_none()
+            && assignment
+                .training_assist
+                .as_ref()
+                .is_some_and(|assist| name_has_tag(instances, &assist.name, TAG_SUI))
+        {
+            sui_facility_count = sui_facility_count.saturating_add(1);
+            sui_non_dorm_operator_count = sui_non_dorm_operator_count.saturating_add(1);
+        }
+
         let mut all_base_names: Vec<String> = if assignment.base_workforce.is_empty() {
             blueprint.scenario.base_workforce.clone()
         } else {
@@ -165,74 +185,64 @@ impl WorkforceIndex {
             .as_ref()
             .map(|a| vec![a.name.clone()])
             .unwrap_or_default();
-        let meeting_names: std::collections::HashSet<String> = blueprint
-            .rooms
-            .iter()
-            .filter(|room| room.kind == FacilityKind::MeetingRoom)
-            .flat_map(|room| assignment.operators_in(&room.id))
-            .map(|operator| operator.name.clone())
-            .collect();
         // 同名只算一次：base_workforce 可能来自场景默认值与调用方覆盖，不保证唯一。
         let mut effective_base_presence: Vec<String> = Vec::new();
         for name in &all_base_names {
-            if !training_assist.iter().any(|assist| assist == name)
-                && !meeting_names.contains(name)
-                && !effective_base_presence.contains(name)
-            {
+            if !effective_base_presence.contains(name) {
                 effective_base_presence.push(name.clone());
-            }
-        }
-        for ops in by_room.values() {
-            for op in ops {
-                if !all_base_names.iter().any(|n| n == &op.name) {
-                    all_base_names.push(op.name.clone());
-                }
             }
         }
         for room in &blueprint.rooms {
             for op in operators_for_base_presence(room.kind, assignment.operators_in(&room.id)) {
-                if !training_assist.iter().any(|assist| assist == &op.name)
-                    && !meeting_names.contains(&op.name)
-                    && !effective_base_presence.iter().any(|name| name == &op.name)
-                {
+                if !all_base_names.iter().any(|n| n == &op.name) {
+                    all_base_names.push(op.name.clone());
+                }
+                if !effective_base_presence.iter().any(|name| name == &op.name) {
                     effective_base_presence.push(op.name.clone());
                 }
             }
         }
+        if let Some(assist) = &assignment.training_assist {
+            if !all_base_names.iter().any(|n| n == &assist.name) {
+                all_base_names.push(assist.name.clone());
+            }
+            if !effective_base_presence
+                .iter()
+                .any(|name| name == &assist.name)
+            {
+                effective_base_presence.push(assist.name.clone());
+            }
+        }
 
-        // 莱茵技能的“基建内”：宿舍、加工站、训练室主位及所有进驻设施的在岗干员计入，
-        // 排除会客室（活动室）使用者与训练室副手（effective_base_presence 已完成这两个排除并按姓名去重）。
+        // 莱茵技能的“基建内”：宿舍、会客室、加工站、训练室主位与协助位及所有已建模设施在岗干员均计入
+        // （游戏中的基建副手与活动室未建模；effective_base_presence 已按姓名去重）。
         // 上限取 6：缪尔赛思读取时先减去自身再截到 5，娜斯提读取时含自身并截到 5。
         let rhine_life_in_base =
             count_tagged_in_base_excluding(instances, &effective_base_presence, &[], TAG_RHINE, 6);
 
-        let assigned_presence: Vec<_> = blueprint
-            .rooms
-            .iter()
-            .flat_map(|room| {
-                operators_for_base_presence(room.kind, assignment.operators_in(&room.id))
-            })
-            .filter(|operator| !training_assist.contains(&operator.name))
-            .map(|operator| operator.name.clone())
-            .collect();
-        let durin_in_base =
-            count_tagged_in_base_excluding(instances, &assigned_presence, &[], TAG_DURIN, 4);
+        let durin_in_base = instances.map_or(0, |instances| {
+            base_durin_names(blueprint, assignment, instances)
+                .len()
+                .min(4) as u8
+        });
 
-        // 通用标签读取只消费最终物理进驻。活动室不是工作位置；训练副手
-        // 不属于房间成员，训练主位按普通进驻计数。
+        // 通用标签读取消费全部最终物理进驻（含会客室、宿舍、训练室主位与训练室协助位），按姓名去重。
         let mut base_tagged_members: HashMap<String, std::collections::HashSet<String>> =
             HashMap::new();
         if let Some(instances) = instances {
-            for room in &blueprint.rooms {
-                for operator in
+            for operator in blueprint
+                .rooms
+                .iter()
+                .flat_map(|room| {
                     operators_for_base_presence(room.kind, assignment.operators_in(&room.id))
-                {
-                    for tag in instances.tags_for(&operator.name, operator.tier()) {
-                        base_tagged_members
-                            .entry(tag)
-                            .or_default()
-                            .insert(operator.name.clone());
-                    }
+                })
+                .chain(assignment.training_assist.iter())
+            {
+                for tag in instances.tags_for(&operator.name, operator.tier()) {
+                    base_tagged_members
+                        .entry(tag)
+                        .or_default()
+                        .insert(operator.name.clone());
                 }
             }
         }
@@ -292,13 +302,23 @@ impl WorkforceIndex {
         })
     }
 
-    /// 真言「精英小队」：基建内（不含副手、活动室）每有一间进驻精英干员的设施 +2%（至多 10 间）。
+    /// 真言「精英小队」：基建内（不含未建模的基建副手、活动室）每有一间进驻精英干员的设施 +2%（至多 10 间）。
+    /// 纳入会客室、中枢全 5 席以及训练室主/协助位；同一训练室的主位与协助位合并计为 1 间设施。
     pub fn elite_facility_count(
         &self,
         blueprint: &BaseBlueprint,
         instances: Option<&OperatorInstances>,
     ) -> u8 {
-        blueprint
+        let assist_is_elite = self
+            .training_assist
+            .iter()
+            .any(|name| name_has_tag(instances, name, TAG_ELITE_OPERATOR));
+        let training_room_id = blueprint
+            .rooms
+            .iter()
+            .find(|room| room.kind == FacilityKind::TrainingRoom)
+            .map(|room| &room.id);
+        let mut count = blueprint
             .rooms
             .iter()
             .filter(|room| {
@@ -310,9 +330,13 @@ impl WorkforceIndex {
                 operators_for_facility_stat(room.kind, ops)
                     .iter()
                     .any(|op| is_elite_operator(instances, op))
+                    || (assist_is_elite && training_room_id == Some(&room.id))
             })
-            .count()
-            .min(255) as u8
+            .count();
+        if assist_is_elite && training_room_id.is_none() {
+            count += 1;
+        }
+        count.min(255) as u8
     }
 
     pub fn apply_to_layout(&self, layout: &mut LayoutContext) {

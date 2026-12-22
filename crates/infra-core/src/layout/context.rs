@@ -49,10 +49,10 @@ pub struct LayoutContext {
     pub drone_cap: u32,
     /// 基建内发电站作业平台数量（阿兰娜/布丁中枢·超频）。
     pub platform_count_in_power: u8,
-    /// 基建内莱茵生命干员总数：按姓名去重，已进驻者含自身；不含会客室（活动室）使用者与训练室副手；保存至 6。
+    /// 基建内莱茵生命干员总数：按姓名去重，含会客室与训练室协助位（不含未建模的基建副手与活动室）；保存至 6。
     /// 娜斯提读取时含自身并截到 5；缪尔赛思先减去自身再截到 5（上限取 6 正是为了让她排除自身后仍能到 5）。
     pub rhine_life_in_base: u8,
-    /// 基建内杜林族干员数（鸿雪·际崖居民；不含副手，至多 4）。
+    /// 基建内杜林族干员数（鸿雪·际崖居民；含会客室与训练室协助位，不含未建模的基建副手与活动室，至多 4）。
     pub durin_in_base: u8,
     /// 制造站赤金真实生产线数（由布局蓝图派生）。
     pub gold_manu_line_count: u32,
@@ -71,7 +71,7 @@ pub struct LayoutContext {
     pub other_laterano_in_power: bool,
     /// Operators working anywhere in base (赫德雷·白手起家).
     pub base_workforce: Vec<String>,
-    /// 实际进驻基建的标签成员；活动室与训练副手不计。
+    /// 实际进驻基建的标签成员（含会客室与训练室协助位，不含未建模的基建副手与活动室），按姓名去重。
     pub base_tagged_members: HashMap<String, HashSet<String>>,
     /// 贸易站进驻干员（烈夏·患难拍档等跨设施条件）。
     pub trade_workforce: Vec<String>,

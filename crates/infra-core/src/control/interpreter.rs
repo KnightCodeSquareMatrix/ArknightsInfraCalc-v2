@@ -592,6 +592,11 @@ fn apply_global_inject(
                 Some(Selector::TaggedCountInCurrentTradeRoom { tag }) => {
                     Some((tag, 0, TradeTaggedCountScope::CurrentTradeRoom))
                 }
+                Some(Selector::CurrentTradeRoomTaggedGte { tag, min }) => Some((
+                    tag,
+                    0,
+                    TradeTaggedCountScope::CurrentTradeRoomMin { min: *min },
+                )),
                 Some(Selector::TradeStationsWithTaggedGte { tag, min }) => Some((
                     tag,
                     ctx.layout
@@ -616,12 +621,19 @@ fn apply_global_inject(
                 if !trace_enabled {
                     return None;
                 }
-                if matches!(count_scope, TradeTaggedCountScope::CurrentTradeRoom) {
+                if count_scope.is_current_trade_room_scoped() {
+                    let scope_label = match count_scope {
+                        TradeTaggedCountScope::CurrentTradeRoom => "current_trade_room".to_string(),
+                        TradeTaggedCountScope::CurrentTradeRoomMin { min } => {
+                            format!("current_trade_room_min_{min}")
+                        }
+                        _ => unreachable!(),
+                    };
                     return Some(ControlTraceOutcome::DeferredToTradeRoom {
                         family: family.to_string(),
                         target_tag: tag.to_string(),
                         value_per_operator: *value,
-                        count_scope: "current_trade_room".to_string(),
+                        count_scope: scope_label,
                     });
                 }
                 return Some(ControlTraceOutcome::TradeInject {
@@ -859,7 +871,10 @@ fn resolve_selector_value(ctx: &ControlContext<'_>, selector: Option<&Selector>)
         Some(Selector::TaggedCountInTradeSum { tag }) => {
             f64::from(*ctx.layout.trade_tagged_count_sum.get(tag).unwrap_or(&0))
         }
-        Some(Selector::TaggedCountInCurrentTradeRoom { .. }) => 0.0,
+        Some(
+            Selector::TaggedCountInCurrentTradeRoom { .. }
+            | Selector::CurrentTradeRoomTaggedGte { .. },
+        ) => 0.0,
         Some(Selector::TradeStationsWithTaggedGte { tag, min }) => f64::from(
             *ctx.layout
                 .trade_stations_tagged_gte

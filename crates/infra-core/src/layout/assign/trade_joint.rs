@@ -87,6 +87,7 @@ fn allocate_trade_rooms(
         matches!(
             rule.count_scope,
             TradeTaggedCountScope::QualifiedTradeRooms { .. }
+                | TradeTaggedCountScope::CurrentTradeRoomMin { .. }
         )
     }) {
         // Explicitly deferred domain (凛御银灰), retaining its current production path.
