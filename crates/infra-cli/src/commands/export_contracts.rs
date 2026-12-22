@@ -170,7 +170,7 @@ fn build_openapi_document() -> Result<Value, Error> {
             "post": {
                 "operationId": "postJob",
                 "summary": "Submit an asynchronous automatic rotation solve job",
-                "description": "Idempotently maps `client_job_key` (required format `task:<task_id>:attempt:<attempt>`) 1-to-1 with `(task_id, attempt)` to a dedicated `job_id`. Resubmitting the same `client_job_key` returns the existing `job_id` and current status without dispatching duplicate work; a new `attempt` receives a distinct `job_id`.",
+                "description": "Idempotently maps `client_job_key` (required format `task:<task_id>:attempt:<attempt>`) 1-to-1 with `(task_id, attempt)` to a dedicated `job_id` while the job is active or within its terminal retention window (default 10 minutes overall cap via `--job-ttl-ms`, shortened to a 60-second grace window via `--claimed-job-ttl-ms` after the first successful terminal `GET` without exceeding the overall cap, i.e., expiring at `min(finished_at + job_ttl, claimed_at + claimed_job_ttl)`, or earlier if actively evicted under retained/spool capacity pressure). Resubmitting the same `client_job_key` during that window returns the existing `job_id` and current status without dispatching duplicate work; a new `attempt` receives a distinct `job_id`.",
                 "requestBody": json_request_body("JobSubmitRequest"),
                 "responses": {
                     "202": json_response("Job accepted (or idempotent replay returning existing job_id for client_job_key)", "JobSubmitResponse"),
@@ -181,7 +181,7 @@ fn build_openapi_document() -> Result<Value, Error> {
                     "422": json_response("Domain or schema validation failed", "ApiErrorResponse"),
                     "429": json_response("Slow lane queue limit exceeded", "ApiErrorResponse"),
                     "500": json_response("Internal solver error", "ApiErrorResponse"),
-                    "503": json_response("Solver overloaded or shutting down", "ApiErrorResponse")
+                    "503": json_response("Solver shutting down (`SERVICE_UNAVAILABLE`) or active/un-evictable job capacity exceeded (`JOB_SPOOL_FULL`)", "ApiErrorResponse")
                 }
             }
         }),
@@ -192,7 +192,7 @@ fn build_openapi_document() -> Result<Value, Error> {
             "get": {
                 "operationId": "getJobStatus",
                 "summary": "Poll asynchronous job status and result",
-                "description": "Queries status and result for the single unique `job_id` mapped 1-to-1 from `(task_id, attempt)` via `client_job_key`.",
+                "description": "Queries status and result for the single unique `job_id` mapped 1-to-1 from `(task_id, attempt)` via `client_job_key`. Terminal jobs remain queryable during their retention window (default 10 minutes overall cap via `--job-ttl-ms`, shortened to a 60-second grace window via `--claimed-job-ttl-ms` after the first successful terminal `GET` without exceeding the overall cap, i.e., expiring at `min(finished_at + job_ttl, claimed_at + claimed_job_ttl)`, unless actively evicted earlier under capacity pressure) and return `404 JOB_NOT_FOUND` once expired or evicted.",
                 "parameters": [{
                     "name": "id",
                     "in": "path",
@@ -202,7 +202,7 @@ fn build_openapi_document() -> Result<Value, Error> {
                 }],
                 "responses": {
                     "200": json_response("Job status", "JobStatusResponse"),
-                    "404": json_response("Job not found", "ApiErrorResponse"),
+                    "404": json_response("Job not found, expired, or evicted (`JOB_NOT_FOUND`)", "ApiErrorResponse"),
                     "413": payload_too_large_response(),
                     "500": json_response("Internal solver error", "ApiErrorResponse")
                 }
@@ -237,7 +237,7 @@ fn build_openapi_document() -> Result<Value, Error> {
                 "responses": {
                     "200": json_response("Job cancellation status (idempotent if already in terminal state)", "JobStatusResponse"),
                     "400": json_response("Invalid query parameter, request body, or x-expected-client-job-key header", "ApiErrorResponse"),
-                    "404": json_response("Job not found", "ApiErrorResponse"),
+                    "404": json_response("Job not found, expired, or evicted (`JOB_NOT_FOUND`)", "ApiErrorResponse"),
                     "408": json_response("Request body read timed out", "ApiErrorResponse"),
                     "409": json_response("Expected client_job_key conflicts with target job identity (`JOB_IDENTITY_MISMATCH`)", "ApiErrorResponse"),
                     "413": payload_too_large_response(),

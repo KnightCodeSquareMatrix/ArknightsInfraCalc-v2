@@ -47,6 +47,10 @@ const MAX_TASK_ID_BYTES: usize = 128;
 const DEFAULT_MAX_RETAINED_JOBS: usize = 16_384;
 const DEFAULT_MAX_SPOOL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const DEFAULT_MAX_UNSPOOL_RAM_BYTES: u64 = 256 * 1024 * 1024;
+const DEFAULT_JOB_TTL_MS: u64 = 600_000;
+const DEFAULT_CLAIMED_JOB_TTL_MS: u64 = 60_000;
+const MIN_JOB_SWEEP_INTERVAL_MS: u64 = 50;
+const MAX_JOB_SWEEP_INTERVAL_MS: u64 = 30_000;
 const MAX_IN_MEMORY_RESULTS: usize = 64;
 const MAX_IN_MEMORY_RESULT_BYTES: usize = 32 * 1024 * 1024;
 
@@ -64,6 +68,8 @@ struct HttpServeConfig {
     max_retained_jobs: usize,
     max_spool_bytes: u64,
     max_unspooled_ram_bytes: u64,
+    job_ttl_ms: u64,
+    claimed_job_ttl_ms: u64,
     slow_concurrency: usize,
     slow_threads: usize,
     slow_wait_limit: usize,
@@ -93,6 +99,9 @@ impl HttpServeConfig {
                 .unwrap_or(DEFAULT_MAX_SPOOL_BYTES),
             max_unspooled_ram_bytes: env_parse("INFRA_HTTP_MAX_UNSPOOL_RAM_BYTES")?
                 .unwrap_or(DEFAULT_MAX_UNSPOOL_RAM_BYTES),
+            job_ttl_ms: env_parse("INFRA_HTTP_JOB_TTL_MS")?.unwrap_or(DEFAULT_JOB_TTL_MS),
+            claimed_job_ttl_ms: env_parse("INFRA_HTTP_CLAIMED_JOB_TTL_MS")?
+                .unwrap_or(DEFAULT_CLAIMED_JOB_TTL_MS),
             slow_concurrency: env_parse("INFRA_SLOW_CONCURRENCY")?.unwrap_or(1),
             slow_threads: env_parse("INFRA_SLOW_THREADS")?.unwrap_or(default_slow_threads),
             slow_wait_limit: env_parse("INFRA_SLOW_WAIT_LIMIT")?.unwrap_or(8),
@@ -137,6 +146,12 @@ impl HttpServeConfig {
                 "--max-unspooled-ram-bytes" => {
                     cfg.max_unspooled_ram_bytes = parse_arg(args, &mut i, flag)?;
                 }
+                "--job-ttl-ms" => {
+                    cfg.job_ttl_ms = parse_arg(args, &mut i, flag)?;
+                }
+                "--claimed-job-ttl-ms" => {
+                    cfg.claimed_job_ttl_ms = parse_arg(args, &mut i, flag)?;
+                }
                 "--slow-concurrency" => {
                     cfg.slow_concurrency = parse_arg(args, &mut i, flag)?;
                 }
@@ -173,6 +188,11 @@ impl HttpServeConfig {
         {
             return Err(Error::msg(
                 "--max-retained-jobs, --max-spool-bytes, and --max-unspooled-ram-bytes must be >= 1",
+            ));
+        }
+        if cfg.job_ttl_ms == 0 || cfg.claimed_job_ttl_ms == 0 {
+            return Err(Error::msg(
+                "--job-ttl-ms and --claimed-job-ttl-ms must be >= 1",
             ));
         }
         if cfg.slow_concurrency == 0 || cfg.slow_threads == 0 {
@@ -282,6 +302,8 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
     let lifecycle_log = env::var_os("INFRA_HTTP_LIFECYCLE_LOG").is_some_and(|v| v == "1");
     let boot_id = generate_boot_id();
     let spool_dir = Arc::new(JobSpoolDir::new(config.job_spool_dir.clone(), &boot_id));
+    let job_ttl = Duration::from_millis(config.job_ttl_ms);
+    let claimed_job_ttl = Duration::from_millis(config.claimed_job_ttl_ms).min(job_ttl);
 
     let state = Arc::new(HttpAppState {
         core: Arc::new(core),
@@ -300,6 +322,8 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
         max_retained_jobs: config.max_retained_jobs,
         max_spool_bytes: config.max_spool_bytes,
         max_unspooled_ram_bytes: config.max_unspooled_ram_bytes,
+        job_ttl,
+        claimed_job_ttl,
         jobs: Mutex::new(JobRegistry::default()),
         active_sync_cancels: Mutex::new(HashMap::new()),
         next_sync_seq: AtomicU64::new(1),
@@ -331,11 +355,15 @@ pub fn http_serve_cmd(args: &[String]) -> Result<(), Error> {
             config.fast_threads
         );
 
+        let sweep_handle = spawn_job_sweep_task(Arc::clone(&state));
         let app = build_router(Arc::clone(&state));
         let serve_result = axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal(Arc::clone(&state)))
             .await
             .map_err(|err| Error::msg(format!("http server error: {err}")));
+        state.shutting_down.store(true, Ordering::Release);
+        state.shutdown_notify.notify_waiters();
+        let _ = sweep_handle.await;
         state.inflight.wait_idle().await;
         state.spool_dir.cleanup();
         serve_result
@@ -638,8 +666,98 @@ impl InflightTracker {
 struct JobSpoolDir {
     root: Option<PathBuf>,
     remove_root_on_drop: bool,
-    created_files: Mutex<Vec<PathBuf>>,
+    created_files: Mutex<HashSet<PathBuf>>,
     writable: AtomicBool,
+    cleaned_up: AtomicBool,
+}
+
+struct SpoolFileGuard {
+    spool_dir: Arc<JobSpoolDir>,
+    path: PathBuf,
+    removed: AtomicBool,
+}
+
+impl SpoolFileGuard {
+    fn path(&self) -> &std::path::Path {
+        self.path.as_path()
+    }
+}
+
+thread_local! {
+    static IN_SPOOL_BLOCKING_CLEANUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct SpoolBlockingCleanupScope(bool);
+
+impl SpoolBlockingCleanupScope {
+    fn enter() -> Self {
+        let prev = IN_SPOOL_BLOCKING_CLEANUP.with(|flag| {
+            let old = flag.get();
+            flag.set(true);
+            old
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for SpoolBlockingCleanupScope {
+    fn drop(&mut self) {
+        let prev = self.0;
+        IN_SPOOL_BLOCKING_CLEANUP.with(|flag| flag.set(prev));
+    }
+}
+
+#[derive(Default)]
+struct DeferredJobCleanup {
+    evicted: Vec<Arc<JobEntry>>,
+    discarded_spools: Vec<Arc<SpoolFileGuard>>,
+    discarded_results: Vec<SolveResponse>,
+}
+
+impl DeferredJobCleanup {
+    fn from_evicted(evicted: Vec<Arc<JobEntry>>) -> Self {
+        Self {
+            evicted,
+            discarded_spools: Vec::new(),
+            discarded_results: Vec::new(),
+        }
+    }
+
+    async fn flush(self) {
+        if self.evicted.is_empty() && self.discarded_spools.is_empty() {
+            drop(self);
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            let _cleanup_scope = SpoolBlockingCleanupScope::enter();
+            drop(self);
+        })
+        .await;
+    }
+}
+
+impl Drop for SpoolFileGuard {
+    fn drop(&mut self) {
+        if self.removed.swap(true, Ordering::AcqRel)
+            || self.spool_dir.cleaned_up.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if IN_SPOOL_BLOCKING_CLEANUP.with(|flag| flag.get()) {
+            self.spool_dir.remove_file(&self.path);
+            return;
+        }
+        let spool_dir = Arc::clone(&self.spool_dir);
+        let path = self.path.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _cleanup_scope = SpoolBlockingCleanupScope::enter();
+                spool_dir.remove_file(&path);
+            });
+        } else {
+            spool_dir.remove_file(&path);
+        }
+    }
 }
 
 impl JobSpoolDir {
@@ -664,8 +782,9 @@ impl JobSpoolDir {
             Ok(()) => Self {
                 root: Some(instance_dir),
                 remove_root_on_drop: true,
-                created_files: Mutex::new(Vec::new()),
+                created_files: Mutex::new(HashSet::new()),
                 writable: AtomicBool::new(true),
+                cleaned_up: AtomicBool::new(false),
             },
             Err(err) => {
                 eprintln!(
@@ -675,21 +794,39 @@ impl JobSpoolDir {
                 Self {
                     root: None,
                     remove_root_on_drop: false,
-                    created_files: Mutex::new(Vec::new()),
+                    created_files: Mutex::new(HashSet::new()),
                     writable: AtomicBool::new(false),
+                    cleaned_up: AtomicBool::new(false),
                 }
             }
         }
     }
 
     fn is_writable(&self) -> bool {
-        self.root.is_some() && self.writable.load(Ordering::Acquire)
+        self.root.is_some()
+            && self.writable.load(Ordering::Acquire)
+            && !self.cleaned_up.load(Ordering::Acquire)
     }
 
-    fn write_result_atomic(&self, job_id: &str, json_bytes: &[u8]) -> std::io::Result<PathBuf> {
+    fn remove_file(&self, path: &std::path::Path) {
+        let _ = fs::remove_file(path);
+        let mut files = lock_unpoison(&self.created_files);
+        files.remove(path);
+    }
+
+    fn write_result_atomic(
+        self: &Arc<Self>,
+        job_id: &str,
+        json_bytes: &[u8],
+    ) -> std::io::Result<Arc<SpoolFileGuard>> {
         let Some(root) = self.root.as_ref() else {
             return Err(std::io::Error::other("job spool directory unavailable"));
         };
+        if self.cleaned_up.load(Ordering::Acquire) {
+            return Err(std::io::Error::other(
+                "job spool directory already cleaned up",
+            ));
+        }
         let tmp_path = root.join(format!("{job_id}.json.tmp"));
         let final_path = root.join(format!("{job_id}.json"));
         if let Err(err) = fs::write(&tmp_path, json_bytes) {
@@ -702,12 +839,26 @@ impl JobSpoolDir {
             self.writable.store(false, Ordering::Release);
             return Err(err);
         }
-        let mut files = lock_unpoison(&self.created_files);
-        files.push(final_path.clone());
-        Ok(final_path)
+        {
+            let mut files = lock_unpoison(&self.created_files);
+            if self.cleaned_up.load(Ordering::Acquire) {
+                drop(files);
+                let _ = fs::remove_file(&final_path);
+                return Err(std::io::Error::other(
+                    "job spool directory already cleaned up",
+                ));
+            }
+            files.insert(final_path.clone());
+        }
+        Ok(Arc::new(SpoolFileGuard {
+            spool_dir: Arc::clone(self),
+            path: final_path,
+            removed: AtomicBool::new(false),
+        }))
     }
 
     fn cleanup(&self) {
+        self.cleaned_up.store(true, Ordering::Release);
         let paths = {
             let mut files = lock_unpoison(&self.created_files);
             std::mem::take(&mut *files)
@@ -746,6 +897,8 @@ struct HttpAppState {
     max_retained_jobs: usize,
     max_spool_bytes: u64,
     max_unspooled_ram_bytes: u64,
+    job_ttl: Duration,
+    claimed_job_ttl: Duration,
     jobs: Mutex<JobRegistry>,
     active_sync_cancels: Mutex<HashMap<u64, CancelToken>>,
     next_sync_seq: AtomicU64,
@@ -1029,11 +1182,27 @@ impl Drop for LaneLease {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalStorageKind {
+    NoResult,
+    Spooled { bytes: u64 },
+    UnspooledRam { bytes: u64 },
+}
+
+struct TerminalJobMeta {
+    finished_at: Instant,
+    claimed_at: Option<Instant>,
+    storage: TerminalStorageKind,
+}
+
 #[derive(Default)]
 struct JobRegistry {
     by_id: HashMap<Arc<str>, Arc<JobEntry>>,
     id_by_key: HashMap<(Arc<str>, u64), Arc<str>>,
     active_job_ids: HashSet<Arc<str>>,
+    terminal_meta: HashMap<Arc<str>, TerminalJobMeta>,
+    terminal_order: VecDeque<(Arc<str>, Instant)>,
+    claimed_order: VecDeque<(Arc<str>, Instant)>,
     ram_lru: VecDeque<(Arc<str>, usize)>,
     ram_result_bytes: usize,
     spool_bytes: u64,
@@ -1061,29 +1230,363 @@ struct JobSnapshot {
     terminal_recorded: bool,
     result: Option<SolveResponse>,
     result_bytes: usize,
-    spooled_file: Option<PathBuf>,
+    spooled_file: Option<Arc<SpoolFileGuard>>,
     error: Option<ApiErrorResponse>,
     elapsed_ms: Option<u64>,
 }
 
-async fn build_job_status_response(
-    entry: &JobEntry,
-) -> std::result::Result<JobStatusResponse, ApiFailure> {
-    let (status, result, spooled_file, error, elapsed_ms) = {
-        let guard = lock_unpoison(&entry.snapshot);
-        (
-            guard.status,
-            guard.result.clone(),
-            guard.spooled_file.clone(),
-            guard.error.clone(),
-            guard.elapsed_ms,
-        )
+struct JobStatusSnapshot {
+    status: ContractJobState,
+    result: Option<SolveResponse>,
+    spooled_file: Option<Arc<SpoolFileGuard>>,
+    error: Option<ApiErrorResponse>,
+    elapsed_ms: Option<u64>,
+}
+
+impl JobSnapshot {
+    fn to_status_snapshot(&self) -> JobStatusSnapshot {
+        JobStatusSnapshot {
+            status: self.status,
+            result: self.result.clone(),
+            spooled_file: self.spooled_file.clone(),
+            error: self.error.clone(),
+            elapsed_ms: self.elapsed_ms,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AdmissionPressure {
+    retained_full: bool,
+    spool_full: bool,
+    unspooled_full: bool,
+}
+
+impl AdmissionPressure {
+    fn any(self) -> bool {
+        self.retained_full || self.spool_full || self.unspooled_full
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvictionDimension {
+    AnyTerminal,
+    Spooled,
+    UnspooledRam,
+}
+
+impl EvictionDimension {
+    fn matches(self, storage: TerminalStorageKind) -> bool {
+        match self {
+            EvictionDimension::AnyTerminal => true,
+            EvictionDimension::Spooled => matches!(storage, TerminalStorageKind::Spooled { .. }),
+            EvictionDimension::UnspooledRam => {
+                matches!(storage, TerminalStorageKind::UnspooledRam { .. })
+            }
+        }
+    }
+}
+
+fn is_terminal_meta_expired(
+    meta: &TerminalJobMeta,
+    now: Instant,
+    job_ttl: Duration,
+    claimed_job_ttl: Duration,
+) -> bool {
+    now.saturating_duration_since(meta.finished_at) >= job_ttl
+        || meta
+            .claimed_at
+            .is_some_and(|claimed_at| now.saturating_duration_since(claimed_at) >= claimed_job_ttl)
+}
+
+fn compact_terminal_queues_if_needed(jobs: &mut JobRegistry) {
+    let limit = jobs
+        .terminal_meta
+        .len()
+        .saturating_mul(2)
+        .saturating_add(64);
+    if jobs.claimed_order.len() > limit {
+        jobs.claimed_order
+            .retain(|(id, _)| jobs.terminal_meta.contains_key(id));
+    }
+    if jobs.terminal_order.len() > limit {
+        jobs.terminal_order
+            .retain(|(id, _)| jobs.terminal_meta.contains_key(id));
+    }
+}
+
+fn evict_terminal_job_by_id(
+    jobs: &mut JobRegistry,
+    job_id: &str,
+    evicted: &mut Vec<Arc<JobEntry>>,
+) -> bool {
+    let Some(meta) = jobs.terminal_meta.remove(job_id) else {
+        return false;
     };
-    let result = match (result, spooled_file) {
+    match meta.storage {
+        TerminalStorageKind::Spooled { bytes } => {
+            jobs.spool_bytes = jobs.spool_bytes.saturating_sub(bytes);
+            jobs.spooled_count = jobs.spooled_count.saturating_sub(1);
+            let mut removed_ram_bytes = 0usize;
+            jobs.ram_lru.retain(|(id, ram_bytes)| {
+                if id.as_ref() == job_id {
+                    removed_ram_bytes = removed_ram_bytes.saturating_add(*ram_bytes);
+                    false
+                } else {
+                    true
+                }
+            });
+            jobs.ram_result_bytes = jobs.ram_result_bytes.saturating_sub(removed_ram_bytes);
+        }
+        TerminalStorageKind::UnspooledRam { bytes } => {
+            jobs.unspooled_ram_bytes = jobs.unspooled_ram_bytes.saturating_sub(bytes);
+            jobs.unspooled_count = jobs.unspooled_count.saturating_sub(1);
+        }
+        TerminalStorageKind::NoResult => {}
+    }
+    if let Some(old_entry) = jobs.by_id.remove(job_id) {
+        let key = (Arc::clone(&old_entry.task_id), old_entry.attempt);
+        let matches_removed = jobs
+            .id_by_key
+            .get(&key)
+            .is_some_and(|mapped_id| mapped_id.as_ref() == job_id);
+        if matches_removed {
+            jobs.id_by_key.remove(&key);
+        }
+        evicted.push(old_entry);
+    }
+    true
+}
+
+fn prune_expired_terminal_jobs(
+    jobs: &mut JobRegistry,
+    now: Instant,
+    job_ttl: Duration,
+    claimed_job_ttl: Duration,
+    evicted: &mut Vec<Arc<JobEntry>>,
+) {
+    while let Some((id, claimed_at)) = jobs.claimed_order.front() {
+        if !jobs.terminal_meta.contains_key(id) {
+            jobs.claimed_order.pop_front();
+            continue;
+        }
+        if now.saturating_duration_since(*claimed_at) >= claimed_job_ttl {
+            let Some((id, _)) = jobs.claimed_order.pop_front() else {
+                break;
+            };
+            evict_terminal_job_by_id(jobs, &id, evicted);
+        } else {
+            break;
+        }
+    }
+
+    while let Some((id, finished_at)) = jobs.terminal_order.front() {
+        if !jobs.terminal_meta.contains_key(id) {
+            jobs.terminal_order.pop_front();
+            continue;
+        }
+        if now.saturating_duration_since(*finished_at) >= job_ttl {
+            let Some((id, _)) = jobs.terminal_order.pop_front() else {
+                break;
+            };
+            evict_terminal_job_by_id(jobs, &id, evicted);
+        } else {
+            break;
+        }
+    }
+
+    compact_terminal_queues_if_needed(jobs);
+}
+
+fn check_admission_pressure(jobs: &JobRegistry, state: &HttpAppState) -> AdmissionPressure {
+    let spool_available = state.spool_dir.is_writable();
+    let next_reserved = jobs.reserved_spool_slots.saturating_add(1) as u64;
+    let per_slot_spool_est = if jobs.spooled_count > 0 {
+        (jobs.spool_bytes / jobs.spooled_count as u64).max(1024)
+    } else {
+        (state.max_spool_bytes / 16).min(4096)
+    };
+    let projected_spool_bytes = jobs
+        .spool_bytes
+        .saturating_add(next_reserved.saturating_mul(per_slot_spool_est));
+    let per_slot_unspooled_est = if jobs.unspooled_count > 0 {
+        (jobs.unspooled_ram_bytes / jobs.unspooled_count as u64).max(1024)
+    } else {
+        (state.max_unspooled_ram_bytes / 16).min(4096)
+    };
+    let projected_unspooled_bytes = jobs
+        .unspooled_ram_bytes
+        .saturating_add(next_reserved.saturating_mul(per_slot_unspooled_est));
+
+    let retained_full = jobs.by_id.len() >= state.max_retained_jobs;
+    let spool_full = spool_available
+        && (jobs.spool_bytes >= state.max_spool_bytes
+            || projected_spool_bytes > state.max_spool_bytes);
+    let unspooled_full = jobs.unspooled_ram_bytes >= state.max_unspooled_ram_bytes
+        || (!spool_available && projected_unspooled_bytes > state.max_unspooled_ram_bytes);
+
+    AdmissionPressure {
+        retained_full,
+        spool_full,
+        unspooled_full,
+    }
+}
+
+fn evict_one_for_dimension(
+    jobs: &mut JobRegistry,
+    dim: EvictionDimension,
+    protected_id: Option<&str>,
+    evicted: &mut Vec<Arc<JobEntry>>,
+) -> bool {
+    while jobs
+        .claimed_order
+        .front()
+        .is_some_and(|(id, _)| !jobs.terminal_meta.contains_key(id))
+    {
+        jobs.claimed_order.pop_front();
+    }
+    while jobs
+        .terminal_order
+        .front()
+        .is_some_and(|(id, _)| !jobs.terminal_meta.contains_key(id))
+    {
+        jobs.terminal_order.pop_front();
+    }
+
+    let mut candidate: Option<Arc<str>> = None;
+
+    for (id, _) in &jobs.claimed_order {
+        if protected_id.is_some_and(|p| p == id.as_ref()) {
+            continue;
+        }
+        if let Some(meta) = jobs.terminal_meta.get(id) {
+            if dim.matches(meta.storage) {
+                candidate = Some(Arc::clone(id));
+                break;
+            }
+        }
+    }
+
+    if candidate.is_none() && dim == EvictionDimension::AnyTerminal {
+        for (id, _) in &jobs.terminal_order {
+            if protected_id.is_some_and(|p| p == id.as_ref()) {
+                continue;
+            }
+            if let Some(meta) = jobs.terminal_meta.get(id) {
+                if matches!(meta.storage, TerminalStorageKind::NoResult) {
+                    candidate = Some(Arc::clone(id));
+                    break;
+                }
+            }
+        }
+    }
+
+    if candidate.is_none() {
+        for (id, _) in &jobs.terminal_order {
+            if protected_id.is_some_and(|p| p == id.as_ref()) {
+                continue;
+            }
+            if let Some(meta) = jobs.terminal_meta.get(id) {
+                if dim.matches(meta.storage) {
+                    candidate = Some(Arc::clone(id));
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some(victim_id) = candidate else {
+        return false;
+    };
+    let removed = evict_terminal_job_by_id(jobs, &victim_id, evicted);
+    if removed {
+        compact_terminal_queues_if_needed(jobs);
+    }
+    removed
+}
+
+fn evict_terminal_jobs_after_publish(
+    jobs: &mut JobRegistry,
+    state: &HttpAppState,
+    protected_id: Option<&str>,
+    evicted: &mut Vec<Arc<JobEntry>>,
+) {
+    while jobs.spool_bytes > state.max_spool_bytes {
+        if !evict_one_for_dimension(jobs, EvictionDimension::Spooled, protected_id, evicted) {
+            break;
+        }
+    }
+    while jobs.unspooled_ram_bytes > state.max_unspooled_ram_bytes {
+        if !evict_one_for_dimension(jobs, EvictionDimension::UnspooledRam, protected_id, evicted) {
+            break;
+        }
+    }
+    while jobs.by_id.len() > state.max_retained_jobs {
+        if !evict_one_for_dimension(jobs, EvictionDimension::AnyTerminal, protected_id, evicted) {
+            break;
+        }
+    }
+}
+
+fn compute_job_sweep_interval(job_ttl: Duration, claimed_job_ttl: Duration) -> Duration {
+    (claimed_job_ttl.min(job_ttl) / 2).clamp(
+        Duration::from_millis(MIN_JOB_SWEEP_INTERVAL_MS),
+        Duration::from_millis(MAX_JOB_SWEEP_INTERVAL_MS),
+    )
+}
+
+fn spawn_job_sweep_task(state: Arc<HttpAppState>) -> tokio::task::JoinHandle<()> {
+    let sweep_interval = compute_job_sweep_interval(state.job_ttl, state.claimed_job_ttl);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(sweep_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            let notified = state.shutdown_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if state.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut notified => {
+                    break;
+                }
+                _ = ticker.tick() => {
+                    if state.shutting_down.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut evicted = Vec::new();
+                    {
+                        let mut jobs = lock_unpoison(&state.jobs);
+                        let now = Instant::now();
+                        prune_expired_terminal_jobs(
+                            &mut jobs,
+                            now,
+                            state.job_ttl,
+                            state.claimed_job_ttl,
+                            &mut evicted,
+                        );
+                    }
+                    DeferredJobCleanup::from_evicted(evicted).flush().await;
+                }
+            }
+        }
+    })
+}
+
+async fn materialize_job_status_response(
+    entry: &JobEntry,
+    snapshot: JobStatusSnapshot,
+) -> std::result::Result<JobStatusResponse, ApiFailure> {
+    let result = match (snapshot.result, snapshot.spooled_file) {
         (Some(res), _) => Some(res),
-        (None, Some(path)) => {
+        (None, Some(spool_guard)) => {
             let loaded = tokio::task::spawn_blocking(move || -> Result<SolveResponse, Error> {
-                let bytes = fs::read(&path)?;
+                let _cleanup_scope = SpoolBlockingCleanupScope::enter();
+                let spool_guard = spool_guard;
+                let bytes = fs::read(spool_guard.path())?;
                 let parsed: SolveResponse = serde_json::from_slice(&bytes)?;
                 Ok(parsed)
             })
@@ -1113,10 +1616,10 @@ async fn build_job_status_response(
         task_id: entry.task_id.to_string(),
         client_job_key: entry.client_job_key.to_string(),
         attempt: entry.attempt,
-        status,
+        status: snapshot.status,
         result,
-        error,
-        elapsed_ms,
+        error: snapshot.error,
+        elapsed_ms: snapshot.elapsed_ms,
     })
 }
 
@@ -1772,15 +2275,41 @@ fn external_cancel_cause(snap: &JobSnapshot, state: &HttpAppState) -> Option<Ext
 struct PreparedSpoolResult {
     solve_resp: SolveResponse,
     result_bytes: usize,
-    spooled_file: Option<PathBuf>,
+    spooled_file: Option<Arc<SpoolFileGuard>>,
 }
 
 enum JobExecutionOutcome {
     Solved(PreparedSpoolResult),
+    ResultTooLarge {
+        result_bytes: usize,
+        max_spool_bytes: u64,
+        max_unspooled_ram_bytes: u64,
+    },
     CoreError(Error),
     WorkerPanicked,
     WorkerJoinFailed,
     TimedOut,
+}
+
+enum TerminalUpdate {
+    Execution(JobExecutionOutcome),
+    PermitFailed(ApiFailure),
+    CancelledBeforeRun(ExternalCancelCause),
+    TaskAborted,
+}
+
+fn clear_snapshot_payload(
+    snap: &mut JobSnapshot,
+    discarded_spools: &mut Vec<Arc<SpoolFileGuard>>,
+    discarded_results: &mut Vec<SolveResponse>,
+) {
+    if let Some(prev_res) = snap.result.take() {
+        discarded_results.push(prev_res);
+    }
+    if let Some(prev_spool) = snap.spooled_file.take() {
+        discarded_spools.push(prev_spool);
+    }
+    snap.result_bytes = 0;
 }
 
 fn finalize_job_snapshot(
@@ -1788,17 +2317,18 @@ fn finalize_job_snapshot(
     state: &HttpAppState,
     outcome: JobExecutionOutcome,
     elapsed_ms: u64,
+    discarded_spools: &mut Vec<Arc<SpoolFileGuard>>,
+    discarded_results: &mut Vec<SolveResponse>,
 ) {
     if let Some(cause) = external_cancel_cause(snap, state) {
         if let JobExecutionOutcome::Solved(prepared) = outcome {
-            if let Some(path) = prepared.spooled_file {
-                let _ = fs::remove_file(path);
+            if let Some(spool) = prepared.spooled_file {
+                discarded_spools.push(spool);
             }
+            discarded_results.push(prepared.solve_resp);
         }
+        clear_snapshot_payload(snap, discarded_spools, discarded_results);
         snap.status = ContractJobState::Cancelled;
-        snap.result = None;
-        snap.result_bytes = 0;
-        snap.spooled_file = None;
         snap.error = Some(ApiErrorResponse {
             code: "CANCELLED".to_string(),
             message: match cause {
@@ -1813,6 +2343,7 @@ fn finalize_job_snapshot(
 
     match outcome {
         JobExecutionOutcome::Solved(prepared) => {
+            clear_snapshot_payload(snap, discarded_spools, discarded_results);
             if let Some(plan_err) = prepared.solve_resp.error.clone() {
                 snap.status = ContractJobState::Failed;
                 snap.result = Some(prepared.solve_resp);
@@ -1831,11 +2362,24 @@ fn finalize_job_snapshot(
                 snap.error = None;
             }
         }
+        JobExecutionOutcome::ResultTooLarge {
+            result_bytes,
+            max_spool_bytes,
+            max_unspooled_ram_bytes,
+        } => {
+            clear_snapshot_payload(snap, discarded_spools, discarded_results);
+            snap.status = ContractJobState::Failed;
+            snap.error = Some(ApiErrorResponse {
+                code: "RESPONSE_TOO_LARGE".to_string(),
+                message: format!(
+                    "job result size ({result_bytes} bytes) exceeds max_spool_bytes ({max_spool_bytes}) and max_unspooled_ram_bytes ({max_unspooled_ram_bytes})"
+                ),
+                retryable: false,
+            });
+        }
         JobExecutionOutcome::CoreError(Error::Cancelled) => {
+            clear_snapshot_payload(snap, discarded_spools, discarded_results);
             snap.status = ContractJobState::Cancelled;
-            snap.result = None;
-            snap.result_bytes = 0;
-            snap.spooled_file = None;
             snap.error = Some(ApiErrorResponse {
                 code: "CANCELLED".to_string(),
                 message: "job cancelled".to_string(),
@@ -1843,17 +2387,13 @@ fn finalize_job_snapshot(
             });
         }
         JobExecutionOutcome::CoreError(err) => {
+            clear_snapshot_payload(snap, discarded_spools, discarded_results);
             snap.status = ContractJobState::Failed;
-            snap.result = None;
-            snap.result_bytes = 0;
-            snap.spooled_file = None;
             snap.error = Some(map_core_error_to_api(err).body);
         }
         JobExecutionOutcome::WorkerPanicked => {
+            clear_snapshot_payload(snap, discarded_spools, discarded_results);
             snap.status = ContractJobState::Failed;
-            snap.result = None;
-            snap.result_bytes = 0;
-            snap.spooled_file = None;
             snap.error = Some(ApiErrorResponse {
                 code: "SOLVER_PANIC".to_string(),
                 message: "solver panicked during job execution".to_string(),
@@ -1861,10 +2401,8 @@ fn finalize_job_snapshot(
             });
         }
         JobExecutionOutcome::WorkerJoinFailed => {
+            clear_snapshot_payload(snap, discarded_spools, discarded_results);
             snap.status = ContractJobState::Failed;
-            snap.result = None;
-            snap.result_bytes = 0;
-            snap.spooled_file = None;
             snap.error = Some(ApiErrorResponse {
                 code: "WORKER_JOIN_FAILED".to_string(),
                 message: "job worker failed unexpectedly".to_string(),
@@ -1872,10 +2410,8 @@ fn finalize_job_snapshot(
             });
         }
         JobExecutionOutcome::TimedOut => {
+            clear_snapshot_payload(snap, discarded_spools, discarded_results);
             snap.status = ContractJobState::Failed;
-            snap.result = None;
-            snap.result_bytes = 0;
-            snap.spooled_file = None;
             snap.error = Some(ApiErrorResponse {
                 code: "SOLVE_TIMEOUT".to_string(),
                 message: format!("job timed out after {} ms", state.solve_timeout.as_millis()),
@@ -1911,21 +2447,30 @@ async fn submit_job_handler(
 
     let task_id: Arc<str> = Arc::from(task_id_str);
     let canonical_key = (Arc::clone(&task_id), attempt);
-    let (entry, reservation) = {
+    let mut evicted: Vec<Arc<JobEntry>> = Vec::new();
+    let admission: std::result::Result<
+        std::result::Result<JobSubmitResponse, (Arc<JobEntry>, QueuedLaneReservation)>,
+        ApiFailure,
+    > = (|| {
         let mut jobs = lock_unpoison(&state.jobs);
+        let now = Instant::now();
+        prune_expired_terminal_jobs(
+            &mut jobs,
+            now,
+            state.job_ttl,
+            state.claimed_job_ttl,
+            &mut evicted,
+        );
         if let Some(existing_id) = jobs.id_by_key.get(&canonical_key).cloned() {
             if let Some(existing) = jobs.by_id.get(&existing_id) {
                 let status = lock_unpoison(&existing.snapshot).status;
-                return Ok((
-                    StatusCode::ACCEPTED,
-                    Json(JobSubmitResponse {
-                        job_id: existing.job_id.to_string(),
-                        task_id: existing.task_id.to_string(),
-                        client_job_key: existing.client_job_key.to_string(),
-                        attempt: existing.attempt,
-                        status,
-                    }),
-                ));
+                return Ok(Ok(JobSubmitResponse {
+                    job_id: existing.job_id.to_string(),
+                    task_id: existing.task_id.to_string(),
+                    client_job_key: existing.client_job_key.to_string(),
+                    attempt: existing.attempt,
+                    status,
+                }));
             }
         }
         if state.shutting_down.load(Ordering::Acquire) {
@@ -1937,33 +2482,42 @@ async fn submit_job_handler(
             ));
         }
 
-        let spool_available = state.spool_dir.is_writable();
-        let next_reserved = jobs.reserved_spool_slots.saturating_add(1) as u64;
-        let per_slot_spool_est = if jobs.spooled_count > 0 {
-            (jobs.spool_bytes / jobs.spooled_count as u64).max(1024)
-        } else {
-            (state.max_spool_bytes / 16).min(4096)
-        };
-        let projected_spool_bytes = jobs
-            .spool_bytes
-            .saturating_add(next_reserved.saturating_mul(per_slot_spool_est));
-        let per_slot_unspooled_est = if jobs.unspooled_count > 0 {
-            (jobs.unspooled_ram_bytes / jobs.unspooled_count as u64).max(1024)
-        } else {
-            (state.max_unspooled_ram_bytes / 16).min(4096)
-        };
-        let projected_unspooled_bytes = jobs
-            .unspooled_ram_bytes
-            .saturating_add(next_reserved.saturating_mul(per_slot_unspooled_est));
+        loop {
+            let pressure = check_admission_pressure(&jobs, &state);
+            if !pressure.any() {
+                break;
+            }
+            if pressure.spool_full {
+                if !evict_one_for_dimension(
+                    &mut jobs,
+                    EvictionDimension::Spooled,
+                    None,
+                    &mut evicted,
+                ) {
+                    break;
+                }
+            } else if pressure.unspooled_full {
+                if !evict_one_for_dimension(
+                    &mut jobs,
+                    EvictionDimension::UnspooledRam,
+                    None,
+                    &mut evicted,
+                ) {
+                    break;
+                }
+            } else if pressure.retained_full {
+                if !evict_one_for_dimension(
+                    &mut jobs,
+                    EvictionDimension::AnyTerminal,
+                    None,
+                    &mut evicted,
+                ) {
+                    break;
+                }
+            }
+        }
 
-        let retained_full = jobs.by_id.len() >= state.max_retained_jobs;
-        let spool_full = spool_available
-            && (jobs.spool_bytes >= state.max_spool_bytes
-                || projected_spool_bytes > state.max_spool_bytes);
-        let unspooled_full = jobs.unspooled_ram_bytes >= state.max_unspooled_ram_bytes
-            || (!spool_available && projected_unspooled_bytes > state.max_unspooled_ram_bytes);
-
-        if retained_full || spool_full || unspooled_full {
+        if check_admission_pressure(&jobs, &state).any() {
             return Err(api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "JOB_SPOOL_FULL",
@@ -1999,12 +2553,25 @@ async fn submit_job_handler(
         jobs.id_by_key.insert(canonical_key, Arc::clone(&job_id));
         jobs.active_job_ids.insert(Arc::clone(&job_id));
         jobs.by_id.insert(job_id, Arc::clone(&entry));
-        (entry, reservation)
+        Ok(Err((entry, reservation)))
+    })();
+    let cleanup = DeferredJobCleanup::from_evicted(evicted);
+    let (entry, reservation) = match admission {
+        Ok(Ok(existing_resp)) => {
+            cleanup.flush().await;
+            return Ok((StatusCode::ACCEPTED, Json(existing_resp)));
+        }
+        Ok(Err(admitted)) => admitted,
+        Err(err) => {
+            cleanup.flush().await;
+            return Err(err);
+        }
     };
 
     let state_bg = Arc::clone(&state);
     let entry_bg = Arc::clone(&entry);
     let inflight = InflightTracker::enter(&state);
+    let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         let _inflight = inflight;
         let started = Instant::now();
@@ -2019,41 +2586,12 @@ async fn submit_job_handler(
                 if self.done {
                     return;
                 }
-                {
-                    let mut snap = lock_unpoison(&self.entry.snapshot);
-                    if !matches!(
-                        snap.status,
-                        ContractJobState::Succeeded
-                            | ContractJobState::Failed
-                            | ContractJobState::Cancelled
-                    ) {
-                        if let Some(cause) = external_cancel_cause(&snap, &self.state) {
-                            snap.status = ContractJobState::Cancelled;
-                            snap.result = None;
-                            snap.error = Some(ApiErrorResponse {
-                                code: "CANCELLED".to_string(),
-                                message: match cause {
-                                    ExternalCancelCause::Shutdown => {
-                                        "job cancelled during server shutdown".to_string()
-                                    }
-                                    ExternalCancelCause::ClientDelete => {
-                                        "job cancelled".to_string()
-                                    }
-                                },
-                                retryable: false,
-                            });
-                        } else {
-                            snap.status = ContractJobState::Failed;
-                            snap.error = Some(ApiErrorResponse {
-                                code: "JOB_TASK_ABORTED".to_string(),
-                                message: "job background task exited unexpectedly".to_string(),
-                                retryable: false,
-                            });
-                        }
-                        snap.elapsed_ms = Some(self.started.elapsed().as_millis() as u64);
-                    }
-                }
-                record_terminal_job(&self.state, &self.entry);
+                drop(publish_terminal_job_deferred(
+                    &self.state,
+                    &self.entry,
+                    TerminalUpdate::TaskAborted,
+                    self.started.elapsed().as_millis() as u64,
+                ));
             }
         }
         let mut finalize_guard = JobFinalizeGuard {
@@ -2062,6 +2600,9 @@ async fn submit_job_handler(
             started,
             done: false,
         };
+
+        cleanup.flush().await;
+        let _ = flushed_tx.send(());
 
         let lease = match state_bg
             .slow
@@ -2074,59 +2615,38 @@ async fn submit_job_handler(
         {
             Ok(lease) => lease,
             Err(failure) => {
-                {
-                    let mut snap = lock_unpoison(&entry_bg.snapshot);
-                    let cause = external_cancel_cause(&snap, &state_bg);
-                    if cause.is_some() || failure.body.code == "CANCELLED" {
-                        snap.status = ContractJobState::Cancelled;
-                        snap.result = None;
-                        snap.error = Some(ApiErrorResponse {
-                            code: "CANCELLED".to_string(),
-                            message: match cause {
-                                Some(ExternalCancelCause::Shutdown) => {
-                                    "job cancelled during server shutdown".to_string()
-                                }
-                                _ => "job cancelled while waiting in queue".to_string(),
-                            },
-                            retryable: false,
-                        });
-                    } else {
-                        snap.status = ContractJobState::Failed;
-                        snap.error = Some(failure.body);
-                    }
-                    snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-                }
+                let term_cleanup = publish_terminal_job_deferred(
+                    &state_bg,
+                    &entry_bg,
+                    TerminalUpdate::PermitFailed(failure),
+                    started.elapsed().as_millis() as u64,
+                );
                 finalize_guard.done = true;
-                record_terminal_job(&state_bg, &entry_bg);
+                term_cleanup.flush().await;
                 return;
             }
         };
 
-        {
+        let pre_run_cancel = {
             let mut snap = lock_unpoison(&entry_bg.snapshot);
             if let Some(cause) = external_cancel_cause(&snap, &state_bg) {
-                snap.status = ContractJobState::Cancelled;
-                snap.result = None;
-                snap.error = Some(ApiErrorResponse {
-                    code: "CANCELLED".to_string(),
-                    message: match cause {
-                        ExternalCancelCause::Shutdown => {
-                            "job cancelled during server shutdown".to_string()
-                        }
-                        ExternalCancelCause::ClientDelete => {
-                            "job cancelled before execution started".to_string()
-                        }
-                    },
-                    retryable: false,
-                });
-                snap.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-                drop(snap);
-                drop(lease);
-                finalize_guard.done = true;
-                record_terminal_job(&state_bg, &entry_bg);
-                return;
+                Some(cause)
+            } else {
+                snap.status = ContractJobState::Running;
+                None
             }
-            snap.status = ContractJobState::Running;
+        };
+        if let Some(cause) = pre_run_cancel {
+            drop(lease);
+            let term_cleanup = publish_terminal_job_deferred(
+                &state_bg,
+                &entry_bg,
+                TerminalUpdate::CancelledBeforeRun(cause),
+                started.elapsed().as_millis() as u64,
+            );
+            finalize_guard.done = true;
+            term_cleanup.flush().await;
+            return;
         }
 
         let core = Arc::clone(&state_bg.core);
@@ -2154,13 +2674,18 @@ async fn submit_job_handler(
                 } else {
                     let spool_dir = Arc::clone(&state_bg.spool_dir);
                     let job_id = Arc::clone(&entry_bg.job_id);
+                    let max_spool_bytes = state_bg.max_spool_bytes;
+                    let max_unspooled_ram_bytes = state_bg.max_unspooled_ram_bytes;
                     let prepared = tokio::task::spawn_blocking(move || {
                         match serde_json::to_vec(&solve_resp) {
                             Ok(bytes) => {
                                 let len = bytes.len();
-                                let spooled_file = if spool_dir.is_writable() {
+                                let len_u64 = len as u64;
+                                let spooled_file = if spool_dir.is_writable()
+                                    && len_u64 <= max_spool_bytes
+                                {
                                     match spool_dir.write_result_atomic(&job_id, &bytes) {
-                                        Ok(path) => Some(path),
+                                        Ok(guard) => Some(guard),
                                         Err(err) => {
                                             eprintln!(
                                                 "warning: failed to spool result for {job_id}: {err}; retaining in RAM"
@@ -2171,27 +2696,34 @@ async fn submit_job_handler(
                                 } else {
                                     None
                                 };
-                                PreparedSpoolResult {
+                                if spooled_file.is_none() && len_u64 > max_unspooled_ram_bytes {
+                                    return JobExecutionOutcome::ResultTooLarge {
+                                        result_bytes: len,
+                                        max_spool_bytes,
+                                        max_unspooled_ram_bytes,
+                                    };
+                                }
+                                JobExecutionOutcome::Solved(PreparedSpoolResult {
                                     solve_resp,
                                     result_bytes: len,
                                     spooled_file,
-                                }
+                                })
                             }
                             Err(err) => {
                                 eprintln!(
                                     "warning: failed to serialize result for spooling {job_id}: {err}"
                                 );
-                                PreparedSpoolResult {
+                                JobExecutionOutcome::Solved(PreparedSpoolResult {
                                     solve_resp,
                                     result_bytes: 0,
                                     spooled_file: None,
-                                }
+                                })
                             }
                         }
                     })
                     .await;
                     match prepared {
-                        Ok(res) => JobExecutionOutcome::Solved(res),
+                        Ok(res) => res,
                         Err(_) => JobExecutionOutcome::WorkerJoinFailed,
                     }
                 }
@@ -2205,18 +2737,16 @@ async fn submit_job_handler(
                 JobExecutionOutcome::TimedOut
             }
         };
-        {
-            let mut snap = lock_unpoison(&entry_bg.snapshot);
-            finalize_job_snapshot(
-                &mut snap,
-                &state_bg,
-                exec_outcome,
-                started.elapsed().as_millis() as u64,
-            );
-        }
+        let term_cleanup = publish_terminal_job_deferred(
+            &state_bg,
+            &entry_bg,
+            TerminalUpdate::Execution(exec_outcome),
+            started.elapsed().as_millis() as u64,
+        );
         finalize_guard.done = true;
-        record_terminal_job(&state_bg, &entry_bg);
+        term_cleanup.flush().await;
     });
+    let _ = flushed_rx.await;
 
     Ok((
         StatusCode::ACCEPTED,
@@ -2230,70 +2760,273 @@ async fn submit_job_handler(
     ))
 }
 
-fn record_terminal_job(state: &HttpAppState, entry: &JobEntry) {
-    let (has_result, result_bytes, has_spooled_file) = {
-        let mut snap = lock_unpoison(&entry.snapshot);
-        if snap.terminal_recorded {
-            return;
-        }
-        snap.terminal_recorded = true;
-        (
-            snap.result.is_some(),
-            snap.result_bytes,
-            snap.spooled_file.is_some(),
-        )
-    };
-
-    let mut jobs = lock_unpoison(&state.jobs);
-    jobs.active_job_ids.remove(&entry.job_id);
-    if entry.spool_slot_held.swap(false, Ordering::AcqRel) {
-        jobs.reserved_spool_slots = jobs.reserved_spool_slots.saturating_sub(1);
-    }
-    if has_result {
-        if has_spooled_file {
-            jobs.spool_bytes = jobs.spool_bytes.saturating_add(result_bytes as u64);
-            jobs.spooled_count += 1;
-            jobs.ram_lru
-                .push_back((Arc::clone(&entry.job_id), result_bytes));
-            jobs.ram_result_bytes = jobs.ram_result_bytes.saturating_add(result_bytes);
-            while jobs.ram_lru.len() > MAX_IN_MEMORY_RESULTS
-                || jobs.ram_result_bytes > MAX_IN_MEMORY_RESULT_BYTES
-            {
-                let Some((old_id, old_bytes)) = jobs.ram_lru.pop_front() else {
-                    break;
-                };
-                jobs.ram_result_bytes = jobs.ram_result_bytes.saturating_sub(old_bytes);
-                if let Some(old_entry) = jobs.by_id.get(&old_id) {
-                    let mut old_snap = lock_unpoison(&old_entry.snapshot);
-                    if old_snap.spooled_file.is_some() {
-                        old_snap.result = None;
+fn publish_terminal_job_deferred(
+    state: &HttpAppState,
+    entry: &JobEntry,
+    update: TerminalUpdate,
+    elapsed_ms: u64,
+) -> DeferredJobCleanup {
+    let mut cleanup = DeferredJobCleanup::default();
+    {
+        let mut jobs = lock_unpoison(&state.jobs);
+        let (has_result, result_bytes, has_spooled_file) = {
+            let mut snap = lock_unpoison(&entry.snapshot);
+            if snap.terminal_recorded {
+                if let TerminalUpdate::Execution(JobExecutionOutcome::Solved(prepared)) = update {
+                    if let Some(spool) = prepared.spooled_file {
+                        cleanup.discarded_spools.push(spool);
+                    }
+                    cleanup.discarded_results.push(prepared.solve_resp);
+                }
+                return cleanup;
+            }
+            match update {
+                TerminalUpdate::Execution(outcome) => {
+                    finalize_job_snapshot(
+                        &mut snap,
+                        state,
+                        outcome,
+                        elapsed_ms,
+                        &mut cleanup.discarded_spools,
+                        &mut cleanup.discarded_results,
+                    );
+                }
+                TerminalUpdate::PermitFailed(failure) => {
+                    clear_snapshot_payload(
+                        &mut snap,
+                        &mut cleanup.discarded_spools,
+                        &mut cleanup.discarded_results,
+                    );
+                    let cause = external_cancel_cause(&snap, state);
+                    if cause.is_some() || failure.body.code == "CANCELLED" {
+                        snap.status = ContractJobState::Cancelled;
+                        snap.error = Some(ApiErrorResponse {
+                            code: "CANCELLED".to_string(),
+                            message: match cause {
+                                Some(ExternalCancelCause::Shutdown) => {
+                                    "job cancelled during server shutdown".to_string()
+                                }
+                                _ => "job cancelled while waiting in queue".to_string(),
+                            },
+                            retryable: false,
+                        });
+                    } else {
+                        snap.status = ContractJobState::Failed;
+                        snap.error = Some(failure.body);
+                    }
+                    snap.elapsed_ms = Some(elapsed_ms);
+                }
+                TerminalUpdate::CancelledBeforeRun(cause) => {
+                    clear_snapshot_payload(
+                        &mut snap,
+                        &mut cleanup.discarded_spools,
+                        &mut cleanup.discarded_results,
+                    );
+                    let effective_cause = external_cancel_cause(&snap, state).unwrap_or(cause);
+                    snap.status = ContractJobState::Cancelled;
+                    snap.error = Some(ApiErrorResponse {
+                        code: "CANCELLED".to_string(),
+                        message: match effective_cause {
+                            ExternalCancelCause::Shutdown => {
+                                "job cancelled during server shutdown".to_string()
+                            }
+                            ExternalCancelCause::ClientDelete => {
+                                "job cancelled before execution started".to_string()
+                            }
+                        },
+                        retryable: false,
+                    });
+                    snap.elapsed_ms = Some(elapsed_ms);
+                }
+                TerminalUpdate::TaskAborted => {
+                    if !matches!(
+                        snap.status,
+                        ContractJobState::Succeeded
+                            | ContractJobState::Failed
+                            | ContractJobState::Cancelled
+                    ) {
+                        clear_snapshot_payload(
+                            &mut snap,
+                            &mut cleanup.discarded_spools,
+                            &mut cleanup.discarded_results,
+                        );
+                        if let Some(cause) = external_cancel_cause(&snap, state) {
+                            snap.status = ContractJobState::Cancelled;
+                            snap.error = Some(ApiErrorResponse {
+                                code: "CANCELLED".to_string(),
+                                message: match cause {
+                                    ExternalCancelCause::Shutdown => {
+                                        "job cancelled during server shutdown".to_string()
+                                    }
+                                    ExternalCancelCause::ClientDelete => {
+                                        "job cancelled".to_string()
+                                    }
+                                },
+                                retryable: false,
+                            });
+                        } else {
+                            snap.status = ContractJobState::Failed;
+                            snap.error = Some(ApiErrorResponse {
+                                code: "JOB_TASK_ABORTED".to_string(),
+                                message: "job background task exited unexpectedly".to_string(),
+                                retryable: false,
+                            });
+                        }
+                        snap.elapsed_ms = Some(elapsed_ms);
+                    } else if snap.elapsed_ms.is_none() {
+                        snap.elapsed_ms = Some(elapsed_ms);
                     }
                 }
             }
-        } else {
-            jobs.unspooled_ram_bytes = jobs.unspooled_ram_bytes.saturating_add(result_bytes as u64);
-            jobs.unspooled_count += 1;
+            snap.terminal_recorded = true;
+            (
+                snap.result.is_some(),
+                snap.result_bytes,
+                snap.spooled_file.is_some(),
+            )
+        };
+
+        let now = Instant::now();
+        jobs.active_job_ids.remove(&entry.job_id);
+        if entry.spool_slot_held.swap(false, Ordering::AcqRel) {
+            jobs.reserved_spool_slots = jobs.reserved_spool_slots.saturating_sub(1);
         }
+        let storage = if has_result {
+            if has_spooled_file {
+                let bytes = result_bytes as u64;
+                jobs.spool_bytes = jobs.spool_bytes.saturating_add(bytes);
+                jobs.spooled_count += 1;
+                jobs.ram_lru
+                    .push_back((Arc::clone(&entry.job_id), result_bytes));
+                jobs.ram_result_bytes = jobs.ram_result_bytes.saturating_add(result_bytes);
+                while jobs.ram_lru.len() > MAX_IN_MEMORY_RESULTS
+                    || jobs.ram_result_bytes > MAX_IN_MEMORY_RESULT_BYTES
+                {
+                    let Some((old_id, old_bytes)) = jobs.ram_lru.pop_front() else {
+                        break;
+                    };
+                    jobs.ram_result_bytes = jobs.ram_result_bytes.saturating_sub(old_bytes);
+                    if let Some(old_entry) = jobs.by_id.get(&old_id) {
+                        let mut old_snap = lock_unpoison(&old_entry.snapshot);
+                        if old_snap.spooled_file.is_some() {
+                            if let Some(old_res) = old_snap.result.take() {
+                                cleanup.discarded_results.push(old_res);
+                            }
+                        }
+                    }
+                }
+                TerminalStorageKind::Spooled { bytes }
+            } else {
+                let bytes = result_bytes as u64;
+                jobs.unspooled_ram_bytes = jobs.unspooled_ram_bytes.saturating_add(bytes);
+                jobs.unspooled_count += 1;
+                TerminalStorageKind::UnspooledRam { bytes }
+            }
+        } else {
+            TerminalStorageKind::NoResult
+        };
+
+        jobs.terminal_meta.insert(
+            Arc::clone(&entry.job_id),
+            TerminalJobMeta {
+                finished_at: now,
+                claimed_at: None,
+                storage,
+            },
+        );
+        jobs.terminal_order
+            .push_back((Arc::clone(&entry.job_id), now));
+        prune_expired_terminal_jobs(
+            &mut jobs,
+            now,
+            state.job_ttl,
+            state.claimed_job_ttl,
+            &mut cleanup.evicted,
+        );
+        evict_terminal_jobs_after_publish(
+            &mut jobs,
+            state,
+            Some(entry.job_id.as_ref()),
+            &mut cleanup.evicted,
+        );
     }
+    cleanup
 }
 
 async fn get_job_handler(
     State(state): State<Arc<HttpAppState>>,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<JobStatusResponse>, ApiFailure> {
-    let entry = {
-        let jobs = lock_unpoison(&state.jobs);
-        jobs.by_id.get(id.as_str()).cloned()
-    };
-    let Some(entry) = entry else {
-        return Err(api_error(
-            StatusCode::NOT_FOUND,
-            "JOB_NOT_FOUND",
-            format!("job {id:?} not found"),
-            false,
-        ));
-    };
-    Ok(Json(build_job_status_response(&entry).await?))
+    let mut evicted: Vec<Arc<JobEntry>> = Vec::new();
+    let lookup: std::result::Result<(Arc<JobEntry>, JobStatusSnapshot, bool), ApiFailure> =
+        (|| {
+            let mut jobs = lock_unpoison(&state.jobs);
+            let now = Instant::now();
+            if jobs.terminal_meta.get(id.as_str()).is_some_and(|meta| {
+                is_terminal_meta_expired(meta, now, state.job_ttl, state.claimed_job_ttl)
+            }) {
+                evict_terminal_job_by_id(&mut jobs, id.as_str(), &mut evicted);
+                prune_expired_terminal_jobs(
+                    &mut jobs,
+                    now,
+                    state.job_ttl,
+                    state.claimed_job_ttl,
+                    &mut evicted,
+                );
+                return Err(api_error(
+                    StatusCode::NOT_FOUND,
+                    "JOB_NOT_FOUND",
+                    format!("job {id:?} not found"),
+                    false,
+                ));
+            }
+            let Some(entry) = jobs.by_id.get(id.as_str()).cloned() else {
+                return Err(api_error(
+                    StatusCode::NOT_FOUND,
+                    "JOB_NOT_FOUND",
+                    format!("job {id:?} not found"),
+                    false,
+                ));
+            };
+            let snapshot = {
+                let guard = lock_unpoison(&entry.snapshot);
+                guard.to_status_snapshot()
+            };
+            let needs_spool_read = snapshot.result.is_none() && snapshot.spooled_file.is_some();
+            if !needs_spool_read {
+                let mut newly_claimed = false;
+                if let Some(meta) = jobs.terminal_meta.get_mut(id.as_str()) {
+                    if meta.claimed_at.is_none() {
+                        meta.claimed_at = Some(now);
+                        newly_claimed = true;
+                    }
+                }
+                if newly_claimed {
+                    jobs.claimed_order
+                        .push_back((Arc::clone(&entry.job_id), now));
+                }
+            }
+            Ok((entry, snapshot, needs_spool_read))
+        })();
+    DeferredJobCleanup::from_evicted(evicted).flush().await;
+    let (entry, snapshot, needs_spool_read) = lookup?;
+    let response = materialize_job_status_response(&entry, snapshot).await?;
+    if needs_spool_read {
+        let mut jobs = lock_unpoison(&state.jobs);
+        let claimed_now = Instant::now();
+        let mut newly_claimed = false;
+        if let Some(meta) = jobs.terminal_meta.get_mut(id.as_str()) {
+            if meta.claimed_at.is_none() {
+                meta.claimed_at = Some(claimed_now);
+                newly_claimed = true;
+            }
+        }
+        if newly_claimed {
+            jobs.claimed_order
+                .push_back((Arc::clone(&entry.job_id), claimed_now));
+        }
+    }
+    Ok(Json(response))
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -2339,64 +3072,90 @@ async fn delete_job_handler(
         (None, None) => None,
     };
 
-    let entry = {
-        let jobs = lock_unpoison(&state.jobs);
-        let Some(entry) = jobs.by_id.get(id.as_str()).cloned() else {
-            return Err(api_error(
-                StatusCode::NOT_FOUND,
-                "JOB_NOT_FOUND",
-                format!("job {id:?} not found"),
-                false,
-            ));
-        };
-        if let Some(expected_key) = expected_client_job_key.as_deref() {
-            if entry.client_job_key.as_ref() != expected_key {
+    let mut evicted: Vec<Arc<JobEntry>> = Vec::new();
+    let cancel_lookup: std::result::Result<(Arc<JobEntry>, bool, JobStatusSnapshot), ApiFailure> =
+        (|| {
+            let mut jobs = lock_unpoison(&state.jobs);
+            let now = Instant::now();
+            if jobs.terminal_meta.get(id.as_str()).is_some_and(|meta| {
+                is_terminal_meta_expired(meta, now, state.job_ttl, state.claimed_job_ttl)
+            }) {
+                evict_terminal_job_by_id(&mut jobs, id.as_str(), &mut evicted);
+                prune_expired_terminal_jobs(
+                    &mut jobs,
+                    now,
+                    state.job_ttl,
+                    state.claimed_job_ttl,
+                    &mut evicted,
+                );
                 return Err(api_error(
-                    StatusCode::CONFLICT,
-                    "JOB_IDENTITY_MISMATCH",
-                    format!(
-                        "job {id:?} client_job_key mismatch (expected {expected_key:?}, actual {:?})",
-                        entry.client_job_key
-                    ),
+                    StatusCode::NOT_FOUND,
+                    "JOB_NOT_FOUND",
+                    format!("job {id:?} not found"),
                     false,
                 ));
             }
-        }
-        entry
-    };
-
-    let already_terminal = {
-        let mut snap = lock_unpoison(&entry.snapshot);
-        match snap.status {
-            ContractJobState::Succeeded
-            | ContractJobState::Failed
-            | ContractJobState::Cancelled => true,
-            ContractJobState::Queued => {
-                snap.cancel_requested = true;
-                entry.cancel.cancel();
-                entry.cancel_notify.notify_waiters();
-                snap.status = ContractJobState::Cancelled;
-                snap.result = None;
-                snap.error = Some(ApiErrorResponse {
-                    code: "CANCELLED".to_string(),
-                    message: "job cancelled".to_string(),
-                    retryable: false,
-                });
-                false
+            let Some(entry) = jobs.by_id.get(id.as_str()).cloned() else {
+                return Err(api_error(
+                    StatusCode::NOT_FOUND,
+                    "JOB_NOT_FOUND",
+                    format!("job {id:?} not found"),
+                    false,
+                ));
+            };
+            if let Some(expected_key) = expected_client_job_key.as_deref() {
+                if entry.client_job_key.as_ref() != expected_key {
+                    return Err(api_error(
+                        StatusCode::CONFLICT,
+                        "JOB_IDENTITY_MISMATCH",
+                        format!(
+                            "job {id:?} client_job_key mismatch (expected {expected_key:?}, actual {:?})",
+                            entry.client_job_key
+                        ),
+                        false,
+                    ));
+                }
             }
-            ContractJobState::Running => {
-                snap.cancel_requested = true;
-                entry.cancel.cancel();
-                entry.cancel_notify.notify_waiters();
-                false
-            }
-        }
-    };
+            let (already_terminal, snapshot) = {
+                let mut snap = lock_unpoison(&entry.snapshot);
+                let already_terminal = match snap.status {
+                    ContractJobState::Succeeded
+                    | ContractJobState::Failed
+                    | ContractJobState::Cancelled => true,
+                    ContractJobState::Queued => {
+                        snap.cancel_requested = true;
+                        entry.cancel.cancel();
+                        entry.cancel_notify.notify_waiters();
+                        snap.status = ContractJobState::Cancelled;
+                        snap.result = None;
+                        snap.error = Some(ApiErrorResponse {
+                            code: "CANCELLED".to_string(),
+                            message: "job cancelled".to_string(),
+                            retryable: false,
+                        });
+                        false
+                    }
+                    ContractJobState::Running => {
+                        snap.cancel_requested = true;
+                        entry.cancel.cancel();
+                        entry.cancel_notify.notify_waiters();
+                        false
+                    }
+                };
+                let snapshot = snap.to_status_snapshot();
+                (already_terminal, snapshot)
+            };
+            Ok((entry, already_terminal, snapshot))
+        })();
+    DeferredJobCleanup::from_evicted(evicted).flush().await;
+    let (entry, already_terminal, snapshot) = cancel_lookup?;
     if !already_terminal {
         state.log_lifecycle("cancel_set", &format!("job:{id}"));
     }
 
-    Ok(Json(build_job_status_response(&entry).await?))
+    Ok(Json(
+        materialize_job_status_response(&entry, snapshot).await?,
+    ))
 }
 
 async fn manual_evaluate_handler(
@@ -3011,7 +3770,9 @@ fn print_http_serve_usage() {
     eprintln!(
         "      [--job-spool-dir <dir>] [--max-retained-jobs <n>] [--max-spool-bytes <bytes>]"
     );
-    eprintln!("      [--max-unspooled-ram-bytes <bytes>]");
+    eprintln!(
+        "      [--max-unspooled-ram-bytes <bytes>] [--job-ttl-ms <ms>] [--claimed-job-ttl-ms <ms>]"
+    );
     eprintln!("      [--slow-concurrency <n>] [--slow-threads <n>] [--slow-wait-limit <n>]");
     eprintln!("      [--fast-concurrency <n>] [--fast-threads <n>] [--fast-wait-limit <n>]");
     eprintln!("      [--solve-timeout-ms <ms>] [--fast-timeout-ms <ms>] [--perf]");

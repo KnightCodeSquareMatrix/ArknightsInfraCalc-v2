@@ -850,7 +850,8 @@ impl IsolatedLanePool {
     }
 
     /// Execute `f` inside this dedicated Rayon pool with fresh request-scoped
-    /// `SearchMemoScopeGuard`, `HotPathBatchScopeGuard`, and `SolverPerfTraceGuard` plus a `catch_unwind` barrier.
+    /// `SearchMemoScopeGuard`, `HotPathBatchScopeGuard`, `SolverPerfTraceGuard`, and
+    /// `PerceptionProjectionScope` plus a `catch_unwind` barrier.
     pub fn install_isolated<R: Send>(
         &self,
         f: impl FnOnce() -> R + Send,
@@ -859,12 +860,15 @@ impl IsolatedLanePool {
             let _memo_scope = crate::search::start_search_memo_scope();
             let _hot_path_scope = crate::profile::start_hot_path_batch_scope();
             let _trace_scope = crate::profile::start_solver_perf_trace("http", self.lane_name);
+            let _perception_scope =
+                crate::layout::deferred_support::enter_perception_projection(false);
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         })
     }
 
     /// Spawn `f` directly onto this dedicated Rayon pool with fresh request-scoped
-    /// TLS memo/hot-path/trace guards and run `complete` only after `f` and its TLS guards have dropped.
+    /// TLS memo/hot-path/trace/`PerceptionProjectionScope` guards and run `complete` only after `f`
+    /// and its TLS guards have dropped.
     pub fn spawn_isolated<R, F, C>(&self, f: F, complete: C)
     where
         R: Send + 'static,
@@ -877,6 +881,8 @@ impl IsolatedLanePool {
                 let _memo_scope = crate::search::start_search_memo_scope();
                 let _hot_path_scope = crate::profile::start_hot_path_batch_scope();
                 let _trace_scope = crate::profile::start_solver_perf_trace("http", lane_name);
+                let _perception_scope =
+                    crate::layout::deferred_support::enter_perception_projection(false);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
             };
             complete(result);

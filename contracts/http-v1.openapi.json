@@ -5664,7 +5664,7 @@
     },
     "/v1/jobs": {
       "post": {
-        "description": "Idempotently maps `client_job_key` (required format `task:<task_id>:attempt:<attempt>`) 1-to-1 with `(task_id, attempt)` to a dedicated `job_id`. Resubmitting the same `client_job_key` returns the existing `job_id` and current status without dispatching duplicate work; a new `attempt` receives a distinct `job_id`.",
+        "description": "Idempotently maps `client_job_key` (required format `task:<task_id>:attempt:<attempt>`) 1-to-1 with `(task_id, attempt)` to a dedicated `job_id` while the job is active or within its terminal retention window (default 10 minutes overall cap via `--job-ttl-ms`, shortened to a 60-second grace window via `--claimed-job-ttl-ms` after the first successful terminal `GET` without exceeding the overall cap, i.e., expiring at `min(finished_at + job_ttl, claimed_at + claimed_job_ttl)`, or earlier if actively evicted under retained/spool capacity pressure). Resubmitting the same `client_job_key` during that window returns the existing `job_id` and current status without dispatching duplicate work; a new `attempt` receives a distinct `job_id`.",
         "operationId": "postJob",
         "requestBody": {
           "content": {
@@ -5942,7 +5942,7 @@
                 }
               }
             },
-            "description": "Solver overloaded or shutting down",
+            "description": "Solver shutting down (`SERVICE_UNAVAILABLE`) or active/un-evictable job capacity exceeded (`JOB_SPOOL_FULL`)",
             "headers": {
               "x-solver-data-fingerprint": {
                 "description": "SHA-256 fingerprint of the active solver runtime datasets",
@@ -6079,7 +6079,7 @@
                 }
               }
             },
-            "description": "Job not found",
+            "description": "Job not found, expired, or evicted (`JOB_NOT_FOUND`)",
             "headers": {
               "x-solver-data-fingerprint": {
                 "description": "SHA-256 fingerprint of the active solver runtime datasets",
@@ -6266,7 +6266,7 @@
         "summary": "Cancel an asynchronous job and abort underlying computation"
       },
       "get": {
-        "description": "Queries status and result for the single unique `job_id` mapped 1-to-1 from `(task_id, attempt)` via `client_job_key`.",
+        "description": "Queries status and result for the single unique `job_id` mapped 1-to-1 from `(task_id, attempt)` via `client_job_key`. Terminal jobs remain queryable during their retention window (default 10 minutes overall cap via `--job-ttl-ms`, shortened to a 60-second grace window via `--claimed-job-ttl-ms` after the first successful terminal `GET` without exceeding the overall cap, i.e., expiring at `min(finished_at + job_ttl, claimed_at + claimed_job_ttl)`, unless actively evicted earlier under capacity pressure) and return `404 JOB_NOT_FOUND` once expired or evicted.",
         "operationId": "getJobStatus",
         "parameters": [
           {
@@ -6321,7 +6321,7 @@
                 }
               }
             },
-            "description": "Job not found",
+            "description": "Job not found, expired, or evicted (`JOB_NOT_FOUND`)",
             "headers": {
               "x-solver-data-fingerprint": {
                 "description": "SHA-256 fingerprint of the active solver runtime datasets",

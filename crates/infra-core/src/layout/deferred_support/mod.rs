@@ -143,12 +143,12 @@ thread_local! {
 
 /// The shift pipeline resolves its optimistic snapshots synchronously on the owning thread.
 #[must_use]
-pub(super) struct PerceptionProjectionScope {
+pub(crate) struct PerceptionProjectionScope {
     previous: bool,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-pub(super) fn enter_perception_projection(eligible: bool) -> PerceptionProjectionScope {
+pub(crate) fn enter_perception_projection(eligible: bool) -> PerceptionProjectionScope {
     PerceptionProjectionScope {
         previous: PERCEPTION_PROJECTION_ELIGIBLE.replace(eligible),
         _thread_bound: std::marker::PhantomData,
