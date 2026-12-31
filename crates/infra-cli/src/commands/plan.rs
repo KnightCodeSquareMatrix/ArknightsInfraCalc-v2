@@ -39,8 +39,19 @@ pub fn plan_cmd(args: &[String]) -> Result<(), Error> {
         }
         infra_core::schedule::RotationRequest::Timed(request) => request,
     };
-    let maa = MaaOutputPaths::from_args(args, rotation_request.profile())?;
+    let mut maa = MaaOutputPaths::from_args(args, rotation_request.profile())?;
     let operbox_path = operbox_path_from_args(args)?;
+    let profile_out = profile_out_path(args, &operbox_path);
+    let output_dir = output_dir_from_args(args);
+    let rotation_out = rotation_out_from_args(args);
+    let candidates = fiammetta_candidates_out_from_args(args);
+    maa.protect_outputs(
+        args,
+        rotation_request.profile(),
+        output_dir.as_deref(),
+        candidates.as_deref(),
+        [Some(profile_out.clone()), rotation_out.clone()],
+    )?;
     let layout_path = match layout_path_from_args(args) {
         Some(p) => p,
         None => default_layout_243_path()?,
@@ -104,7 +115,7 @@ pub fn plan_cmd(args: &[String]) -> Result<(), Error> {
             rotation_request: rotation_request.clone(),
             system_preferences: &system_preferences,
             maa_title,
-            fiammetta_candidates_out: fiammetta_candidates_out_from_args(args),
+            fiammetta_candidates_out: candidates,
             fiammetta_enable,
             support_combinations_enable,
             assert_invariants,
@@ -134,6 +145,7 @@ pub fn plan_cmd(args: &[String]) -> Result<(), Error> {
         .expect("profile was requested for plan command");
     let rotation = &computed.current.rotation;
     if let Some(path) = prefix_shadow_out_from_args(args)? {
+        maa.check_outputs()?;
         let shadow_options = AssignBaseOptions {
             top_k,
             system_preferences: system_preferences.clone(),
@@ -169,22 +181,24 @@ pub fn plan_cmd(args: &[String]) -> Result<(), Error> {
     let stage_started = Instant::now();
     let stage_before = infra_core::profile::solver_perf_snapshot();
     let output_result = (|| {
-        let profile_out = profile_out_path(args, &operbox_path);
+        maa.check_outputs()?;
         let profile_json = serde_json::to_string_pretty(&profile)?;
         ensure_parent_dir(&profile_out)?;
         fs::write(&profile_out, format!("{profile_json}\n"))?;
         eprintln!("profile JSON → {}", profile_out.display());
 
-        if let Some(dir) = output_dir_from_args(args) {
+        if let Some(dir) = output_dir {
             fs::create_dir_all(&dir)?;
             for shift in &rotation.shifts {
                 let path = dir.join(format!("team_shift_{}.json", shift.index + 1));
+                maa.check_outputs()?;
                 shift.assignment.save(&path)?;
                 eprintln!("排班 assignment → {}", path.display());
             }
         }
 
-        if let Some(path) = rotation_out_from_args(args) {
+        if let Some(path) = rotation_out {
+            maa.check_outputs()?;
             let rotation_json = serde_json::to_string_pretty(rotation)?;
             ensure_parent_dir(&path)?;
             fs::write(&path, format!("{rotation_json}\n"))?;

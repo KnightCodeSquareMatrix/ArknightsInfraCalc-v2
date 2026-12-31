@@ -7,6 +7,7 @@ use infra_core::Error;
 pub(super) struct MaaOutputPaths {
     standard: Option<PathBuf>,
     preset: Option<PathBuf>,
+    other_outputs: Vec<PathBuf>,
 }
 
 impl MaaOutputPaths {
@@ -23,6 +24,7 @@ impl MaaOutputPaths {
             return Ok(Self {
                 standard,
                 preset: None,
+                other_outputs: Vec::new(),
             });
         }
 
@@ -55,11 +57,82 @@ impl MaaOutputPaths {
                 }
             }
         }
-        Ok(Self { standard, preset })
+        Ok(Self {
+            standard,
+            preset,
+            other_outputs: Vec::new(),
+        })
     }
 
     pub(super) fn requested(&self) -> bool {
         self.standard.is_some() || self.preset.is_some()
+    }
+
+    /// Reserve the command's file destinations before the solver can write candidate reports.
+    pub(super) fn protect_outputs(
+        &mut self,
+        args: &[String],
+        profile: TimedRotationProfile,
+        output_dir: Option<&Path>,
+        candidate_dir: Option<&Path>,
+        extra: impl IntoIterator<Item = Option<PathBuf>>,
+    ) -> Result<(), Error> {
+        if self.preset.is_none() {
+            return Ok(());
+        }
+        self.other_outputs.extend(extra.into_iter().flatten());
+        self.other_outputs
+            .extend(super::prefix_shadow::prefix_shadow_out_from_args(args)?);
+        let abc = profile.is_ordinary_abc();
+        if let Some(dir) = output_dir {
+            let shifts = if abc { 3 } else { 2 };
+            self.other_outputs
+                .extend((1..=shifts).map(|i| dir.join(format!("team_shift_{i}.json"))));
+        }
+        let candidate_dir = candidate_dir.filter(|_| abc);
+        if let Some(dir) = candidate_dir {
+            // ABC writes these reports inside the solver, before the CLI receives the result.
+            self.other_outputs
+                .extend(["N.json", "A.json", "B.json"].map(|file| dir.join(file)));
+        }
+        for dir in [output_dir, candidate_dir].into_iter().flatten() {
+            let location = output_location(dir)?;
+            for path in self
+                .preset
+                .iter()
+                .chain(&self.standard)
+                .chain(&self.other_outputs)
+            {
+                if output_location(path)? == location {
+                    return Err(Error::msg(format!(
+                        "输出文件与输出目录冲突: {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        self.check_outputs()
+    }
+
+    // A file created since the preflight may now have a short name or case-insensitive alias.
+    pub(super) fn check_outputs(&self) -> Result<(), Error> {
+        for (index, path) in self.other_outputs.iter().enumerate() {
+            for other in self
+                .preset
+                .iter()
+                .chain(&self.standard)
+                .chain(&self.other_outputs[..index])
+            {
+                if same_output(path, other)? {
+                    return Err(Error::msg(format!(
+                        "--maa-preset-out 模式下各输出须指定不同文件: {} 与 {}",
+                        path.display(),
+                        other.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn write(
@@ -74,12 +147,12 @@ impl MaaOutputPaths {
             .map(|_| schedule.with_preset_queues(profile))
             .transpose()?;
         if let Some(path) = &self.standard {
+            self.check_outputs()?;
             schedule.save(path)?;
             hint(path);
         }
         if let (Some(path), Some(document)) = (&self.preset, with_presets) {
-            // Creating the standard file can also create its Windows 8.3 short name.
-            #[cfg(windows)]
+            self.check_outputs()?;
             if let Some(standard) = &self.standard {
                 if same_output(standard, path)? {
                     return Err(Error::msg(
@@ -105,7 +178,7 @@ fn same_output(left: &Path, right: &Path) -> Result<bool, Error> {
         };
         if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") || tail.contains(&b':') {
             return Err(Error::msg(
-                "--maa-out 与 --maa-preset-out 同时使用时不支持 Windows 设备路径、扩展路径或数据流",
+                "--maa-preset-out 与其他文件同时输出时不支持 Windows 设备路径、扩展路径或数据流",
             ));
         }
     }

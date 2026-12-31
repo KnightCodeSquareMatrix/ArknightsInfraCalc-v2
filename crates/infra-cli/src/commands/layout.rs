@@ -140,8 +140,17 @@ fn should_emit_primary_output(out: &OutputOptions, wrote_maa: bool) -> bool {
 
 fn layout_team_rotation_cmd(args: &[String]) -> Result<(), Error> {
     let rotation_request = super::timed_rotation_request_from_args(args)?;
-    let maa = MaaOutputPaths::from_args(args, rotation_request.profile())?;
+    let mut maa = MaaOutputPaths::from_args(args, rotation_request.profile())?;
     let out = OutputOptions::from_args(args);
+    let output_dir = output_dir_from_args(args);
+    let candidates = fiammetta_candidates_out_from_args(args);
+    maa.protect_outputs(
+        args,
+        rotation_request.profile(),
+        output_dir.as_deref(),
+        candidates.as_deref(),
+        [out.path.clone().filter(|_| out.format == OutputFormat::Csv)],
+    )?;
     let layout_path = layout_path_from_args(args)?;
     let operbox_path = operbox_path_from_args(args)?;
     let top_k = args
@@ -164,7 +173,7 @@ fn layout_team_rotation_cmd(args: &[String]) -> Result<(), Error> {
         support_combinations_enable: args
             .iter()
             .any(|arg| arg == "--enable-support-combinations"),
-        fiammetta_candidates_out: fiammetta_candidates_out_from_args(args),
+        fiammetta_candidates_out: candidates,
         ..AssignBaseOptions::default()
     };
     let report = infra_core::schedule::schedule_timed_rotation_request(
@@ -177,6 +186,7 @@ fn layout_team_rotation_cmd(args: &[String]) -> Result<(), Error> {
     )?;
 
     if let Some(path) = prefix_shadow_out_from_args(args)? {
+        maa.check_outputs()?;
         run_prefix_shadow(PrefixShadowInput {
             path: &path,
             layout_label: &layout_path.to_string_lossy(),
@@ -191,10 +201,11 @@ fn layout_team_rotation_cmd(args: &[String]) -> Result<(), Error> {
         });
     }
 
-    if let Some(dir) = output_dir_from_args(args) {
+    if let Some(dir) = output_dir {
         fs::create_dir_all(&dir)?;
         for shift in &report.shifts {
             let path = dir.join(format!("team_shift_{}.json", shift.index + 1));
+            maa.check_outputs()?;
             shift.assignment.save(&path)?;
             eprintln!("wrote {}", path.display());
         }
@@ -222,6 +233,7 @@ fn layout_team_rotation_cmd(args: &[String]) -> Result<(), Error> {
     }
 
     if should_emit_primary_output(&out, maa.requested()) {
+        maa.check_outputs()?;
         emit_team_rotation(
             &out,
             &blueprint,
