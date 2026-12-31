@@ -1032,6 +1032,10 @@ pub struct ContractMaaRoomSlot {
     pub use_operator_groups: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autofill_slots: Option<Vec<usize>>,
+    /// One-based in-game preset for a fixed roster. Export only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip_deserializing, with = "u8", range(min = 1, max = 3))]
+    pub preset_queue: Option<u8>,
 }
 
 /// MAA recycle room slot DTO.
@@ -1049,6 +1053,10 @@ pub struct ContractMaaRecycleSlot {
     pub candidates: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_operator_groups: Option<bool>,
+    /// One-based in-game preset for a fixed roster. Export only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip_deserializing, with = "u8", range(min = 1, max = 3))]
+    pub preset_queue: Option<u8>,
 }
 
 /// MAA training room slot DTO (`operatorsA` / `operatorsB` / `skip`).
@@ -1812,6 +1820,9 @@ pub struct ScheduleImportResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContractScheduleExportOptions {
+    /// Opt in to MAA presets for ordinary timed main/backup or ABC calculator schedules.
+    #[serde(default)]
+    pub include_preset_queue: bool,
     #[serde(default)]
     pub strict_operator_order: bool,
     #[serde(default = "default_true")]
@@ -1827,6 +1838,7 @@ pub struct ContractScheduleExportOptions {
 impl Default for ContractScheduleExportOptions {
     fn default() -> Self {
         Self {
+            include_preset_queue: false,
             strict_operator_order: false,
             allow_replacement_sort: true,
             title: None,

@@ -1,0 +1,149 @@
+use std::path::{Path, PathBuf};
+
+use infra_core::export::MaaSchedule;
+use infra_core::schedule::TimedRotationProfile;
+use infra_core::Error;
+
+pub(super) struct MaaOutputPaths {
+    standard: Option<PathBuf>,
+    preset: Option<PathBuf>,
+}
+
+impl MaaOutputPaths {
+    pub(super) fn from_args(args: &[String], profile: TimedRotationProfile) -> Result<Self, Error> {
+        let path_for = |flag: &str| -> Result<Option<PathBuf>, Error> {
+            let Some(index) = args.iter().position(|a| a == flag) else {
+                return Ok(None);
+            };
+            if args[index + 1..].iter().any(|a| a == flag) {
+                return Err(Error::msg(format!("{flag} must be supplied only once")));
+            }
+            let path = args
+                .get(index + 1)
+                .filter(|s| !s.trim().is_empty() && !s.starts_with('-'))
+                .ok_or_else(|| Error::msg(format!("missing {flag} <file.json>")))?;
+            Ok(Some(PathBuf::from(path)))
+        };
+        let standard = path_for("--maa-out")?;
+        let preset = path_for("--maa-preset-out")?;
+        if let Some(path) = &preset {
+            if !profile.is_ordinary_main_backup() && !profile.is_ordinary_abc() {
+                return Err(Error::msg(
+                    "--maa-preset-out 只支持普通定时主备两班或 ABC 三班",
+                ));
+            }
+            if let Some(other) = &standard {
+                if same_output(path, other)? {
+                    return Err(Error::msg("--maa-preset-out 与 --maa-out 须指定不同文件"));
+                }
+            }
+        }
+        Ok(Self { standard, preset })
+    }
+
+    pub(super) fn requested(&self) -> bool {
+        self.standard.is_some() || self.preset.is_some()
+    }
+
+    pub(super) fn write(
+        &self,
+        schedule: &MaaSchedule,
+        profile: TimedRotationProfile,
+        mut hint: impl FnMut(&Path),
+    ) -> Result<(), Error> {
+        let with_presets = self
+            .preset
+            .as_ref()
+            .map(|_| schedule.with_preset_queues(profile))
+            .transpose()?;
+        if let Some(path) = &self.standard {
+            schedule.save(path)?;
+            hint(path);
+        }
+        if let (Some(path), Some(document)) = (&self.preset, with_presets) {
+            document.save(path)?;
+            hint(path);
+        }
+        Ok(())
+    }
+}
+
+fn same_output(left: &Path, right: &Path) -> Result<bool, Error> {
+    #[cfg(windows)]
+    for path in [left, right] {
+        // Device paths and alternate streams can alias even a not-yet-created file.
+        let raw = path.as_os_str().to_string_lossy().replace('/', "\\");
+        let tail = match raw.as_bytes() {
+            [drive, b':', rest @ ..] if drive.is_ascii_alphabetic() => rest,
+            bytes => bytes,
+        };
+        if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") || tail.contains(&b':') {
+            return Err(Error::msg(
+                "--maa-out 与 --maa-preset-out 同时使用时不支持 Windows 设备路径、扩展路径或数据流",
+            ));
+        }
+    }
+    if left.try_exists()? && right.try_exists()? {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let a = left.metadata()?;
+            let b = right.metadata()?;
+            return Ok((a.dev(), a.ino()) == (b.dev(), b.ino()));
+        }
+        #[cfg(windows)]
+        return Ok(file_id(left)? == file_id(right)?);
+    }
+    Ok(output_location(left)? == output_location(right)?)
+}
+
+fn output_location(path: &Path) -> Result<PathBuf, Error> {
+    use std::path::Component;
+    let mut location = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        match part {
+            Component::ParentDir => {
+                location.pop();
+            }
+            Component::Normal(name) => {
+                location.push(name);
+                // Resolve symlinked ancestors even when the output directory is still missing.
+                if location.try_exists()? || location.is_symlink() {
+                    location = location.canonicalize()?;
+                }
+            }
+            _ => location.push(part),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let key = location
+            .to_string_lossy()
+            .split(['\\', '/'])
+            .map(|part| part.trim_end_matches([' ', '.']).to_uppercase())
+            .collect::<Vec<_>>()
+            .join("\\");
+        location = key.into();
+    }
+    Ok(location)
+}
+
+#[cfg(windows)]
+fn file_id(path: &Path) -> std::io::Result<(u32, u32, u32)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    // Query metadata without opening the output for reading or truncating existing contents.
+    let file = std::fs::OpenOptions::new().access_mode(0).open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns the handle for this call and info is valid writable storage.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}

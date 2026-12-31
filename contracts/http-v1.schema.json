@@ -1123,6 +1123,14 @@
             ]
           }
         },
+        "preset_queue": {
+          "description": "One-based in-game preset for a fixed roster. Export only.",
+          "readOnly": true,
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 3.0,
+          "minimum": 1.0
+        },
         "skip": {
           "type": [
             "boolean",
@@ -1191,6 +1199,14 @@
               }
             ]
           }
+        },
+        "preset_queue": {
+          "description": "One-based in-game preset for a fixed roster. Export only.",
+          "readOnly": true,
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 3.0,
+          "minimum": 1.0
         },
         "product": {
           "type": [
@@ -2013,6 +2029,11 @@
             "string",
             "null"
           ]
+        },
+        "include_preset_queue": {
+          "description": "Opt in to MAA presets for ordinary timed main/backup or ABC calculator schedules.",
+          "default": false,
+          "type": "boolean"
         },
         "strict_operator_order": {
           "default": false,
@@ -5171,6 +5192,7 @@
         "options": {
           "default": {
             "allow_replacement_sort": true,
+            "include_preset_queue": false,
             "strict_operator_order": false
           },
           "allOf": [

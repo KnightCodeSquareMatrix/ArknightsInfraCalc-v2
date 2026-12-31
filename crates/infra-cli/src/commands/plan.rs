@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use super::maa_output::MaaOutputPaths;
 use super::plan_compute::{compute_plan, PlanComputeInput, PlanResources, RequestedOutputs};
 use crate::output::{print_box_profile_report, print_team_rotation_text};
 use infra_core::box_profile::baseline_path_or_default;
@@ -38,6 +39,7 @@ pub fn plan_cmd(args: &[String]) -> Result<(), Error> {
         }
         infra_core::schedule::RotationRequest::Timed(request) => request,
     };
+    let maa = MaaOutputPaths::from_args(args, rotation_request.profile())?;
     let operbox_path = operbox_path_from_args(args)?;
     let layout_path = match layout_path_from_args(args) {
         Some(p) => p,
@@ -81,7 +83,6 @@ pub fn plan_cmd(args: &[String]) -> Result<(), Error> {
     let (blueprint, operbox, instances, table, baseline_path) = load_result?;
     let owned = operbox.owned_count();
 
-    let maa_out = maa_out_from_args(args);
     let maa_title = args
         .windows(2)
         .find(|w| w[0] == "--maa-title")
@@ -110,7 +111,7 @@ pub fn plan_cmd(args: &[String]) -> Result<(), Error> {
         },
         RequestedOutputs {
             profile: true,
-            maa: maa_out.is_some(),
+            maa: maa.requested(),
         },
     );
     let stage_after = infra_core::profile::solver_perf_snapshot();
@@ -190,13 +191,11 @@ pub fn plan_cmd(args: &[String]) -> Result<(), Error> {
             eprintln!("rotation JSON → {}", path.display());
         }
 
-        if let Some(maa_path) = maa_out {
-            let schedule = computed
-                .maa
-                .as_ref()
-                .expect("MAA schedule was requested when --maa-out is present");
-            schedule.save(&maa_path)?;
-            eprintln!("MAA 排班 JSON → {}", maa_path.display());
+        if maa.requested() {
+            let schedule = computed.maa.as_ref().expect("MAA schedule was requested");
+            maa.write(schedule, rotation.profile, |path| {
+                eprintln!("MAA 排班 JSON → {}", path.display());
+            })?;
         }
 
         // ── 3. 输出：分析 + 排班 → stdout；路径提示 → stderr ─────────────────
@@ -281,12 +280,6 @@ fn output_dir_from_args(args: &[String]) -> Option<PathBuf> {
         .map(|w| PathBuf::from(&w[1]))
 }
 
-fn maa_out_from_args(args: &[String]) -> Option<PathBuf> {
-    args.windows(2)
-        .find(|w| w[0] == "--maa-out")
-        .map(|w| PathBuf::from(&w[1]))
-}
-
 fn fiammetta_candidates_out_from_args(args: &[String]) -> Option<PathBuf> {
     args.windows(2)
         .find(|w| w[0] == "--fiammetta-candidates-out")
@@ -334,6 +327,7 @@ fn auto_rotation_cmd(
 ) -> Result<(), Error> {
     for option in [
         "--maa-out",
+        "--maa-preset-out",
         "--profile-out",
         "--baseline",
         "--prefix-shadow-out",

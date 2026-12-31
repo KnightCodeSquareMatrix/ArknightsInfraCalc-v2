@@ -3,6 +3,7 @@ mod debug;
 mod export_contracts;
 mod http_serve;
 mod layout;
+mod maa_output;
 mod plan;
 mod plan_compute;
 mod prefix_shadow;

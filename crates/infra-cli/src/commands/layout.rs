@@ -7,7 +7,7 @@ use crate::output::{
     OutputFormat, OutputOptions, PoolSummary,
 };
 use infra_core::box_profile::{baseline_path_or_default, build_box_profile, BoxProfileOptions};
-use infra_core::export::{build_from_team_rotation, MaaExportOptions, MaaSchedule};
+use infra_core::export::{build_from_team_rotation, MaaExportOptions};
 use infra_core::instances::{default_instances_path, OperatorInstances};
 use infra_core::layout::{
     assign_base_greedy, explain_assignment_systems, resolve_base, resolve_base_with_trace,
@@ -27,6 +27,7 @@ use infra_core::trade::input::{TradeOrderKind, TradeRoomInput, TradeSearchOrderM
 use infra_core::trade::solve_trade_with_shift;
 use infra_core::Error;
 
+use super::maa_output::MaaOutputPaths;
 use super::prefix_shadow::{prefix_shadow_out_from_args, run_prefix_shadow, PrefixShadowInput};
 
 pub fn layout_cmd(args: &[String]) -> Result<(), Error> {
@@ -47,7 +48,7 @@ pub fn layout_cmd(args: &[String]) -> Result<(), Error> {
                 "       infra-cli layout eval --layout <path> --operbox <path> --assignment <path> [--text | --explain-json]"
             );
             eprintln!(
-                "       infra-cli layout team-rotation --layout <path> --operbox <path> [--top <n>] [--rotation <named|main-backup@H1/H2|abc@H1/H2/H3>] [--no-fiammetta] [--prefix-shadow-out <file.json>] [--output-dir <dir>] [--maa-out <file.json>] [--maa-title <title>] [-o <file.csv>] [--text|--json]"
+                "       infra-cli layout team-rotation --layout <path> --operbox <path> [--top <n>] [--rotation <named|main-backup@H1/H2|abc@H1/H2/H3>] [--no-fiammetta] [--prefix-shadow-out <file.json>] [--output-dir <dir>] [--maa-out <file.json>] [--maa-preset-out <file.json>] [--maa-title <title>] [-o <file.csv>] [--text|--json]"
             );
             Err(Error::msg(format!(
                 "unknown layout command {:?}",
@@ -80,12 +81,6 @@ fn assignment_path_from_args(args: &[String]) -> Option<PathBuf> {
 fn output_dir_from_args(args: &[String]) -> Option<PathBuf> {
     args.windows(2)
         .find(|w| w[0] == "--output-dir")
-        .map(|w| PathBuf::from(&w[1]))
-}
-
-fn maa_out_from_args(args: &[String]) -> Option<PathBuf> {
-    args.windows(2)
-        .find(|w| w[0] == "--maa-out")
         .map(|w| PathBuf::from(&w[1]))
 }
 
@@ -129,11 +124,6 @@ fn maa_export_options(args: &[String], blueprint: &BaseBlueprint) -> MaaExportOp
     opts
 }
 
-fn write_maa_schedule(path: &Path, schedule: &MaaSchedule) -> Result<(), Error> {
-    schedule.save(path)?;
-    Ok(())
-}
-
 fn emit_maa_hint(path: &Path, layout: &str, operbox: &str, owned: usize) {
     eprintln!();
     eprintln!("MAA 排班 JSON 已写入: {}", path.display());
@@ -150,6 +140,7 @@ fn should_emit_primary_output(out: &OutputOptions, wrote_maa: bool) -> bool {
 
 fn layout_team_rotation_cmd(args: &[String]) -> Result<(), Error> {
     let rotation_request = super::timed_rotation_request_from_args(args)?;
+    let maa = MaaOutputPaths::from_args(args, rotation_request.profile())?;
     let out = OutputOptions::from_args(args);
     let layout_path = layout_path_from_args(args)?;
     let operbox_path = operbox_path_from_args(args)?;
@@ -212,12 +203,13 @@ fn layout_team_rotation_cmd(args: &[String]) -> Result<(), Error> {
     let layout_str = layout_path.to_string_lossy();
     let operbox_str = operbox_path.to_string_lossy();
     let owned = operbox.owned_count();
-    let maa_path = maa_out_from_args(args);
 
-    if let Some(ref maa_path) = maa_path {
+    if maa.requested() {
         let maa_opts = maa_export_options(args, &blueprint);
         let schedule = build_from_team_rotation(&blueprint, &report, &maa_opts)?;
-        write_maa_schedule(maa_path, &schedule)?;
+        maa.write(&schedule, report.profile, |path| {
+            emit_maa_hint(path, layout_str.as_ref(), operbox_str.as_ref(), owned);
+        })?;
         if out.format != OutputFormat::Text {
             print_team_rotation_text(
                 &blueprint,
@@ -227,10 +219,9 @@ fn layout_team_rotation_cmd(args: &[String]) -> Result<(), Error> {
                 &report,
             )?;
         }
-        emit_maa_hint(maa_path, layout_str.as_ref(), operbox_str.as_ref(), owned);
     }
 
-    if should_emit_primary_output(&out, maa_path.is_some()) {
+    if should_emit_primary_output(&out, maa.requested()) {
         emit_team_rotation(
             &out,
             &blueprint,

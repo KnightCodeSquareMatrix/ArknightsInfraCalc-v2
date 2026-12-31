@@ -211,6 +211,7 @@ fn room_from_mower_facility(facility: &RawMowerFacility, group: &str) -> Contrac
         .collect();
     let has_free = !free_indices.is_empty();
     ContractMaaRoomSlot {
+        preset_queue: None,
         skip: false,
         product: product_for_maa(group, facility.product.as_deref()),
         operators,

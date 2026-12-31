@@ -35,6 +35,8 @@ use crate::schedule::{DroneAction, TeamLabel, TeamRotationReport, TimedRotationP
 use crate::trade::input::TradeOrderKind;
 use crate::types::RecipeKind;
 
+mod preset;
+
 #[derive(Debug, Clone)]
 pub struct MaaExportOptions {
     pub title: String,
@@ -139,11 +141,15 @@ pub struct MaaRoomSlot {
     pub operators: Vec<String>,
     pub sort: bool,
     pub autofill: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_queue: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MaaRecycleSlot {
     pub operators: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_queue: Option<u8>,
 }
 
 struct PlanInput<'a> {
@@ -398,6 +404,7 @@ fn build_rooms(blueprint: &BaseBlueprint, assignment: &BaseAssignment) -> MaaRoo
             .rooms_of(FacilityKind::Recycle)
             .into_iter()
             .map(|room| MaaRecycleSlot {
+                preset_queue: None,
                 operators: assignment
                     .operators_in(&room.id)
                     .iter()
@@ -415,6 +422,7 @@ fn production_slot(
 ) -> MaaRoomSlot {
     let operators = operator_names(assignment, room_id);
     MaaRoomSlot {
+        preset_queue: None,
         skip: false,
         product,
         operators,
@@ -426,6 +434,7 @@ fn production_slot(
 fn shared_slot(assignment: &BaseAssignment, room_id: &str) -> MaaRoomSlot {
     let operators = operator_names(assignment, room_id);
     MaaRoomSlot {
+        preset_queue: None,
         skip: false,
         product: None,
         operators,
@@ -442,6 +451,7 @@ fn build_dorm_slots(blueprint: &BaseBlueprint, assignment: &BaseAssignment) -> V
             let operators = operator_names(assignment, &room.id.0);
             if !operators.is_empty() {
                 return MaaRoomSlot {
+                    preset_queue: None,
                     skip: false,
                     product: None,
                     operators,
@@ -450,6 +460,7 @@ fn build_dorm_slots(blueprint: &BaseBlueprint, assignment: &BaseAssignment) -> V
                 };
             }
             MaaRoomSlot {
+                preset_queue: None,
                 skip: true,
                 product: None,
                 operators: Vec::new(),
@@ -727,6 +738,7 @@ pub fn export_schedule(
     if request.shifts.is_empty() {
         return Err(Error::msg("schedule export requires at least one shift"));
     }
+    preset::validate_request(request)?;
     let cycles = request.cycles.unwrap_or(1);
     if !(1..=7).contains(&cycles) {
         return Err(Error::msg(format!(
@@ -994,6 +1006,7 @@ fn build_auto_mode_contract_maa(
                 })
                 .unwrap_or_default();
             let slot = ContractMaaRoomSlot {
+                preset_queue: None,
                 skip: room_input.is_some_and(|r| r.skip),
                 product: effective_maa_product(room, room_input.and_then(|r| r.product.as_ref())),
                 operators,
@@ -1104,6 +1117,7 @@ pub fn build_schedule_export_maa_for_cycle(
     cycle: u8,
     cancel: &CancelToken,
 ) -> Result<(ContractMaaSchedule, Vec<String>, Vec<usize>)> {
+    preset::validate_request(request)?;
     if request.shifts.is_empty() {
         return Err(Error::msg("manual schedule requires at least one shift"));
     }
@@ -1805,6 +1819,9 @@ pub(crate) fn build_schedule_export_maa_for_cycle_with_locks(
         .or_else(|| Some(format!("{}班", plans.len())));
 
     cancel.check()?;
+    if request.options.include_preset_queue {
+        preset::annotate_plans(&mut plans)?;
+    }
 
     Ok((
         ContractMaaSchedule {
@@ -3576,6 +3593,7 @@ fn build_standard_room_slot(
 
     Ok((
         ContractMaaRoomSlot {
+            preset_queue: None,
             skip,
             product,
             operators,
@@ -3787,6 +3805,7 @@ fn build_recycle_slot(
     });
 
     Ok(ContractMaaRecycleSlot {
+        preset_queue: None,
         operators,
         autofill,
         skip: assignment
@@ -4558,6 +4577,7 @@ fn imported_slot_to_contract(slot: &ImportedMaaRoomSlot) -> ContractMaaRoomSlot 
         _ => None,
     });
     ContractMaaRoomSlot {
+        preset_queue: None,
         skip: slot.skip.unwrap_or(false),
         product,
         operators: slot.operators.clone(),
@@ -4661,6 +4681,7 @@ fn imported_plan_to_contract(
         recycle: plan.rooms.recycle.as_ref().map(|list| {
             list.iter()
                 .map(|r| ContractMaaRecycleSlot {
+                    preset_queue: None,
                     operators: r.operators.clone(),
                     autofill: r.autofill,
                     skip: r.skip,

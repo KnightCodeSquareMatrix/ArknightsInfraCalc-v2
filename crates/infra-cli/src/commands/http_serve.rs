@@ -1980,6 +1980,7 @@ async fn capabilities_handler(
             "auto_rotation".to_string(),
             "dorm_slot_locks_v1".to_string(),
             "jobs".to_string(),
+            "maa_preset_queue_export_v1".to_string(),
             "manual_evaluate".to_string(),
             "mood_simulate".to_string(),
             "mood_v2".to_string(),

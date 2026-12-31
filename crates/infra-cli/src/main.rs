@@ -85,8 +85,9 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  infra-cli plan --operbox <path.json|.xlsx> [--layout <path>] [--baseline <operbox>] [--top <n>] [--rotation <auto@H1/H2|named|main-backup@H1/H2|abc@H1/H2/H3>] [--prefer <system=alternative>] [--no-fiammetta] [--prefix-shadow-out <file.json>]");
     eprintln!(
-        "      [--profile-out <file.json>] [--rotation-out <file.json>] [--output-dir <dir>] [--maa-out <file.json>] [--assert-invariants] [--json]"
+        "      [--profile-out <file.json>] [--rotation-out <file.json>] [--output-dir <dir>] [--maa-out <file.json>] [--maa-preset-out <file.json>] [--assert-invariants] [--json]"
     );
+    eprintln!("      --maa-preset-out: ordinary timed main/backup and ABC only");
     eprintln!("      (default layout: data/fixtures/243/layout.json)");
     eprintln!("      --enable-support-combinations: enable proactive attachment combinations (default off)");
     eprintln!("  infra-cli advice --operbox <path.json> [--player [--layout <layout.json>] [--player-context <context.json>] [--pretty] | --rules <path> | --answer | --explain [--pretty]]");
@@ -104,7 +105,7 @@ fn print_usage() {
     eprintln!(
         "  infra-cli layout eval --layout <path> --operbox <path> --assignment <path> [--text | --explain-json]"
     );
-    eprintln!("  infra-cli layout team-rotation --layout <path> --operbox <path> [--top <n>] [--rotation <named|main-backup@H1/H2|abc@H1/H2/H3>] [--no-fiammetta] [--prefix-shadow-out <file.json>] [--output-dir <dir>] [--maa-out <file.json>] [--maa-title <title>] [-o <file.csv>] [--text|--json]");
+    eprintln!("  infra-cli layout team-rotation --layout <path> --operbox <path> [--top <n>] [--rotation <named|main-backup@H1/H2|abc@H1/H2/H3>] [--no-fiammetta] [--prefix-shadow-out <file.json>] [--output-dir <dir>] [--maa-out <file.json>] [--maa-preset-out <file.json>] [--maa-title <title>] [-o <file.csv>] [--text|--json]");
     eprintln!("  infra-cli profile layout-full [--layout <path>] [--operbox <path>] [--top <n>] [--runs <n>] [--label <name>]");
     eprintln!("  infra-cli profile analyze-compare [--layout <path>] [--operbox <path>] [--schedule <path>] [--runs <n>]");
     eprintln!("  infra-cli trade yield <fixture> [--level <n>] [--shift <hours>] [-o <file.csv>] [--text]");
