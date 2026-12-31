@@ -11,6 +11,21 @@ pub(super) struct MaaOutputPaths {
 
 impl MaaOutputPaths {
     pub(super) fn from_args(args: &[String], profile: TimedRotationProfile) -> Result<Self, Error> {
+        if !args.iter().any(|a| a == "--maa-preset-out") {
+            // Preserve the legacy first-value rule, including filenames starting with '-'.
+            let standard = args
+                .windows(2)
+                .find(|pair| pair[0] == "--maa-out")
+                .map(|pair| PathBuf::from(&pair[1]));
+            if standard.is_none() && args.last().is_some_and(|a| a == "--maa-out") {
+                return Err(Error::msg("missing --maa-out <file.json>"));
+            }
+            return Ok(Self {
+                standard,
+                preset: None,
+            });
+        }
+
         let path_for = |flag: &str| -> Result<Option<PathBuf>, Error> {
             let Some(index) = args.iter().position(|a| a == flag) else {
                 return Ok(None);
@@ -20,7 +35,9 @@ impl MaaOutputPaths {
             }
             let path = args
                 .get(index + 1)
-                .filter(|s| !s.trim().is_empty() && !s.starts_with('-'))
+                .filter(|s| {
+                    !s.trim().is_empty() && !s.starts_with("--") && *s != "-o" && *s != "-h"
+                })
                 .ok_or_else(|| Error::msg(format!("missing {flag} <file.json>")))?;
             Ok(Some(PathBuf::from(path)))
         };
@@ -61,6 +78,15 @@ impl MaaOutputPaths {
             hint(path);
         }
         if let (Some(path), Some(document)) = (&self.preset, with_presets) {
+            // Creating the standard file can also create its Windows 8.3 short name.
+            #[cfg(windows)]
+            if let Some(standard) = &self.standard {
+                if same_output(standard, path)? {
+                    return Err(Error::msg(
+                        "--maa-preset-out 与 --maa-out 指向同一文件，已保留标准版，未写入预设版",
+                    ));
+                }
+            }
             document.save(path)?;
             hint(path);
         }

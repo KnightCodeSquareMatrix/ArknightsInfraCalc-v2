@@ -102,7 +102,11 @@ impl<'a> PresetQueues<'a> {
         }
         let names = operators.collect::<Option<Vec<_>>>()?;
         for (i, name) in names.iter().enumerate() {
-            if name.trim().is_empty() || name.trim() != *name || names[..i].contains(name) {
+            if name.trim().is_empty()
+                || *name == "null"
+                || name.trim() != *name
+                || names[..i].contains(name)
+            {
                 return None;
             }
         }
